@@ -3690,6 +3690,20 @@ class TestAfcACE2RamToBuffer:
         assert ("info", "ACE Ace2_1: lane3 reached the extruder, buffer full after 45mm "
                         "of feed assist") in unit.logger.messages
 
+    def test_an_impossible_encoder_read_is_skipped(self):
+        # The unit once answered the first read of an assist with its motor at
+        # 0 and its encoder at 80883mm.
+        unit, lane, buf = self._unit()
+        unit._ace.set_reply("get_sensor_state", *([self.sensors(False)] * 4
+                                                 + [self.sensors(True)]))
+        bad = {"feed_info": [{}, {}, {}, {"steps": 6, "decoder": 80883}]}
+        unit._ace.set_reply("get_feed_info", *(self.feed(0) + [bad]
+                                               + self.feed(20, 40, 45, 45, 45, 45, 45)))
+
+        assert unit._ram_to_buffer(3, lane, 100.0) == ""
+
+        assert buf.arrivals == [("lane3", 3, 45.0)]
+
     def test_another_lane_resting_full_is_not_arrival(self):
         unit, lane, buf = self._unit()
         unit._ace.set_reply("get_sensor_state", *([self.held(False)] * 9 + [self.held(True)]))
@@ -4857,7 +4871,9 @@ class TestAfcACE2UnwindMeasured:
         unit, lane, buf = TestAfcACE2RamToBuffer()._unit()
         wire = AceP1Wire(unit)
         unit._ace.set_reply("get_sensor_state", TestAfcACE2ClearTipSnag.REST)
-        unit._ace.set_reply("get_feed_info", {"feed_info": [{}, {}, {}, {"decoder": decoder}]})
+        # The unit counts the 1000mm unwind on its motor as well.
+        unit._ace.set_reply("get_feed_info", {"feed_info": [{}, {}, {},
+                                                            {"length": 1000, "decoder": decoder}]})
         return unit, wire
 
     def test_under_a_millimetre_is_left(self):
@@ -5603,7 +5619,8 @@ class TestAfcACE2FeedToSensor:
         """
         unit, lane, buf = TestAfcACE2RamToBuffer()._unit()
         unit._ace.set_reply("get_sensor_state", TestAfcACE2ClearTipSnag.REST)
-        unit._ace.set_reply("get_feed_info", {"feed_info": [{}, {}, {}, {"decoder": 512}]})
+        unit._ace.set_reply("get_feed_info", {"feed_info": [{}, {}, {}, {"length": 530,
+                                                                       "decoder": 512}]})
         calls: List[Any] = []
 
         def run_until(slot: int, distance: float, speed: float, stop: Any) -> Optional[float]:
