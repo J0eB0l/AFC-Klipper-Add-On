@@ -1336,8 +1336,6 @@ class afcACE2(afcACE):
         # values come from tobecwb's ace2k firmware (github.com/tobecwb/ace2k).
         self.snag_backoff_length = config.getfloat("snag_backoff_length", 5.0,
                                                    minval=0.0, maxval=20.0)
-        # Slots running rollback assist for an unload (see _start_unload_assist).
-        self._rollback_assist_active: set[int] = set()
         # Staging: skip_factory_autostage turns the factory identify off on
         # every slot.  AFC then stages an insert itself, stage_initial_dist mm into the unit
         # plus dist_hub.
@@ -2103,57 +2101,6 @@ class afcACE2(afcACE):
         except Exception:
             self.logger.error(msg)
             self.afc.run_script("PAUSE", gcmd="callback")
-
-    def _start_unload_assist(self, slot: int) -> None:
-        """
-        Run rollback assist through the cut and tip forming of an unload.
-
-        A stopped ACE holds the filament, so the tip forming's long retracts
-        stall the extruder against it; in rollback assist the ACE reels in what
-        the extruder pushes back. _stop_feed_assist ends it before the unwind.
-
-        :param slot: 0-based ACE slot index of the lane being unloaded.
-        """
-        if not (self._ace
-                and self._ace.connected):
-            return
-        try:
-            self._wait_for_ace_ready()
-            self._ace.start_rollback_assist(slot)
-            self._rollback_assist_active.add(slot)
-            self.logger.debug(f"ACE {self.name}: rollback assist on slot {slot} for the unload")
-        except Exception as e:
-            self.logger.warning(f"ACE {self.name}: rollback assist on slot {slot} failed: {e}")
-
-    def _stop_feed_assist(self, slot: int) -> None:
-        """
-        Disable feed assist on a slot, ending a rollback assist there first.
-
-        The slot stays tracked active when the stop fails, so the next call
-        retries it instead of leaving rollback assist running against an unconfirmed stop.
-
-        :param slot: 0-based ACE slot index.
-        """
-        if slot in self._rollback_assist_active:
-            if (self._ace
-                and self._ace.connected):
-                # The ACE can drop a reply under heavy polling, so a stop
-                # that gets no answer is sent once more before it counts as failed.
-                for attempt in range(2):
-                    try:
-                        self._wait_for_ace_ready()
-                        self._ace.stop_feed_assist_sync(slot)
-                        self._rollback_assist_active.discard(slot)
-                        break
-                    except Exception as e:
-                        if attempt == 0:
-                            self.logger.debug(f"ACE {self.name}: stop on slot {slot} got no answer "
-                                              f"({e}), sending it again")
-                            continue
-                        self.logger.error(f"Failed to stop rollback assist slot {slot}: {e}")
-            else:
-                self._rollback_assist_active.discard(slot)
-        super()._stop_feed_assist(slot)
 
     def _make_connection(self, reactor: Reactor, serial_port: str, logger: logging.Logger,
                          baud_rate: int) -> ACE2Connection:
