@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from extras.AFC_ACE2_buffer import (AFCACEBuffer, SlipWatch, decoder_step, read_slot,
                                     signed_decoder, slot_full)
 from extras.AFC_buffer import load_config_prefix
-from tests.conftest import MockAFC, MockConfig, MockPrinter
+from tests.conftest import MockAFC, MockConfig, MockLogger, MockPrinter
 
 
 def make_buffer(**values: Any) -> AFCACEBuffer:
@@ -118,6 +118,26 @@ class TestHelpers:
                                       "decoder": 7, "length": 0.0}
         assert read_slot(unit, 0) == {"full": False, "rest": True, "back": False,
                                       "decoder": 4, "length": 0.0}
+
+    def test_read_slot_ignores_an_encoder_count_past_the_motor(self):
+        # The first read of a feed assist once came back with the motor at 0
+        # and the encoder at 80883mm.
+        link = SensorLink(SENSORS, {"feed_info": [{"steps": 6, "decoder": 80883}]})
+        unit = SlotUnit({}, ace=link)
+        unit.name = "Ace2_1"
+        unit.logger = MockLogger()
+
+        assert read_slot(unit, 0) is None
+        assert unit.logger.messages == [
+            ("debug", "ACE Ace2_1: slot 0 encoder read 80883mm with the motor at 0mm, ignored")]
+
+    def test_read_slot_keeps_a_count_within_the_lead_of_the_motor(self):
+        link = SensorLink(SENSORS, {"feed_info": [{"length": 30, "decoder": 50},
+                                                  {"length": 1000, "decoder": -1020}]})
+        unit = SlotUnit({}, ace=link)
+
+        assert read_slot(unit, 0)["decoder"] == 50
+        assert read_slot(unit, 1)["decoder"] == -1020
 
     def test_read_slot_failures_read_none(self):
         assert read_slot(SlotUnit({}), 0) is None

@@ -28,6 +28,10 @@ except:
 # The unit's drive is turning without moving the filament when, over this
 # many mm of its motor count, its encoder counts less than half of them.
 SLIP_MIN_FEED = 6.0
+# The encoder runs behind the motor (slip), not ahead of it: a reply whose
+# encoder count is more than this many mm past the motor's count for the same
+# move is a bad reply, not filament movement.
+ENCODER_LEAD_MAX = 20.0
 
 
 def signed_decoder(value: Any) -> int:
@@ -295,7 +299,8 @@ def read_slot(unit: Any, slot: int) -> Optional[Dict[str, Any]]:
     :param unit: the ACE unit
     :param slot: 0-based slot
     :return dict: {"full", "rest", "back", "decoder", "length"}, or None if a
-        read failed; length is how far the unit counts its current move
+        read failed or its encoder count is impossible (see ENCODER_LEAD_MAX);
+        length is how far the unit counts its current move
     """
     ace = getattr(unit, "_ace", None)
     if (ace is None
@@ -305,10 +310,15 @@ def read_slot(unit: Any, slot: int) -> Optional[Dict[str, Any]]:
         sensors = ace.get_sensor_state(timeout=0.5)
         feed = ace.send_command("get_feed_info", timeout=0.5)["feed_info"][slot]
         slot_sensors = sensors["slot_sensors"][slot]
-        return {"full": slot_full(sensors, slot),
-                "rest": bool(slot_sensors["buf_rst"]),
-                "back": bool(slot_sensors["buf_back"]),
-                "decoder": signed_decoder(feed.get("decoder", 0)),
-                "length": float(feed.get("length", 0))}
+        sample = {"full": slot_full(sensors, slot),
+                  "rest": bool(slot_sensors["buf_rst"]),
+                  "back": bool(slot_sensors["buf_back"]),
+                  "decoder": signed_decoder(feed.get("decoder", 0)),
+                  "length": float(feed.get("length", 0))}
     except Exception:
         return None
+    if abs(sample["decoder"]) > abs(sample["length"]) + ENCODER_LEAD_MAX:
+        unit.logger.debug(f"ACE {unit.name}: slot {slot} encoder read {sample['decoder']}mm "
+                          f"with the motor at {sample['length']:.0f}mm, ignored")
+        return None
+    return sample
