@@ -2772,6 +2772,16 @@ class TestAfcBridgeBoxSwitchReelBack:
         unit.eject_lane.assert_not_called()
         assert (switch._parked, switch._stuck) == ({}, [])
 
+    def test_a_lane_of_a_bay_that_holds_no_unit_yet_waits_for_its_unit(self):
+        switch, lane, unit = self._switch()
+        unit.pool = True
+        switch._reel_back()
+        unit.eject_lane.assert_not_called()
+        assert switch.logger.messages == []
+        unit.pool = False
+        switch._reel_back()
+        unit.eject_lane.assert_called_once_with(lane, "callback")
+
     def test_nothing_is_reeled_back_while_a_command_runs(self):
         switch, _, unit = self._switch()
         switch.afc.gcode.get_mutex().test.return_value = True

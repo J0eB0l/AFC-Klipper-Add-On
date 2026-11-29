@@ -980,14 +980,17 @@ class afcBridgeBoxSwitch:
         Reel the lanes that are parked at the switch back into their units while no command
         runs, each once until a print runs again, and hold commands off meanwhile. A lane parks
         for the tool changes of a print only, so once no print runs its unit holds it again, as
-        after any unload.
+        after any unload. A lane of a bay that holds no unit yet, as before a chain has claimed
+        its units after a restart, waits for its unit.
         """
         mutex = self.afc.gcode.get_mutex()
         if mutex.test():
             return
+        live = self.live_units()
         for lane in self.lanes:
             if (lane.name in self._stuck
                 or lane.name in self._kept
+                or lane.unit not in live
                 or not self._is_parked(lane)):
                 continue
             self.logger.info(f"{self.name}: reeling {lane.name} back into {lane.unit}, no "
