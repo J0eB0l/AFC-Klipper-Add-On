@@ -1054,9 +1054,11 @@ class afcBridgeBoxSwitch:
         """
         Open a prompt, once for each AMS and unit, that offers to find the inlet of the units
         whose inlet is not known. A switch that has no toolhead on an outlet yet offers to be
-        set up first, once. A switch that is out offers nothing.
+        set up first, once. A switch that is out offers nothing, and nothing is offered while a
+        unit is on its way into AFC, so the units plugged in together are in the one prompt.
         """
-        if not self.present:
+        if (not self.present
+            or self._arriving()):
             return
         if not self.extruders():
             self._offer_setup()

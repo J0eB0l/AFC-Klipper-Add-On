@@ -2767,6 +2767,21 @@ class TestAfcBridgeBoxSwitchOffer:
     @pytest.mark.parametrize("values", [
         # It would be offered to be set up, and its units to have their inlet found.
         {"outlet_a": None, "outlet_b": None}, {"outlet_a": "extruder", "outlet_b": "extruder1"}])
+    def test_nothing_is_offered_while_a_unit_is_on_its_way(self, values):
+        switch = made(**values)
+        chain = chain_of(switch)
+        chain.arriving = True
+        switch._offer()
+        assert chain.offers == []
+        assert (switch._setup_offered, switch._offered) == (False, [])
+        # Once every unit has its bay, it offers.
+        chain.arriving = False
+        switch._offer()
+        assert len(chain.offers) == 1
+
+    @pytest.mark.parametrize("values", [
+        # It would be offered to be set up, and its units to have their inlet found.
+        {"outlet_a": None, "outlet_b": None}, {"outlet_a": "extruder", "outlet_b": "extruder1"}])
     def test_a_switch_that_is_out_offers_nothing(self, values):
         switch = made(pool=True, **values)
         assert switch.present is False
