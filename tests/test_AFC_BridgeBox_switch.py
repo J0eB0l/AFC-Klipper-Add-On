@@ -851,6 +851,7 @@ class TestAfcBridgeBoxSwitchInit:
         assert switch._lengthless == []
         assert (switch._moving, switch._told) == (False, "")
         assert (switch._parking, switch._saved_parked, switch._stuck) == (None, {}, [])
+        assert switch._kept == []
         assert (switch._parked, switch._hold, switch._parks) == ({}, None, [])
 
     def test_it_registers_its_handlers_and_commands(self):
@@ -872,7 +873,7 @@ class TestAfcBridgeBoxSwitchInit:
         route, assign = "AFC_BRIDGEBOX_SWITCH_ROUTE", "AFC_BRIDGEBOX_SWITCH_ASSIGN"
         calibration, identify = "AFC_BRIDGEBOX_SWITCH_CALIBRATION", "AFC_BRIDGEBOX_SWITCH_IDENTIFY"
         setup, outlet = "AFC_BRIDGEBOX_SWITCH_SETUP", "AFC_BRIDGEBOX_SWITCH_OUTLET"
-        remove = "AFC_BRIDGEBOX_SWITCH_REMOVE"
+        remove, park = "AFC_BRIDGEBOX_SWITCH_REMOVE", "AFC_BRIDGEBOX_SWITCH_PARK"
         assert printer._gcode.register_mux_command.call_args_list == [
             call(route, "SWITCH", "Switch_1", switch.cmd_AFC_BRIDGEBOX_SWITCH_ROUTE,
                  desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_ROUTE_help),
@@ -901,7 +902,11 @@ class TestAfcBridgeBoxSwitchInit:
             call(remove, "SWITCH", "Switch_1", switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE,
                  desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE_help),
             call(remove, "SWITCH", None, switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE,
-                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE_help)]
+                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE_help),
+            call(park, "SWITCH", "Switch_1", switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK,
+                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK_help),
+            call(park, "SWITCH", None, switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK,
+                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK_help)]
 
     def test_a_switch_is_in_use_and_not_one_that_is_taken_out_live(self):
         switch = make_switch(connect=False)
@@ -5645,6 +5650,101 @@ class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchRoute:
         with pytest.raises(CommandError) as err:
             switch.cmd_AFC_BRIDGEBOX_SWITCH_ROUTE(gcmd)
         assert str(err.value) == "Switch_1: the filament switch is not answering"
+
+
+class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchPark:
+    @staticmethod
+    def _switch(parks: bool = True) -> Tuple[afcBridgeBoxSwitch, FakeLane, FakeParkUnit]:
+        """
+        :return tuple: an idle switch, Turtle_1's lane loaded through inlet A, and its unit,
+        whose unload parks the lane when the switch answers with a check, if ``parks``
+        """
+        chain = SimChain(route=0, a=True)
+        switch = plumbed(chain)
+        switch.afc.function.in_print.return_value = False
+        switch.afc.lanes = {lane.name: lane for lane in switch.lanes}
+        lane = lane_of(switch, "Turtle_1")
+        lane.tool_loaded = True
+        unit = parking(switch, lane, parked=False)
+
+        def tool_unload(cur_lane: FakeLane, **_kwargs: Any) -> bool:
+            clear = switch.handle_unload_park(cur_lane)
+            cur_lane.tool_loaded = False
+            if (parks
+                and clear is not None):
+                unit.parked_lane = cur_lane.name
+            chain.fill(a=False)
+            return True
+
+        switch.afc.TOOL_UNLOAD = MagicMock(side_effect=tool_unload)
+        return switch, lane, unit
+
+    def test_a_loaded_lane_is_unloaded_and_left_parked_at_its_inlet(self):
+        switch, lane, unit = self._switch()
+        gcmd = MockGCodeCommand({"LANE": lane.name})
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(gcmd)
+        switch.afc.TOOL_UNLOAD.assert_called_once_with(lane, set_start_time=False,
+                                                       force_unload=True, gcmd=gcmd)
+        assert unit.parked_lane == lane.name
+        assert switch._parking is None
+        assert switch._kept == [lane.name]
+        assert switch.logger.messages == [
+            ("info", "Switch_1: lane_Turtle_1 reels back to inlet A and waits there, parked by "
+                     "hand")]
+        gcmd.respond_info.assert_called_once_with(
+            "Switch_1: lane_Turtle_1 is parked short of inlet A")
+
+    def test_a_lane_parked_by_hand_is_not_reeled_back_while_no_print_runs(self):
+        switch, lane, unit = self._switch()
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": lane.name}))
+        switch.afc.gcode.get_mutex().test.return_value = False
+        switch._reel_back()
+        unit.eject_lane.assert_not_called()
+        assert unit.parked_lane == lane.name
+
+    def test_a_lane_parked_by_hand_that_loads_is_no_longer_kept(self):
+        switch, lane, _ = self._switch()
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": lane.name}))
+        lane.tool_loaded = True
+        switch.handle_tool_loaded(lane)
+        assert switch._kept == []
+
+    def test_a_unit_that_does_not_park_reels_the_lane_home(self):
+        switch, lane, unit = self._switch(parks=False)
+        gcmd = MockGCodeCommand({"LANE": lane.name})
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(gcmd)
+        assert unit.parked_lane is None
+        assert switch._kept == []
+        gcmd.respond_info.assert_called_once_with(
+            "Switch_1: lane_Turtle_1 was unloaded back into Turtle_1, its unit does not park it")
+
+    def test_an_unload_that_fails_is_reported(self):
+        switch, lane, _ = self._switch()
+        switch.afc.TOOL_UNLOAD = MagicMock(return_value=False)
+        with pytest.raises(CommandError) as err:
+            switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": lane.name}))
+        assert str(err.value) == "Switch_1: lane_Turtle_1 was not unloaded"
+        assert switch._parking is None
+        assert switch._kept == []
+
+    @pytest.mark.parametrize("case, message", [
+        ("unknown", "Switch_1: lane_nope is not a lane of this switch"),
+        ("unloaded", "Switch_1: lane_Turtle_1 is not loaded"),
+        ("printing", "Switch_1: a print parks its lanes itself"),
+    ])
+    def test_it_refuses(self, case, message):
+        switch, lane, _ = self._switch()
+        name = lane.name
+        if case == "unknown":
+            name = "lane_nope"
+        elif case == "unloaded":
+            lane.tool_loaded = False
+        else:
+            switch.afc.function.in_print.return_value = True
+        with pytest.raises(CommandError) as err:
+            switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": name}))
+        assert str(err.value) == message
+        switch.afc.TOOL_UNLOAD.assert_not_called()
 
 
 class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchAssign:

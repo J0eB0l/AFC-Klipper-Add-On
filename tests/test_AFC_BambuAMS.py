@@ -27456,7 +27456,12 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert unit.afc_bowden_length == 100.0
         assert unit._path_wait_load is True
         assert lane.status == AFCLaneState.TOOL_LOADED
-        assert unit.logger.messages == [self.KICKED, self.ARRIVED]
+        # Its filament is long past the hub the prime brings it to.
+        assert self.PRIME not in bridge.sent
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: skipping the pre-load prime -- lane1 loads from where it is "
+                      "parked at a filament switch, 0mm out by the odometer"),
+            self.KICKED, self.ARRIVED]
 
     # nothing it reads may stop a load
 

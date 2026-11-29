@@ -261,9 +261,10 @@ class afcBridgeBoxSwitch:
         self.lanes: List[AFCLane] = []
         # The lane each inlet was last pointed for, until it reaches its toolhead.
         self._routed: Dict[str, Optional[AFCLane]] = {letter: None for letter in LETTERS}
-        # The lane a tool change or a route unloads for a lane of the other inlet, and that lane.
-        # The unload of the first asks whether it parks at the switch (see handle_unload_park).
-        self._parking: Optional[Tuple[AFCLane, AFCLane]] = None
+        # The lane a tool change or a route unloads for a lane of the other inlet, and that lane,
+        # None for a park asked by hand. The unload of the first asks whether it parks at the
+        # switch (see handle_unload_park).
+        self._parking: Optional[Tuple[AFCLane, Optional[AFCLane]]] = None
         # The stepper lanes parked at the switch, each with the mm it is from its toolhead, less
         # what was added to its tube for the outlet it went through then (see _offset).
         self._parked: Dict[str, float] = {}
@@ -272,6 +273,8 @@ class afcBridgeBoxSwitch:
         self._saved_parked: Dict[str, Optional[float]] = {}
         # The parked lanes that were not reeled back since a print last ran.
         self._stuck: List[str] = []
+        # The lanes parked by hand, which stay parked while no print runs.
+        self._kept: List[str] = []
         self._saved_lanes: Dict[str, str] = {}
         # The lanes a running print put on an extruder their unit does not start on, and those
         # of a print that is over, which go back once they are out of their toolhead.
@@ -346,6 +349,8 @@ class afcBridgeBoxSwitch:
                        self.cmd_AFC_BRIDGEBOX_SWITCH_OUTLET_help)
         self._register("AFC_BRIDGEBOX_SWITCH_REMOVE", self.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE,
                        self.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE_help)
+        self._register("AFC_BRIDGEBOX_SWITCH_PARK", self.cmd_AFC_BRIDGEBOX_SWITCH_PARK,
+                       self.cmd_AFC_BRIDGEBOX_SWITCH_PARK_help)
 
     def _register(self, command: str, handler: Any, desc: str) -> None:
         """
@@ -958,8 +963,10 @@ class afcBridgeBoxSwitch:
             self._follow()
             self._note_arrivals()
             if printing:
-                # A lane that was not reeled back is tried again once this print is over.
+                # A lane that was not reeled back is tried again once this print is over, and
+                # one parked by hand goes back then too.
                 self._stuck = []
+                self._kept = []
             else:
                 self._reel_back()
                 self._send_back()
@@ -980,6 +987,7 @@ class afcBridgeBoxSwitch:
             return
         for lane in self.lanes:
             if (lane.name in self._stuck
+                or lane.name in self._kept
                 or not self._is_parked(lane)):
                 continue
             self.logger.info(f"{self.name}: reeling {lane.name} back into {lane.unit}, no "
@@ -1472,8 +1480,9 @@ class afcBridgeBoxSwitch:
         Let a unit stop a lane's unload once the lane is clear of the switch, when a print's tool
         change or a route unloads it for a lane of the other inlet: that lane does not go through
         this lane's inlet, so this lane waits there, parked, for its next load. A lane that leaves
-        for one of its own inlet, outside a print or with nothing to follow, reels home. The
-        check is asked while the lane's filament still reads at its inlet.
+        for one of its own inlet, outside a print or with nothing to follow, reels home, unless
+        its park was asked by hand. The check is asked while the lane's filament still reads at
+        its inlet.
 
         :param lane: the lane a unit is unloading
         :return: a check that is True once the lane's inlet reads empty, None to reel it home
@@ -1486,16 +1495,21 @@ class afcBridgeBoxSwitch:
         inlet = self.inlet_of(lane.unit)
         if (inlet is None
             or not self.present
-            or not self.afc.function.in_print()
-            or self.inlet_of(coming.unit) in (None, inlet)):
+            or (coming is not None
+                and (not self.afc.function.in_print()
+                     or self.inlet_of(coming.unit) in (None, inlet)))):
             return None
         try:
             if not self.state()["inlets"][inlet]["filament"]:
                 return None
         except SwitchError:
             return None
-        self.logger.info(f"{self.name}: {lane.name} reels back to inlet {inlet} and waits there, "
-                         f"{coming.name} comes through inlet {other(inlet)}")
+        if coming is None:
+            self.logger.info(f"{self.name}: {lane.name} reels back to inlet {inlet} and waits "
+                             "there, parked by hand")
+        else:
+            self.logger.info(f"{self.name}: {lane.name} reels back to inlet {inlet} and waits "
+                             f"there, {coming.name} comes through inlet {other(inlet)}")
         return self._clear_check(inlet)
 
     def _clear_check(self, inlet: str) -> Callable[[], bool]:
@@ -1883,6 +1897,8 @@ class afcBridgeBoxSwitch:
         """
         # A lane that loaded some other way has left where it parked too.
         self._parked.pop(lane.name, None)
+        if lane.name in self._kept:
+            self._kept.remove(lane.name)
         inlet = self.inlet_of(lane.unit)
         if inlet is None:
             return
@@ -2004,6 +2020,59 @@ class afcBridgeBoxSwitch:
         feeds = self.outlets[outlet] or "no extruder"
         gcmd.respond_info(f"{self.name}: inlet {inlet} {'now exits' if moved else 'already exits'} "
                           f"outlet {outlet} ({feeds})")
+
+    cmd_AFC_BRIDGEBOX_SWITCH_PARK_help = ("AFC_BRIDGEBOX_SWITCH_PARK LANE=<lane>. Unloads a "
+                                          "lane and leaves it parked short of its filament "
+                                          "switch, for its next load to start there")
+
+    def cmd_AFC_BRIDGEBOX_SWITCH_PARK(self, gcmd: GCodeCommand) -> None:
+        """
+        Unload a lane from its toolhead and leave it parked short of the filament switch, as a
+        print's tool change does for a lane of the other inlet, so its next load starts there.
+
+        It stays parked until it loads again, another lane of its inlet needs the way, or a print
+        that runs is over. LANE_UNLOAD reels it back into its unit. A unit that does not park
+        reels the lane home.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_SWITCH_PARK LANE=<lane>`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_SWITCH_PARK LANE=lane1
+        ```
+        """
+        name = gcmd.get("LANE")
+        lane = self.afc.lanes.get(name)
+        if lane not in self.lanes:
+            raise gcmd.error(f"{self.name}: {name} is not a lane of this switch")
+        inlet = self.inlet_of(lane.unit)
+        error_str = ""
+        if not lane.tool_loaded:
+            error_str = f"{self.name}: {lane.name} is not loaded"
+        elif self.afc.function.in_print():
+            error_str = f"{self.name}: a print parks its lanes itself"
+        elif inlet is None:
+            error_str = f"{self.name}: {lane.name} is not parked, {self._need(lane.unit)}"
+        elif not self.present:
+            error_str = f"{self.name}: the switch does not answer, so {lane.name} is not parked"
+        if error_str:
+            raise gcmd.error(error_str)
+        self._parking = (lane, None)
+        try:
+            unloaded = self._unload(lane, gcmd)
+        finally:
+            self._parking = None
+        if not unloaded:
+            raise gcmd.error(f"{self.name}: {lane.name} was not unloaded")
+        if not self._is_parked(lane):
+            gcmd.respond_info(f"{self.name}: {lane.name} was unloaded back into {lane.unit}, its "
+                              "unit does not park it")
+            return
+        self._kept.append(lane.name)
+        gcmd.respond_info(f"{self.name}: {lane.name} is parked short of inlet {inlet}")
 
     cmd_AFC_BRIDGEBOX_SWITCH_ASSIGN_help = ("AFC_BRIDGEBOX_SWITCH_ASSIGN LANE=<lane> | "
                                             "TOOL=<T number> [EXTRUDER=<extruder>] "

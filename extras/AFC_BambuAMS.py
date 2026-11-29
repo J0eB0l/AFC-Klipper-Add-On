@@ -10839,9 +10839,16 @@ class afcBambuAMS(afcUnit):
             self.logger.debug(f"{self.name}: skipping the pre-load prime -- the "
                               f"chamber is drying and mode 09/7F arms the follower before "
                               f"the select, which the printer never does")
+        elif parked:
+            # The prime brings filament from the bay to the hub, and a parked lane's is long past it.
+            start = self._load_odom_start
+            at = "" if start is None else f", {start:.0f}mm out by the odometer"
+            self.logger.debug(f"{self.name}: skipping the pre-load prime -- {cur_lane.name} "
+                              f"loads from where it is parked at a filament switch{at}")
         if (not self._is_ht()
             and not self._is_lite()
-            and not _dry_now):
+            and not _dry_now
+            and not parked):
             try:
                 slot = self._slot_of(cur_lane)
                 if slot is not None:
