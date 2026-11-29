@@ -15940,65 +15940,6 @@ class TestAfcBambuAMSHubReadsFilament:
         assert unit.logger.messages == []
 
 
-class TestAfcBambuAMSParked:
-    def test_a_lane_parked_at_a_switch_holds_no_hub(self, monkeypatch):
-        unit = _p4_unit(monkeypatch, model="ams2", lanes=["lane15", "lane16"])
-        lane, other = unit.lanes["lane15"], unit.lanes["lane16"]
-        full = {"hub_raw": 0xFD}
-        assert unit._hub_holds(lane, full) is True
-        unit._parked = "lane15"
-        assert unit._hub_holds(lane, full) is False
-        assert unit._hub_holds(other, full) is True
-        assert unit._hub_holds(lane, {"hub_raw": 0xBE}) is False
-
-    def test_a_lane_in_a_toolhead_is_parked_nowhere(self, monkeypatch):
-        unit = _p4_unit(monkeypatch, lanes=["lane15"])
-        lane = unit.lanes["lane15"]
-        assert unit.parked(lane) is False
-        unit._parked = "lane15"
-        assert unit.parked(lane) is True
-        lane.tool_loaded = True
-        assert unit.parked(lane) is False
-
-    def test_a_lane_saved_as_parked_is_kept_parked_unless_it_is_in_a_toolhead(
-            self, monkeypatch):
-        unit = _p4_unit(monkeypatch, lanes=["lane15", "lane16"])
-        unit.lanes["lane16"].tool_loaded = True
-        unit.keep_parked(unit.lanes["lane16"])
-        assert unit._parked is None
-        unit.keep_parked(unit.lanes["lane15"])
-        assert unit._parked == "lane15"
-
-    def test_a_switch_is_asked_with_the_lane(self, monkeypatch):
-        unit = _p4_unit(monkeypatch, lanes=["lane15"])
-        lane = unit.lanes["lane15"]
-        asked: List[str] = []
-
-        def check() -> bool:
-            return True
-
-        unit.printer.register_event_handler(
-            "afc:unload_park", lambda cur_lane: asked.append(cur_lane.name))
-        unit.printer.register_event_handler("afc:unload_park", lambda cur_lane: check)
-        assert unit._park_check(lane) is check
-        assert asked == ["lane15"]
-
-    def test_with_no_check_answered_the_lane_reels_home(self, monkeypatch):
-        unit = _p4_unit(monkeypatch, lanes=["lane15"])
-        assert unit._park_check(unit.lanes["lane15"]) is None
-        unit.printer.register_event_handler("afc:unload_park", lambda cur_lane: None)
-        assert unit._park_check(unit.lanes["lane15"]) is None
-
-    def test_an_ams_lite_stops_at_its_own_splitter_and_never_asks(self, monkeypatch):
-        unit = _p4_unit(monkeypatch, lanes=["lane15"])
-        monkeypatch.setattr(unit, "_is_lite", lambda: True)
-        asked: List[str] = []
-        unit.printer.register_event_handler(
-            "afc:unload_park", lambda cur_lane: asked.append(cur_lane.name) or (lambda: True))
-        assert unit._park_check(unit.lanes["lane15"]) is None
-        assert asked == []
-
-
 class TestAfcBambuAMSWaitHubClear:
     def test_an_unload_waits_for_the_hub_to_read_clear(self, monkeypatch):
         # The AMS retracts to its own switch and the frame showing it can trail the ack.
@@ -26620,36 +26561,6 @@ class TestAfcBambuAMSUnitLoadLane:
         assert unit.logger.messages == self.LOADED
 
 
-    @staticmethod
-    def _inner(monkeypatch: pytest.MonkeyPatch, unit: afcBambuAMS) -> List[tuple]:
-        """:return list: what the load itself is called with, in place of running it"""
-        calls: List[tuple] = []
-
-        def inner(*args: Any, **kwargs: Any) -> bool:
-            calls.append((args, kwargs))
-            return True
-        monkeypatch.setattr(unit, "_unit_load_lane", inner)
-        return calls
-
-    def test_a_parked_lane_loads_from_where_it_is(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        unit._parked = "lane1"
-        calls = self._inner(monkeypatch, unit)
-        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd="callback") is True
-        assert calls == [((lane, lane.extruder_obj, False),
-                          {"gcmd": "callback", "parked": True})]
-        assert unit._parked is None
-
-    def test_a_load_keeps_another_lanes_park(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        unit._parked = "lane2"
-        calls = self._inner(monkeypatch, unit)
-        assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd="callback") is True
-        assert calls == [((lane, lane.extruder_obj, False),
-                          {"gcmd": "callback", "parked": False})]
-        assert unit._parked == "lane2"
-
-
 class TestAfcBambuAMSPrivateUnitLoadLane:
     """The load: feed, recover a stall, verify the arrival, report a failure."""
 
@@ -27439,29 +27350,6 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
                      "filament path at 3346mm (was 100mm) via odometer. "
                      "Adopting it for this session -- this sizes the load "
                      "give-up deadline.")]
-
-    def test_a_load_from_where_the_lane_was_parked_measures_no_path(self, monkeypatch):
-        bridge = FakeBridge(status=_p6_frame(odom=0))
-        unit, lane = self._rig(monkeypatch, bridge=bridge,
-                               sensor=[False, False, True])
-
-        def on_send(br: FakeBridge, frame: dict) -> None:
-            if frame["cmd"] == "feed":
-                br.status = _p6_frame(odom=1200)
-                br.dw[0] = (1200.0, 3, 0x0700)
-        bridge.on_send = on_send
-        unit._path_wait_load = False
-        assert unit._unit_load_lane(lane, gcmd="callback", parked=True) is True
-        # It fed only the part of the path out from the switch.
-        assert unit.afc_bowden_length == 100.0
-        assert unit._path_wait_load is True
-        assert lane.status == AFCLaneState.TOOL_LOADED
-        # Its filament is long past the hub the prime brings it to.
-        assert self.PRIME not in bridge.sent
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: skipping the pre-load prime -- lane1 loads from where it is "
-                      "parked at a filament switch, 0mm out by the odometer"),
-            self.KICKED, self.ARRIVED]
 
     # nothing it reads may stop a load
 
@@ -29723,126 +29611,6 @@ class TestAfcBambuAMSUnitUnloadLane:
                      "the AMS already reeled lane1 home, so it is unloaded")]
 
 
-    # parked at a filament switch
-
-    PARKED = ("info", "Bambu_AMS_1: lane1 is parked clear of the filament switch, out of "
-                      "its bay, until it loads again or another lane of its inlet needs the way")
-    CHECKED = ("debug", "Bambu_AMS_1: move ended on its CHECK after 0.2s")
-    SETTLED = ("debug", "Bambu_AMS_1: waited 6.0s for the stopped feed to settle, and it "
-                        "reported nothing")
-
-    @staticmethod
-    def _switch_says(unit: afcBambuAMS, clear_at: int = 3) -> List[float]:
-        """
-        Have a switch answer the unload's ask with a check that is True from its ``clear_at``-th
-        look on.
-
-        :return list: when each look came, and when each stop was sent after it
-        """
-        looks: List[float] = []
-
-        def check() -> bool:
-            looks.append(round(unit.reactor.monotonic(), 2))
-            return len(looks) >= clear_at
-
-        unit.printer.register_event_handler("afc:unload_park", lambda cur_lane: check)
-        return looks
-
-    @staticmethod
-    def _stops(unit: afcBambuAMS) -> List[float]:
-        """:return list: when each stop is sent"""
-        stops: List[float] = []
-        prior = unit._bridge.on_send
-
-        def on_send(br: FakeBridge, frame: dict) -> None:
-            prior(br, frame)
-            if frame["cmd"] == "stop":
-                stops.append(round(unit.reactor.monotonic(), 2))
-        unit._bridge.on_send = on_send
-        return stops
-
-    def test_an_unload_a_switch_parks_stops_past_the_switch_by_the_odometer(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        looks = self._switch_says(unit)
-        stops = self._stops(unit)
-        # The reel back at 160mm/s.
-        monkeypatch.setattr(unit, "_odom_now_mm",
-                            lambda: 3000.0 - 160.0 * (unit.reactor.monotonic() - 100.0))
-        waited: List[Any] = []
-        monkeypatch.setattr(afcBambuAMS, "_wait_hub_clear",
-                            lambda _self, cur_lane, quiet=False: waited.append(cur_lane) or True)
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert looks == [100.0, 100.1, 100.2]
-        # unload_past_sensor 30mm on from the check, then nothing more is said to the unit.
-        assert stops == [100.0, 100.4]
-        assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
-        assert unit._parked == "lane1"
-        assert unit.parked(lane) is True
-        assert lane.tool_loaded is False
-        assert lane.status == AFCLaneState.NONE
-        assert lane.loaded_to_hub is True
-        # Its filament is out past the hub, which holds no other lane of the unit.
-        assert lane._load_state is False
-        assert waited == []
-        assert unit.afc.error.messages == []
-        assert unit.logger.messages == [self.ISSUED, self.CHECKED, self.SETTLED, self.PARKED]
-
-    def test_a_unit_with_no_odometer_reels_on_for_the_time_it_takes(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        self._switch_says(unit)
-        stops = self._stops(unit)
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        # 30mm at the 20mm/s nominal.
-        assert stops == [100.0, 101.75]
-        assert unit._parked == "lane1"
-
-    def test_a_unit_that_stops_short_ends_the_reel_on(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        self._switch_says(unit)
-        stops = self._stops(unit)
-        monkeypatch.setattr(unit, "_odom_now_mm", lambda: 500.0)
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        # Twice the time 30mm takes, and 2s more.
-        assert stops == [100.0, 105.25]
-        assert unit._parked == "lane1"
-
-    def test_filament_still_at_the_toolhead_sensor_is_reeled_home(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch, sensor=[True, False])
-        self._switch_says(unit)
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert unit._parked is None
-        assert unit.parked(lane) is False
-        # The stop that ended the reel on, then the reel home from there.
-        assert unit._bridge.sent == self.TO_RETRACT + [self.STOP, self.SELECT, self.RETRACT,
-                                                       self.STOP]
-        assert unit.logger.messages == [self.ISSUED, self.CHECKED, self.SETTLED, self.DEADLINE]
-        assert unit.afc.error.messages == []
-
-    def test_a_lane_that_never_clears_the_switch_is_reeled_home(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        looks = self._switch_says(unit, clear_at=1000)
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert len(looks) > 100
-        assert unit._parked is None
-        assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
-        assert unit.logger.messages == [self.ISSUED, self.DEADLINE]
-
-    def test_an_unload_no_switch_parks_reels_home(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        unit.printer.register_event_handler("afc:unload_park", lambda cur_lane: None)
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert unit._parked is None
-        assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
-        assert unit.logger.messages == [self.ISSUED, self.DEADLINE]
-
-    def test_a_lane_in_its_toolhead_is_parked_nowhere(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        unit._parked = "lane1"
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert unit._parked is None
-        assert unit.logger.messages == [self.ISSUED, self.DEADLINE]
-
-
 class TestAfcBambuAMSPrepPostLoad:
     """
     After PREP: a present spool is staged at the hub, and a lane threaded across a reboot gets its
@@ -30923,19 +30691,6 @@ class TestAfcBambuAMSEjectLane:
                            f"filament is still out of the bay; free it by "
                            f"hand before loading this lane again.\nAMS said: "
                            f"{said}")
-
-    def test_a_lane_parked_at_a_switch_is_reeled_back_into_its_bay(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        unit._parked = "lane20"
-        assert unit.eject_lane(lane, FakeGcmd()) is True
-        assert unit._parked is None
-        assert unit.parked(lane) is False
-
-    def test_an_eject_keeps_another_lanes_park(self, monkeypatch):
-        unit, lane, _ = self._rig(monkeypatch)
-        unit._parked = "lane21"
-        assert unit.eject_lane(lane, FakeGcmd()) is True
-        assert unit._parked == "lane21"
 
     def test_stops_first_then_full_rewind(self, monkeypatch):
         unit, lane, muted = self._rig(monkeypatch)

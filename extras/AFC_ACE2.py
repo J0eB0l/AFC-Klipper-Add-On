@@ -1365,12 +1365,6 @@ class afcACE2(afcACE):
         self.gcode.register_mux_command('AFC_ACE_IDENTIFY', "UNIT", self.name,
                                         self.cmd_AFC_ACE_IDENTIFY,
                                         desc=self.cmd_AFC_ACE_IDENTIFY_help)
-        # The lanes parked at a filament switch, each with the mm of its unload's unwind that
-        # did not run; the lane whose unload may park now, with the check that ends its unwind
-        # until that has run; and the mm the lane that loads now is nearer its toolhead for it.
-        self._parked_ahead: Dict[str, float] = {}
-        self._parking: Optional[Tuple[AFCLane, Optional[Callable[[], bool]]]] = None
-        self._load_ahead = 0.0
 
     def _apply_feed_check(self) -> None:
         """
@@ -1478,11 +1472,6 @@ class afcACE2(afcACE):
         :return bool: True once the move ended or was stopped; False on
             no-start or timeout.
         """
-        if (lane is None
-            and self._parking is not None
-            and slot_index == self._get_slot(self._parking[0].name)
-            and length_mm > self._parking[0].short_move_dis):
-            return self._wait_park(slot_index, length_mm, speed_mm_s)
         buf = self._ram_buffer(lane) if lane is not None else None
         if (lane is None
             or buf is None):
@@ -2005,6 +1994,7 @@ class afcACE2(afcACE):
         :return Optional[float]: mm the unit counted for the move, or None when
             the move was refused or the unit could not say.
         """
+        reactor = self.afc.reactor
         length = abs(distance)
         try:
             self._wait_for_ace_ready()
@@ -2015,22 +2005,6 @@ class afcACE2(afcACE):
         except Exception as e:
             self.logger.error(f"ACE {self.name}: move on slot {slot} failed: {e}")
             return None
-        return self._until(slot, length, speed, stop)
-
-    def _until(self, slot: int, length: float, speed: float,
-               stop: Callable[[], bool]) -> Optional[float]:
-        """
-        Wait for the move that runs on a slot and stop it once a check says so.
-        The unit's own count of the move is how far the lane went.
-
-        :param slot: 0-based ACE slot index.
-        :param length: Length of the move in mm.
-        :param speed: Speed of the move in mm/s.
-        :param stop: Called while the move runs, True to stop it.
-        :return Optional[float]: mm the unit counted for the move, or None when
-            the unit could not say.
-        """
-        reactor = self.afc.reactor
         last_moving = reactor.monotonic()
         deadline = last_moving + 1.5 * length / min(max(speed, 1.0), FEED_SPEED_CEILING) + 15.0
         # A move that ran out, or never started, shows no motion for the
@@ -2123,189 +2097,6 @@ class afcACE2(afcACE):
         """
         return (bool(seen())
                 or bool(lane.get_toolhead_pre_sensor_state()))
-
-    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: Any, gcmd: AFCGcmd) -> bool:
-        """
-        Unload a lane as the V1 unit does, and park it when a filament switch
-        asks for that: its unwind then ends once the lane is clear of the
-        switch (see `_wait_park`).
-
-        :param cur_lane: Lane to unload.
-        :param cur_extruder: Extruder the lane is synced to on entry.
-        :param gcmd: command context the unload runs through, if any
-        :return bool: True on success, False on failure.
-        """
-        self._parked_ahead.pop(cur_lane.name, None)
-        check = next((answer for answer in self.printer.send_event("afc:unload_park", cur_lane)
-                      if callable(answer)), None)
-        self._parking = (cur_lane, check) if check is not None else None
-        unloaded = False
-        try:
-            unloaded = super().unit_unload_lane(cur_lane, cur_extruder, gcmd)
-        finally:
-            self._parking = None
-            if not unloaded:
-                self._parked_ahead.pop(cur_lane.name, None)
-        return unloaded
-
-    def _wait_park(self, slot: int, length_mm: float, speed_mm_s: float) -> bool:
-        """
-        Wait for the long unwind of an unload that may park at a filament
-        switch, and stop it the hub's clear move past where the switch's check
-        says the lane left the switch. The lane is then parked, nearer its
-        toolhead by what was not unwound. A later long unwind of the same
-        unload, for a lane its toolhead sensor still reads, takes it home after
-        all.
-
-        :param slot: 0-based ACE slot index being unwound.
-        :param length_mm: Unwind length in mm.
-        :param speed_mm_s: Unwind speed in mm/s.
-        :return bool: True once the unwind ended or was stopped; False on
-            no-start or timeout of an unwind that does not park.
-        """
-        lane, clear = self._parking
-        if clear is None:
-            self._parked_ahead.pop(lane.name, None)
-            return super()._wait_for_feed_complete(slot, length_mm, speed_mm_s)
-        self._parking = (lane, None)
-        margin = lane.hub_obj.hub_clear_move_dis if lane.hub_obj is not None else 0.0
-        # The unit's count of the unwind at each look from the one the check said so on.
-        reads: List[float] = []
-
-        def past() -> bool:
-            """
-            :return bool: True once the lane is the margin past where it left the switch
-            """
-            if (not reads
-                and not clear()):
-                return False
-            reads.append(self._last_feed_length(slot) or 0.0)
-            return reads[-1] - reads[0] >= margin
-
-        unwound = self._until(slot, length_mm, speed_mm_s, past)
-        if not reads:
-            return True
-        ahead = length_mm - (reads[-1] if unwound is None else unwound)
-        if ahead >= 1.0:
-            self._parked_ahead[lane.name] = ahead
-            self.logger.info(f"ACE {self.name}: {lane.name} is parked clear of the filament "
-                             f"switch, {ahead:.0f}mm short of a whole unload, until it loads "
-                             "again or another lane of its inlet needs the way")
-        return True
-
-    def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: Any, load_to_gears: bool = False,
-                       *, gcmd: AFCGcmd) -> bool:
-        """
-        Load a lane as the V1 unit does. A lane parked at a filament switch is
-        nearer its toolhead by what its unload did not unwind, so the load's
-        fast feeds are that much shorter (see `_ace_feed_attempt`).
-
-        :param cur_lane: Lane to load.
-        :param cur_extruder: Extruder the lane loads into.
-        :param load_to_gears: Stop after loading filament to the extruder gears or sensor.
-        :param gcmd: command context this load is running under, if any.
-        :return bool: True on a verified load, False on failure.
-        """
-        self._load_ahead = self._parked_ahead.pop(cur_lane.name, 0.0)
-        try:
-            return super().unit_load_lane(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
-        finally:
-            self._load_ahead = 0.0
-
-    def _ace_feed_attempt(self, slot: int, dist: float, speed: float,
-                          cur_lane: AFCLane) -> Tuple[bool, bool]:
-        """
-        One feed of a load, as the V1 unit runs it. Each feed of the fast
-        stretch of a lane that loads from where it parked at a filament switch
-        is shorter by how much nearer its toolhead the lane is.
-
-        :param slot: 0-based ACE slot index.
-        :param dist: Feed distance in mm for this attempt.
-        :param speed: Feed speed in mm/s for this attempt.
-        :param cur_lane: Lane being loaded.
-        :return tuple: (errored, success), as the V1 unit's
-        """
-        if (self._load_ahead
-            and speed == self.feed_speed):
-            dist -= self._load_ahead
-            if dist < 0.5:
-                return False, True
-        return super()._ace_feed_attempt(slot, dist, speed, cur_lane)
-
-    def parked(self, lane: AFCLane) -> bool:
-        """
-        Whether a lane is parked at a filament switch. One whose slot was
-        emptied since is not, once AFC is up.
-
-        :param lane: a lane of this unit
-        :return bool: True while it is parked
-        """
-        if (lane.name in self._parked_ahead
-            and self.afc.prep_done
-            and not lane.loaded_to_hub):
-            del self._parked_ahead[lane.name]
-        return lane.name in self._parked_ahead
-
-    def parked_ahead(self, lane: AFCLane) -> Optional[float]:
-        """
-        What a lane parked at a filament switch is kept with, to keep it over a
-        restart.
-
-        :param lane: a lane of this unit
-        :return Optional[float]: the mm of its unload's unwind that did not run,
-            None when it is not parked
-        """
-        return self._parked_ahead.get(lane.name)
-
-    def keep_parked(self, lane: AFCLane, ahead: float) -> None:
-        """
-        Take a lane that was parked at a filament switch before a restart as
-        parked still.
-
-        :param lane: a lane of this unit
-        :param ahead: the mm of its unload's unwind that did not run
-        """
-        self._parked_ahead[lane.name] = ahead
-
-    def unpark(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
-        """
-        Reel a lane that is parked at a filament switch back to where a whole
-        unload leaves it: unwind what its unload did not.
-
-        :param lane: a lane of this unit
-        :param gcmd: command context, unused here but accepted for interface parity
-        :return bool: True once it is back, or was not parked
-        """
-        ahead = self._parked_ahead.get(lane.name)
-        if ahead is None:
-            return True
-        if (not self._ace
-            or not self._ace.connected):
-            return False
-        slot = self._get_slot(lane.name)
-        with self._operation():
-            try:
-                self._stop_feed_assist(slot)
-                self._wait_for_ace_ready()
-                self._ace.unwind_filament(slot, ahead, self.retract_speed)
-                if not self._wait_for_feed_complete(slot, ahead, self.retract_speed):
-                    return False
-            except Exception as e:
-                self.logger.error(f"ACE {self.name}: reeling {lane.name} back failed: {e}")
-                return False
-        del self._parked_ahead[lane.name]
-        return True
-
-    def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
-        """
-        Eject a lane as the V1 unit does, one parked at a filament switch once
-        it is back where a whole unload leaves it.
-
-        :param lane: Lane to eject/retract back into the unit.
-        :param gcmd: command context, unused here but accepted for interface parity
-        """
-        if self.unpark(lane, gcmd):
-            super().eject_lane(lane, gcmd)
 
     cmd_AFC_ACE_IDENTIFY_help = "Blink an ACE 2's lane LEDs to show which unit it is"
     def cmd_AFC_ACE_IDENTIFY(self, gcmd: GCodeCommand) -> None:

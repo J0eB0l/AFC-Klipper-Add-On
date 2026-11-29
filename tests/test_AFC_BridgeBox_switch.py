@@ -22,7 +22,7 @@ from extras.AFC_BridgeBox_switch import (
     outlet_at,
     route_with,
 )
-from extras.AFC_lane import AFCLane, AFCMoveWarning, AssistActive, MoveDirection, SpeedMode
+from extras.AFC_lane import AFCLane, AFCMoveWarning, AssistActive, SpeedMode
 from extras.AFC_respond import AFCprompt
 from extras.AFC_unit import afcUnit
 from tests.conftest import CommandError, MockAFC, MockConfig, MockGCodeCommand, MockPrinter
@@ -200,46 +200,14 @@ class FakeFeedUnit(FakeUnit):
         self.measure_to = MagicMock(return_value=length)
 
 
-class FakeParkUnit(FakeUnit):
-    """A unit that leaves a lane parked at the switch, and reels it back when it ejects it."""
-
-    def __init__(self, name: str, reels: bool = True) -> None:
-        super().__init__(name)
-        self.parked_lane: Optional[str] = None
-        self.reels = reels
-        self.eject_lane = MagicMock(side_effect=self._eject)
-
-    def parked(self, lane: Any) -> bool:
-        return (self.parked_lane == lane.name
-                and not lane.tool_loaded)
-
-    def keep_parked(self, lane: Any) -> None:
-        self.parked_lane = lane.name
-
-    def _eject(self, lane: Any, gcmd: Any) -> bool:
-        if self.reels:
-            self.parked_lane = None
-        return self.reels
-
-
 class FakeHub:
-    """
-    A hub with only the tube lengths the switch changes, whether it reads filament, and what a
-    lane parked past it needs: whether it cuts, whether its sensor is one, and its clear move.
-    """
+    """A hub with only the tube lengths the switch changes and whether it reads filament."""
 
     def __init__(self, name: str, length: float = 900.0, unload: float = 880.0) -> None:
         self.fullname = f"AFC_hub {name}"
         self.afc_bowden_length = length
         self.afc_unload_bowden_length = unload
         self.state = False
-        self.cut = False
-        self.virtual = False
-        self.use_dist_hub = False
-        self.hub_clear_move_dis = 65.0
-
-    def is_virtual_pin(self) -> bool:
-        return self.virtual
 
 
 class FakeExtruder:
@@ -343,17 +311,6 @@ def add_path_unit(switch: afcBridgeBoxSwitch, lane: FakeLane, length: float = 20
     unit = FakePathUnit(lane.unit, length, unload)
     lane.unit_obj = unit
     switch.afc.units[lane.unit] = unit
-    return unit
-
-
-def parking(switch: afcBridgeBoxSwitch, lane: FakeLane, parked: bool = True,
-            reels: bool = True) -> FakeParkUnit:
-    """:return FakeParkUnit: put in place of the unit of ``lane``, ``lane`` parked if asked"""
-    unit = FakeParkUnit(lane.unit, reels)
-    lane.unit_obj = unit
-    switch.afc.units[lane.unit] = unit
-    if parked:
-        unit.parked_lane = lane.name
     return unit
 
 
@@ -850,9 +807,6 @@ class TestAfcBridgeBoxSwitchInit:
         assert switch._seen == {"A": False, "B": False}
         assert switch._lengthless == []
         assert (switch._moving, switch._told) == (False, "")
-        assert (switch._parking, switch._saved_parked, switch._stuck) == (None, {}, [])
-        assert switch._kept == []
-        assert (switch._parked, switch._hold, switch._parks) == ({}, None, [])
 
     def test_it_registers_its_handlers_and_commands(self):
         printer = make_printer()
@@ -864,16 +818,12 @@ class TestAfcBridgeBoxSwitchInit:
             "afc:tool_change_unload": [switch.handle_tool_change_unload],
             "afc:tool_load_prepare": [switch.handle_tool_load_prepare],
             "afc:tool_loaded": [switch.handle_tool_loaded],
-            "afc:unload_park": [switch.handle_unload_park],
-            "afc:unload_bowden": [switch.handle_unload_bowden],
-            "afc:lane_parked": [switch.handle_lane_parked],
-            "afc:parked_load": [switch.handle_parked_load],
             "afc:save_vars": [switch.handle_save_vars],
             "afc:calibration_buttons": [switch.handle_calibration_buttons]}
         route, assign = "AFC_BRIDGEBOX_SWITCH_ROUTE", "AFC_BRIDGEBOX_SWITCH_ASSIGN"
         calibration, identify = "AFC_BRIDGEBOX_SWITCH_CALIBRATION", "AFC_BRIDGEBOX_SWITCH_IDENTIFY"
         setup, outlet = "AFC_BRIDGEBOX_SWITCH_SETUP", "AFC_BRIDGEBOX_SWITCH_OUTLET"
-        remove, park = "AFC_BRIDGEBOX_SWITCH_REMOVE", "AFC_BRIDGEBOX_SWITCH_PARK"
+        remove = "AFC_BRIDGEBOX_SWITCH_REMOVE"
         assert printer._gcode.register_mux_command.call_args_list == [
             call(route, "SWITCH", "Switch_1", switch.cmd_AFC_BRIDGEBOX_SWITCH_ROUTE,
                  desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_ROUTE_help),
@@ -902,11 +852,7 @@ class TestAfcBridgeBoxSwitchInit:
             call(remove, "SWITCH", "Switch_1", switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE,
                  desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE_help),
             call(remove, "SWITCH", None, switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE,
-                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE_help),
-            call(park, "SWITCH", "Switch_1", switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK,
-                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK_help),
-            call(park, "SWITCH", None, switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK,
-                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK_help)]
+                 desc=switch.cmd_AFC_BRIDGEBOX_SWITCH_REMOVE_help)]
 
     def test_a_switch_is_in_use_and_not_one_that_is_taken_out_live(self):
         switch = make_switch(connect=False)
@@ -1106,9 +1052,8 @@ class TestAfcBridgeBoxSwitchHandleConnect:
         assert lane_of(switch, "Ace2_1").extruder_obj is extruder_of(switch, "extruder1")
         assert list(switch.printer._event_handlers) == [
             "klippy:connect", "klippy:ready", "afc:prep", "afc:tool_change_unload",
-            "afc:tool_load_prepare", "afc:tool_loaded", "afc:unload_park",
-            "afc:unload_bowden", "afc:lane_parked", "afc:parked_load",
-            "afc:save_vars", "afc:calibration_buttons"]
+            "afc:tool_load_prepare", "afc:tool_loaded", "afc:save_vars",
+            "afc:calibration_buttons"]
 
     def test_a_unit_that_connects_later_is_started_then(self):
         printer = make_printer(connected=False)
@@ -1347,26 +1292,6 @@ class TestAfcBridgeBoxSwitchHandleConnect:
         assert switch.present is True
 
 
-    def test_a_lane_saved_as_parked_is_given_back_to_its_unit(self, tmp_path):
-        printer = make_printer()
-        printer._afc.VarFile = str(tmp_path / "AFC.var")
-        (tmp_path / "AFC.var.unit").write_text(json.dumps({"system": {
-            "extruders": {"extruder1": {"lane_loaded": "lane9"}},
-            "switches": {"Switch_1": {"lanes": {}, "confirmed": [],
-                                      "parked": {"lane1": None, "lane9": None}}}}}))
-        units = {}
-        for name in ("Turtle_1", "Ace2_1"):
-            units[name] = printer._objects[f"AFC_Unit {name}"] = FakeParkUnit(name)
-            printer._afc.units[name] = units[name]
-        add_lane(printer, "lane1", "Turtle_1")
-        add_lane(printer, "lane9", "Ace2_1")
-        switch = make_switch(printer)
-        assert units["Turtle_1"].parked_lane == "lane1"
-        # A lane AFC saved as loaded is in its toolhead, parked nowhere.
-        assert units["Ace2_1"].parked_lane is None
-        assert switch._saved_parked == {}
-
-
 class TestAfcBridgeBoxSwitchHandleReady:
     def test_it_starts_the_watch_one_period_from_now(self):
         switch = make_switch()
@@ -1394,8 +1319,7 @@ class TestAfcBridgeBoxSwitchSaved:
                          "by_print": ["lane20"], "due_back": []}}}}
         assert self._switch(tmp_path, json.dumps(saved))._saved() == {
             "lanes": {"lane1": "extruder1", "lane2": "extruder1"}, "confirmed": ["Turtle_1"],
-            "by_print": ["lane1"], "due_back": ["lane2"], "found": {}, "parked": {},
-            "present": False}
+            "by_print": ["lane1"], "due_back": ["lane2"], "found": {}, "present": False}
 
     def test_the_inlet_found_for_each_ams(self, tmp_path):
         saved = {"system": {"switches": {"Switch_1": {
@@ -1404,7 +1328,7 @@ class TestAfcBridgeBoxSwitchSaved:
             "found": {"AAAA": "A", "BBBB": "B", "CCCC": "C", "DDDD": None, "EEEE": 1}}}}}
         assert self._switch(tmp_path, json.dumps(saved))._saved() == {
             "lanes": {}, "confirmed": [], "by_print": [], "due_back": [],
-            "found": {"AAAA": "A", "BBBB": "B"}, "parked": {}, "present": False}
+            "found": {"AAAA": "A", "BBBB": "B"}, "present": False}
 
     @pytest.mark.parametrize("value, present", [
         (True, True), (False, False), (1, True), (0, False), (None, False)])
@@ -1413,7 +1337,7 @@ class TestAfcBridgeBoxSwitchSaved:
             "lanes": {}, "confirmed": [], "present": value}}}}
         assert self._switch(tmp_path, json.dumps(saved))._saved() == {
             "lanes": {}, "confirmed": [], "by_print": [], "due_back": [], "found": {},
-            "parked": {}, "present": present}
+            "present": present}
 
     @pytest.mark.parametrize("extra, by_print, due_back", [
         ({}, [], []), ({"by_print": ["lane1"]}, ["lane1"], []),
@@ -1424,7 +1348,7 @@ class TestAfcBridgeBoxSwitchSaved:
             {"lanes": {"lane1": "extruder1"}, "confirmed": ["Turtle_1"]}, **extra)}}}
         assert self._switch(tmp_path, json.dumps(saved))._saved() == {
             "lanes": {"lane1": "extruder1"}, "confirmed": ["Turtle_1"],
-            "by_print": by_print, "due_back": due_back, "found": {}, "parked": {}, "present": False}
+            "by_print": by_print, "due_back": due_back, "found": {}, "present": False}
 
     @pytest.mark.parametrize("text", [
         None, "", "{not json", "{}", '{"system": {}}', '{"system": null}',
@@ -1450,20 +1374,7 @@ class TestAfcBridgeBoxSwitchSaved:
     def test_nothing_usable_saved_reads_as_nothing(self, tmp_path, text):
         assert self._switch(tmp_path, text)._saved() == {
             "lanes": {}, "confirmed": [], "by_print": [], "due_back": [], "found": {},
-            "parked": {}, "present": False}
-
-
-    def test_the_lanes_parked_at_the_switch(self, tmp_path):
-        saved = {"system": {"switches": {"Switch_1": {
-            "lanes": {}, "confirmed": [], "parked": {"lane4": 410.5, "lane16": None}}}}}
-        assert self._switch(tmp_path, json.dumps(saved))._saved()["parked"] == {
-            "lane4": 410.5, "lane16": None}
-
-    def test_the_lanes_parked_as_a_list_by_an_older_switch_keep_no_mm(self, tmp_path):
-        saved = {"system": {"switches": {"Switch_1": {
-            "lanes": {}, "confirmed": [], "parked": ["lane4", "lane16"]}}}}
-        assert self._switch(tmp_path, json.dumps(saved))._saved()["parked"] == {
-            "lane4": None, "lane16": None}
+            "present": False}
 
 
 class TestAfcBridgeBoxSwitchSavedLoaded:
@@ -1594,28 +1505,6 @@ class TestAfcBridgeBoxSwitchHandleSaveVars:
         assert data["system"]["switches"]["Chain_1"] == {
             "lanes": {}, "confirmed": [], "by_print": [], "due_back": [],
             "found": {"AAAA": "A", "BBBB": "B"}, "present": present}
-
-
-    def test_the_lanes_parked_at_the_switch_are_listed(self):
-        switch = plumbed()
-        parking(switch, lane_of(switch, "Ace2_1"))
-        # A lane in its toolhead is parked nowhere.
-        loaded = lane_of(switch, "Turtle_1")
-        parking(switch, loaded)
-        loaded.tool_loaded = True
-        data: Dict[str, Any] = {"system": {}}
-        switch.handle_save_vars(data)
-        assert data["system"]["switches"]["Switch_1"]["parked"] == {"lane_Ace2_1": None}
-
-    def test_a_park_is_saved_with_its_mm(self):
-        switch = plumbed()
-        stepper_parked(switch, mm=410.0)
-        unit = parking(switch, lane_of(switch, "Ace2_1"))
-        unit.parked_ahead = MagicMock(return_value=120.0)
-        data: Dict[str, Any] = {"system": {}}
-        switch.handle_save_vars(data)
-        assert data["system"]["switches"]["Switch_1"]["parked"] == {
-            "lane_Turtle_1": 410.0, "lane_Ace2_1": 120.0}
 
 
 class TestAfcBridgeBoxSwitchStartExtruder:
@@ -1793,54 +1682,6 @@ class TestAfcBridgeBoxSwitchStartUnit:
         switch.inlets["B"].append("Turtle_1")
         switch._start_unit(unit)
         assert lane_of(switch, "Turtle_1").extruder_obj.name == "extruder1"
-
-
-    def test_a_lane_saved_as_parked_is_given_back_to_its_unit_as_parked(self):
-        printer = make_printer()
-        unit = printer._objects["AFC_Unit Ace2_1"] = FakeParkUnit("Ace2_1")
-        lanes = [add_lane(printer, "lane9", "Ace2_1"), add_lane(printer, "lane8", "Ace2_1")]
-        switch = make_switch(printer, connect=False)
-        switch.chain = FakeChain()
-        switch.lanes = lanes
-        switch._saved_parked = {"lane1": None, "lane9": None}
-        switch._start_unit(unit)
-        assert unit.parked_lane == "lane9"
-        # Another unit's lane waits for that unit.
-        assert switch._saved_parked == {"lane1": None}
-
-    def test_a_lane_saved_as_parked_with_its_mm_is_given_back_with_them(self):
-        printer = make_printer()
-        unit = printer._objects["AFC_Unit Ace2_1"] = FakeParkUnit("Ace2_1")
-        unit.keep_parked = MagicMock()
-        lane = add_lane(printer, "lane9", "Ace2_1")
-        switch = make_switch(printer, connect=False)
-        switch.chain = FakeChain()
-        switch.lanes = [lane]
-        switch._saved_parked = {"lane9": 120.0}
-        switch._start_unit(unit)
-        unit.keep_parked.assert_called_once_with(lane, 120.0)
-        assert (switch._saved_parked, switch._parked) == ({}, {})
-
-    def test_a_stepper_lane_saved_as_parked_is_parked_at_the_switch_again(self):
-        printer = make_printer()
-        lane = add_lane(printer, "lane9", "Turtle_1")
-        switch = make_switch(printer, connect=False)
-        switch.chain = FakeChain()
-        switch.lanes = [lane]
-        switch._saved_parked = {"lane9": 410.0}
-        switch._start_unit(printer._objects["AFC_Unit Turtle_1"])
-        assert (switch._saved_parked, switch._parked) == ({}, {"lane9": 410.0})
-
-    def test_a_unit_that_parks_no_lane_drops_what_was_saved_for_its_lanes(self):
-        printer = make_printer()
-        lane = add_lane(printer, "lane9", "Ace2_1")
-        switch = make_switch(printer, connect=False)
-        switch.chain = FakeChain()
-        switch.lanes = [lane]
-        switch._saved_parked = {"lane9": None}
-        switch._start_unit(printer._objects["AFC_Unit Ace2_1"])
-        assert switch._saved_parked == {}
-        assert switch._parked == {}
 
 
 class TestAfcBridgeBoxSwitchChains:
@@ -2497,7 +2338,6 @@ class TestAfcBridgeBoxSwitchWatch:
         switch._attend = MagicMock()
         switch._follow = MagicMock()
         switch._note_arrivals = MagicMock()
-        switch._reel_back = MagicMock()
         switch._send_back = MagicMock()
         switch._offer = MagicMock()
         switch._settle = MagicMock(return_value=["a problem"])
@@ -2512,7 +2352,6 @@ class TestAfcBridgeBoxSwitchWatch:
         switch._attend.assert_not_called()
         switch._follow.assert_not_called()
         switch._note_arrivals.assert_not_called()
-        switch._reel_back.assert_not_called()
         switch._send_back.assert_not_called()
         switch._offer.assert_not_called()
         switch._settle.assert_not_called()
@@ -2529,7 +2368,6 @@ class TestAfcBridgeBoxSwitchWatch:
         switch._release.side_effect = lambda printing: held.append(("release", printing))
         switch._follow.side_effect = lambda: held.append(("follow", switch._moving))
         switch._note_arrivals.side_effect = lambda: held.append(("arrivals", switch._moving))
-        switch._reel_back.side_effect = lambda: held.append(("reel", switch._moving))
         switch._send_back.side_effect = lambda: held.append(("back", switch._moving))
         switch._offer.side_effect = lambda: held.append(("offer", switch._moving))
         switch._settle.side_effect = settle
@@ -2538,8 +2376,7 @@ class TestAfcBridgeBoxSwitchWatch:
         switch._look.assert_called_once_with()
         switch._say.assert_called_once_with(["a problem"])
         assert held == [("release", False), ("follow", False), ("arrivals", False),
-                        ("reel", False), ("back", False), ("offer", False), ("settle", True, 1),
-                        ("say", True)]
+                        ("back", False), ("offer", False), ("settle", True, 1), ("say", True)]
         assert switch._moving is False
 
     def test_while_a_print_runs_no_lane_is_sent_back(self):
@@ -2548,7 +2385,6 @@ class TestAfcBridgeBoxSwitchWatch:
         assert switch._watch(55.0) == 101.0
         switch._release.assert_called_once_with(True)
         switch._send_back.assert_not_called()
-        switch._reel_back.assert_not_called()
         # Nor is a prompt opened over the print.
         switch._offer.assert_not_called()
         # The switch is still brought in line with the lanes and the units in the bays.
@@ -2714,110 +2550,6 @@ class TestAfcBridgeBoxSwitchWatch:
         assert switch.present is False
         assert (chain.routes, chain.offers) == ([], [])
         assert switch.logger.messages == []
-
-
-    def test_a_print_lets_the_lanes_that_were_not_reeled_back_be_tried_again(self):
-        switch = self._switch()
-        switch._stuck = ["lane_Turtle_1"]
-        switch.afc.function.in_print.return_value = True
-        switch._watch(55.0)
-        assert switch._stuck == []
-
-
-class TestAfcBridgeBoxSwitchReelBack:
-    @staticmethod
-    def _switch(reels: bool = True) -> Tuple[afcBridgeBoxSwitch, FakeLane, FakeParkUnit]:
-        """:return tuple: an idle switch, Turtle_1's lane parked at it, and its unit"""
-        switch = plumbed(SimChain(route=0))
-        switch.afc.gcode.get_mutex().test.return_value = False
-        lane = lane_of(switch, "Turtle_1")
-        return switch, lane, parking(switch, lane, reels=reels)
-
-    def test_a_parked_lane_is_reeled_back_while_the_switch_is_held(self):
-        switch, lane, unit = self._switch()
-        during = []
-        unit.eject_lane.side_effect = lambda cur_lane, gcmd: (
-            during.append(switch._moving) or unit._eject(cur_lane, gcmd))
-        switch._reel_back()
-        unit.eject_lane.assert_called_once_with(lane, "callback")
-        assert during == [True]
-        assert switch._moving is False
-        assert switch.logger.messages == [
-            ("info", "Switch_1: reeling lane_Turtle_1 back into Turtle_1, no print runs")]
-        assert switch._stuck == []
-
-    def test_commands_are_held_off_while_a_lane_is_reeled_back(self):
-        switch, lane, unit = self._switch()
-        mutex = switch.afc.gcode.get_mutex()
-        held = []
-        unit.eject_lane.side_effect = lambda cur_lane, gcmd: (
-            held.append(mutex.__enter__.called) or unit._eject(cur_lane, gcmd))
-        switch._reel_back()
-        assert held == [True]
-        mutex.__exit__.assert_called_once()
-
-    def test_a_stepper_lane_parked_at_the_switch_is_reeled_home(self):
-        switch, lane, unit = self._switch()
-        unit.parked_lane = None
-        _, hub = stepper_parked(switch)
-        lane.short_move_dis = 10.0
-
-        def move_to_hub(*args: Any, **kwargs: Any) -> Tuple[bool, float, AFCMoveWarning]:
-            hub.state = False
-            return True, 480.0, AFCMoveWarning.NONE
-
-        unit.move_to_hub = MagicMock(side_effect=move_to_hub)
-        switch._reel_back()
-        unit.move_to_hub.assert_called_once()
-        unit.eject_lane.assert_not_called()
-        assert (switch._parked, switch._stuck) == ({}, [])
-
-    def test_a_lane_of_a_bay_that_holds_no_unit_yet_waits_for_its_unit(self):
-        switch, lane, unit = self._switch()
-        unit.pool = True
-        switch._reel_back()
-        unit.eject_lane.assert_not_called()
-        assert switch.logger.messages == []
-        unit.pool = False
-        switch._reel_back()
-        unit.eject_lane.assert_called_once_with(lane, "callback")
-
-    def test_nothing_is_reeled_back_while_a_command_runs(self):
-        switch, _, unit = self._switch()
-        switch.afc.gcode.get_mutex().test.return_value = True
-        switch._reel_back()
-        unit.eject_lane.assert_not_called()
-
-    def test_a_lane_that_is_not_parked_stays_where_it_is(self):
-        switch, _, unit = self._switch()
-        unit.parked_lane = None
-        switch._reel_back()
-        unit.eject_lane.assert_not_called()
-        assert switch.logger.messages == []
-
-    def test_a_lane_that_is_not_reeled_back_is_told_of_once(self):
-        switch, lane, unit = self._switch(reels=False)
-        switch._reel_back()
-        switch._reel_back()
-        unit.eject_lane.assert_called_once_with(lane, "callback")
-        assert switch._stuck == ["lane_Turtle_1"]
-        assert switch.logger.messages == [
-            ("info", "Switch_1: reeling lane_Turtle_1 back into Turtle_1, no print runs"),
-            ("warning", "Switch_1: lane_Turtle_1 stays parked at the switch, it was not reeled "
-                        "back into Turtle_1. It is reeled back before another lane of its inlet "
-                        "loads, or run LANE_UNLOAD LANE=lane_Turtle_1.")]
-
-    def test_an_eject_that_fails_and_parks_the_lane_nowhere_is_not_told_of(self):
-        switch, _, unit = self._switch(reels=False)
-
-        def eject(cur_lane: FakeLane, gcmd: Any) -> bool:
-            unit.parked_lane = None
-            return False
-
-        unit.eject_lane.side_effect = eject
-        switch._reel_back()
-        assert switch._stuck == []
-        assert [level for level, _ in switch.logger.messages] == ["info"]
 
 
 class TestAfcBridgeBoxSwitchFollow:
@@ -4405,438 +4137,6 @@ class TestAfcBridgeBoxSwitchHandleToolChangeUnload:
         assert switch.handle_tool_change_unload(held, lane) is False
 
 
-    def test_the_unload_it_asks_for_is_noted_for_the_park(self):
-        switch, held, lane = self._switch()
-        assert switch._parking is None
-        assert switch.handle_tool_change_unload(held, lane) is True
-        assert switch._parking == (held, lane)
-
-    def test_a_lane_left_in_its_toolhead_is_not_noted(self):
-        switch = plumbed(SimChain(route=2, a=True))
-        held = lane_of(switch, "Turtle_1")
-        held.tool_loaded = True
-        assert switch.handle_tool_change_unload(held, lane_of(switch, "Ace2_1")) is False
-        assert switch._parking is None
-
-
-class TestAfcBridgeBoxSwitchHandleUnloadPark:
-    @staticmethod
-    def _switch(chain: Optional[SimChain] = None) -> Tuple[afcBridgeBoxSwitch, FakeLane,
-                                                            FakeLane]:
-        """
-        :return tuple: a switch in a print, the Bambu_AMS_1 lane loaded in `extruder` through
-        inlet A, and the Ace2_1 lane of inlet B, which the tool change loads into `extruder`
-        next
-        """
-        switch = plumbed(chain or SimChain(route=0, a=True))
-        switch.afc.function.in_print.return_value = True
-        held = lane_of(switch, "Bambu_AMS_1")
-        held.tool_loaded = True
-        lane = lane_of(switch, "Ace2_1")
-        lane.set_extruder(extruder_of(switch, "extruder"))
-        assert switch.handle_tool_change_unload(held, lane) is True
-        return switch, held, lane
-
-    def test_a_lane_unloaded_for_one_of_the_other_inlet_parks_once_its_inlet_reads_empty(self):
-        chain = SimChain(route=0, a=True)
-        switch, held, _ = self._switch(chain)
-        clear = switch.handle_unload_park(held)
-        assert switch._parking is None
-        assert switch.logger.messages == [
-            ("info", "Switch_1: lane_Bambu_AMS_1 reels back to inlet A and waits there, "
-                     "lane_Ace2_1 comes through inlet B")]
-        assert clear() is False
-        chain.fill(a=False)
-        # A sensor that flickers as the filament leaves does not end the unload.
-        assert clear() is False
-        assert clear() is True
-
-    def test_an_inlet_that_reads_filament_again_starts_the_count_over(self):
-        chain = SimChain(route=0, a=True)
-        switch, held, _ = self._switch(chain)
-        clear = switch.handle_unload_park(held)
-        chain.fill(a=False)
-        assert clear() is False
-        chain.fill(a=True)
-        assert clear() is False
-        chain.fill(a=False)
-        assert clear() is False
-        assert clear() is True
-
-    def test_a_switch_that_stops_answering_reads_as_full(self):
-        chain = SimChain(route=0, a=True)
-        switch, held, _ = self._switch(chain)
-        clear = switch.handle_unload_park(held)
-        chain.fill(a=False)
-        assert clear() is False
-        chain.fs["on"] = False
-        assert clear() is False
-        assert clear() is False
-
-    def test_a_lane_unloaded_for_one_of_its_own_inlet_reels_home(self):
-        switch = plumbed(SimChain(route=0, a=True))
-        switch.afc.function.in_print.return_value = True
-        held = lane_of(switch, "Bambu_AMS_1")
-        held.set_extruder(extruder_of(switch, "extruder1"))
-        held.tool_loaded = True
-        assert switch.handle_tool_change_unload(held, lane_of(switch, "Turtle_1")) is True
-        assert switch.handle_unload_park(held) is None
-        assert switch._parking is None
-        assert switch.logger.messages == []
-
-    def test_outside_a_print_the_lane_reels_home(self):
-        switch, held, _ = self._switch()
-        switch.afc.function.in_print.return_value = False
-        assert switch.handle_unload_park(held) is None
-        assert switch._parking is None
-
-    def test_the_unload_of_another_lane_is_not_the_one_noted(self):
-        switch, held, lane = self._switch()
-        assert switch.handle_unload_park(lane_of(switch, "Turtle_1")) is None
-        # The unload it was noted for still asks.
-        assert switch._parking == (held, lane)
-
-    def test_an_unload_nothing_was_noted_for_reels_home(self):
-        switch = plumbed(SimChain(route=0, a=True))
-        switch.afc.function.in_print.return_value = True
-        assert switch.handle_unload_park(lane_of(switch, "Bambu_AMS_1")) is None
-
-    def test_a_next_lane_of_a_unit_whose_inlet_is_not_known(self):
-        switch, held, _ = self._switch()
-        switch._parking = (held, add_lane(switch.printer, "lane0", "AMS_9"))
-        assert switch.handle_unload_park(held) is None
-        assert switch._parking is None
-
-    def test_an_inlet_that_does_not_read_the_lane_reels_it_home(self):
-        switch, held, _ = self._switch(SimChain(route=0))
-        assert switch.handle_unload_park(held) is None
-        assert switch.logger.messages == []
-
-    def test_a_switch_that_is_not_answering_reels_the_lane_home(self):
-        chain = SimChain(route=0, a=True)
-        switch, held, _ = self._switch(chain)
-        chain.fs["on"] = False
-        assert switch.handle_unload_park(held) is None
-
-    def test_with_the_switch_out_the_lane_reels_home(self):
-        switch, held, _ = self._switch()
-        switch.present = False
-        assert switch.handle_unload_park(held) is None
-
-
-def stepper_parked(switch: afcBridgeBoxSwitch, unit: str = "Turtle_1",
-                   mm: float = 400.0) -> Tuple[FakeLane, FakeHub]:
-    """
-    :return tuple: the lane of ``unit``, parked at the switch ``mm`` from its toolhead as a
-    stepper lane is, and its hub, which reads it
-    """
-    lane = lane_of(switch, unit)
-    hub = add_hub(lane)
-    hub.state = True
-    switch._parked[lane.name] = mm
-    return lane, hub
-
-
-class TestAfcBridgeBoxSwitchHandleUnloadBowden:
-    @staticmethod
-    def _switch(chain: Optional[SimChain] = None) -> Tuple[afcBridgeBoxSwitch, FakeLane,
-                                                            FakeHub]:
-        """
-        :return tuple: a switch in a print, the Turtle_1 lane a tool change unloads from
-        `extruder` for the Ace2_1 lane of inlet B, out of its toolhead now and read by its hub,
-        and that hub, whose tube leaves 800 mm to pull the lane back
-        """
-        switch = plumbed(chain or SimChain(route=0, a=True))
-        switch.afc.function.in_print.return_value = True
-        held = lane_of(switch, "Turtle_1")
-        held.tool_loaded = True
-        lane = lane_of(switch, "Ace2_1")
-        lane.set_extruder(extruder_of(switch, "extruder"))
-        assert switch.handle_tool_change_unload(held, lane) is True
-        held.tool_loaded = False
-        held.hub = "Turtle_1"
-        held.homing_overshoot = 15.0
-        hub = add_hub(held)
-        hub.state = True
-        return switch, held, hub
-
-    def test_a_stepper_lane_parks_in_one_homing_move_that_ends_at_its_inlet(self):
-        switch, held, _ = self._switch()
-        stepper = homed(held)
-        held.move_to.return_value = (True, 420.0, AFCMoveWarning.WARN)
-        gcmd = MagicMock()
-        assert switch.handle_unload_bowden(held, gcmd) is True
-        stepper.add_polled_endstop.assert_called_once_with("filament_switch_clear",
-                                                           switch._holds)
-        held.move_to.assert_called_once_with(
-            -800.0, SpeedMode.LONG, endstop="filament_switch_clear",
-            assist_active=AssistActive.DYNAMIC, use_homing=True, gcmd=gcmd)
-        held.move_advanced.assert_called_once_with(-65.0, SpeedMode.SHORT, gcmd=gcmd)
-        assert switch._parked == {"lane_Turtle_1": 485.0}
-        assert switch._hold is None
-        assert switch.logger.messages == [
-            ("info", "Switch_1: lane_Turtle_1 reels back to inlet A and waits there, "
-                     "lane_Ace2_1 comes through inlet B"),
-            ("info", "Switch_1: lane_Turtle_1 is parked clear of the filament switch, until it "
-                     "loads again or another lane of its inlet needs the way")]
-
-    def test_the_homing_move_goes_on_until_its_inlet_reads_empty(self):
-        chain = SimChain(route=0, a=True)
-        switch, held, _ = self._switch(chain)
-        homed(held)
-        holds: List[bool] = []
-
-        def move_to(*args: Any, **kwargs: Any) -> Tuple[bool, float, AFCMoveWarning]:
-            holds.append(switch._holds())
-            chain.fill(a=False)
-            # Two looks in a row, as a sensor that flickers does not end it.
-            holds.extend([switch._holds(), switch._holds()])
-            return True, 400.0, AFCMoveWarning.WARN
-
-        held.move_to.side_effect = move_to
-        assert switch.handle_unload_bowden(held, MagicMock()) is True
-        assert holds == [True, True, False]
-        # With no pull back running, nothing holds a move.
-        assert switch._holds() is False
-
-    def test_a_stepper_is_given_the_endstop_once(self):
-        switch, held, _ = self._switch()
-        stepper = homed(held)
-        held.move_to.return_value = (True, 400.0, AFCMoveWarning.WARN)
-        assert switch.handle_unload_bowden(held, MagicMock()) is True
-        switch._parking = (held, lane_of(switch, "Ace2_1"))
-        assert switch.handle_unload_bowden(held, MagicMock()) is True
-        stepper.add_polled_endstop.assert_called_once()
-
-    def test_the_park_is_kept_without_the_tube_of_the_outlet_it_went_through(self):
-        switch, held, hub = self._switch()
-        homed(held)
-        switch._offsets[hub] = 160.0
-        held.move_to.return_value = (True, 400.0, AFCMoveWarning.WARN)
-        assert switch.handle_unload_bowden(held, MagicMock()) is True
-        assert switch._parked == {"lane_Turtle_1": 305.0}
-
-    @pytest.mark.parametrize("ended, warn", [
-        (False, AFCMoveWarning.WARN), (True, AFCMoveWarning.ERROR)])
-    def test_a_homing_move_that_does_not_end_at_its_inlet_goes_back_past_the_hub(self, ended,
-                                                                                 warn):
-        switch, held, _ = self._switch()
-        homed(held)
-        held.move_to.return_value = (ended, 800.0, warn)
-        assert switch.handle_unload_bowden(held, MagicMock()) is False
-        held.move_advanced.assert_not_called()
-        assert (switch._parked, switch._hold) == ({}, None)
-        assert switch.logger.messages[-1] == (
-            "info", "Switch_1: inlet A did not read empty as lane_Turtle_1 was pulled back, so "
-                    "it goes back past its hub")
-
-    def test_without_homing_it_is_pulled_back_a_step_at_a_time_until_its_inlet_reads_empty(
-            self):
-        chain = SimChain(route=0, a=True)
-        switch, held, _ = self._switch(chain)
-        held.unit_obj.calibration_step = 50.0
-        steps: List[float] = []
-
-        def move_advanced(distance: float, *args: Any, **kwargs: Any) -> None:
-            steps.append(distance)
-            if len(steps) == 3:
-                chain.fill(a=False)
-
-        held.move_advanced.side_effect = move_advanced
-        gcmd = MagicMock()
-        assert switch.handle_unload_bowden(held, gcmd) is True
-        # Its inlet reads empty from the third step on, and twice in a row after the fourth.
-        assert held.move_advanced.call_args_list == [
-            call(-50.0, SpeedMode.LONG, AssistActive.DYNAMIC, gcmd=gcmd)] * 4 + [
-            call(-65.0, SpeedMode.SHORT, gcmd=gcmd)]
-        assert switch.reactor.pause.call_count == 4
-        held.move_to.assert_not_called()
-        assert switch._parked == {"lane_Turtle_1": 265.0}
-
-    def test_a_lane_stepped_back_whose_inlet_never_reads_empty_is_fed_back(self):
-        switch, held, _ = self._switch()
-        held.unit_obj.calibration_step = 200.0
-        gcmd = MagicMock()
-        assert switch.handle_unload_bowden(held, gcmd) is False
-        # AFC's unload then pulls it back by distance from where it was.
-        assert held.move_advanced.call_args_list == [
-            call(-200.0, SpeedMode.LONG, AssistActive.DYNAMIC, gcmd=gcmd)] * 4 + [
-            call(800.0, SpeedMode.LONG, AssistActive.DYNAMIC, gcmd=gcmd)]
-        assert switch._parked == {}
-
-    @pytest.mark.parametrize("change", [
-        lambda lane, hub: setattr(lane, "hub_obj", None),
-        lambda lane, hub: setattr(lane, "hub", "direct"),
-        lambda lane, hub: setattr(hub, "virtual", True),
-        lambda lane, hub: setattr(hub, "use_dist_hub", True),
-        lambda lane, hub: setattr(hub, "cut", True),
-        lambda lane, hub: setattr(hub, "state", False),
-        # Too short a tube to pull the lane back in and stop short of its hub.
-        lambda lane, hub: setattr(hub, "afc_unload_bowden_length", 80.0)],
-        ids=["no hub", "direct", "virtual", "dist hub", "cut", "empty", "short"])
-    def test_a_lane_on_a_hub_it_cannot_park_past_goes_back_past_it(self, change):
-        switch, held, hub = self._switch()
-        homed(held)
-        change(held, hub)
-        assert switch.handle_unload_bowden(held, MagicMock()) is False
-        held.move_to.assert_not_called()
-        held.move_advanced.assert_not_called()
-        assert switch._parked == {}
-
-    def test_a_lane_that_does_not_park_goes_back_past_its_hub(self):
-        switch, held, _ = self._switch()
-        homed(held)
-        switch.afc.function.in_print.return_value = False
-        assert switch.handle_unload_bowden(held, MagicMock()) is False
-        held.move_to.assert_not_called()
-        assert switch._parked == {}
-
-
-class TestAfcBridgeBoxSwitchParkedLoad:
-    def test_a_parked_lane_loads_from_its_way_through_the_outlet_it_goes_through_now(self):
-        switch = plumbed()
-        lane, hub = stepper_parked(switch)
-        switch._offsets[hub] = 160.0
-        assert switch.handle_lane_parked(lane) is True
-        assert switch._is_parked(lane) is True
-        assert switch.handle_parked_load(lane) == 560.0
-        assert switch._parked == {}
-        assert switch.logger.messages == [
-            ("info", "Switch_1: lane_Turtle_1 loads from where it parked, 560 mm from its "
-                     "toolhead")]
-        assert switch.handle_lane_parked(lane) is False
-
-    def test_a_lane_that_is_not_parked(self):
-        switch = plumbed()
-        lane = lane_of(switch, "Turtle_1")
-        assert switch.handle_lane_parked(lane) is False
-        assert switch.handle_parked_load(lane) is None
-        assert switch.logger.messages == []
-
-    def test_a_lane_in_its_toolhead_has_left_where_it_parked(self):
-        switch = plumbed()
-        lane, _ = stepper_parked(switch)
-        lane.tool_loaded = True
-        assert switch.handle_lane_parked(lane) is False
-        assert switch._parked == {}
-
-    def test_once_afc_is_up_a_lane_whose_hub_reads_empty_has_left_where_it_parked(self):
-        switch = plumbed()
-        lane, hub = stepper_parked(switch)
-        hub.state = False
-        # Until then its hub may not have read yet.
-        assert switch._is_parked(lane) is True
-        switch.afc.prep_done = True
-        assert switch._is_parked(lane) is False
-        assert switch._parked == {}
-
-    def test_a_lane_that_loads_is_forgotten_where_it_parked(self):
-        switch = plumbed(SimChain(route=2, a=True))
-        lane, _ = stepper_parked(switch)
-        switch.handle_tool_loaded(lane)
-        assert switch._parked == {}
-
-
-class TestAfcBridgeBoxSwitchReel:
-    @staticmethod
-    def _switch(clears: int = 1, homing: bool = True,
-                warn: AFCMoveWarning = AFCMoveWarning.NONE) -> Tuple[afcBridgeBoxSwitch,
-                                                                      FakeLane, MagicMock]:
-        """
-        :return tuple: a switch with the Turtle_1 lane parked at it 400 mm from its toolhead,
-        and the lane's unit's move_to_hub, after the ``clears``-th of which its hub reads empty
-        """
-        switch = plumbed()
-        switch.afc.homing_enabled = homing
-        lane, hub = stepper_parked(switch)
-        lane.short_move_dis = 10.0
-
-        def move_to_hub(cur_lane: FakeLane, dist: float, direction: MoveDirection,
-                        use_homing: bool, **kwargs: Any) -> Tuple[bool, float, AFCMoveWarning]:
-            if lane.unit_obj.move_to_hub.call_count >= clears:
-                hub.state = False
-            return True, dist, warn
-
-        lane.unit_obj.move_to_hub = MagicMock(side_effect=move_to_hub)
-        return switch, lane, lane.unit_obj.move_to_hub
-
-    def test_a_parked_lane_is_pulled_back_past_its_hub_as_an_unload_would(self):
-        switch, lane, move_to_hub = self._switch()
-        gcmd = MagicMock()
-        assert switch._reel(lane, gcmd) is True
-        assert move_to_hub.call_args_list == [
-            call(lane, 480.0, MoveDirection.NEG, True, speed_mode=SpeedMode.LONG, gcmd=gcmd)]
-        lane.move_advanced.assert_called_once_with(-65.0, SpeedMode.SHORT,
-                                                   assist_active=AssistActive.YES, gcmd=gcmd)
-        lane.do_enable.assert_called_once_with(False)
-        lane.unit_obj.return_to_home.assert_called_once_with(gcmd=gcmd)
-        assert switch._parked == {}
-
-    def test_a_hub_that_still_reads_gets_another_whole_homing_move(self):
-        switch, lane, move_to_hub = self._switch(clears=2)
-        gcmd = MagicMock()
-        assert switch._reel(lane, gcmd) is True
-        assert [args[1] for args, _ in move_to_hub.call_args_list] == [480.0, 880.0]
-
-    def test_a_hub_that_never_reads_empty_leaves_the_lane_parked(self):
-        switch, lane, move_to_hub = self._switch(clears=99)
-        gcmd = MagicMock()
-        assert switch._reel(lane, gcmd) is False
-        assert move_to_hub.call_count == 3
-        lane.move_advanced.assert_not_called()
-        lane.do_enable.assert_called_once_with(False)
-        lane.unit_obj.return_to_home.assert_called_once_with(gcmd=gcmd)
-        assert switch._parked == {"lane_Turtle_1": 400.0}
-
-    def test_a_homing_error_leaves_the_lane_parked(self):
-        switch, lane, move_to_hub = self._switch(clears=99, warn=AFCMoveWarning.ERROR)
-        assert switch._reel(lane, MagicMock()) is False
-        move_to_hub.assert_called_once()
-        assert switch._parked == {"lane_Turtle_1": 400.0}
-
-    def test_without_homing_it_goes_back_a_short_move_at_a_time(self):
-        switch, lane, move_to_hub = self._switch(clears=3, homing=False)
-        gcmd = MagicMock()
-        assert switch._reel(lane, gcmd) is True
-        assert move_to_hub.call_args_list == [
-            call(lane, dist, MoveDirection.NEG, False, speed_mode=SpeedMode.LONG, gcmd=gcmd)
-            for dist in (480.0, 10.0, 10.0)]
-        assert switch._parked == {}
-
-    def test_a_lane_that_left_where_it_parked_needs_no_reel(self):
-        switch, lane, move_to_hub = self._switch()
-        lane.tool_loaded = True
-        assert switch._reel(lane, MagicMock()) is True
-        move_to_hub.assert_not_called()
-        lane.do_enable.assert_not_called()
-
-    def test_a_lane_of_a_unit_that_unparks_it_itself(self):
-        switch = plumbed()
-        lane = lane_of(switch, "Ace2_1")
-        unit = parking(switch, lane)
-        unit.unpark = MagicMock(return_value=True)
-        gcmd = MagicMock()
-        assert switch._reel(lane, gcmd) is True
-        unit.unpark.assert_called_once_with(lane, gcmd)
-        unit.eject_lane.assert_not_called()
-
-    def test_a_stepper_lane_parked_at_an_inlet_is_reeled_home_before_another_lane_of_it(self):
-        switch, lane, move_to_hub = self._switch()
-        gcmd = MagicMock()
-        assert switch._route(lane_of(switch, "Bambu_AMS_1"), "A", gcmd) is True
-        move_to_hub.assert_called_once()
-        assert switch._parked == {}
-        assert switch.logger.messages == [
-            ("info", "Switch_1: reeling lane_Turtle_1 back into Turtle_1, it is in the way of "
-                     "lane_Bambu_AMS_1")]
-
-    def test_the_lane_that_loads_from_where_it_parked_is_not_reeled_home(self):
-        switch, lane, move_to_hub = self._switch()
-        assert switch._route(lane, "A", MagicMock()) is True
-        move_to_hub.assert_not_called()
-        assert switch._parked == {"lane_Turtle_1": 400.0}
-
-
 class TestAfcBridgeBoxSwitchHandleToolLoadPrepare:
     def test_a_lane_that_is_not_on_the_switch_loads_as_ever(self):
         chain = SimChain(route=0)
@@ -5011,29 +4311,6 @@ class TestAfcBridgeBoxSwitchHandleToolLoadPrepare:
             "and switch_outlet_b.", pause=False, gcmd=gcmd)
 
 
-    def test_the_unload_noted_for_a_tool_change_is_over_once_a_lane_loads(self):
-        switch = plumbed(SimChain(route=0))
-        stranger = add_lane(switch.printer, "lane0", "AMS_9")
-        switch._parking = (lane_of(switch, "Turtle_1"), stranger)
-        assert switch.handle_tool_load_prepare(stranger, MagicMock()) is True
-        assert switch._parking is None
-
-    def test_a_parked_lane_that_is_not_reeled_back_stops_the_load(self):
-        chain = SimChain(route=0)
-        switch = plumbed(chain)
-        parking(switch, lane_of(switch, "Turtle_1"), reels=False)
-        switch.afc.function.in_print.return_value = True
-        lane = lane_of(switch, "Bambu_AMS_1")
-        gcmd = MagicMock()
-        assert switch.handle_tool_load_prepare(lane, gcmd) is False
-        switch.afc.error.AFC_error.assert_called_once_with(
-            "Switch_1: lane_Turtle_1 is parked at the switch and was not reeled back into "
-            "Turtle_1. Run LANE_UNLOAD LANE=lane_Turtle_1, then try again.", pause=True,
-            gcmd=gcmd)
-        assert switch._routed == {"A": None, "B": None}
-        assert chain.routes == []
-
-
 class TestAfcBridgeBoxSwitchRoute:
     @staticmethod
     def _unloads(switch: afcBridgeBoxSwitch, works: bool = True) -> None:
@@ -5156,76 +4433,6 @@ class TestAfcBridgeBoxSwitchRoute:
             switch._route(lane, "A", MagicMock())
         assert str(err.value) == ("Switch_1: lane_Turtle_1 is on extruder2, which this switch "
                                   "does not feed")
-
-
-    def test_a_lane_unloaded_for_a_lane_of_the_other_inlet_is_noted_for_the_park(self):
-        chain = SimChain(route=2, a=True)
-        switch = plumbed(chain)
-        self._unloads(switch)
-        unload = switch.afc.TOOL_UNLOAD.side_effect
-        noted = []
-
-        def tool_unload(lane: FakeLane, **kwargs: Any) -> bool:
-            noted.append(switch._parking)
-            return unload(lane, **kwargs)
-
-        switch.afc.TOOL_UNLOAD.side_effect = tool_unload
-        held = lane_of(switch, "Turtle_1")
-        held.tool_loaded = True
-        lane = lane_of(switch, "Ace2_1")
-        lane.set_extruder(extruder_of(switch, "extruder"))
-        assert switch._route(lane, "B", MagicMock()) is True
-        assert noted == [(held, lane)]
-        assert switch._parking is None
-
-    def test_nothing_is_left_noted_after_an_unload_that_fails(self):
-        switch = plumbed(SimChain(route=0, a=True))
-        self._unloads(switch, works=False)
-        held = lane_of(switch, "Bambu_AMS_1")
-        held.set_extruder(extruder_of(switch, "extruder1"))
-        held.tool_loaded = True
-        assert switch._route(lane_of(switch, "Turtle_1"), "A", MagicMock()) is False
-        assert switch._parking is None
-
-    def test_a_lane_parked_at_the_inlet_is_reeled_back_first(self):
-        chain = SimChain(route=0)
-        switch = plumbed(chain)
-        parked = lane_of(switch, "Turtle_1")
-        unit = parking(switch, parked)
-        lane = lane_of(switch, "Bambu_AMS_1")
-        gcmd = MagicMock()
-        assert switch._route(lane, "A", gcmd) is True
-        unit.eject_lane.assert_called_once_with(parked, gcmd)
-        assert unit.parked(parked) is False
-        assert chain.routes == [2]
-        assert switch.logger.messages == [
-            ("info", "Switch_1: reeling lane_Turtle_1 back into Turtle_1, it is in the way of "
-                     "lane_Bambu_AMS_1")]
-
-    def test_the_lane_that_loads_from_where_it_is_parked_stays_there(self):
-        switch = plumbed(SimChain(route=0))
-        lane = lane_of(switch, "Turtle_1")
-        unit = parking(switch, lane)
-        assert switch._route(lane, "A", MagicMock()) is True
-        unit.eject_lane.assert_not_called()
-        assert switch.logger.messages == []
-
-    def test_a_lane_parked_at_the_other_inlet_stays_there(self):
-        switch = plumbed(SimChain(route=0))
-        unit = parking(switch, lane_of(switch, "Ace2_1"))
-        assert switch._route(lane_of(switch, "Turtle_1"), "A", MagicMock()) is True
-        unit.eject_lane.assert_not_called()
-
-    def test_a_parked_lane_that_is_not_reeled_back_leaves_the_switch_alone(self):
-        chain = SimChain(route=0)
-        switch = plumbed(chain)
-        parking(switch, lane_of(switch, "Turtle_1"), reels=False)
-        with pytest.raises(SwitchError) as err:
-            switch._route(lane_of(switch, "Bambu_AMS_1"), "A", MagicMock())
-        assert str(err.value) == ("Switch_1: lane_Turtle_1 is parked at the switch and was not "
-                                  "reeled back into Turtle_1. Run LANE_UNLOAD "
-                                  "LANE=lane_Turtle_1, then try again.")
-        assert chain.routes == []
 
 
 class TestAfcBridgeBoxSwitchInTheWay:
@@ -5562,17 +4769,6 @@ class TestAfcBridgeBoxSwitchReport:
             "Not plugged in: each unit loads straight into the extruder it starts on")
 
 
-    def test_a_lane_parked_at_an_empty_inlet_is_named(self):
-        switch = plumbed(SimChain(route=2), **LENGTHS)
-        switch.confirmed = ["Bambu_AMS_1", "Turtle_1", "Ace2_1"]
-        parking(switch, lane_of(switch, "Ace2_1"))
-        assert switch._report() == (
-            "Inlet A: Bambu_AMS_1, Turtle_1, at outlet A, empty\n"
-            "Inlet B: Ace2_1, at outlet B, empty, lane_Ace2_1 parked short of it\n"
-            "Outlet A: extruder (lane_Bambu_AMS_1, lane_Turtle_1)\n"
-            "Outlet B: extruder1 (lane_Ace2_1)")
-
-
 class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchRoute:
     @staticmethod
     def _switch(state: Dict[str, Any], then: Optional[List[Any]] = None,
@@ -5660,101 +4856,6 @@ class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchRoute:
         with pytest.raises(CommandError) as err:
             switch.cmd_AFC_BRIDGEBOX_SWITCH_ROUTE(gcmd)
         assert str(err.value) == "Switch_1: the filament switch is not answering"
-
-
-class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchPark:
-    @staticmethod
-    def _switch(parks: bool = True) -> Tuple[afcBridgeBoxSwitch, FakeLane, FakeParkUnit]:
-        """
-        :return tuple: an idle switch, Turtle_1's lane loaded through inlet A, and its unit,
-        whose unload parks the lane when the switch answers with a check, if ``parks``
-        """
-        chain = SimChain(route=0, a=True)
-        switch = plumbed(chain)
-        switch.afc.function.in_print.return_value = False
-        switch.afc.lanes = {lane.name: lane for lane in switch.lanes}
-        lane = lane_of(switch, "Turtle_1")
-        lane.tool_loaded = True
-        unit = parking(switch, lane, parked=False)
-
-        def tool_unload(cur_lane: FakeLane, **_kwargs: Any) -> bool:
-            clear = switch.handle_unload_park(cur_lane)
-            cur_lane.tool_loaded = False
-            if (parks
-                and clear is not None):
-                unit.parked_lane = cur_lane.name
-            chain.fill(a=False)
-            return True
-
-        switch.afc.TOOL_UNLOAD = MagicMock(side_effect=tool_unload)
-        return switch, lane, unit
-
-    def test_a_loaded_lane_is_unloaded_and_left_parked_at_its_inlet(self):
-        switch, lane, unit = self._switch()
-        gcmd = MockGCodeCommand({"LANE": lane.name})
-        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(gcmd)
-        switch.afc.TOOL_UNLOAD.assert_called_once_with(lane, set_start_time=False,
-                                                       force_unload=True, gcmd=gcmd)
-        assert unit.parked_lane == lane.name
-        assert switch._parking is None
-        assert switch._kept == [lane.name]
-        assert switch.logger.messages == [
-            ("info", "Switch_1: lane_Turtle_1 reels back to inlet A and waits there, parked by "
-                     "hand")]
-        gcmd.respond_info.assert_called_once_with(
-            "Switch_1: lane_Turtle_1 is parked short of inlet A")
-
-    def test_a_lane_parked_by_hand_is_not_reeled_back_while_no_print_runs(self):
-        switch, lane, unit = self._switch()
-        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": lane.name}))
-        switch.afc.gcode.get_mutex().test.return_value = False
-        switch._reel_back()
-        unit.eject_lane.assert_not_called()
-        assert unit.parked_lane == lane.name
-
-    def test_a_lane_parked_by_hand_that_loads_is_no_longer_kept(self):
-        switch, lane, _ = self._switch()
-        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": lane.name}))
-        lane.tool_loaded = True
-        switch.handle_tool_loaded(lane)
-        assert switch._kept == []
-
-    def test_a_unit_that_does_not_park_reels_the_lane_home(self):
-        switch, lane, unit = self._switch(parks=False)
-        gcmd = MockGCodeCommand({"LANE": lane.name})
-        switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(gcmd)
-        assert unit.parked_lane is None
-        assert switch._kept == []
-        gcmd.respond_info.assert_called_once_with(
-            "Switch_1: lane_Turtle_1 was unloaded back into Turtle_1, its unit does not park it")
-
-    def test_an_unload_that_fails_is_reported(self):
-        switch, lane, _ = self._switch()
-        switch.afc.TOOL_UNLOAD = MagicMock(return_value=False)
-        with pytest.raises(CommandError) as err:
-            switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": lane.name}))
-        assert str(err.value) == "Switch_1: lane_Turtle_1 was not unloaded"
-        assert switch._parking is None
-        assert switch._kept == []
-
-    @pytest.mark.parametrize("case, message", [
-        ("unknown", "Switch_1: lane_nope is not a lane of this switch"),
-        ("unloaded", "Switch_1: lane_Turtle_1 is not loaded"),
-        ("printing", "Switch_1: a print parks its lanes itself"),
-    ])
-    def test_it_refuses(self, case, message):
-        switch, lane, _ = self._switch()
-        name = lane.name
-        if case == "unknown":
-            name = "lane_nope"
-        elif case == "unloaded":
-            lane.tool_loaded = False
-        else:
-            switch.afc.function.in_print.return_value = True
-        with pytest.raises(CommandError) as err:
-            switch.cmd_AFC_BRIDGEBOX_SWITCH_PARK(MockGCodeCommand({"LANE": name}))
-        assert str(err.value) == message
-        switch.afc.TOOL_UNLOAD.assert_not_called()
 
 
 class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchAssign:
@@ -7444,19 +6545,6 @@ class TestAfcBridgeBoxSwitchMeasureOutlet:
         assert switch._moving is False
 
 
-    def test_a_lane_parked_at_the_inlet_is_reeled_back_first(self):
-        switch, lane = self._switch()
-        parked = lane_of(switch, "Bambu_AMS_1")
-        unit = parking(switch, parked)
-        measuring(switch, lane, Run(1013))
-        gcmd = MockGCodeCommand()
-        assert switch._measure_outlet(lane, "A", "B", gcmd) == 1013.0
-        unit.eject_lane.assert_called_once_with(parked, gcmd)
-        assert switch.logger.messages[0] == (
-            "info", "Switch_1: reeling lane_Bambu_AMS_1 back into Bambu_AMS_1, it is in the way "
-                    "of lane_Turtle_1")
-
-
 class TestAfcBridgeBoxSwitchOfferReset:
     @staticmethod
     def _switch(at_hub: bool) -> Tuple[afcBridgeBoxSwitch, FakeLane]:
@@ -8950,32 +8038,6 @@ class TestAfcBridgeBoxSwitchClear:
         switch.reactor.pause.side_effect = lambda until: chain.fill(b=False)
         switch._clear(MockGCodeCommand())
         assert switch.reactor.pause.call_count == 1
-
-
-    def test_every_lane_parked_at_the_switch_is_reeled_back(self):
-        switch = finding(SimChain(route=2))
-        found(switch, Bambu_AMS_2="B")
-        lanes = [lane_of(switch, unit) for unit in BAYS]
-        # One of a unit whose inlet is not known too.
-        units = [parking(switch, lane) for lane in lanes]
-        gcmd = MockGCodeCommand()
-        switch._clear(gcmd)
-        for unit, lane in zip(units, lanes):
-            unit.eject_lane.assert_called_once_with(lane, gcmd)
-        assert switch.logger.messages == [
-            ("info", "Switch_1: reeling lane_Bambu_AMS_1 back into Bambu_AMS_1, both inlets "
-                     "have to be empty to find one"),
-            ("info", "Switch_1: reeling lane_Bambu_AMS_2 back into Bambu_AMS_2, both inlets "
-                     "have to be empty to find one")]
-
-    def test_a_parked_lane_that_is_not_reeled_back_stops_it(self):
-        switch = finding(SimChain(route=2))
-        parking(switch, lane_of(switch, "Bambu_AMS_1"), reels=False)
-        with pytest.raises(SwitchError) as err:
-            switch._clear(MockGCodeCommand())
-        assert str(err.value) == ("Switch_1: lane_Bambu_AMS_1 is parked at the switch and was "
-                                  "not reeled back into Bambu_AMS_1. Run LANE_UNLOAD "
-                                  "LANE=lane_Bambu_AMS_1, then try again.")
 
 
 class TestAfcBridgeBoxSwitchSaw:

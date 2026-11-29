@@ -1856,11 +1856,9 @@ class afc:
         if cur_lane.name != self.current:
             # Lookup extruder and hub objects associated with the lane.
             cur_hub = cur_lane.hub_obj
-            # A lane parked short of its toolhead (see afc:unload_bowden) reads at its own hub.
-            parked = True in self.printer.send_event("afc:lane_parked", cur_lane)
 
             # Check if the lane is in a state ready to load and hub is clear.
-            if cur_lane.load_state and (not cur_hub.state or cur_lane.is_direct_hub() or parked):
+            if cur_lane.load_state and (not cur_hub.state or cur_lane.is_direct_hub()):
 
                 self.logger.info("Loading {}".format(cur_lane.name))
 
@@ -2100,10 +2098,6 @@ class afc:
             # Move filament towards the toolhead.
             if not cur_lane.is_direct_hub():
                 distance = cur_lane.dist_hub if use_direct_dist else cur_hub.afc_bowden_length
-                # A lane parked short of its toolhead (see afc:unload_bowden) has less to go.
-                parked = [mm for mm in self.printer.send_event("afc:parked_load", cur_lane) if mm]
-                if parked:
-                    distance = parked[0]
                 _, _, warn = cur_lane.unit_obj.load_then_home(cur_lane,
                                                               distance,
                                                               AssistActive.DYNAMIC,
@@ -2593,12 +2587,7 @@ class afc:
             self.save_vars()
             # Synchronize and move filament out of the hub.
             cur_lane.unsync_to_extruder(gcmd=gcmd)
-            # A module that parks the lane short of its hub pulls it back itself and answers
-            # True, the lane then stays where it parked.
-            parked = True in self.printer.send_event("afc:unload_bowden", cur_lane, gcmd)
-            if parked:
-                self.afcDeltaTime.log_with_time("Parked short of the hub")
-            elif not cur_lane.is_direct_hub():
+            if not cur_lane.is_direct_hub():
                 distance = cur_lane.dist_hub if use_direct_dist else cur_hub.afc_unload_bowden_length
                 _, _, warn = cur_lane.unit_obj.move_to_hub(cur_lane, distance,
                                                            MoveDirection.NEG, self.homing_enabled,
@@ -2629,7 +2618,7 @@ class afc:
 
             # Ensure filament is fully cleared from the hub.
             num_tries = 0
-            while cur_hub.state and not parked:
+            while cur_hub.state:
                 max_attempts = (cur_hub.afc_unload_bowden_length / cur_lane.short_move_dis)
                 move_dist = cur_lane.short_move_dis
                 if self.homing_enabled:
@@ -2664,7 +2653,7 @@ class afc:
             self.afcDeltaTime.log_with_time("Hub cleared")
 
             #Move to make sure hub path is clear based on the move_clear_dis var
-            if not cur_lane.is_direct_hub() and not parked:
+            if not cur_lane.is_direct_hub():
                 cur_lane.move_advanced(cur_hub.hub_clear_move_dis * -1, SpeedMode.SHORT,
                                        assist_active=AssistActive.YES, gcmd=gcmd)
 

@@ -1273,9 +1273,6 @@ class afcBambuAMS(afcUnit):
         self._resume_needs_reload = False
         # The lane whose load last failed outside a print, cleared by the next load that arrives.
         self._failed_load_lane = None
-        # The lane whose unload stopped once it was clear of a filament switch: its filament waits
-        # there, out of its bay, for its next load (see _park_check).
-        self._parked: Optional[str] = None
         # A latch because the signal is intermittent (see _on_status).
         self._declared_since_fault = False
         # True while auto recovery's own unload+reload runs.
@@ -4839,7 +4836,7 @@ class afcBambuAMS(afcUnit):
             cur_lane.prep_state = prep
             cur_lane.loaded_to_hub = staged
             if self._is_virtual_hub(cur_lane):
-                cur_lane._load_state = afcBambuAMS._hub_holds(self, cur_lane, info)
+                cur_lane._load_state = bool(afcBambuAMS._hub_reads_filament(self, info))
             elif self._is_lite():
                 # An AMS Lite lane has no load switch.
                 cur_lane._load_state = bool(prep)
@@ -5364,7 +5361,7 @@ class afcBambuAMS(afcUnit):
                         pass
                     lane.status = AFCLaneState.NONE
             if self._is_virtual_hub(lane):
-                lane._load_state = afcBambuAMS._hub_holds(self, lane, info)
+                lane._load_state = bool(afcBambuAMS._hub_reads_filament(self, info))
             elif self._is_lite():
                 # No load switch on an AMS Lite lane, and the pinless default reads loaded.
                 lane._load_state = bool(present)
@@ -6067,40 +6064,6 @@ class afcBambuAMS(afcUnit):
         if raw is None:
             return None
         return raw > afcBambuAMS._hub_empty_max(self)
-
-    def _hub_holds(self, lane: Any, info: Optional[dict]) -> bool:
-        """
-        Whether a lane's filament holds the virtual hub: past its bay's hub sensor and not parked
-        at a filament switch. The switch reels a parked lane back before another lane of its
-        inlet loads, so only its own next load goes that way.
-
-        :param lane: the lane of the bay
-        :param info: the bay's normalized slot record
-        :return bool: True while it holds the hub
-        """
-        return (bool(afcBambuAMS._hub_reads_filament(self, info))
-                and not afcBambuAMS.parked(self, lane))
-
-    def parked(self, lane: Any) -> bool:
-        """
-        Whether a lane of this unit is parked at a filament switch: its unload stopped once it was
-        clear of the switch, and its filament waits there, out of its bay, for its next load.
-
-        :param lane: a lane of this unit
-        :return bool: True while it is parked
-        """
-        return (getattr(self, "_parked", None) == getattr(lane, "name", None)
-                and not getattr(lane, "tool_loaded", False))
-
-    def keep_parked(self, lane: Any) -> None:
-        """
-        Take back a lane that was parked at a filament switch when Klipper stopped, as the switch
-        saved it.
-
-        :param lane: a lane of this unit
-        """
-        if not lane.tool_loaded:
-            self._parked = lane.name
 
     def _wait_hub_clear(self, lane: Any, quiet: bool = False) -> bool:
         """
@@ -9700,8 +9663,7 @@ class afcBambuAMS(afcUnit):
 
     def _wait_move(self, mm: float, mmps: Optional[float] = None, fault_mark: Optional[int] = None,
                    accept_switch_finish: bool = False,
-                   accept_tray_release: Optional[int] = None,
-                   until: Optional[Callable[[], bool]] = None) -> bool:
+                   accept_tray_release: Optional[int] = None) -> bool:
         """
         Wait for a bridge move to finish, preferring the AMS's own report.
 
@@ -9713,9 +9675,8 @@ class afcBambuAMS(afcUnit):
         :param accept_tray_release: The AMS slot this move is retracting. The unit letting go of
         that tray ends the wait, as narrated or, from a unit that does not narrate it, as its status
         frame shows it: no tray selected, the bay still and its hub clear
-        :param until: Also end the wait once this check says so, with the move still running
-        :return bool: True if the AMS reported a successful completion or the check ended the wait;
-        False if it reported a stall or nothing arrived before the timeout
+        :return bool: True if the AMS reported a successful completion; False if it reported a stall
+        or nothing arrived before the timeout
         """
         # nm is resolved once, since test shims have no .name.
         nm = getattr(self, "name", "?")
@@ -9763,11 +9724,6 @@ class afcBambuAMS(afcUnit):
             began = reactor.monotonic()
             end = began + deadline_s
             while reactor.monotonic() < end:
-                if (until is not None
-                    and until()):
-                    _say(f"{nm}: move ended on its CHECK "
-                         f"after {reactor.monotonic() - began:.1f}s")
-                    return True
                 if bridge is not None:
                     seq, ok, _text = bridge.last_finish()
                     if seq != start_seq:
@@ -10724,26 +10680,18 @@ class afcBambuAMS(afcUnit):
         :return bool: True on a verified load, False on failure
         """
         self._load_in_progress = True
-        # A parked lane loads on from where it waits.
-        parked = getattr(self, "_parked", None)
-        parked_load = (parked is not None
-                       and parked == getattr(cur_lane, "name", None))
-        if parked_load:
-            self._parked = None
         # A fresh load puts filament back on the AMS side.
         if getattr(self, "_reeled_home_lane", None) == getattr(cur_lane, "name", None):
             self._reeled_home_lane = None
         if getattr(self, "_runout_drain", None) is not None:
             afcBambuAMS._end_runout_drain(self, f"{getattr(cur_lane, 'name', 'a lane')} is loading")
         try:
-            return self._unit_load_lane(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd,
-                                        parked=parked_load)
+            return self._unit_load_lane(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
         finally:
             self._load_in_progress = False
 
     def _unit_load_lane(self, cur_lane: Any, cur_extruder: Any = None,
-                        load_to_gears: bool = False, *, gcmd: AFCGcmd,
-                        parked: bool = False) -> bool:
+                        load_to_gears: bool = False, *, gcmd: AFCGcmd) -> bool:
         """
         Full toolhead load for a stepperless Bambu AMS lane.
 
@@ -10751,7 +10699,6 @@ class afcBambuAMS(afcUnit):
         :param cur_extruder: Extruder the lane loads into (defaults to the lane's)
         :param load_to_gears: Stop after loading filament to the extruder gears or sensor.
         :param gcmd: command context the load runs within
-        :param parked: True when the lane loads from where it was parked at a filament switch
         :return bool: True on a verified load, False on failure
         """
         afc = self.afc
@@ -10839,16 +10786,9 @@ class afcBambuAMS(afcUnit):
             self.logger.debug(f"{self.name}: skipping the pre-load prime -- the "
                               f"chamber is drying and mode 09/7F arms the follower before "
                               f"the select, which the printer never does")
-        elif parked:
-            # The prime brings filament from the bay to the hub, and a parked lane's is long past it.
-            start = self._load_odom_start
-            at = "" if start is None else f", {start:.0f}mm out by the odometer"
-            self.logger.debug(f"{self.name}: skipping the pre-load prime -- {cur_lane.name} "
-                              f"loads from where it is parked at a filament switch{at}")
         if (not self._is_ht()
             and not self._is_lite()
-            and not _dry_now
-            and not parked):
+            and not _dry_now):
             try:
                 slot = self._slot_of(cur_lane)
                 if slot is not None:
@@ -11117,14 +11057,10 @@ class afcBambuAMS(afcUnit):
         self._failed_load_lane = None
         # So the follower's first tick does not report the load's retries as a fault.
         self._ack_faults()
-        if parked:
-            # It fed only part of the path, so what the unit reports does not measure it.
-            self._path_wait_load = True
-        else:
-            # The unit reports it at the end of a load.
-            _mm, _src = self._path_measurement()
-            self._path_wait_load = False
-            self._adopt_measured_path(_mm, _src, update=True)
+        # The unit reports it at the end of a load.
+        _mm, _src = self._path_measurement()
+        self._path_wait_load = False
+        self._adopt_measured_path(_mm, _src, update=True)
         afc.save_vars()
         return True
 
@@ -11561,9 +11497,6 @@ class afcBambuAMS(afcUnit):
         afc = self.afc
         if cur_extruder is None:
             cur_extruder = getattr(cur_lane, "extruder_obj", None)
-        # A lane in a toolhead is parked nowhere.
-        if getattr(self, "_parked", None) == cur_lane.name:
-            self._parked = None
         # An earlier unload reeled this lane home and only the toolhead held on: the sensor decides.
         if getattr(self, "_reeled_home_lane", None) == cur_lane.name:
             sensor = self._left_filament_at(cur_lane)
@@ -11658,34 +11591,10 @@ class afcBambuAMS(afcUnit):
                                                   gcmd=gcmd)
                     return False
                 return self._finish_unload(cur_lane, gcmd)
-            # Asked while the filament still runs through the switch.
-            park = afcBambuAMS._park_check(self, cur_lane)
-            at_switch: List[bool] = []
-
-            def clear_of_switch() -> bool:
-                """
-                Note when the lane has reeled clear of the switch.
-
-                :return bool: True once the switch says so
-                """
-                if (park is not None
-                    and park()):
-                    at_switch.append(True)
-                return bool(at_switch)
-
             self.retract(cur_lane, retract_dist)
             # The sensor check below decides whether the filament is home.
             self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
-                            accept_tray_release=self._slot_of(cur_lane),
-                            until=clear_of_switch if park is not None else None)
-            if at_switch:
-                if afcBambuAMS._park_at_switch(self, cur_lane, gcmd):
-                    return True
-                # Not parked, so the reel goes on home.
-                self.select_lane(cur_lane, gcmd=gcmd)
-                self.retract(cur_lane, retract_dist)
-                self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
-                                accept_tray_release=self._slot_of(cur_lane))
+                            accept_tray_release=self._slot_of(cur_lane))
 
             # Three checks, two re-kicks.
             RETRIES = 2
@@ -11816,73 +11725,11 @@ class afcBambuAMS(afcUnit):
         cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
         cur_lane.status = AFCLaneState.NONE
         cur_lane.loaded_to_hub = True
-        # So a toolchange does not bail "hub not clear" before the next poll. A lane parked at a
-        # filament switch stays past the hub.
+        # So a toolchange does not bail "hub not clear" before the next poll.
         if self._is_virtual_hub(cur_lane):
-            cur_lane._load_state = (not afcBambuAMS.parked(self, cur_lane)
-                                    and not afcBambuAMS._wait_hub_clear(self, cur_lane))
+            cur_lane._load_state = not afcBambuAMS._wait_hub_clear(self, cur_lane)
         afc.save_vars()
         return True
-
-    def _park_check(self, cur_lane: Any) -> Optional[Callable[[], bool]]:
-        """
-        Ask whether a lane's unload stops once the lane is clear of a filament switch, which
-        answers with a check that says when it is. An AMS Lite's unload stops at its own splitter.
-
-        :param cur_lane: the lane being unloaded, its filament still through the switch
-        :return: the first check a module answered with, None to reel the lane home
-        """
-        if self._is_lite():
-            return None
-        answers = self.printer.send_event("afc:unload_park", cur_lane)
-        return next((answer for answer in answers if callable(answer)), None)
-
-    def _park_at_switch(self, cur_lane: Any, gcmd: AFCGcmd) -> bool:
-        """
-        End an unload whose lane reeled clear of a filament switch: reel it
-        `unload_past_sensor` further, stop, and leave it parked there, out of its bay. A toolhead
-        sensor that still reads filament keeps it from being parked, and the lane reels home.
-
-        :param cur_lane: the lane being unloaded
-        :param gcmd: command context the post-unload macro runs through
-        :return bool: True once the lane is parked
-        """
-        afcBambuAMS._reel_past(self)
-        if self._toolhead_sensor_triggered(cur_lane):
-            return False
-        self._parked = cur_lane.name
-        self.logger.info(f"{self.name}: {cur_lane.name} is parked clear of the filament switch, "
-                         f"out of its bay, until it loads again or another lane of its inlet "
-                         f"needs the way")
-        return self._finish_unload(cur_lane, gcmd)
-
-    def _reel_past(self) -> None:
-        """
-        Let a retract go on `unload_past_sensor` mm by the unit's odometer, or for the time that
-        takes at the nominal speed when it reports none, then stop the unit and wait for its
-        reports of the move to go quiet.
-        """
-        reactor = self.afc.reactor
-        past = self.unload_past_sensor
-        began = reactor.monotonic()
-        start = self._odom_now_mm()
-        try:
-            while True:
-                now = reactor.monotonic()
-                odom = self._odom_now_mm()
-                if (start is not None
-                    and odom is not None):
-                    if abs(odom - start) >= past:
-                        return
-                elif now - began >= past / NOMINAL_MMPS:
-                    return
-                # A unit that stops short ends it.
-                if now - began >= 2.0 * past / NOMINAL_MMPS + 2.0:
-                    return
-                reactor.pause(now + 0.05)
-        finally:
-            self.stop()
-            self._wait_feed_stopped()
 
     def _lite_unload_retract(self, cur_lane: Any) -> bool:
         """
@@ -12231,9 +12078,6 @@ class afcBambuAMS(afcUnit):
             self.logger.warning(f"{self.name}: bridge not connected, cannot eject "
                                 f"{lane.name}")
             return False
-        # Reeled back into its bay, it waits at the switch no longer.
-        if getattr(self, "_parked", None) == lane.name:
-            self._parked = None
         if self._is_lite():
             # Its spring-loaded holder cannot take the tube back, so the filament comes out by hand.
             self._lite_release()
