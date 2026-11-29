@@ -29,7 +29,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 
 from extras.AFC import afc, State, AFC_VERSION
-from extras.AFC_lane import AFCLaneState, AFCMoveWarning, MoveDirection
+from extras.AFC_lane import AFCLaneState, AFCMoveWarning, AssistActive, MoveDirection, SpeedMode
 from gcode import CommandError
 from klippy import Printer
 
@@ -5343,6 +5343,177 @@ class TestUnloadSequenceCustomCmdPostUnloadMacro:
         lane.set_tool_unloaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
 
 # ── _set_display_status ──────────────────────────────────────────────────────
+
+class TestUnloadSequenceParkedLane:
+    """unload_sequence asks `afc:unload_bowden` whether a module parks the lane short of its hub."""
+
+    @staticmethod
+    def _make():
+        """
+        :return tuple: (afc, lane, hub, extruder) for the default unload path of a lane whose
+            hub reads it until the unload pulls it back past the hub
+        """
+        obj = _make_afc()
+        obj._check_extruder_temp = MagicMock(return_value=False)
+        obj.save_vars = MagicMock()
+        obj.post_unload_macro = None
+        obj.homing_enabled = True
+        obj.do_tool_cut_tip_form = MagicMock()
+        obj.move_e_pos = MagicMock()
+        lane = MagicMock()
+        lane.name = "lane1"
+        lane.custom_unload_cmd = None
+        lane.unit_obj = MagicMock(spec=["lane_unloading", "move_to_hub", "lane_loaded",
+                                        "return_to_home"])
+        lane.get_toolhead_pre_sensor_state.return_value = False
+        lane.is_direct_hub.return_value = False
+        lane.short_move_dis = 10.0
+        lane.extruder_obj.estats._stats_ready = False
+        hub = MagicMock()
+        hub.state = True
+        hub.cut = False
+        hub.use_dist_hub = False
+        hub.afc_unload_bowden_length = 880.0
+        hub.hub_clear_move_dis = 65.0
+        lane.hub_obj = hub
+
+        def move_to_hub(*args, **kwargs):
+            hub.state = False
+            return True, 880.0, AFCMoveWarning.NONE
+
+        lane.unit_obj.move_to_hub.side_effect = move_to_hub
+        extruder = MagicMock()
+        extruder.tool_start = "tool_start_pin"
+        extruder.tool_stn_unload = 0
+        extruder.tool_end_state = False
+        extruder.tool_sensor_after_extruder = 0
+        return obj, lane, hub, extruder
+
+    def test_a_lane_nothing_parks_goes_back_past_its_hub(self):
+        gcmd = MagicMock()
+        obj, lane, hub, extruder = self._make()
+
+        assert obj.unload_sequence(lane, hub, extruder, gcmd=gcmd) is True
+
+        assert lane.unit_obj.move_to_hub.call_args_list == [
+            call(lane, 880.0, MoveDirection.NEG, True, speed_mode=SpeedMode.LONG, gcmd=gcmd)]
+        lane.move_advanced.assert_called_once_with(-65.0, SpeedMode.SHORT,
+                                                   assist_active=AssistActive.YES, gcmd=gcmd)
+        assert lane.loaded_to_hub is True
+        lane.unit_obj.lane_loaded.assert_called_once_with(lane, gcmd=gcmd)
+
+    def test_a_lane_a_module_parks_stays_where_it_parked(self):
+        gcmd = MagicMock()
+        obj, lane, hub, extruder = self._make()
+        seen = []
+        obj.printer.register_event_handler(
+            "afc:unload_bowden", lambda cur_lane, cmd: seen.append((cur_lane, cmd)) or True)
+
+        assert obj.unload_sequence(lane, hub, extruder, gcmd=gcmd) is True
+
+        assert seen == [(lane, gcmd)]
+        # Its hub still reads it: no pull back, no hub clear and no clear move.
+        lane.unit_obj.move_to_hub.assert_not_called()
+        lane.move_advanced.assert_not_called()
+        assert hub.state is True
+        obj.afcDeltaTime.log_with_time.assert_any_call("Parked short of the hub")
+        assert lane.loaded_to_hub is True
+        lane.unit_obj.lane_loaded.assert_called_once_with(lane, gcmd=gcmd)
+        lane.do_enable.assert_called_with(False)
+        lane.unit_obj.return_to_home.assert_called_once_with(gcmd=gcmd)
+
+    def test_a_false_answer_unloads_as_ever(self):
+        gcmd = MagicMock()
+        obj, lane, hub, extruder = self._make()
+        obj.printer.register_event_handler("afc:unload_bowden", lambda cur_lane, cmd: False)
+
+        assert obj.unload_sequence(lane, hub, extruder, gcmd=gcmd) is True
+
+        lane.unit_obj.move_to_hub.assert_called_once()
+        assert hub.state is False
+
+
+class TestToolLoadParkedLane:
+    """TOOL_LOAD asks `afc:lane_parked` whether a lane its hub reads is parked past it."""
+
+    @staticmethod
+    def _make():
+        """:return tuple: (afc, lane) for a lane whose hub reads filament"""
+        obj, lane, _ = TestToolLoadDisplayStatusLifecycle()._make()
+        lane.hub_obj.state = True
+        obj.load_sequence = MagicMock(return_value=False)
+        return obj, lane
+
+    def test_a_lane_whose_hub_reads_is_not_loaded(self):
+        gcmd = MagicMock()
+        obj, lane = self._make()
+
+        assert obj.TOOL_LOAD(lane, gcmd=gcmd) is False
+
+        obj.load_sequence.assert_not_called()
+        obj.error.handle_lane_failure.assert_called_once()
+        assert obj.error.handle_lane_failure.call_args[0][1].startswith(
+            "Hub not clear when trying to load.")
+
+    def test_a_lane_parked_past_its_hub_loads(self):
+        gcmd = MagicMock()
+        obj, lane = self._make()
+        seen = []
+        obj.printer.register_event_handler("afc:lane_parked",
+                                           lambda cur_lane: seen.append(cur_lane) or True)
+
+        obj.TOOL_LOAD(lane, gcmd=gcmd)
+
+        assert seen == [lane]
+        obj.load_sequence.assert_called_once_with(lane, lane.hub_obj, lane.extruder_obj, False,
+                                                  gcmd=gcmd)
+        obj.error.handle_lane_failure.assert_not_called()
+
+    def test_a_lane_no_module_parked_is_not_loaded(self):
+        gcmd = MagicMock()
+        obj, lane = self._make()
+        obj.printer.register_event_handler("afc:lane_parked", lambda cur_lane: False)
+
+        assert obj.TOOL_LOAD(lane, gcmd=gcmd) is False
+
+        obj.load_sequence.assert_not_called()
+
+
+class TestLoadSequenceParkedLane:
+    """load_sequence asks `afc:parked_load` how far a parked lane is from its toolhead."""
+
+    @staticmethod
+    def _make():
+        """:return tuple: (afc, lane, hub, extruder) for a lane past its hub, read by it"""
+        obj, lane, hub, extruder = TestLoadSequenceDefaultPathSuccess()._make()
+        lane.is_direct_hub = MagicMock(return_value=False)
+        lane.loaded_to_hub = True
+        lane.get_toolhead_endstop = MagicMock(return_value="tool_start")
+        hub.state = True
+        hub.use_dist_hub = False
+        hub.afc_bowden_length = 900.0
+        return obj, lane, hub, extruder
+
+    def test_a_lane_that_is_not_parked_goes_the_whole_tube(self):
+        gcmd = MagicMock()
+        obj, lane, hub, extruder = self._make()
+
+        obj.load_sequence(lane, hub, extruder, gcmd=gcmd)
+
+        lane.unit_obj.load_then_home.assert_called_once_with(
+            lane, 900.0, AssistActive.DYNAMIC, "tool_start", gcmd=gcmd)
+
+    def test_a_parked_lane_goes_the_way_it_has_left(self):
+        gcmd = MagicMock()
+        obj, lane, hub, extruder = self._make()
+        obj.printer.register_event_handler("afc:parked_load", lambda cur_lane: None)
+        obj.printer.register_event_handler("afc:parked_load", lambda cur_lane: 485.0)
+
+        obj.load_sequence(lane, hub, extruder, gcmd=gcmd)
+
+        lane.unit_obj.load_then_home.assert_called_once_with(
+            lane, 485.0, AssistActive.DYNAMIC, "tool_start", gcmd=gcmd)
+
 
 class TestSetDisplayStatus:
     def test_noop_when_display_hook_not_configured(self):

@@ -69,6 +69,15 @@ A toolhead with no sensor of its own, as one that loads by buffer ramming has no
 found. `AFC_BRIDGEBOX_SWITCH_OUTLET` sets the toolhead of an outlet by hand from a prompt, and
 that is kept with the chain as one that was found is.
 
+During a print, a lane that a tool change unloads for a lane of the other inlet is parked: it is
+pulled back only until its inlet reads empty and a little further, and its next load starts from
+there. A lane that leaves for one of its own inlet goes all the way back. A parked lane is reeled
+back into its unit before another lane of its inlet loads, and once no print runs. A boxed AMS
+and an ACE 2 park their lanes with their own moves. A lane AFC moves with a stepper parks in one
+homing move that ends at the inlet's sensor, or a step at a time while AFC does not home, on a hub
+that has a sensor, moves it by its own tube lengths and does not cut. Lanes of other units always
+go all the way back.
+
 A chain with `pool_switch: 1` keeps a place for its switch, which is then plugged in and taken
 out while Klipper runs. A switch that answers on the bus is in use from then on: one that was
 set up before goes on with what was found for it, and a new one is offered to be set up. One
@@ -81,6 +90,7 @@ extruder.
 from __future__ import annotations
 
 import json
+import math
 import re
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple
@@ -89,7 +99,7 @@ from configfile import error
 
 from extras.AFC import State
 from extras.AFC_BridgeBox import afcBridgeBox, place_chain
-from extras.AFC_lane import AFCLane, AFCMoveWarning, AssistActive, SpeedMode
+from extras.AFC_lane import AFCLane, AFCMoveWarning, AssistActive, MoveDirection, SpeedMode
 from extras.AFC_respond import AFCprompt
 from extras.AFC_unit import afcUnit
 
@@ -134,6 +144,8 @@ _FEED_SETTLE = 0.2
 
 #: The endstop key a stepper homes to while its lane is fed until a check sees its filament.
 _ENDSTOP = "filament_switch"
+#: The endstop key a stepper homes to while its lane is pulled back until its inlet reads empty.
+_PARK_ENDSTOP = "filament_switch_clear"
 
 
 class SwitchError(Exception):
@@ -252,8 +264,12 @@ class afcBridgeBoxSwitch:
         # The lane a tool change or a route unloads for a lane of the other inlet, and that lane.
         # The unload of the first asks whether it parks at the switch (see handle_unload_park).
         self._parking: Optional[Tuple[AFCLane, AFCLane]] = None
-        # The lanes saved as parked at the switch, until their unit takes them back.
-        self._saved_parked: List[str] = []
+        # The stepper lanes parked at the switch, each with the mm it is from its toolhead, less
+        # what was added to its tube for the outlet it went through then (see _offset).
+        self._parked: Dict[str, float] = {}
+        # The lanes saved as parked at the switch, until their unit takes them back, each with the
+        # mm its park is kept with, None for a unit that keeps none.
+        self._saved_parked: Dict[str, Optional[float]] = {}
         # The parked lanes that were not reeled back since a print last ran.
         self._stuck: List[str] = []
         self._saved_lanes: Dict[str, str] = {}
@@ -285,6 +301,10 @@ class afcBridgeBoxSwitch:
         # given the endstop that reads it.
         self._check: Optional[Callable[[], bool]] = None
         self._homing: List[Any] = []
+        # The check of the pull back to an inlet that runs now with AFC's own moves, and the
+        # steppers that were given the endstop that reads it.
+        self._hold: Optional[Callable[[], bool]] = None
+        self._parks: List[Any] = []
         # Whether the prompt that offers to set the switch up was opened.
         self._setup_offered = False
         # The units whose own calibration gave no tube length.
@@ -305,6 +325,9 @@ class afcBridgeBoxSwitch:
                                             self.handle_tool_load_prepare)
         self.printer.register_event_handler("afc:tool_loaded", self.handle_tool_loaded)
         self.printer.register_event_handler("afc:unload_park", self.handle_unload_park)
+        self.printer.register_event_handler("afc:unload_bowden", self.handle_unload_bowden)
+        self.printer.register_event_handler("afc:lane_parked", self.handle_lane_parked)
+        self.printer.register_event_handler("afc:parked_load", self.handle_parked_load)
         self.printer.register_event_handler("afc:save_vars", self.handle_save_vars)
         self.printer.register_event_handler("afc:calibration_buttons",
                                             self.handle_calibration_buttons)
@@ -436,7 +459,8 @@ class afcBridgeBoxSwitch:
         # A lane AFC saved as loaded is in that toolhead, whatever was saved for the switch.
         loaded = self._saved_loaded()
         self._saved_lanes = {**saved["lanes"], **loaded}
-        self._saved_parked = [name for name in saved["parked"] if name not in loaded]
+        self._saved_parked = {name: mm for name, mm in saved["parked"].items()
+                              if name not in loaded}
         if not self.extruders():
             # What was saved was for outlets the switch does not have now.
             self._saved_lanes = {}
@@ -465,23 +489,28 @@ class afcBridgeBoxSwitch:
         :return dict: `lanes`, lane name -> extruder name for the lanes off the extruder their
         inlet starts on, `confirmed`, the units seen at their inlet, `by_print`, the lanes a
         print that was running put there, `due_back`, those of a print that is over,
-        `found`, AMS uid or unit name -> the inlet found for it by loading, `parked`, the
-        lanes parked at the switch, and `present`, whether a switch that is taken out live was
-        in use. All empty, and `present` False, when nothing usable is saved
+        `found`, AMS uid or unit name -> the inlet found for it by loading, `parked`, lane
+        name -> the mm the park of a lane parked at the switch is kept with, None for a unit
+        that keeps none, and `present`, whether a switch that is taken out live was in use. All
+        empty, and `present` False, when nothing usable is saved
         """
         try:
             with open(f"{self.afc.VarFile}.unit") as file:
                 saved = json.load(file)["system"]["switches"][self.name]
-            return {"lanes": dict(saved["lanes"]), "confirmed": list(saved["confirmed"]),
+            lanes, confirmed = dict(saved["lanes"]), list(saved["confirmed"])
+            parked = saved.get("parked", {})
+            return {"lanes": lanes, "confirmed": confirmed,
                     "by_print": list(saved.get("by_print", [])),
                     "due_back": list(saved.get("due_back", [])),
                     "found": {uid: inlet for uid, inlet in dict(saved.get("found", {})).items()
                               if inlet in LETTERS},
-                    "parked": list(saved.get("parked", [])),
+                    # A list is what was saved before a park was kept with its mm.
+                    "parked": (dict.fromkeys(parked) if isinstance(parked, list)
+                               else dict(parked)),
                     "present": bool(saved.get("present", False))}
         except (OSError, ValueError, KeyError, TypeError):
             return {"lanes": {}, "confirmed": [], "by_print": [], "due_back": [], "found": {},
-                    "parked": [], "present": False}
+                    "parked": {}, "present": False}
 
     def _saved_loaded(self, names: Optional[List[str]] = None) -> Dict[str, str]:
         """
@@ -518,7 +547,7 @@ class afcBridgeBoxSwitch:
             "lanes": away, "confirmed": list(self.confirmed),
             "by_print": list(self._by_print), "due_back": list(self._due_back),
             "found": dict(self._found)}
-        parked = [lane.name for lane in self.lanes if self._is_parked(lane)]
+        parked = {lane.name: self._park_mm(lane) for lane in self.lanes if self._is_parked(lane)}
         if parked:
             saved["parked"] = parked
         if self.pool:
@@ -580,11 +609,18 @@ class afcBridgeBoxSwitch:
         # A lane that was parked at the switch is still there, until the watch reels it back.
         keep = getattr(unit_obj, "keep_parked", None)
         for lane in self.lanes:
-            if (lane.unit == unit_obj.name
-                and lane.name in self._saved_parked):
-                self._saved_parked.remove(lane.name)
-                if keep is not None:
-                    keep(lane)
+            if (lane.unit != unit_obj.name
+                or lane.name not in self._saved_parked):
+                continue
+            mm = self._saved_parked.pop(lane.name)
+            if keep is None:
+                # A stepper lane's park is the switch's own.
+                if mm is not None:
+                    self._parked[lane.name] = mm
+            elif mm is None:
+                keep(lane)
+            else:
+                keep(lane, mm)
 
     def _chains(self) -> Dict[str, afcBridgeBox]:
         """
@@ -935,10 +971,12 @@ class afcBridgeBoxSwitch:
     def _reel_back(self) -> None:
         """
         Reel the lanes that are parked at the switch back into their units while no command
-        runs, each once until a print runs again. A lane parks for the tool changes of a print
-        only, so once no print runs its bay holds it again, as after any unload.
+        runs, each once until a print runs again, and hold commands off meanwhile. A lane parks
+        for the tool changes of a print only, so once no print runs its unit holds it again, as
+        after any unload.
         """
-        if self.afc.gcode.get_mutex().test():
+        mutex = self.afc.gcode.get_mutex()
+        if mutex.test():
             return
         for lane in self.lanes:
             if (lane.name in self._stuck
@@ -946,8 +984,8 @@ class afcBridgeBoxSwitch:
                 continue
             self.logger.info(f"{self.name}: reeling {lane.name} back into {lane.unit}, no "
                              "print runs")
-            with self._own():
-                done = lane.unit_obj.eject_lane(lane, "callback")
+            with mutex, self._own():
+                done = self._reel(lane, "callback")
             if (not done
                 and self._is_parked(lane)):
                 self._stuck.append(lane.name)
@@ -1485,13 +1523,162 @@ class afcBridgeBoxSwitch:
 
         return clear
 
+    def handle_unload_bowden(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        Park a stepper lane instead of AFC pulling it back past its hub, when its unload is for
+        a lane of the other inlet (see `handle_unload_park`): pull it back until its inlet reads
+        empty, then the hub's clear move further. Only a lane on a hub that has a sensor, reads
+        it now, moves its lanes by its own tube lengths and does not cut parks.
+
+        :param lane: the lane AFC unloads, out of its toolhead
+        :param gcmd: command context the moves run through
+        :return bool: True when the lane is parked, False to have AFC pull it back past its hub
+        """
+        hub = lane.hub_obj
+        if (hub is None
+            or lane.is_direct_hub()
+            or hub.is_virtual_pin()
+            or hub.use_dist_hub
+            or hub.cut
+            or not hub.state):
+            return False
+        # The most it is pulled back stops short of its hub, homing overshoot and all.
+        limit = hub.afc_unload_bowden_length - hub.hub_clear_move_dis - lane.homing_overshoot
+        if limit <= 0:
+            return False
+        clear = self.handle_unload_park(lane)
+        if clear is None:
+            return False
+        pulled = self._pull_clear(lane, clear, limit, gcmd)
+        if pulled is None:
+            self.logger.info(f"{self.name}: inlet {self.inlet_of(lane.unit)} did not read empty "
+                             f"as {lane.name} was pulled back, so it goes back past its hub")
+            return False
+        lane.move_advanced(-hub.hub_clear_move_dis, SpeedMode.SHORT, gcmd=gcmd)
+        self._parked[lane.name] = (pulled + hub.hub_clear_move_dis
+                                   - self._offsets.get(self._tube(lane), 0.0))
+        self.logger.info(f"{self.name}: {lane.name} is parked clear of the filament switch, "
+                         "until it loads again or another lane of its inlet needs the way")
+        return True
+
+    def _pull_clear(self, lane: AFCLane, clear: Callable[[], bool], limit: float,
+                    gcmd: AFCGcmd) -> Optional[float]:
+        """
+        Pull a lane back until a check says its inlet reads empty, `limit` mm at the most: in one
+        homing move when its stepper can end the move at the check, else a step at a time. A lane
+        pulled back step by step that never clears is fed back as far, as AFC's unload then pulls
+        it back by distance from where it was.
+
+        :param lane: a lane out of its toolhead whose inlet reads its filament
+        :param clear: the check, True once the inlet reads empty
+        :param limit: the most mm to pull it back
+        :param gcmd: command context the moves run through
+        :return float: the mm it was pulled back, None when its inlet did not read empty
+        """
+        stepper = self._stepper(lane)
+        if stepper is not None:
+            if stepper not in self._parks:
+                stepper.add_polled_endstop(_PARK_ENDSTOP, self._holds)
+                self._parks.append(stepper)
+            self._hold = clear
+            try:
+                homed, pulled, warn = lane.move_to(-limit, SpeedMode.LONG, endstop=_PARK_ENDSTOP,
+                                                   assist_active=AssistActive.DYNAMIC,
+                                                   use_homing=True, gcmd=gcmd)
+            finally:
+                self._hold = None
+            # It stops well short of the most it may go: only an error counts.
+            if (homed
+                and warn != AFCMoveWarning.ERROR):
+                return pulled
+            return None
+        step = getattr(lane.unit_obj, "calibration_step", _MEASURE_STEP)
+        pulled = 0.0
+        while pulled < limit:
+            lane.move_advanced(-step, SpeedMode.LONG, AssistActive.DYNAMIC, gcmd=gcmd)
+            pulled += step
+            self.reactor.pause(self.reactor.monotonic() + _FEED_SETTLE)
+            if clear():
+                return pulled
+        lane.move_advanced(pulled, SpeedMode.LONG, AssistActive.DYNAMIC, gcmd=gcmd)
+        return None
+
+    def _holds(self) -> bool:
+        """
+        What ends a pull back to an inlet that runs with AFC's own moves: the move goes on while
+        this is True, so while its inlet still reads the lane.
+
+        :return bool: False once the pull back that runs now can end, and while none runs
+        """
+        return (self._hold is not None
+                and not self._hold())
+
+    def _way(self, lane: AFCLane) -> Optional[float]:
+        """
+        The mm a stepper lane that is parked at the switch is from its toolhead, through the
+        outlet it goes through now. A lane that is loaded, or whose hub reads empty once AFC is
+        up, has left where it parked and is forgotten.
+
+        :param lane: a lane of this switch
+        :return float: the mm, None for a lane that is not parked
+        """
+        if lane.name not in self._parked:
+            return None
+        if (lane.tool_loaded
+            or (self.afc.prep_done
+                and not getattr(lane.hub_obj, "state", False))):
+            del self._parked[lane.name]
+            return None
+        return self._parked[lane.name] + self._offsets.get(self._tube(lane), 0.0)
+
+    def handle_lane_parked(self, lane: AFCLane) -> bool:
+        """
+        Tell AFC that a stepper lane it is about to load is parked at the switch: its filament
+        is past its hub, so its hub reads it.
+
+        :param lane: the lane about to be loaded
+        :return bool: True when it is parked
+        """
+        return self._way(lane) is not None
+
+    def handle_parked_load(self, lane: AFCLane) -> Optional[float]:
+        """
+        Give AFC the way a stepper lane that is parked at the switch has to its toolhead as the
+        lane loads, and forget its park: the lane leaves where it parked.
+
+        :param lane: the lane that loads
+        :return float: the mm, None for a lane that is not parked
+        """
+        way = self._way(lane)
+        if way is not None:
+            del self._parked[lane.name]
+            self.logger.info(f"{self.name}: {lane.name} loads from where it parked, {way:.0f} mm "
+                             "from its toolhead")
+        return way
+
+    def _park_mm(self, lane: AFCLane) -> Optional[float]:
+        """
+        The mm a parked lane's park is kept with: the switch's own for a stepper lane, else what
+        its unit says.
+
+        :param lane: a parked lane
+        :return float: the mm, None for a unit that keeps none
+        """
+        if lane.name in self._parked:
+            return self._parked[lane.name]
+        ahead = getattr(lane.unit_obj, "parked_ahead", None)
+        return None if ahead is None else ahead(lane)
+
     def _is_parked(self, lane: AFCLane) -> bool:
         """
-        Whether a lane is parked at the switch, as its unit says.
+        Whether a lane is parked at the switch, as the switch says for a stepper lane and as its
+        unit says for any other.
 
         :param lane: a lane of this switch
         :return bool: True while it is parked
         """
+        if lane.name in self._parked:
+            return self._way(lane) is not None
         parked = getattr(lane.unit_obj, "parked", None)
         return (parked is not None
                 and bool(parked(lane)))
@@ -1515,11 +1702,62 @@ class afcBridgeBoxSwitch:
                 or not self._is_parked(held)):
                 continue
             self.logger.info(f"{self.name}: reeling {held.name} back into {held.unit}, {why}")
-            if not held.unit_obj.eject_lane(held, gcmd):
+            if not self._reel(held, gcmd):
                 error_str = (f"{self.name}: {held.name} is parked at the switch and was not "
                              f"reeled back into {held.unit}. Run LANE_UNLOAD LANE={held.name}, "
                              "then try again.")
                 raise SwitchError(error_str)
+
+    def _reel(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        Reel a lane that is parked at the switch back into its unit: a stepper lane the rest of
+        the way past its hub, any other the way its unit takes it back.
+
+        :param lane: a parked lane
+        :param gcmd: command context the moves run through
+        :return bool: True once it is back
+        """
+        if lane.name in self._parked:
+            return self._reel_home(lane, gcmd)
+        unpark = getattr(lane.unit_obj, "unpark", lane.unit_obj.eject_lane)
+        return bool(unpark(lane, gcmd))
+
+    def _reel_home(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        Pull a stepper lane that is parked at the switch the rest of the way back, as AFC's
+        unload would have: until its hub reads empty, then the hub's clear move further.
+
+        :param lane: a parked stepper lane
+        :param gcmd: command context the moves run through
+        :return bool: True once its hub reads empty, and the lane is then no longer parked
+        """
+        way = self._way(lane)
+        if way is None:
+            return True
+        hub = lane.hub_obj
+        homing = self.afc.homing_enabled
+        # Then as AFC's unload clears a hub: twice in a homing move, else a short move at a time.
+        move = max(hub.afc_unload_bowden_length - way, lane.short_move_dis)
+        step = hub.afc_unload_bowden_length if homing else lane.short_move_dis
+        tries = 2 if homing else math.ceil(hub.afc_unload_bowden_length / lane.short_move_dis)
+        try:
+            for _try in range(tries + 1):
+                if not hub.state:
+                    break
+                _, _, warn = lane.unit_obj.move_to_hub(lane, move, MoveDirection.NEG, homing,
+                                                       speed_mode=SpeedMode.LONG, gcmd=gcmd)
+                if warn == AFCMoveWarning.ERROR:
+                    return False
+                move = step
+            if hub.state:
+                return False
+            lane.move_advanced(-hub.hub_clear_move_dis, SpeedMode.SHORT,
+                               assist_active=AssistActive.YES, gcmd=gcmd)
+        finally:
+            lane.do_enable(False)
+            lane.unit_obj.return_to_home(gcmd=gcmd)
+        del self._parked[lane.name]
+        return True
 
     def handle_tool_load_prepare(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
@@ -1638,10 +1876,13 @@ class afcBridgeBoxSwitch:
 
     def handle_tool_loaded(self, lane: AFCLane) -> None:
         """
-        Check a lane that reached its toolhead also shows at its inlet.
+        Check a lane that reached its toolhead also shows at its inlet, and forget where it was
+        parked.
 
         :param lane: the lane AFC just marked as loaded
         """
+        # A lane that loaded some other way has left where it parked too.
+        self._parked.pop(lane.name, None)
         inlet = self.inlet_of(lane.unit)
         if inlet is None:
             return
