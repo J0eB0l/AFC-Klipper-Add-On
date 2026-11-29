@@ -249,6 +249,13 @@ class afcBridgeBoxSwitch:
         self.lanes: List[AFCLane] = []
         # The lane each inlet was last pointed for, until it reaches its toolhead.
         self._routed: Dict[str, Optional[AFCLane]] = {letter: None for letter in LETTERS}
+        # The lane a tool change or a route unloads for a lane of the other inlet, and that lane.
+        # The unload of the first asks whether it parks at the switch (see handle_unload_park).
+        self._parking: Optional[Tuple[AFCLane, AFCLane]] = None
+        # The lanes saved as parked at the switch, until their unit takes them back.
+        self._saved_parked: List[str] = []
+        # The parked lanes that were not reeled back since a print last ran.
+        self._stuck: List[str] = []
         self._saved_lanes: Dict[str, str] = {}
         # The lanes a running print put on an extruder their unit does not start on, and those
         # of a print that is over, which go back once they are out of their toolhead.
@@ -297,6 +304,7 @@ class afcBridgeBoxSwitch:
         self.printer.register_event_handler("afc:tool_load_prepare",
                                             self.handle_tool_load_prepare)
         self.printer.register_event_handler("afc:tool_loaded", self.handle_tool_loaded)
+        self.printer.register_event_handler("afc:unload_park", self.handle_unload_park)
         self.printer.register_event_handler("afc:save_vars", self.handle_save_vars)
         self.printer.register_event_handler("afc:calibration_buttons",
                                             self.handle_calibration_buttons)
@@ -426,7 +434,9 @@ class afcBridgeBoxSwitch:
                       if (isinstance(obj, AFCLane)
                           and obj.unit in self.units())]
         # A lane AFC saved as loaded is in that toolhead, whatever was saved for the switch.
-        self._saved_lanes = {**saved["lanes"], **self._saved_loaded()}
+        loaded = self._saved_loaded()
+        self._saved_lanes = {**saved["lanes"], **loaded}
+        self._saved_parked = [name for name in saved["parked"] if name not in loaded]
         if not self.extruders():
             # What was saved was for outlets the switch does not have now.
             self._saved_lanes = {}
@@ -455,9 +465,9 @@ class afcBridgeBoxSwitch:
         :return dict: `lanes`, lane name -> extruder name for the lanes off the extruder their
         inlet starts on, `confirmed`, the units seen at their inlet, `by_print`, the lanes a
         print that was running put there, `due_back`, those of a print that is over,
-        `found`, AMS uid or unit name -> the inlet found for it by loading, and `present`,
-        whether a switch that is taken out live was in use. All empty, and `present` False,
-        when nothing usable is saved
+        `found`, AMS uid or unit name -> the inlet found for it by loading, `parked`, the
+        lanes parked at the switch, and `present`, whether a switch that is taken out live was
+        in use. All empty, and `present` False, when nothing usable is saved
         """
         try:
             with open(f"{self.afc.VarFile}.unit") as file:
@@ -467,10 +477,11 @@ class afcBridgeBoxSwitch:
                     "due_back": list(saved.get("due_back", [])),
                     "found": {uid: inlet for uid, inlet in dict(saved.get("found", {})).items()
                               if inlet in LETTERS},
+                    "parked": list(saved.get("parked", [])),
                     "present": bool(saved.get("present", False))}
         except (OSError, ValueError, KeyError, TypeError):
             return {"lanes": {}, "confirmed": [], "by_print": [], "due_back": [], "found": {},
-                    "present": False}
+                    "parked": [], "present": False}
 
     def _saved_loaded(self, names: Optional[List[str]] = None) -> Dict[str, str]:
         """
@@ -493,8 +504,9 @@ class afcBridgeBoxSwitch:
     def handle_save_vars(self, data: Dict[str, Any]) -> None:
         """
         Add the lanes that are off their starting extruder, which of them a print put there,
-        the units seen at their inlet and the inlet found for each AMS and unit, to what AFC
-        saves. A switch that is taken out live also has whether it is in use saved.
+        the units seen at their inlet, the inlet found for each AMS and unit and the lanes
+        parked at the switch, to what AFC saves. A switch that is taken out live also has
+        whether it is in use saved.
 
         :param data: what AFC is about to save
         """
@@ -506,6 +518,9 @@ class afcBridgeBoxSwitch:
             "lanes": away, "confirmed": list(self.confirmed),
             "by_print": list(self._by_print), "due_back": list(self._due_back),
             "found": dict(self._found)}
+        parked = [lane.name for lane in self.lanes if self._is_parked(lane)]
+        if parked:
+            saved["parked"] = parked
         if self.pool:
             saved["present"] = self.present
         data["system"].setdefault("switches", {})[self.name] = saved
@@ -535,7 +550,8 @@ class afcBridgeBoxSwitch:
         loading goes behind its inlet's buffer, and while a unit's inlet is not known its lanes
         stay where they are, but for one saved on an extruder of the switch. A lane AFC saved
         as loaded goes on the extruder it is in, also when the switch has that extruder on no
-        outlet, so it is unloaded from there.
+        outlet, so it is unloaded from there. A lane saved as parked at the switch is given back
+        to its unit as parked.
 
         :param unit_obj: a unit of this switch that has connected
         """
@@ -561,6 +577,14 @@ class afcBridgeBoxSwitch:
         # An extruder that had no lane when Klipper was ready has one now, or AFC goes on
         # refusing to eject its lanes.
         self.chain._clear_standalone(moved)
+        # A lane that was parked at the switch is still there, until the watch reels it back.
+        keep = getattr(unit_obj, "keep_parked", None)
+        for lane in self.lanes:
+            if (lane.unit == unit_obj.name
+                and lane.name in self._saved_parked):
+                self._saved_parked.remove(lane.name)
+                if keep is not None:
+                    keep(lane)
 
     def _chains(self) -> Dict[str, afcBridgeBox]:
         """
@@ -881,8 +905,8 @@ class afcBridgeBoxSwitch:
     def _watch(self, eventtime: float) -> float:
         """
         Reactor timer: bring the switch in line with the lanes while AFC is idle, and put the
-        lanes of a print that is over back on their starting extruder. A switch that is taken
-        out live is looked for first.
+        lanes of a print that is over back on their starting extruder and back into their units
+        from where they are parked. A switch that is taken out live is looked for first.
 
         :param eventtime: reactor time of this call
         :return float: reactor time of the next call
@@ -897,12 +921,40 @@ class afcBridgeBoxSwitch:
                 self._attend(printing)
             self._follow()
             self._note_arrivals()
-            if not printing:
+            if printing:
+                # A lane that was not reeled back is tried again once this print is over.
+                self._stuck = []
+            else:
+                self._reel_back()
                 self._send_back()
                 self._offer()
             with self._own():
                 self._say(self._settle())
         return self.reactor.monotonic() + _WATCH_PERIOD
+
+    def _reel_back(self) -> None:
+        """
+        Reel the lanes that are parked at the switch back into their units while no command
+        runs, each once until a print runs again. A lane parks for the tool changes of a print
+        only, so once no print runs its bay holds it again, as after any unload.
+        """
+        if self.afc.gcode.get_mutex().test():
+            return
+        for lane in self.lanes:
+            if (lane.name in self._stuck
+                or not self._is_parked(lane)):
+                continue
+            self.logger.info(f"{self.name}: reeling {lane.name} back into {lane.unit}, no "
+                             "print runs")
+            with self._own():
+                done = lane.unit_obj.eject_lane(lane, "callback")
+            if (not done
+                and self._is_parked(lane)):
+                self._stuck.append(lane.name)
+                self.logger.warning(f"{self.name}: {lane.name} stays parked at the switch, it "
+                                    f"was not reeled back into {lane.unit}. It is reeled back "
+                                    "before another lane of its inlet loads, or run "
+                                    f"LANE_UNLOAD LANE={lane.name}.")
 
     def _release(self, printing: bool) -> None:
         """
@@ -1360,6 +1412,7 @@ class afcBridgeBoxSwitch:
         """
         Have a tool change unload the loaded lane while its toolhead is still the active one
         when it is in the way of the next lane, so that toolhead is not picked up again for it.
+        The unload asks whether it parks the lane at the switch (see `handle_unload_park`).
 
         :param held: the lane loaded in the active toolhead
         :param lane: the lane the tool change loads next
@@ -1370,9 +1423,103 @@ class afcBridgeBoxSwitch:
         if (inlet is None
             or outlet is None
             or lane.tool_loaded
-            or not self.present):
+            or not self.present
+            or held not in self._in_the_way(lane, inlet, outlet)):
             return False
-        return held in self._in_the_way(lane, inlet, outlet)
+        self._parking = (held, lane)
+        return True
+
+    def handle_unload_park(self, lane: AFCLane) -> Optional[Callable[[], bool]]:
+        """
+        Let a unit stop a lane's unload once the lane is clear of the switch, when a print's tool
+        change or a route unloads it for a lane of the other inlet: that lane does not go through
+        this lane's inlet, so this lane waits there, parked, for its next load. A lane that leaves
+        for one of its own inlet, outside a print or with nothing to follow, reels home. The
+        check is asked while the lane's filament still reads at its inlet.
+
+        :param lane: the lane a unit is unloading
+        :return: a check that is True once the lane's inlet reads empty, None to reel it home
+        """
+        if (self._parking is None
+            or self._parking[0] is not lane):
+            return None
+        coming = self._parking[1]
+        self._parking = None
+        inlet = self.inlet_of(lane.unit)
+        if (inlet is None
+            or not self.present
+            or not self.afc.function.in_print()
+            or self.inlet_of(coming.unit) in (None, inlet)):
+            return None
+        try:
+            if not self.state()["inlets"][inlet]["filament"]:
+                return None
+        except SwitchError:
+            return None
+        self.logger.info(f"{self.name}: {lane.name} reels back to inlet {inlet} and waits there, "
+                         f"{coming.name} comes through inlet {other(inlet)}")
+        return self._clear_check(inlet)
+
+    def _clear_check(self, inlet: str) -> Callable[[], bool]:
+        """
+        A check that an inlet reads empty, at two looks in a row so a sensor that flickers as
+        the filament leaves does not end an unload early. A switch that stops answering reads as
+        full.
+
+        :param inlet: `A` or `B`
+        :return: the check
+        """
+        looks: List[bool] = []
+
+        def clear() -> bool:
+            """
+            Look at the inlet.
+
+            :return bool: True once it read empty twice in a row
+            """
+            try:
+                looks.append(not self.state()["inlets"][inlet]["filament"])
+            except SwitchError:
+                looks.append(False)
+            return looks[-2:] == [True, True]
+
+        return clear
+
+    def _is_parked(self, lane: AFCLane) -> bool:
+        """
+        Whether a lane is parked at the switch, as its unit says.
+
+        :param lane: a lane of this switch
+        :return bool: True while it is parked
+        """
+        parked = getattr(lane.unit_obj, "parked", None)
+        return (parked is not None
+                and bool(parked(lane)))
+
+    def _unpark(self, inlet: Optional[str], why: str, gcmd: AFCGcmd,
+                keep: Optional[AFCLane] = None) -> None:
+        """
+        Reel each lane that is parked at an inlet back into its unit, but for the lane that goes
+        through the inlet next: a parked lane's filament is in the way of every other lane of
+        its inlet.
+
+        :param inlet: `A` or `B`, None for both, and for a unit whose inlet is not known
+        :param why: why, for the log
+        :param gcmd: command context the reel back runs through
+        :param keep: the lane that goes through the inlet next, None for none
+        """
+        for held in self.lanes:
+            if (held is keep
+                or (inlet is not None
+                    and self.inlet_of(held.unit) != inlet)
+                or not self._is_parked(held)):
+                continue
+            self.logger.info(f"{self.name}: reeling {held.name} back into {held.unit}, {why}")
+            if not held.unit_obj.eject_lane(held, gcmd):
+                error_str = (f"{self.name}: {held.name} is parked at the switch and was not "
+                             f"reeled back into {held.unit}. Run LANE_UNLOAD LANE={held.name}, "
+                             "then try again.")
+                raise SwitchError(error_str)
 
     def handle_tool_load_prepare(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
@@ -1386,6 +1533,8 @@ class afcBridgeBoxSwitch:
         :return bool: False stops the load
         """
         inlet = self.inlet_of(lane.unit)
+        # The tool change this load belongs to has unloaded what it had to.
+        self._parking = None
         if (lane.tool_loaded
             or lane.unit not in self.units()):
             return True
@@ -1416,9 +1565,10 @@ class afcBridgeBoxSwitch:
 
     def _route(self, lane: AFCLane, inlet: str, gcmd: AFCGcmd) -> bool:
         """
-        Unload what is in the way of a lane, then point the lane's inlet at its outlet. An inlet
-        with no lane loaded is given time to read empty first, as its lane may have just left
-        it, unloaded here or by the tool change this load belongs to.
+        Reel back the lanes parked at a lane's inlet and unload what is in the way of the lane,
+        then point its inlet at its outlet. An inlet with no lane loaded is given time to read
+        empty first, as its lane may have just left it, unloaded here or by the tool change this
+        load belongs to.
 
         :param lane: the lane about to be loaded
         :param inlet: the lane's inlet
@@ -1426,11 +1576,17 @@ class afcBridgeBoxSwitch:
         :return bool: False when a lane in the way could not be unloaded
         """
         outlet = self.outlet_for(lane)
+        self._unpark(inlet, f"it is in the way of {lane.name}", gcmd, keep=lane)
         for held in self._in_the_way(lane, inlet, outlet):
             self.logger.info(f"{self.name}: unloading {held.name} from "
                              f"{held.extruder_obj.name}, it is in the way of {lane.name} to "
                              f"{lane.extruder_obj.name}")
-            if not self._unload(held, gcmd):
+            self._parking = (held, lane)
+            try:
+                unloaded = self._unload(held, gcmd)
+            finally:
+                self._parking = None
+            if not unloaded:
                 return False
         for letter in LETTERS:
             if self._loaded(letter) is None:
@@ -1535,8 +1691,13 @@ class afcBridgeBoxSwitch:
             loaded = self._loaded(letter)
             units = ", ".join(unit for unit in self.inlets[letter] if unit in live) or "no unit"
             holds = "holds filament" if inlet["filament"] else "empty"
+            parked = [lane.name for lane in self.lanes
+                      if (self.inlet_of(lane.unit) == letter
+                          and self._is_parked(lane))]
             if loaded is not None:
                 holds = f"{loaded.name} loaded"
+            elif parked:
+                holds = f"{holds}, {', '.join(parked)} parked short of it"
             lines.append(f"Inlet {letter}: {units}, at outlet {inlet['outlet']}, {holds}")
         for letter in LETTERS:
             name = self.outlets[letter]
@@ -2032,7 +2193,8 @@ class afcBridgeBoxSwitch:
                         gcmd: GCodeCommand) -> float:
         """
         Measure a lane's tube through one outlet, with the unit's own tube length calibration
-        or by feeding it to the toolhead, and check the lane showed at its inlet on the way.
+        or by feeding it to the toolhead, and check the lane showed at its inlet on the way. A
+        lane parked at its inlet is reeled back first.
 
         :param lane: the lane to measure with
         :param inlet: the lane's inlet
@@ -2045,6 +2207,7 @@ class afcBridgeBoxSwitch:
         # Keeps the watch from sending the inlet back to rest.
         self._routed[inlet] = lane
         with self._own():
+            self._unpark(inlet, f"it is in the way of {lane.name}", gcmd, keep=lane)
             self.set_inlet(inlet, outlet)
         self._seen = {letter: False for letter in LETTERS}
         if self._by_feed(lane):
@@ -2547,8 +2710,8 @@ class afcBridgeBoxSwitch:
 
     def _clear(self, gcmd: GCodeCommand) -> None:
         """
-        Empty both inlets: unload every lane that is loaded through the switch, then check that
-        neither inlet reads filament.
+        Empty both inlets: unload every lane that is loaded through the switch and reel back
+        every lane that is parked at it, then check that neither inlet reads filament.
 
         :param gcmd: the command the unloads run through
         """
@@ -2560,6 +2723,7 @@ class afcBridgeBoxSwitch:
                 error_str = (f"{self.name}: {held.name} could not be unloaded from "
                              f"{held.extruder_obj.name}. Unload it, then try again.")
                 raise SwitchError(error_str)
+        self._unpark(None, "both inlets have to be empty to find one", gcmd)
         for letter in LETTERS:
             self._wait_clear(letter)
         inlets = self.state()["inlets"]
