@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
@@ -151,7 +152,15 @@ class TestSetup:
         make_board(printer=printer)
         calls = printer._gcode.register_mux_command.call_args_list
         assert [(c.args[0], c.args[1], c.args[2]) for c in calls] == [
-            ("AFC_TN2R_STATUS", "NAME", "TN2R"), ("AFC_TN2R_BOOTLOADER", "NAME", "TN2R")]
+            ("AFC_TURTLENECK_STATUS", "NAME", "TN2R"), ("AFC_TURTLENECK_BOOTLOADER", "NAME", "TN2R")]
+
+    def test_command_names_have_no_digits(self):
+        """Klipper cuts a command name at its first digit (AFC_TN2R_X would parse as AFC_TN2)."""
+        printer = TN2RPrinter()
+        printer._gcode.register_mux_command = MagicMock()
+        make_board(printer=printer)
+        for call in printer._gcode.register_mux_command.call_args_list:
+            assert re.fullmatch(r"[A-Z_]+", call.args[0])
 
 
 # ── pins ──────────────────────────────────────────────────────────────────────
@@ -317,14 +326,14 @@ class TestLink:
     def test_status_command(self, linked):
         board, fake, reactor = linked
         push_line(board, fake, reactor, {"ev": "adc", "v": [2048]})
-        board.cmd_AFC_TN2R_STATUS(MockGCodeCommand())
+        board.cmd_AFC_TURTLENECK_STATUS(MockGCodeCommand())
         level, msg = board.logger.messages[-1]
         assert level == "info"
         assert "TN2R: connected" in msg and "firmware 0.1.0" in msg and "PSF 0.500" in msg
 
     def test_bootloader_holds_the_port(self, linked):
         board, fake, reactor = linked
-        board.cmd_AFC_TN2R_BOOTLOADER(MockGCodeCommand({"HOLD": "60"}))
+        board.cmd_AFC_TURTLENECK_BOOTLOADER(MockGCodeCommand({"HOLD": "60"}))
         fake.drain()
         assert fake.received[-1]["cmd"] == "bootloader"
         assert board.link.fd is None
@@ -334,7 +343,7 @@ class TestLink:
 
     def test_bootloader_needs_the_board(self):
         board = make_board()
-        board.cmd_AFC_TN2R_BOOTLOADER(MockGCodeCommand())
+        board.cmd_AFC_TURTLENECK_BOOTLOADER(MockGCodeCommand())
         assert board.link.fd is None
         assert board.logger.messages[-1] == ("error", "TN2R: TN2R is not connected")
 
