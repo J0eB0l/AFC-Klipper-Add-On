@@ -327,12 +327,12 @@ class AFCTN2R:
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler("klippy:disconnect", self._handle_disconnect)
         self.gcode = self.printer.lookup_object('gcode')
-        self.gcode.register_mux_command('AFC_TN2R_STATUS', "NAME", self.name,
-                                        self.cmd_AFC_TN2R_STATUS,
-                                        desc=self.cmd_AFC_TN2R_STATUS_help)
-        self.gcode.register_mux_command('AFC_TN2R_BOOTLOADER', "NAME", self.name,
-                                        self.cmd_AFC_TN2R_BOOTLOADER,
-                                        desc=self.cmd_AFC_TN2R_BOOTLOADER_help)
+        self.gcode.register_mux_command('AFC_TURTLENECK_STATUS', "NAME", self.name,
+                                        self.cmd_AFC_TURTLENECK_STATUS,
+                                        desc=self.cmd_AFC_TURTLENECK_STATUS_help)
+        self.gcode.register_mux_command('AFC_TURTLENECK_BOOTLOADER', "NAME", self.name,
+                                        self.cmd_AFC_TURTLENECK_BOOTLOADER,
+                                        desc=self.cmd_AFC_TURTLENECK_BOOTLOADER_help)
 
     # ── pin chip ──────────────────────────────────────────────────────────────
 
@@ -455,19 +455,19 @@ class AFCTN2R:
 
     # ── commands and status ───────────────────────────────────────────────────
 
-    cmd_AFC_TN2R_STATUS_help = "Shows a TN2R board's link, firmware and readings"
-    def cmd_AFC_TN2R_STATUS(self, gcmd: AFCGcmd) -> None:
+    cmd_AFC_TURTLENECK_STATUS_help = "Shows a TN2R board's link, firmware and readings"
+    def cmd_AFC_TURTLENECK_STATUS(self, gcmd: AFCGcmd) -> None:
         """
         Shows whether the TN2R board is connected, its firmware and its latest readings.
 
         Usage
         -----
-        `AFC_TN2R_STATUS NAME=<name>`
+        `AFC_TURTLENECK_STATUS NAME=<name>`
 
         Example
         -----
         ```
-        AFC_TN2R_STATUS NAME=TN2R
+        AFC_TURTLENECK_STATUS NAME=TN2R
         ```
         """
         lines = [f"{self.name}: {'connected' if self.link.connected else 'not connected'}"]
@@ -487,8 +487,8 @@ class AFCTN2R:
         lines.append(f"  disconnects since start: {self.disconnects}")
         self.logger.info("\n".join(lines))
 
-    cmd_AFC_TN2R_BOOTLOADER_help = "Restarts a TN2R board into its bootloader to flash it"
-    def cmd_AFC_TN2R_BOOTLOADER(self, gcmd: AFCGcmd) -> None:
+    cmd_AFC_TURTLENECK_BOOTLOADER_help = "Restarts a TN2R board into its bootloader to flash it"
+    def cmd_AFC_TURTLENECK_BOOTLOADER(self, gcmd: AFCGcmd) -> None:
         """
         Restarts the TN2R board into its Katapult bootloader and leaves the port alone for a while
         so Katapult's flashtool can write new firmware. The link looks for the board again after
@@ -496,12 +496,12 @@ class AFCTN2R:
 
         Usage
         -----
-        `AFC_TN2R_BOOTLOADER NAME=<name> [HOLD=<seconds>]`
+        `AFC_TURTLENECK_BOOTLOADER NAME=<name> [HOLD=<seconds>]`
 
         Example
         -----
         ```
-        AFC_TN2R_BOOTLOADER NAME=TN2R
+        AFC_TURTLENECK_BOOTLOADER NAME=TN2R
         ```
         """
         hold = gcmd.get_float('HOLD', 120.0, minval=5.0, maxval=3600.0)
