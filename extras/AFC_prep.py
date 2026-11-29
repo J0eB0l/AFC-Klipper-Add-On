@@ -312,7 +312,10 @@ class afcPrep:
 
         if self.afc.buffers:
             for buffer_name, buffer_obj in self.afc.buffers.items():
-                if buffer_obj.advance_state and buffer_obj.trailing_state:
+                # Only a switched buffer has both switches. An ace buffer reads advance while
+                # its lane is loaded and trailing while it is not full, so both are normal there.
+                if (buffer_obj.type == "switched"
+                    and buffer_obj.advance_state and buffer_obj.trailing_state):
                     self.logger.raw("<span class=warning--text>Warning: Both advance and trailing "
                                     "switches are triggered on Buffer {}. "
                                     "Please check your buffer switches or configuration.</span>".format(buffer_name))

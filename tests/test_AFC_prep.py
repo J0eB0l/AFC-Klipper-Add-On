@@ -339,6 +339,17 @@ class TestPREP:
         assert prep.afc.prep_done is True
         assert prep.logger.messages == []
 
+    @pytest.mark.parametrize("buffer_type, warned", [("switched", True), ("ace", False)])
+    def test_both_switches_warning_is_for_a_switched_buffer(self, tmp_path, buffer_type,
+                                                             warned):
+        prep, _ = self._prep(tmp_path, {})
+        prep.afc.buffers = {"Buffer_1": MagicMock(type=buffer_type, advance_state=True,
+                                                  trailing_state=True)}
+        prep.PREP(MagicMock())
+        warnings = [msg for kind, msg in prep.logger.messages
+                    if kind == "raw" and "Both advance and trailing" in msg]
+        assert bool(warnings) == warned
+
 
 class TestPrepSelectCurrentLane(TestPrepRestoreFilamentInfo):
     """Regression test for GH #778: PREP's select_lane call must not pass
