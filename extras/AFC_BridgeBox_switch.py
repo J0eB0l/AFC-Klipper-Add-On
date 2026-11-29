@@ -2099,13 +2099,15 @@ class afcBridgeBoxSwitch:
         Put one of this switch's lanes on one of its extruders and save the choice. While a
         print runs the choice is for that print, at any other time it is kept. A lane of a unit
         whose inlet is not known is refused, and so is any lane of a switch none of whose
-        outlets has its toolhead, or of one that is out.
+        outlets has its toolhead, or of one that is out. In a print a refusal pauses it, and a
+        lane unloaded first leaves the toolhead where the print had it.
 
         :param lane: the lane
         :param extruder: AFC extruder name, None for the one the lane's unit starts on
         :param unload: True to unload the lane first when it is loaded in a toolhead
         :param gcmd: the command, for its answer and the unload
         """
+        printing = self.afc.function.in_print()
         need = ""
         if not self.present:
             need = "the filament switch is not plugged in."
@@ -2114,14 +2116,14 @@ class afcBridgeBoxSwitch:
         elif self.inlet_of(lane.unit) is None:
             need = self._need(lane.unit)
         if need:
-            error_str = f"{self.name}: {lane.name} stays where it is, {need}"
-            raise gcmd.error(error_str)
+            self._refuse(f"{self.name}: {lane.name} stays where it is, {need}", printing, gcmd)
+            return
         extruder = extruder or self.start_extruder(lane.unit)
         was = lane.extruder_obj.name
         if extruder not in self.extruders():
-            error_str = f"{self.name}: EXTRUDER takes {' or '.join(self.extruders())}"
-            raise gcmd.error(error_str)
-        printing = self.afc.function.in_print()
+            self._refuse(f"{self.name}: EXTRUDER takes {' or '.join(self.extruders())}",
+                         printing, gcmd)
+            return
         if extruder == was:
             # Outside a print this keeps a lane where a print put it.
             if not printing:
@@ -2130,17 +2132,44 @@ class afcBridgeBoxSwitch:
             return
         if (lane.tool_loaded
             and not unload):
-            error_str = (f"{self.name}: {lane.name} is loaded in {was}. Unload it first, or "
-                         "add UNLOAD=1.")
-            raise gcmd.error(error_str)
+            self._refuse(f"{self.name}: {lane.name} is loaded in {was}. Unload it first, or "
+                         "add UNLOAD=1.", printing, gcmd)
+            return
+        saved = False
         if lane.tool_loaded:
+            # The unload lifts and parks the toolhead: in a print, keep where the print is so
+            # it goes on from there. A position something else saved is left to it.
+            if (printing
+                and not self.afc.position_saved):
+                self.afc.save_pos()
+                saved = self.afc.position_saved
             self._unload(lane, gcmd)
         if not lane.set_extruder(self._extruder(extruder)):
-            error_str = f"{self.name}: {lane.name} could not be unloaded from {was}"
-            raise gcmd.error(error_str)
+            # An unload that failed in a print has paused it and said why.
+            if not (printing
+                    and self.afc.error_state):
+                self._refuse(f"{self.name}: {lane.name} could not be unloaded from {was}",
+                             printing, gcmd)
+            return
+        if saved:
+            self.afc.restore_pos()
         self._note_assign(lane, printing)
         until = " for this print" if lane.name in self._by_print else ""
         gcmd.respond_info(f"{self.name}: {lane.name} now feeds {extruder}{until}")
+
+    def _refuse(self, error_str: str, printing: bool, gcmd: GCodeCommand) -> None:
+        """
+        Refuse an assign. In a print it pauses the print, which can be resumed once the lane is
+        sorted out, instead of ending it.
+
+        :param error_str: what is refused and why
+        :param printing: whether a print runs now
+        :param gcmd: the command, for its error and the pause
+        """
+        if printing:
+            self.afc.error.AFC_error(error_str, pause=True, gcmd=gcmd)
+            return
+        raise gcmd.error(error_str)
 
     def _note_assign(self, lane: AFCLane, printing: bool) -> None:
         """

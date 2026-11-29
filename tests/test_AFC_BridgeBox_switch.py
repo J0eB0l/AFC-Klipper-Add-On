@@ -6004,6 +6004,77 @@ class TestAfcBridgeBoxSwitchAssign:
         assert lane.extruder_obj.name == "extruder"
         switch.afc.save_vars.assert_not_called()
 
+    def test_a_refusal_in_a_print_pauses_it(self):
+        switch = finding()
+        lane = lane_of(switch, "Bambu_AMS_1")
+        switch.afc.function.in_print.return_value = True
+        gcmd = MockGCodeCommand()
+        switch.assign(lane, "extruder1", False, gcmd)
+        switch.afc.error.AFC_error.assert_called_once_with(
+            "Switch_1: lane_Bambu_AMS_1 stays where it is, the inlet of Bambu_AMS_1 is not "
+            "known. Run AFC_BRIDGEBOX_SWITCH_IDENTIFY UNIT=Bambu_AMS_1 first.",
+            pause=True, gcmd=gcmd)
+        assert lane.extruder_obj.name == "extruder"
+        switch.afc.save_vars.assert_not_called()
+
+    @staticmethod
+    def _printing_loaded(unloads: bool) -> Tuple[afcBridgeBoxSwitch, FakeLane, List[str]]:
+        """
+        :param unloads: whether the lane's unload takes it out of its toolhead
+        :return tuple: a plumbed switch in a print, its loaded Turtle_1 lane, and the order
+            the position was saved, the lane unloaded and the position restored in
+        """
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        lane.tool_loaded = True
+        switch.afc.function.in_print.return_value = True
+        switch.afc.function.get_current_extruder.return_value = "th_extruder"
+        steps = []
+
+        def save_pos() -> None:
+            steps.append("save")
+            switch.afc.position_saved = True
+
+        def tool_unload(held: FakeLane, **_kwargs: Any) -> bool:
+            steps.append("unload")
+            held.tool_loaded = not unloads
+            return unloads
+
+        switch.afc.save_pos = MagicMock(side_effect=save_pos)
+        switch.afc.restore_pos = MagicMock(side_effect=lambda: steps.append("restore"))
+        switch.afc.TOOL_UNLOAD = MagicMock(side_effect=tool_unload)
+        return switch, lane, steps
+
+    def test_a_lane_unloaded_in_a_print_leaves_the_toolhead_where_the_print_had_it(self):
+        switch, lane, steps = self._printing_loaded(True)
+        switch.assign(lane, "extruder1", True, MockGCodeCommand())
+        assert steps == ["save", "unload", "restore"]
+        assert lane.extruder_obj.name == "extruder1"
+
+    def test_a_position_saved_before_is_left_to_what_saved_it(self):
+        switch, lane, steps = self._printing_loaded(True)
+        switch.afc.position_saved = True
+        switch.assign(lane, "extruder1", True, MockGCodeCommand())
+        assert steps == ["unload"]
+
+    def test_a_lane_that_does_not_unload_in_a_print_pauses_it_where_it_was(self):
+        switch, lane, steps = self._printing_loaded(False)
+        gcmd = MockGCodeCommand()
+        switch.assign(lane, "extruder1", True, gcmd)
+        # The saved position is left for the resume.
+        assert steps == ["save", "unload"]
+        assert switch.afc.position_saved is True
+        switch.afc.error.AFC_error.assert_called_once_with(
+            "Switch_1: lane_Turtle_1 could not be unloaded from extruder", pause=True, gcmd=gcmd)
+        assert lane.extruder_obj.name == "extruder"
+
+    def test_an_unload_that_paused_the_print_is_not_reported_again(self):
+        switch, lane, steps = self._printing_loaded(False)
+        switch.afc.error_state = True
+        switch.assign(lane, "extruder1", True, MockGCodeCommand())
+        switch.afc.error.AFC_error.assert_not_called()
+        assert lane.extruder_obj.name == "extruder"
+
     def test_an_unloaded_lane_is_not_sent_through_an_unload(self):
         switch = plumbed()
         switch.afc.TOOL_UNLOAD = MagicMock()
