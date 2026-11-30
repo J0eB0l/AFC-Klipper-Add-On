@@ -30081,3 +30081,176 @@ class TestAfcBambuAMSTakesTheCommand:
         import inspect
         params = inspect.signature(getattr(afcBambuAMS, name)).parameters
         assert "gcmd" in params
+
+
+class TestAfcBambuAMSBmcu:
+    """
+    A BMCU answers the version query as an AMS 1 on 10.00.00.00 or later. It measures no spool and
+    reads no tag, and its odometer counts from power on, for the lane it has selected.
+    """
+
+    BMCU = ("11.00.00.01", "AMS08")
+    UID = "AAAA00000000000000000001"
+    OFF_BOTH = ("debug", "Bambu_AMS_1: a BMCU, so measure_on_insert and auto_scan are off")
+    OFF_SCAN = ("debug", "Bambu_AMS_1: a BMCU, so auto_scan is off")
+
+    class _Master:
+        """The overrides of the AFC_BridgeBox that built a unit."""
+
+        def __init__(self, **overrides: str) -> None:
+            """
+            :param overrides: the options the overrides set, as written
+            """
+            self.overrides = overrides
+
+        def _unit_override(self, obj: Any, model: str, key: str) -> Optional[str]:
+            """:return str: the override's value for key, or None"""
+            return self.overrides.get(key)
+
+    def _built(self, monkeypatch: pytest.MonkeyPatch, **overrides: str) -> afcBambuAMS:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param overrides: what its AFC_BridgeBox overrides set
+        :return afcBambuAMS: a unit an AFC_BridgeBox built, its section measuring on insert
+        """
+        unit = _p6_unit(monkeypatch, lanes=(), model="ams1",
+                        values={"measure_on_insert": True})
+        unit._master = self._Master(**overrides)
+        return unit
+
+    def _bmcu(self, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> afcBambuAMS:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param kwargs: further _p6_unit arguments
+        :return afcBambuAMS: an AMS 1 whose firmware was read as a BMCU's
+        """
+        unit = _p6_unit(monkeypatch, model="ams1", **kwargs)
+        unit.fw_version, unit.fw_model = self.BMCU
+        return unit
+
+    def test_a_bmcu_turns_both_off_and_tells_the_bridge(self, monkeypatch):
+        unit = self._built(monkeypatch)
+        unit.take_firmware(*self.BMCU)
+        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
+        assert unit._bridge.sent == [{"cmd": "capen", "unit": 0, "on": 0}]
+        assert unit.logger.messages == [self.OFF_BOTH]
+
+    def test_the_overrides_keep_what_they_set(self, monkeypatch):
+        unit = self._built(monkeypatch, measure_on_insert="True", auto_scan="True")
+        unit.take_firmware(*self.BMCU)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_a_section_of_its_own_keeps_what_it_sets(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, lanes=(), model="ams1",
+                        values={"measure_on_insert": True})
+        unit.take_firmware(*self.BMCU)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, False)
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [self.OFF_SCAN]
+
+    @pytest.mark.parametrize("version, model", [("00.00.06.49", "AMS08"),
+                                                ("11.00.00.01", "N3F05")])
+    def test_any_other_unit_keeps_them(self, monkeypatch, version, model):
+        unit = self._built(monkeypatch)
+        unit.take_firmware(version, model)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_a_unit_read_after_a_bmcu_gets_them_back(self, monkeypatch):
+        unit = self._built(monkeypatch)
+        unit.take_firmware(*self.BMCU)
+        unit._bridge.sent.clear()
+        unit.logger.messages.clear()
+        unit.take_firmware("00.00.06.49", "AMS08")
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit._bridge.sent == [{"cmd": "capen", "unit": 0, "on": 1}]
+        assert unit.logger.messages == []
+
+    def _claimed(self, uid: str) -> List[LogLine]:
+        """
+        :param uid: the uid claimed
+        :return list: the lines a claim of uid onto Bambu_AMS_1 logs
+        """
+        return [
+            ("debug", f"Bambu_AMS_1: chain index not resolved yet (UID {uid}); holding this "
+                      f"unit's registrations until the chain map arrives"),
+            ("debug", f"Bambu_AMS_1: claimed UID {uid} as ams1 and brought online live "
+                      f"(ams_index=0).")]
+
+    def _pool(self, monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :return afcBambuAMS: a pool spare claimed as UID, then read as a BMCU and released
+        """
+        printer = make_printer(monkeypatch=monkeypatch)
+        unit = make_bambu_unit("Bambu_AMS_1", printer=printer, model="ams1",
+                               lanes=["lane15"], values={"pool": True}, id_resolved=False)
+        unit._master = self._Master()
+        unit.measure_on_insert = True                 # as AFC_BridgeBox claims a unit
+        assert unit.claim(self.UID, "ams1", "callback") is True
+        unit.take_firmware(*self.BMCU)
+        unit.release()
+        unit.measure_on_insert = True
+        unit.logger.messages.clear()
+        return unit
+
+    def test_the_same_bmcu_claimed_again_keeps_them_off(self, monkeypatch):
+        unit = self._pool(monkeypatch)
+        assert unit.claim(self.UID, "ams1", "callback") is True
+        assert (unit.fw_version, unit.fw_model) == self.BMCU
+        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: a BMCU, so measure_on_insert is off"),
+            *self._claimed(self.UID)]
+
+    def test_another_unit_claiming_the_bay_gets_them_back(self, monkeypatch):
+        unit = self._pool(monkeypatch)
+        other = "AAAA00000000000000000002"
+        assert unit.claim(other, "ams1", "callback") is True
+        assert (unit.fw_version, unit.fw_model) == (None, None)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit.logger.messages == self._claimed(other)
+
+    def test_its_path_is_the_odometer_less_its_start(self, monkeypatch):
+        unit = self._bmcu(monkeypatch, lanes=())
+        unit._load_odom_start, unit._load_odom_at_sensor = 2500.0, 4000.0
+        assert unit._measure_path_from_odom() == 1500.0
+        assert unit.logger.messages == []
+
+    def test_a_reading_the_bridge_may_have_stopped_measures_nothing(self, monkeypatch):
+        # The bridge keeps its last reading once one reaches 20 m.
+        unit = self._bmcu(monkeypatch, lanes=())
+        unit._load_odom_start, unit._load_odom_at_sensor = 17800.0, 19300.0
+        assert unit._measure_path_from_odom() is None
+        assert unit.logger.messages == []
+
+    def test_it_reads_only_the_lane_it_has_selected(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
+        unit = self._bmcu(monkeypatch, bridge=bridge)
+        lane = unit.lanes["lane1"]
+        assert unit._feed_odom_mm(lane) is None
+        bridge.status = _p6_frame(odom=2500, seltray=1)
+        assert unit._feed_odom_mm(lane) is None
+        bridge.status = _p6_frame(odom=2500, seltray=0)
+        assert unit._feed_odom_mm(lane) == 2500.0
+        assert unit.logger.messages == []
+
+    def test_a_load_starts_where_it_first_reads_the_lane(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
+        unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
+        lane = unit.lanes["lane1"]
+        unit._load_odom_start = unit._feed_odom_mm(lane)      # as the load takes it
+        _p6_at(unit, 100.2, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2500, seltray=0)))
+        _p6_at(unit, 100.6, lambda: setattr(
+            bridge, "status", _p6_frame(odom=4000, seltray=0)))
+        assert unit._feed_until_sensor(lane, 5.0) is True
+        assert (unit._load_odom_start, unit._load_odom_at_sensor) == (2500.0, 4000.0)
+        assert unit._path_measurement() == (1500.0, "odometer")
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: feeding lane1 to sensor (kick 1); letting the AMS run its "
+                      "own retry"),
+            ("debug", "Bambu_AMS_1: lane1 reached the toolhead sensor after 1 feed kick(s)")]
