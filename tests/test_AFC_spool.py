@@ -670,6 +670,52 @@ class TestResyncAfcMappingFromExtruderMapTable:
         spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
         spool._set_map.assert_called_once_with(lane3, lane2, "T2", sync=False)
 
+    def _make_shared_extruder(self, spool, lane2_index):
+        """lane0 and lane2 feed extruder0 with lane0 loaded, and the print uses T0 on lane0 and
+        T2 on lane2, whose lane sits on extruder `lane2_index` while the table says 0."""
+        lane0 = _make_lane("lane0", extruder_index=0)
+        lane2 = _make_lane("lane2", extruder_index=lane2_index)
+        target_extruder = MagicMock()
+        target_extruder.is_standalone.return_value = False
+        target_extruder.lane_loaded = "lane0"
+        spool.afc.lanes = {"lane0": lane0, "lane2": lane2}
+        spool.afc.tools = {"extruder": target_extruder}
+        spool.afc.tool_cmds = {"T0": "lane0", "T2": "lane2"}
+        return lane0, lane2
+
+    def test_matching_t_keeps_its_lane_when_the_loaded_lane_prints_under_another_t(self):
+        spool = self._make()
+        spool.enable_multiple_mapping = True
+        self._make_shared_extruder(spool, lane2_index=0)
+        spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
+        spool._set_map.assert_not_called()
+        spool.sync_extruder_map_table.assert_not_called()
+        spool.afc.run_script.assert_not_called()
+        assert spool.logger.messages == []
+
+    def test_matching_t_keeps_its_lane_in_single_mapping_mode(self):
+        """Both T(n) resolve to their own lanes, so there is no collision to cancel on."""
+        spool = self._make()
+        spool.enable_multiple_mapping = False
+        self._make_shared_extruder(spool, lane2_index=0)
+        spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
+        spool._set_map.assert_not_called()
+        spool.afc.run_script.assert_not_called()
+        assert spool.logger.messages == []
+
+    def test_mismatched_t_still_takes_the_loaded_lane_another_t_prints(self):
+        spool = self._make()
+        spool.enable_multiple_mapping = True
+        lane0, lane2 = self._make_shared_extruder(spool, lane2_index=1)
+        spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
+        spool._set_map.assert_called_once_with(lane0, lane2, "T2", sync=False)
+        assert spool.logger.messages == [(
+            "warning",
+            "The following mappings were changed from the printer's screen or slicer:\n"
+            "T2 was lane2 (extruder 1), now lane0 (extruder 0).\n"
+            "AFC's mapping has been updated to match."
+        )]
+
     def _make_mismatch(self, spool):
         """Sets up T0 as a mismatch (lane1 -> extruder1 in AFC, but screen's table
         says extruder 0) that would resolve to a real new_lane if not filtered out."""

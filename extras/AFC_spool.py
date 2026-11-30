@@ -310,6 +310,7 @@ class AFCSpool:
             # two commands wanting the same lane in single-mapping mode can be caught below
             # instead of one swap silently displacing the other onto an unrequested lane.
             resolved_targets: dict[AFCLane, list[str]] = {}
+            used_cmds: list[tuple[str, int, AFCLane]] = []
             for map_cmd, lane_name in list(self.afc.tool_cmds.items()):
                 try:
                     logical_index = int(map_cmd.lstrip("T"))
@@ -328,7 +329,10 @@ class AFCSpool:
                 cur_lane = self.afc.lanes.get(lane_name)
                 if cur_lane is None:
                     continue
+                used_cmds.append((map_cmd, logical_index, cur_lane))
 
+            used_lanes = {cur_lane for _, _, cur_lane in used_cmds}
+            for map_cmd, logical_index, cur_lane in used_cmds:
                 screen_extruder_index = extruder_map_table[logical_index]
                 # Only proves cur_lane's extruder is right, not that it's the specific lane in use,
                 # since multiple lanes can share an extruder.
@@ -363,6 +367,11 @@ class AFCSpool:
                     if new_lane is None:
                         unresolved.append(map_cmd)
                         continue
+                    # The loaded lane prints under its own T(n) too, so a T(n) the table left on
+                    # its lane's extruder keeps its lane instead of sharing the loaded one.
+                    if (index_already_matches
+                        and new_lane in used_lanes):
+                        new_lane = cur_lane
 
                 if not self.enable_multiple_mapping:
                     resolved_targets.setdefault(new_lane, []).append(map_cmd)
