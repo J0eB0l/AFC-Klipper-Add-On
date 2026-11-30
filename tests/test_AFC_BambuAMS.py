@@ -650,12 +650,11 @@ def _p2_flap_reconnect_cmds(ht: bool = False) -> List[str]:
 def _p2_engage(slot: int) -> List[Dict[str, Any]]:
     """
     :param slot: the tray's bay, 0-based, on the unit at chain index 0
-    :return list: what engaging the follower sends: the mode-07 finish (three
+    :return list: what engaging the follower sends: the mode-07 finish to that tray (three
       raw frames), select (mode:4) and assist, in that order
     """
-    return [{"cmd": "raw", "hex": "3DC50CC803000900A502800C"},
-            {"cmd": "raw", "hex": "3DC50CC8030007000002514C"},
-            {"cmd": "raw", "hex": "3DC50CC8030007007F023654"},
+    return [{"cmd": "raw", "hex": afcBambuAMS._finish_frame(0, slot, mode, motion)}
+            for mode, motion in afcBambuAMS._FINISH_STEPS] + [
             {"cmd": "select", "unit": 0, "slot": slot},
             {"cmd": "assist", "unit": 0, "slot": slot, "on": True}]
 
@@ -24729,6 +24728,24 @@ class TestAfcBambuAMSBridgeFinish:
             {"cmd": "raw", "hex": "3DC50CC803000900A502800C"},
             {"cmd": "raw", "hex": "3DC50CC8030007000002514C"},
             {"cmd": "raw", "hex": "3DC50CC8030007007F023654"}]
+        assert unit.logger.messages == []
+
+    def test_the_frames_name_the_unit_and_the_lane_tray(self, monkeypatch):
+        # A unit takes only frames that name its own number: chain index 1, tray 2.
+        unit = _bambu_p5_unit(monkeypatch, bridge=FakeBridge(), ams_index=1,
+                              lanes=[LaneSpec("lane3", 2)])
+        assert unit.bridge_finish(unit.lanes["lane3"]) is True
+        assert unit._bridge.sent == [
+            {"cmd": "raw", "hex": "3DC50CC803010902A502B1C8"},
+            {"cmd": "raw", "hex": "3DC50CC80301070200026088"},
+            {"cmd": "raw", "hex": "3DC50CC8030107027F020790"}]
+        assert unit.logger.messages == []
+
+    def test_tray_0_of_ams_0_gets_the_captured_frames(self, monkeypatch):
+        unit = _bambu_p5_unit(monkeypatch, bridge=FakeBridge(),
+                              lanes=[LaneSpec("lane1", 0)])
+        assert unit.bridge_finish(unit.lanes["lane1"]) is True
+        assert unit._bridge.sent == _P6_FINISH
         assert unit.logger.messages == []
 
     def test_an_ams_lite_gets_no_boxed_frames(self, monkeypatch):
