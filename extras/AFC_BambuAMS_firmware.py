@@ -149,6 +149,55 @@ def version_answer(rx_hex: str, unit_id: int) -> Optional[Tuple[str, str]]:
     return None
 
 
+#: The short op that sets the pull back length of a BMCU built to take it from the host. A Bambu
+#: printer never sends it.
+PULL_BACK_OP = 0x7C
+#: The pull back lengths, in mm, such a BMCU takes.
+PULL_BACK_MM = (20, 5000)
+#: The first BMCU firmware (model code AMS08) that takes it.
+PULL_BACK_FIRMWARE = (11, 0, 0, 1)
+
+
+def pull_back_frame(unit_id: int, mm: int) -> str:
+    """
+    The frame that sets a BMCU's pull back length (op 7C).
+
+    :param unit_id: the unit's bus id
+    :param mm: the length, in mm
+    :return str: the whole frame in hex, as the bridge's raw command takes it
+    """
+    head = bytes((0x3D, 0xC5, 0x0B))
+    frame = head + bytes((crc8(head), PULL_BACK_OP, unit_id & 0xFF, mm & 0xFF, (mm >> 8) & 0xFF,
+                          0))
+    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+
+
+def pull_back_answer(rx_hex: str, unit_id: int) -> Optional[Tuple[int, bool]]:
+    """
+    A BMCU's answer to the pull back frame in a bridge capture: the length it pulls back now, and
+    whether it took the one it was sent.
+
+    :param rx_hex: the capture, in hex
+    :param unit_id: the unit asked
+    :return tuple: (length in mm, taken), or None when it did not answer
+    """
+    try:
+        raw = bytes.fromhex(rx_hex)
+    except ValueError:
+        return None
+    for i in range(len(raw) - 10):
+        f = raw[i:i + 11]
+        if (f[0] == 0x3D
+            and f[1] & 0x87 == 0x80
+            and f[2] == 11
+            and f[3] == crc8(f[:3])
+            and f[4] == PULL_BACK_OP
+            and f[5] == unit_id
+            and crc16(f[:9]) == int.from_bytes(f[9:11], "little")):
+            return f[6] | (f[7] << 8), f[8] == 1
+    return None
+
+
 def board_of_code(code: Optional[str]) -> str:
     """
     The image board a unit's model code takes: N3F05 is n3f_rev5, AMS08 is ams_rev8.

@@ -26,6 +26,8 @@ from extras.AFC_BambuAMS_firmware import (
     load_catalog,
     local_images,
     manager,
+    pull_back_answer,
+    pull_back_frame,
     read_json,
     updater_dir,
     version_answer,
@@ -334,6 +336,59 @@ class TestVersionQuery:
         # Counter 0x10203 goes out as 03 02; id 0x180 is an AMS HT's, sent as 0x80.
         expected = bus_frame(HT_LE + HOST_LE + VERSION_OP + b"\x80", counter=0x0203)
         assert version_query(0x180, 0x10203) == expected.hex()
+
+
+class TestPullBackFrame:
+    def test_the_length_goes_lowest_byte_first(self):
+        # 3D C5, 11 bytes, op 7C to unit 0: 300mm is 2C 01.
+        assert pull_back_frame(0, 300) == "3dc50b677c002c01004474"
+
+    def test_it_names_the_unit(self):
+        assert pull_back_frame(1, 1500) == "3dc50b677c01dc0500662d"
+
+    def test_both_crcs_match(self):
+        raw = bytes.fromhex(pull_back_frame(2, 5000))
+        assert raw[3] == ref_crc8(raw[:3])
+        assert int.from_bytes(raw[9:11], "little") == ref_crc16(raw[:9])
+
+
+def _pull_back_reply(unit_id: int, mm: int, ok: int, flag: int = 0xC0) -> str:
+    """
+    :param unit_id: the unit answering
+    :param mm: the length it reports
+    :param ok: 1 when it took the length it was sent
+    :param flag: the header's second byte
+    :return str: a BMCU's answer to the pull back frame, in hex
+    """
+    head = bytes((0x3D, flag, 0x0B))
+    body = head + bytes((ref_crc8(head), 0x7C, unit_id, mm & 0xFF, mm >> 8, ok))
+    return (body + ref_crc16(body).to_bytes(2, "little")).hex()
+
+
+class TestPullBackAnswer:
+    def test_the_answer_behind_the_echo_is_read(self):
+        rx = pull_back_frame(0, 300) + _pull_back_reply(0, 300, 1)
+        assert pull_back_answer(rx, 0) == (300, True)
+
+    def test_a_refusal_carries_the_length_still_used(self):
+        assert pull_back_answer(_pull_back_reply(1, 200, 0), 1) == (200, False)
+
+    def test_the_frame_counter_bits_are_allowed(self):
+        assert pull_back_answer(_pull_back_reply(0, 300, 1, flag=0xD8), 0) == (300, True)
+
+    def test_the_echo_alone_is_no_answer(self):
+        assert pull_back_answer(pull_back_frame(0, 300), 0) is None
+
+    def test_another_units_answer_is_not_this_ones(self):
+        assert pull_back_answer(_pull_back_reply(1, 300, 1), 0) is None
+
+    def test_a_bad_crc_is_no_answer(self):
+        raw = bytearray(bytes.fromhex(_pull_back_reply(0, 300, 1)))
+        raw[6] ^= 0x01
+        assert pull_back_answer(raw.hex(), 0) is None
+
+    def test_a_capture_that_is_not_hex_is_no_answer(self):
+        assert pull_back_answer("zz", 0) is None
 
 
 class TestBusFrames:
