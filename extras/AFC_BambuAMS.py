@@ -174,6 +174,8 @@ from extras import AFC_BambuAMS_bridge as _bridge_mod  # noqa: E402
 from extras.AFC_BambuAMS_firmware import (  # noqa: E402
     board_name,
     board_of_code,
+    crc8,
+    crc16,
     manager as firmware_manager,
     version_answer,
     version_query,
@@ -9449,19 +9451,36 @@ class afcBambuAMS(afcUnit):
         self._bridge.send(cmd)
         return True
 
-    # Mode 09->07 "STEP7:finish" frames, CRC included.
-    _FINISH_FRAMES = (
-        "3DC50CC803000900A502800C",  # mode 09 feeder->hub handoff
-        "3DC50CC8030007000002514C",  # mode 07 gate
-        "3DC50CC8030007007F023654",  # mode 07 finish
+    # Mode 09->07 "STEP7:finish" as (mode, motion) pairs, sent to this unit and the lane's tray.
+    _FINISH_STEPS = (
+        (0x09, 0xA5),  # mode 09 feeder->hub handoff
+        (0x07, 0x00),  # mode 07 gate
+        (0x07, 0x7F),  # mode 07 finish
     )
+
+    @staticmethod
+    def _finish_frame(unit_id: int, slot: int, mode: int, motion: int) -> str:
+        """
+        One op-03 motion frame of the finish, CRC included.
+
+        :param unit_id: the unit's bus id (mc_id_for_index)
+        :param slot: the tray it names
+        :param mode: the frame's mode byte
+        :param motion: the frame's motion byte
+        :return str: the whole frame in hex, as the bridge's raw command takes it
+        """
+        head = bytes((0x3D, 0xC5, 0x0C))
+        frame = head + bytes((crc8(head), 0x03, unit_id & 0xFF, mode, slot & 0xFF, motion, 0x02))
+        return (frame + crc16(frame).to_bytes(2, "little")).hex().upper()
 
     def bridge_finish(self, lane: Any = None) -> bool:
         """
         Signal the AMS that the load is complete (mode-07 "STEP7:finish").
 
-        :param lane: Unused (finish is a bus-wide state transition); accepted for call-site symmetry
-        with feed/retract
+        A unit only takes frames that name its own number, so the finish is addressed to this
+        unit and to the lane's tray (tray 0 when no lane is given).
+
+        :param lane: The lane that was loaded
         :return bool: True if the frames were issued
         """
         if self._bridge is None:
@@ -9472,7 +9491,10 @@ class afcBambuAMS(afcUnit):
         if getattr(self, "_arrival_driving", False):
             # The bridge's own arrival window sends the printer's 09 -> 07 handoff.
             return True
-        for hexf in self._FINISH_FRAMES:
+        slot = self._slot_of(lane) if lane is not None else None
+        unit_id = mc_id_for_index(self.ams_index)
+        for mode, motion in self._FINISH_STEPS:
+            hexf = self._finish_frame(unit_id, slot or 0, mode, motion)
             self._bridge.send({"cmd": "raw", "hex": hexf})
         return True
 
