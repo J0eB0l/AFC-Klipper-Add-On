@@ -30214,16 +30214,18 @@ class TestAfcBambuAMSBmcu:
         assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
         assert unit.logger.messages == self._claimed(other)
 
-    def test_its_path_is_the_odometer_less_its_start(self, monkeypatch):
+    @pytest.mark.parametrize("start", [2500.0, 48000.0])
+    def test_its_path_is_the_odometer_less_its_start(self, monkeypatch, start):
+        # 48 m in is a lane that has printed most of a spool since power on.
         unit = self._bmcu(monkeypatch, lanes=())
-        unit._load_odom_start, unit._load_odom_at_sensor = 2500.0, 4000.0
+        unit._load_odom_start, unit._load_odom_at_sensor = start, start + 1500.0
         assert unit._measure_path_from_odom() == 1500.0
         assert unit.logger.messages == []
 
     def test_a_reading_the_bridge_may_have_stopped_measures_nothing(self, monkeypatch):
-        # The bridge keeps its last reading once one reaches 20 m.
+        # The bridge keeps its last reading once one reaches 10 km.
         unit = self._bmcu(monkeypatch, lanes=())
-        unit._load_odom_start, unit._load_odom_at_sensor = 17800.0, 19300.0
+        unit._load_odom_start, unit._load_odom_at_sensor = 9998000.0, 9999500.0
         assert unit._measure_path_from_odom() is None
         assert unit.logger.messages == []
 

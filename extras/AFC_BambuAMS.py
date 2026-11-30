@@ -925,9 +925,9 @@ PULL_BACK_TRIES = 2
 #: A BMCU neither measures a spool nor reads its tag, so these start off on one unless the config
 #: sets them.
 BMCU_OFF = ("measure_on_insert", "auto_scan")
-#: The bridge keeps its last odometer reading once one reaches 20 m. A BMCU's odometer counts from
+#: The bridge keeps its last odometer reading once one reaches 10 km. A BMCU's odometer counts from
 #: power on, so a reading this close to that may have stopped moving.
-BMCU_ODOM_TRUST_MM = 19000.0
+BMCU_ODOM_TRUST_MM = 9999000.0
 #: The AMS Lite's own error bytes (reply [33:35]).
 _LITE_ERRORS = {(2, 1): "its feed stalled", (2, 2): "its retract stalled"}
 #: AMS Lite `mode`: combined runs its trays through one splitter into one toolhead. direct, one tray
