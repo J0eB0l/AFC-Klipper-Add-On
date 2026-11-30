@@ -21,6 +21,7 @@ from extras.AFC_BambuAMS_firmware import (
     board_of_code,
     bus_frames,
     choices_for,
+    is_bmcu,
     crc16,
     crc8,
     load_catalog,
@@ -336,6 +337,18 @@ class TestVersionQuery:
         # Counter 0x10203 goes out as 03 02; id 0x180 is an AMS HT's, sent as 0x80.
         expected = bus_frame(HT_LE + HOST_LE + VERSION_OP + b"\x80", counter=0x0203)
         assert version_query(0x180, 0x10203) == expected.hex()
+
+
+class TestIsBmcu:
+    @pytest.mark.parametrize("version, model, bmcu", [
+        ("11.00.00.01", "AMS08", True),
+        ("10.40.00.00", "AMS08", True),
+        ("00.00.06.49", "AMS08", False),
+        ("09.99.99.99", "AMS08", False),
+        ("11.00.00.01", "N3F05", False),
+        (None, None, False)])
+    def test_an_ams_1_answer_from_10_on_is_a_bmcu(self, version, model, bmcu):
+        assert is_bmcu(version, model) is bmcu
 
 
 class TestPullBackFrame:
@@ -866,6 +879,17 @@ class TestAmsFirmwareTick:
         assert bridge.sent == [query_sent(BOXED_LE, 0, 1)]
         assert printer.afc.logger.messages == [
             ("debug", "Bambu_AMS_1: AMS 2 Pro (N3F05) firmware 01.02.03.04")]
+
+    def test_a_bmcus_answer_turns_its_tag_scan_off(self):
+        printer, unit, bridge, mgr = self._setup()
+        mgr._tick(100.0)
+        bridge._last_raw_reply = answer_frame(0, (1, 0, 0, 11), b"AMS08").hex()
+        assert mgr._tick(100.5) == 102.5
+        assert (unit.fw_version, unit.fw_model) == ("11.00.00.01", "AMS08")
+        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
+        assert printer.afc.logger.messages == [
+            ("debug", "Bambu_AMS_1: a BMCU, so auto_scan is off"),
+            ("debug", "Bambu_AMS_1: AMS 1 (AMS08) firmware 11.00.00.01")]
 
     def test_a_unit_that_stays_silent_is_asked_again(self):
         printer, unit, bridge, mgr = self._setup()

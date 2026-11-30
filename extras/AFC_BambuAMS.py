@@ -177,6 +177,7 @@ from extras.AFC_BambuAMS_firmware import (  # noqa: E402
     board_of_code,
     crc8,
     crc16,
+    is_bmcu,
     manager as firmware_manager,
     pull_back_answer,
     pull_back_frame,
@@ -978,6 +979,12 @@ GRIP_RETRIES = 1
 #: wait for that answer, and how many unanswered unloads in a row before it is sent no more.
 PULL_BACK_WAIT_S = 1.0
 PULL_BACK_TRIES = 2
+#: A BMCU neither measures a spool nor reads its tag, so these start off on one unless the config
+#: sets them.
+BMCU_OFF = ("measure_on_insert", "auto_scan")
+#: The bridge keeps its last odometer reading once one reaches 20 m. A BMCU's odometer counts from
+#: power on, so a reading this close to that may have stopped moving.
+BMCU_ODOM_TRUST_MM = 19000.0
 #: The AMS Lite's own error bytes (reply [33:35]).
 _LITE_ERRORS = {(2, 1): "its feed stalled", (2, 2): "its retract stalled"}
 #: AMS Lite `mode`: combined runs its trays through one splitter into one toolhead. direct, one tray
@@ -1263,6 +1270,9 @@ class afcBambuAMS(afcUnit):
         self.ht_0f_hold = config.getboolean("ht_0f_hold", True)
         # Off by default: the unit pulls filament for 8-25 s.
         self.measure_on_insert = config.getboolean("measure_on_insert", False)
+        # Which of BMCU_OFF the section sets, and which a BMCU's firmware read turned off.
+        self._options_set = {key for key in BMCU_OFF if config.get(key, None) is not None}
+        self._bmcu_off: Set[str] = set()
         # Opt-in: on an AMS 2 Pro it can wedge the controller until AFC_BAMBU_RELINK.
         self.calibrate_on_insert = config.getboolean("calibrate_on_insert", False)
         # The AMS idles its follower when the buffer centres, and re-arming every poll twitches the
@@ -1482,6 +1492,8 @@ class afcBambuAMS(afcUnit):
         # The firmware the unit reports, and its model code; read by the AMS firmware manager.
         self.fw_version: Optional[str] = None
         self.fw_model: Optional[str] = None
+        # The unit_uid the firmware was read from.
+        self._fw_uid: Optional[str] = None
         firmware_manager(self.printer)
         # Unanswered pull back lengths in a row; past PULL_BACK_TRIES the unit is not sent any more.
         self._pull_back_misses = 0
@@ -2300,10 +2312,81 @@ class afcBambuAMS(afcUnit):
             gcmd.respond_info(f"{self.name}: no answer to the version query (bus id "
                               f"0x{ams_id:02x})")
             return
-        self.fw_version, self.fw_model = got
+        self.take_firmware(*got)
         model = board_name(board_of_code(got[1])) or "unknown model"
         gcmd.respond_info(f"{self.name}: {model} ({got[1]}) "
                           f"firmware {got[0]}, bus id 0x{ams_id:02x}")
+
+    def take_firmware(self, version: str, model: str) -> None:
+        """
+        Keep this unit's answer to the version query, and give the unit the defaults it calls for.
+
+        :param version: the version it answered, such as 11.00.00.01
+        :param model: the model code it answered
+        """
+        self.fw_version, self.fw_model = version, model
+        self._fw_uid = self.unit_uid
+        if not self._firmware_defaults():
+            return
+        bridge = self._bridge
+        if (bridge is None
+            or (self.unit_uid
+                and not self._id_resolved)):
+            return
+        try:
+            bridge.send({"cmd": "capen", "unit": self.ams_index,
+                         "on": 1 if self.measure_on_insert else 0})
+        except Exception as e:
+            self.logger.debug(f"{self.name}: measure_on_insert not sent: {e!r}")
+
+    def _firmware_defaults(self) -> bool:
+        """
+        Turn the BMCU_OFF options off on a BMCU where the config leaves them to their defaults, and
+        back on once the unit is read as anything else.
+
+        :return bool: True when measure_on_insert changed
+        """
+        was = self.measure_on_insert
+        off = getattr(self, "_bmcu_off", None)
+        if off is None:
+            off = self._bmcu_off = set()
+        if self._is_bmcu():
+            turned = [key for key in BMCU_OFF
+                      if getattr(self, key, False)
+                      and not self._option_set(key)]
+            for key in turned:
+                setattr(self, key, False)
+                off.add(key)
+            if turned:
+                self.logger.debug(f"{self.name}: a BMCU, so {' and '.join(turned)} "
+                                  f"{'is' if len(turned) == 1 else 'are'} off")
+        else:
+            for key in off:
+                if not self._option_set(key):
+                    setattr(self, key, True)
+            off.clear()
+        return self.measure_on_insert != was
+
+    def _option_set(self, key: str) -> bool:
+        """
+        Whether the config sets one of this unit's options. A unit an AFC_BridgeBox built takes
+        them from its overrides, since the section it built always names some.
+
+        :param key: the option
+        :return bool: True when the config sets it
+        """
+        override = getattr(getattr(self, "_master", None), "_unit_override", None)
+        if override is not None:
+            return override(self, self.ams_model, key) is not None
+        return key in getattr(self, "_options_set", ())
+
+    def _is_bmcu(self) -> bool:
+        """
+        Whether this unit answered the version query as a BMCU.
+
+        :return bool: True for a BMCU
+        """
+        return is_bmcu(getattr(self, "fw_version", None), getattr(self, "fw_model", None))
 
     def firmware_target(self) -> Optional[Tuple[Any, int]]:
         """
@@ -4198,6 +4281,10 @@ class afcBambuAMS(afcUnit):
             return False
         self.unit_uid = (uid or "").strip().upper() or None
         self.ams_model = model
+        # A firmware read is another unit's once the uid differs; the next read is this one's.
+        if self.unit_uid != getattr(self, "_fw_uid", None):
+            self.fw_version = self.fw_model = None
+        self._firmware_defaults()
         # A spare can change model between claims.
         _spec = _AMS_MODELS.get(model)
         if _spec is None:
@@ -10501,6 +10588,10 @@ class afcBambuAMS(afcUnit):
                 self.logger.debug(f"{self.name}: {cur_lane.name} -- the AMS "
                                   f"reported a fault during the load; still feeding, the "
                                   f"unit runs its own recovery while the request continues")
+            if (getattr(self, "_load_odom_start", None) is None
+                and self._is_bmcu()):
+                # A BMCU reads its odometer once it selects the lane, so the load starts there.
+                self._load_odom_start = self._feed_odom_mm(cur_lane)
             if (not lite
                 and self._printer_arrival(cur_lane, gate)):
                 return True
@@ -11935,14 +12026,17 @@ class afcBambuAMS(afcUnit):
 
     def _feed_odom_mm(self, lane: Any) -> Optional[float]:
         """
-        How far along its path this unit has fed a lane, in mm.
+        How far along its path this unit has fed a lane, in mm. An AMS Lite and a BMCU report the
+        odometer of the lane they have selected, so theirs reads only while the lane is selected.
 
         :param lane: the lane being fed
         :return float: the position in mm, or None if there is none to read
         """
         odom = self._odom_now_mm()
+        bmcu = self._is_bmcu()
         if (odom is None
-            or not self._is_lite()):
+            or not (bmcu
+                    or self._is_lite())):
             return odom
         try:
             u = afcBambuAMS._unit_entry(self, self._bridge.latest_status() or {})
@@ -11950,7 +12044,7 @@ class afcBambuAMS(afcUnit):
                 return None
         except Exception:
             return None  # no tray selected yet, or a torn frame
-        return -odom
+        return odom if bmcu else -odom
 
     def _load_fed_mm(self, lane: Any) -> Optional[float]:
         """
@@ -12062,7 +12156,12 @@ class afcBambuAMS(afcUnit):
             or b is None):
             return None
         lite = self._is_lite()
-        span = b - a if lite else b
+        # A BMCU's odometer counts from power on, where an AMS's reads 0 with the filament home.
+        bmcu = self._is_bmcu()
+        if (bmcu
+            and b >= BMCU_ODOM_TRUST_MM):
+            return None
+        span = b - a if (lite or bmcu) else b
         low = self.ODOM_PATH_MIN_MM
         if lite:
             low += self.unload_past_sensor
