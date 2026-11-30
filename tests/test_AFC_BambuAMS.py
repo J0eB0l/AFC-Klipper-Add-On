@@ -27774,6 +27774,95 @@ class TestAfcBambuAMSUnitUnloadLane:
         return [self.ISSUED, self.DEADLINE, self._rekicked(1), self.DEADLINE,
                 self._rekicked(2), self.DEADLINE]
 
+    # a BMCU that takes its pull back length from the host
+
+    #: The unload's 300mm, sent to unit 0 before its retract.
+    PULL_BACK = {"cmd": "raw", "hex": "3dc50b677c002c01004474", "us": 100000}
+    #: The BMCU taking it.
+    PULLS_300 = "3dc00bf97c002c0101dc62"
+    #: The BMCU refusing it, still on 200mm.
+    KEEPS_200 = "3dc00bf97c00c800003d3d"
+
+    def _bmcu(self, monkeypatch: pytest.MonkeyPatch, answer: str = "", *,
+              version: str = "11.00.00.01", model: str = "AMS08",
+              **kwargs: Any) -> Tuple[afcBambuAMS, Any]:
+        """
+        :param answer: what the bridge captures once the pull back length is out, "" for silence
+        :param version: the firmware the unit reported
+        :param model: its model code
+        :return tuple: (unit, lane1), the unit having reported ``version`` and ``model``
+        """
+        unit, lane, _ = self._rig(monkeypatch, **kwargs)
+        unit.fw_version, unit.fw_model = version, model
+        rig_send = unit._bridge.on_send
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            rig_send(br, frame)
+            if frame["cmd"] == "raw":
+                br._last_raw_reply = frame["hex"] + answer   # the echo, then the unit
+        unit._bridge.on_send = on_send
+        return unit, lane
+
+    def test_the_length_goes_out_before_the_retract(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert unit._bridge.sent == [self.SELECT, self.ASSIST_ON, self.ASSIST_OFF, self.STOP,
+                                     self.PULL_BACK, self.RETRACT, self.STOP]
+        assert unit.logger.messages == [
+            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
+
+    def test_a_refused_length_is_warned_and_the_unload_goes_on(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, self.KEEPS_200)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert unit._bridge.sent == self.TO_RETRACT[:4] + [self.PULL_BACK, self.RETRACT,
+                                                           self.STOP]
+        assert unit.logger.messages == [
+            self.ISSUED,
+            ("warning", "Bambu_AMS_1: the BMCU refused a pull back of 300mm and pulls back "
+                        "200mm"),
+            self.DEADLINE]
+
+    def test_silence_twice_stops_the_sending(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch)
+        silent = ("debug", "Bambu_AMS_1: no answer to the pull back length (bus id 0x00), so "
+                           "it pulls back its own length")
+        for _ in range(2):
+            unit._bridge.sent.clear()
+            unit.logger.messages.clear()
+            lane.tool_loaded = True
+            assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+            assert self.PULL_BACK in unit._bridge.sent
+            # The toolhead retract line moves on with E each unload.
+            assert unit.logger.messages[1:] == [silent, self.DEADLINE]
+        unit._bridge.sent.clear()
+        lane.tool_loaded = True
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
+
+    def test_an_answer_ends_a_run_of_silence(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
+        unit._pull_back_misses = 1
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert unit._pull_back_misses == 0
+
+    def test_a_length_past_the_bmcus_range_is_sent_at_its_end(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch)
+        unit.afc_unload_bowden_length = 8000.0
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        # 5000mm is 88 13.
+        assert {"cmd": "raw", "hex": "3dc50b677c008813000970", "us": 100000} in unit._bridge.sent
+
+    @pytest.mark.parametrize("version, model", [
+        ("10.40.00.00", "AMS08"),   # a BMCU on a firmware that pulls back its own length
+        ("00.00.06.49", "AMS08"),   # an AMS 1
+        ("11.00.00.01", "N3F05"),   # not an AMS 1 model
+        (None, None),               # not read yet
+        ])
+    def test_other_units_are_sent_nothing(self, monkeypatch, version, model):
+        unit, lane = self._bmcu(monkeypatch, self.PULLS_300, version=version, model=model)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
+
     # stop asking once the reel is done
 
     def test_a_stop_follows_the_retract(self, monkeypatch):

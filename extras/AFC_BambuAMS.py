@@ -177,7 +177,12 @@ from extras.AFC_BambuAMS_firmware import (  # noqa: E402
     crc8,
     crc16,
     manager as firmware_manager,
+    pull_back_answer,
+    pull_back_frame,
+    PULL_BACK_FIRMWARE,
+    PULL_BACK_MM,
     version_answer,
+    version_key,
     version_query,
     )
 
@@ -912,6 +917,10 @@ GRIP_WAIT_S = 3.0
 #: the load fails.
 GRIP_BACK_MM = 50.0
 GRIP_RETRIES = 1
+#: A BMCU that takes its pull back length from the host answers the length at once: how long to
+#: wait for that answer, and how many unanswered unloads in a row before it is sent no more.
+PULL_BACK_WAIT_S = 1.0
+PULL_BACK_TRIES = 2
 #: The AMS Lite's own error bytes (reply [33:35]).
 _LITE_ERRORS = {(2, 1): "its feed stalled", (2, 2): "its retract stalled"}
 #: AMS Lite `mode`: combined runs its trays through one splitter into one toolhead. direct, one tray
@@ -1413,6 +1422,8 @@ class afcBambuAMS(afcUnit):
         self.fw_version: Optional[str] = None
         self.fw_model: Optional[str] = None
         firmware_manager(self.printer)
+        # Unanswered pull back lengths in a row; past PULL_BACK_TRIES the unit is not sent any more.
+        self._pull_back_misses = 0
 
         # Humidity and chamber temperature on the Mainsail/Fluidd card.
         try:
@@ -8581,6 +8592,46 @@ class afcBambuAMS(afcUnit):
         """
         return self._move("feed", lane, mm, mmps if mmps is not None else NOMINAL_MMPS)
 
+    def _set_pull_back(self, mm: float) -> None:
+        """
+        Tell a BMCU that takes its pull back length from the host to pull back ``mm`` on this
+        unload. Any other unit pulls back what its own firmware does, so it is sent nothing.
+
+        :param mm: the unload length, in mm
+        """
+        if (self._bridge is None
+            or self._pull_back_misses >= PULL_BACK_TRIES
+            or self.fw_model != "AMS08"
+            or version_key(self.fw_version) < PULL_BACK_FIRMWARE):
+            return
+        lo, hi = PULL_BACK_MM
+        want = int(round(min(max(mm, lo), hi)))
+        unit_id = mc_id_for_index(self.ams_index)
+        with self._bridge._lock:
+            self._bridge._last_raw_reply = ""
+        self._bridge.send({"cmd": "raw", "hex": pull_back_frame(unit_id, want), "us": 100000})
+        reactor = self.afc.reactor
+        deadline = reactor.monotonic() + PULL_BACK_WAIT_S
+        got = None
+        while (got is None
+               and reactor.monotonic() < deadline):
+            reactor.pause(reactor.monotonic() + 0.05)
+            with self._bridge._lock:
+                rx = self._bridge._last_raw_reply
+            got = pull_back_answer(rx, unit_id)
+        if got is None:
+            self._pull_back_misses += 1
+            self.logger.debug(f"{self.name}: no answer to the pull back length (bus id "
+                              f"0x{unit_id:02x}), so it pulls back its own length")
+            return
+        self._pull_back_misses = 0
+        now, taken = got
+        if taken:
+            self.logger.debug(f"{self.name}: the BMCU pulls back {now}mm")
+        else:
+            self.logger.warning(f"{self.name}: the BMCU refused a pull back of {want}mm and "
+                                f"pulls back {now}mm")
+
     def retract(self, lane: Any, mm: float, mmps: Optional[float] = None) -> bool:
         """
         Retract filament back into a lane's slot.
@@ -11387,6 +11438,7 @@ class afcBambuAMS(afcUnit):
                                                   gcmd=gcmd)
                     return False
                 return self._finish_unload(cur_lane, gcmd)
+            self._set_pull_back(retract_dist)
             self.retract(cur_lane, retract_dist)
             # The sensor check below decides whether the filament is home.
             self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
