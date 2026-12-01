@@ -346,7 +346,13 @@ class AFCSpool:
                         unresolved.append(map_cmd)
                     continue
 
-                if target_extruder.is_standalone():
+                if (not index_already_matches
+                    and True in self.printer.send_event("afc:lane_reaches_extruder",
+                                                        cur_lane, target_extruder)):
+                    # A filament switch puts the lane on that extruder: the print file's switch
+                    # line does, which may not have run yet, so the T(n) keeps its lane.
+                    new_lane = cur_lane
+                elif target_extruder.is_standalone():
                     # Exactly one lane is hardwired to it, so an index match suffices.
                     if index_already_matches:
                         new_lane = cur_lane

@@ -818,6 +818,7 @@ class TestAfcBridgeBoxSwitchInit:
             "afc:tool_change_unload": [switch.handle_tool_change_unload],
             "afc:tool_load_prepare": [switch.handle_tool_load_prepare],
             "afc:tool_loaded": [switch.handle_tool_loaded],
+            "afc:lane_reaches_extruder": [switch.handle_lane_reaches_extruder],
             "afc:save_vars": [switch.handle_save_vars],
             "afc:calibration_buttons": [switch.handle_calibration_buttons]}
         route, assign = "AFC_BRIDGEBOX_SWITCH_ROUTE", "AFC_BRIDGEBOX_SWITCH_ASSIGN"
@@ -1052,8 +1053,8 @@ class TestAfcBridgeBoxSwitchHandleConnect:
         assert lane_of(switch, "Ace2_1").extruder_obj is extruder_of(switch, "extruder1")
         assert list(switch.printer._event_handlers) == [
             "klippy:connect", "klippy:ready", "afc:prep", "afc:tool_change_unload",
-            "afc:tool_load_prepare", "afc:tool_loaded", "afc:save_vars",
-            "afc:calibration_buttons"]
+            "afc:tool_load_prepare", "afc:tool_loaded", "afc:lane_reaches_extruder",
+            "afc:save_vars", "afc:calibration_buttons"]
 
     def test_a_unit_that_connects_later_is_started_then(self):
         printer = make_printer(connected=False)
@@ -4135,6 +4136,31 @@ class TestAfcBridgeBoxSwitchHandleToolChangeUnload:
         assert switch.handle_tool_change_unload(held, lane) is True
         switch.present = False
         assert switch.handle_tool_change_unload(held, lane) is False
+
+
+class TestAfcBridgeBoxSwitchHandleLaneReachesExtruder:
+    def test_a_lane_of_the_switch_reaches_both_outlets(self):
+        switch = plumbed(SimChain(route=0))
+        lane = lane_of(switch, "Bambu_AMS_1")
+        assert switch.handle_lane_reaches_extruder(lane, extruder_of(switch, "extruder")) is True
+        assert switch.handle_lane_reaches_extruder(lane, extruder_of(switch, "extruder1")) is True
+
+    def test_an_extruder_the_switch_does_not_feed(self):
+        switch = plumbed(SimChain(route=0))
+        lane = lane_of(switch, "Bambu_AMS_1")
+        assert switch.handle_lane_reaches_extruder(lane, FakeExtruder("extruder2")) is False
+
+    def test_a_lane_of_no_switch(self):
+        switch = plumbed(SimChain(route=0))
+        stranger = add_lane(switch.printer, "lane0", "AMS_9")
+        assert switch.handle_lane_reaches_extruder(
+            stranger, extruder_of(switch, "extruder1")) is False
+
+    def test_with_the_switch_out_no_lane_reaches_the_other_outlet(self):
+        switch = plumbed(SimChain(route=0))
+        switch.present = False
+        assert switch.handle_lane_reaches_extruder(
+            lane_of(switch, "Bambu_AMS_1"), extruder_of(switch, "extruder1")) is False
 
 
 class TestAfcBridgeBoxSwitchHandleToolLoadPrepare:

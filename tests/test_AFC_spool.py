@@ -716,6 +716,62 @@ class TestResyncAfcMappingFromExtruderMapTable:
             "AFC's mapping has been updated to match."
         )]
 
+    def _make_switch_move(self, spool, reaches):
+        """A print file moves lane6 from extruder0 to extruder1 through a filament switch, and
+        its switch line has not run yet: the table already says extruder1, lane6 is still on
+        extruder0 and nothing is loaded in extruder1."""
+        lane6 = _make_lane("lane6", extruder_index=0)
+        target_extruder = MagicMock()
+        target_extruder.name = "e1"
+        target_extruder.is_standalone.return_value = False
+        target_extruder.lane_loaded = None
+        spool.afc.lanes = {"lane6": lane6}
+        spool.afc.tools = {"extruder1": target_extruder}
+        spool.afc.tool_cmds = {"T0": "lane6"}
+        spool.print_task_config_obj.print_task_config["extruder_map_table"][0] = 1
+        seen = []
+        spool.printer.register_event_handler(
+            "afc:lane_reaches_extruder",
+            lambda lane, extruder: seen.append((lane, extruder)) or reaches)
+        return lane6, target_extruder, seen
+
+    def test_t_whose_lane_a_switch_moves_to_the_table_extruder_keeps_its_lane(self):
+        spool = self._make()
+        lane6, target_extruder, seen = self._make_switch_move(spool, reaches=True)
+        spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
+        assert seen == [(lane6, target_extruder)]
+        spool._set_map.assert_not_called()
+        spool.afc.run_script.assert_not_called()
+        assert spool.logger.messages == []
+
+    def test_t_whose_lane_no_switch_moves_there_is_still_unresolved(self):
+        spool = self._make()
+        self._make_switch_move(spool, reaches=False)
+        spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
+        spool._set_map.assert_not_called()
+        spool.afc.run_script.assert_called_once_with("CANCEL_PRINT", gcmd="callback")
+
+    def test_t_whose_lane_a_switch_moves_keeps_it_over_the_lane_loaded_there(self):
+        """The switch line moves lane6 into extruder1 later, so it does not take lane2, which
+        is loaded there now."""
+        spool = self._make()
+        spool.enable_multiple_mapping = True
+        lane6, target_extruder, _ = self._make_switch_move(spool, reaches=True)
+        spool.afc.lanes["lane2"] = _make_lane("lane2", extruder_index=1)
+        target_extruder.lane_loaded = "lane2"
+        spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
+        spool._set_map.assert_not_called()
+        spool.afc.run_script.assert_not_called()
+
+    def test_t_already_on_its_table_extruder_does_not_ask_the_switch(self):
+        spool = self._make()
+        lane6, _, seen = self._make_switch_move(spool, reaches=True)
+        spool.print_task_config_obj.print_task_config["extruder_map_table"][0] = 0
+        spool.afc.tools = {}
+        spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
+        assert seen == []
+        spool.afc.run_script.assert_not_called()
+
     def _make_mismatch(self, spool):
         """Sets up T0 as a mismatch (lane1 -> extruder1 in AFC, but screen's table
         says extruder 0) that would resolve to a real new_lane if not filtered out."""

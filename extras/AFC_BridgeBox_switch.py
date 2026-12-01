@@ -297,6 +297,8 @@ class afcBridgeBoxSwitch:
         self.printer.register_event_handler("afc:tool_load_prepare",
                                             self.handle_tool_load_prepare)
         self.printer.register_event_handler("afc:tool_loaded", self.handle_tool_loaded)
+        self.printer.register_event_handler("afc:lane_reaches_extruder",
+                                            self.handle_lane_reaches_extruder)
         self.printer.register_event_handler("afc:save_vars", self.handle_save_vars)
         self.printer.register_event_handler("afc:calibration_buttons",
                                             self.handle_calibration_buttons)
@@ -1373,6 +1375,19 @@ class afcBridgeBoxSwitch:
             or not self.present):
             return False
         return held in self._in_the_way(lane, inlet, outlet)
+
+    def handle_lane_reaches_extruder(self, lane: AFCLane, extruder: Any) -> bool:
+        """
+        Whether this switch can put a lane on an extruder, for the U1 print start check of the
+        printer's T(n) table: a print file's switch line may move the lane there after the check.
+
+        :param lane: the lane
+        :param extruder: AFC extruder object
+        :return bool: True when the lane goes through this switch and the switch feeds it
+        """
+        return (self.present
+                and self.inlet_of(lane.unit) is not None
+                and extruder.name in self.extruders())
 
     def handle_tool_load_prepare(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
