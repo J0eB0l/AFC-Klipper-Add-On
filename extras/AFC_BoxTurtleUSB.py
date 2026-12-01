@@ -1762,8 +1762,33 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             ok = self.system_Test(lane, delay, False, enable, gcmd) and ok
         self.logger.raw(self.logo if ok else self.logo_error)
         self.afc.save_vars()
+        self._clear_standalone()
         self._claiming = False
         self.logger.info(f"{self.name}: BoxTurtle {self.board} plugged in, its lanes are in AFC")
+
+    def _clear_standalone(self) -> None:
+        """
+        Takes the unit's extruder out of standalone mode once the claim gives it lanes. At
+        startup a hot swap slot's lanes are not registered yet, so the extruder reads as a
+        standalone tool, and an eject is then refused as "standalone extruder reports no lane
+        loaded".
+        """
+        exts = {id(ext): ext for ext in (getattr(lane, "extruder_obj", None)
+                                          for lane in self.lanes.values()) if ext is not None}
+        for ext in exts.values():
+            if not getattr(ext, "no_lanes", False):
+                continue
+            tc = getattr(ext, "tc_lane", None)
+            if tc is not None and tc.name in getattr(ext, "lanes", {}):
+                continue
+            ext.no_lanes = False
+            if tc is not None:
+                for cmd in list(getattr(tc, "map", None) or []):
+                    if self.afc.tool_cmds.get(cmd) == tc.name:
+                        self.afc.tool_cmds.pop(cmd)
+                        self.afc.gcode.register_command(cmd, None)
+            self.logger.debug(f"{self.name}: {ext.name} left standalone mode "
+                              f"(claimed lanes attached)")
 
     def _map_lanes(self, held: Dict[str, Dict[str, Any]]) -> None:
         """
