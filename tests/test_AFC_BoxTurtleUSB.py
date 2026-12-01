@@ -4101,6 +4101,33 @@ class TestClaim:
             unit._claim(gcmd=GCMD)
         assert a.map == ["NONE"] and (b.map, c.map) == (["T0"], ["T1"])
 
+    def test_the_extruder_leaves_standalone_mode(self, tmp_path):
+        unit, lanes = self._unit(tmp_path, {})
+        stand_in = MagicMock(map=["T9"])
+        stand_in.name = "extruder5"
+        ext = MagicMock(no_lanes=True, tc_lane=stand_in, lanes={})
+        ext.name = "extruder5"
+        for lane in lanes:
+            lane.extruder_obj = ext
+        unit.afc.tool_cmds["T9"] = "extruder5"
+        with patch.object(afcBoxTurtleUSB, "system_Test", return_value=True), \
+                patch.object(unit.afc.gcode, "register_command") as register:
+            unit._claim(gcmd=GCMD)
+        assert ext.no_lanes is False
+        assert "T9" not in unit.afc.tool_cmds
+        register.assert_any_call("T9", None)
+
+    def test_an_extruder_still_holding_its_stand_in_stays_standalone(self, tmp_path):
+        unit, lanes = self._unit(tmp_path, {})
+        stand_in = MagicMock(map=[])
+        stand_in.name = "extruder5"
+        ext = MagicMock(no_lanes=True, tc_lane=stand_in, lanes={"extruder5": stand_in})
+        for lane in lanes:
+            lane.extruder_obj = ext
+        with patch.object(afcBoxTurtleUSB, "system_Test", return_value=True):
+            unit._claim(gcmd=GCMD)
+        assert ext.no_lanes is True
+
     def test_only_once_and_only_with_the_board_up(self, tmp_path):
         unit, _ = self._unit(tmp_path, {})
         unit.link.connected = False
