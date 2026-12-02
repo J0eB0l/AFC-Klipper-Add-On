@@ -20093,12 +20093,25 @@ class TestAfcBambuAMSDryremSaysDrying:
         assert unit.logger.messages == []
 
     def test_a_ticking_countdown_re_arms_the_cycle(self, monkeypatch):
-        # A number other than the stamp: the stop did not take.
+        # Still counting down after the stop: the stop did not take.
         unit = self._unit(monkeypatch, stamped=27313)
-        assert unit._dryrem_says_drying(27101) is True
+        assert unit._dryrem_says_drying(27101) is False
+        unit.reactor.now = 201.0
+        assert unit._dryrem_says_drying(27100) is True
         assert unit._drying is True
         assert unit._dryrem_at_stop is None
-        assert unit.logger.messages == [self._adopted(27313, 27101)]
+        assert unit.logger.messages == [self._adopted(27101, 27100)]
+
+    def test_a_new_number_after_a_stop_is_not_a_dry(self, monkeypatch):
+        # Printer 3, 2026-12-02: an idle HT's register jumped, and its firmware update rebooted it to 588.
+        for stamped, numbers in ((65274, (63742, 63742)), (53762, (588, 588, 588))):
+            unit = self._unit(monkeypatch, stamped=stamped)
+            for i, dr in enumerate(numbers):
+                unit.reactor.now = 200.0 + i
+                assert unit._dryrem_says_drying(dr) is False
+            assert unit._drying is False
+            assert unit._dryrem_at_stop == stamped
+            assert unit.logger.messages == []
 
     def test_a_restart_still_adopts_a_running_cycle(self, monkeypatch):
         # No stamp: a running cycle ticks on the very next frame.

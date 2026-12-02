@@ -8026,11 +8026,10 @@ class afcBambuAMS(afcUnit):
         if (stamped is not None
             and int(dr) == int(stamped)):
             return False
-        # From cold, adopt a dry only once the countdown ticks.
-        unstopped = stamped is not None and int(stamped) != int(dr)
-        if not (ticked or unstopped):
+        # Only a countdown that ticks: an HT's idle register jumps, and a flash reboots it to a new number.
+        if not ticked:
             return False
-        was = int(prev[0]) if prev is not None else int(stamped)
+        was = int(prev[0])
         self._drying = True
         self._dryrem_at_stop = None
         # The unit is drying after all, so an earlier "never answered" no longer holds.
