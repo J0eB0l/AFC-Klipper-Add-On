@@ -5611,10 +5611,11 @@ class TestAfcACEUnitUnloadLane:
         assert unit._reactive_assist_timer is None
         assert unit._reactive_assist_state is None
 
-    def test_reactive_unwind_pulse_during_cut_tip_form_shortens_the_final_unwind(self):
-        """The hub is a fixed distance from the toolhead gears regardless of
-        what the reactive assist already retracted, so the final unwind is
-        shortened by that net amount instead of retracting it twice."""
+    def test_reactive_unwind_pulse_during_cut_tip_form_does_not_shorten_the_final_unwind(self):
+        """The reactive pulse mechanism itself still fires during tip forming,
+        but its net retract is no longer subtracted from the final unwind:
+        the hub's afc_unload_bowden_length is retracted in full regardless,
+        since factoring the reactive assist in there proved unreliable."""
         unit, lane, wire = self._unit()
         unit.afc.function.get_extruder_pos.result = 100.0
 
@@ -5630,19 +5631,19 @@ class TestAfcACEUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         # The reactive pulse during tip forming, then the final unwind for the
-        # hub's afc_unload_bowden_length 900, shortened by the 30mm already done.
+        # hub's full afc_unload_bowden_length 900, unaffected by the pulse.
         assert wire.moves() == [
             ("unwind_filament", {"index": 0, "length": 30.0, "speed": 100.0, "mode": "normal"}),
-            ("unwind_filament", {"index": 0, "length": 870.0, "speed": 100.0, "mode": "normal"})]
+            ("unwind_filament", {"index": 0, "length": 900.0, "speed": 100.0, "mode": "normal"})]
         assert unit.logger.messages == [
             ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 30.0mm"),
             # The reactive pulse's move is still reported busy when
             # _ace_unload_inner waits for ready before its own unwind.
             ("debug", "ACE: waiting for ready (status=busy, 0.0s/30s)")]
 
-    def test_reactive_feed_pulse_during_cut_tip_form_lengthens_the_final_unwind(self):
-        """A net push already fed filament toward the toolhead, so the final
-        unwind has to cover more than the hub's fixed distance to catch up."""
+    def test_reactive_feed_pulse_during_cut_tip_form_does_not_lengthen_the_final_unwind(self):
+        """Same as above for a net feed pulse: the final unwind still only
+        covers the hub's fixed distance, not lengthened to catch up."""
         unit, lane, wire = self._unit()
         unit.afc.function.get_extruder_pos.result = 100.0
 
@@ -5654,29 +5655,16 @@ class TestAfcACEUnitUnloadLane:
         gcmd = make_gcmd()
         assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
 
-        # hub's afc_unload_bowden_length 900, lengthened by the 30mm already fed out.
+        # hub's full afc_unload_bowden_length 900, unaffected by the 30mm fed out.
         assert wire.moves() == [
             ("feed_filament", {"index": 0, "length": 30.0, "speed": 100.0}),
-            ("unwind_filament", {"index": 0, "length": 930.0, "speed": 100.0, "mode": "normal"})]
-
-    def test_reactive_retract_past_bowden_clamps_final_unwind_to_zero(self):
-        """A net retract already past the hub's own distance must not
-        produce a negative unwind length."""
-        unit, lane, wire = self._unit()
-        unit.afc.function.get_extruder_pos.result = 1000.0
-
-        def fake_cut_tip_form(cur_lane, cur_extruder, gcmd):
-            # 950mm net retract, more than the hub's afc_unload_bowden_length 900.
-            unit.afc.function.get_extruder_pos.result = 50.0
-            unit._reactive_assist_poll(unit.afc.reactor.monotonic())
-        unit.afc.do_tool_cut_tip_form = Hook(fake_cut_tip_form)
-
-        gcmd = make_gcmd()
-        assert unit.unit_unload_lane(lane, lane.extruder_obj, gcmd=gcmd) is True
-
-        assert wire.moves() == [
-            ("unwind_filament", {"index": 0, "length": 950.0, "speed": 100.0, "mode": "normal"}),
-            ("unwind_filament", {"index": 0, "length": 0.0, "speed": 100.0, "mode": "normal"})]
+            ("unwind_filament", {"index": 0, "length": 900.0, "speed": 100.0, "mode": "normal"})]
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive feed pulse on slot 0: 30.0mm"),
+            # Same busy-status race as the unwind-pulse test above: the feed
+            # pulse's move is still reported busy when _ace_unload_inner waits
+            # for ready before its own unwind.
+            ("debug", "ACE: waiting for ready (status=busy, 0.0s/30s)")]
 
 
 class TestAfcACEStartReactiveAssist:
@@ -5712,6 +5700,8 @@ class TestAfcACEStopReactiveAssist:
         # Net 5mm retract pulse, so the returned total isn't just the 0.0 default.
         unit.afc.function.get_extruder_pos.result = 95.0
         unit._reactive_assist_poll(now)
+        assert unit.logger.messages == [
+            ("debug", f"ACE {unit.name}: reactive unwind pulse on slot 0: 5.0mm")]
 
         result = unit._stop_reactive_assist()
 
@@ -5735,6 +5725,40 @@ class TestAfcACEReactiveAssistPoll:
 
         assert result == unit.afc.reactor.NEVER
         assert wire.moves() == []
+
+    def test_disconnected_ace_skips_poll_without_raising(self):
+        """Independent coverage of the `self._ace` operand of the connection
+        guard: a torn-down _ace must not reach the self._ace.unwind_filament/
+        feed_filament references below it, which would raise AttributeError."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        # Past the unwind threshold, so a connected poll would move here.
+        unit.afc.function.get_extruder_pos.result = 90.0
+        unit._ace = None
+
+        result = unit._reactive_assist_poll(now)
+
+        assert result == now + unit.reactive_unwind_poll_interval
+        assert wire.moves() == []
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+
+    def test_ace_not_connected_skips_poll(self):
+        """Independent coverage of the `self._ace.connected` operand: _ace
+        itself still exists here, unlike the test above."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        now = unit.afc.reactor.monotonic()
+        unit.afc.function.get_extruder_pos.result = 90.0
+        unit._ace.connected = False
+
+        result = unit._reactive_assist_poll(now)
+
+        assert result == now + unit.reactive_unwind_poll_interval
+        assert wire.moves() == []
+        assert unit._reactive_assist_state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
 
     def test_within_both_thresholds_does_nothing_and_reschedules(self):
         unit, wire = self._unit()
@@ -5851,6 +5875,59 @@ class TestAfcACEReactivePulse:
         unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
         wire = AceP1Wire(unit)
         return unit, wire
+
+    def test_ace_never_ready_skips_the_move(self):
+        """Independent coverage of the `self._wait_for_ace_ready(...)` operand:
+        self._ace and self._ace.connected are both true here, unlike the
+        disconnected cases covered elsewhere, but the unit never reports ready
+        within the 1.0s pulse timeout."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+        unit._ace.set_reply("get_status", {"status": "busy"})
+
+        unit._reactive_pulse(0, 5.0, unit._ace.unwind_filament, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == []
+        assert state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == [
+            ("debug", "ACE: waiting for ready (status=busy, 0.0s/1s)"),
+            ("debug", "ACE: waiting for ready (status=busy, 0.5s/1s)"),
+            ("warning", "ACE: did not become ready within 1s, proceeding anyway")]
+
+    def test_missing_ace_skips_the_move(self):
+        """Independent coverage of the `self._ace` operand on its own."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+        move = unit._ace.unwind_filament
+        unit._ace = None
+
+        unit._reactive_pulse(0, 5.0, move, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == []
+        assert state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == []
+
+    def test_disconnected_ace_skips_the_move(self):
+        """Independent coverage of the `self._ace.connected` operand on its
+        own: `self._ace` itself is still set here."""
+        unit, wire = self._unit()
+        unit.afc.function.get_extruder_pos.result = 100.0
+        unit._start_reactive_assist(0)
+        state = unit._reactive_assist_state
+        unit._ace.connected = False
+
+        unit._reactive_pulse(0, 5.0, unit._ace.unwind_filament, unit.retract_speed,
+                             "unwind", state, 95.0, -5.0)
+
+        assert wire.moves() == []
+        assert state == {"slot": 0, "baseline": 100.0, "net_retract": 0.0}
+        assert unit.logger.messages == []
 
     def test_stopped_assist_during_wait_skips_the_move(self):
         unit, wire = self._unit()
@@ -6715,6 +6792,11 @@ class TestAfcACEAceUnloadInner:
 
         assert wire.moves() == [
             ("unwind_filament", {"index": 3, "length": 920.0, "speed": 100.0, "mode": "normal"})]
+        assert unit.logger.messages == []
+        assert unit.afc.afcDeltaTime.messages == [
+            ("debug", "ACE unload: retracting tool_stn_unload/2 (pre-unwind)"),
+            ("debug", "ACE unload: retracting tool_stn_unload (overlaps unwind)"),
+            ("debug", "ACE unwind complete")]
 
     def test_hub_clear_move_dis_skipped_on_a_physical_hub(self):
         """A physical hub's own sensor-triggered hub-clear move already
@@ -6727,6 +6809,11 @@ class TestAfcACEAceUnloadInner:
         assert unit._ace_unload_inner(lane, lane.extruder_obj, gcmd=gcmd) is True
 
         assert wire.moves() == [self.UNWIND]
+        assert unit.logger.messages == []
+        assert unit.afc.afcDeltaTime.messages == [
+            ("debug", "ACE unload: retracting tool_stn_unload/2 (pre-unwind)"),
+            ("debug", "ACE unload: retracting tool_stn_unload (overlaps unwind)"),
+            ("debug", "ACE unwind complete")]
 
     def test_no_hub_skips_margin_and_bowden(self):
         unit, lane, wire = self._unit()

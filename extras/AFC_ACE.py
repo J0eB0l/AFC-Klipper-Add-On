@@ -2466,9 +2466,12 @@ class afcACE(afcUnit):
             try:
                 afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd=gcmd)
             finally:
-                net_reactive_retract = self._stop_reactive_assist()
-            if not self._ace_unload_sequence(cur_lane, cur_extruder, net_reactive_retract,
-                                             gcmd=gcmd):
+                # do_tool_cut_tip_form can return with its own moves still queued, so
+                # wait for them here: stopping too early would leave the tail end of
+                # that motion unassisted.
+                afc.toolhead.wait_moves()
+                self._stop_reactive_assist()
+            if not self._ace_unload_sequence(cur_lane, cur_extruder, gcmd=gcmd):
                 return False
             if afc.post_unload_macro is not None:
                 afc.run_script(afc.post_unload_macro, gcmd=gcmd)
@@ -2513,6 +2516,11 @@ class afcACE(afcUnit):
         state = self._reactive_assist_state
         if state is None:
             return self.afc.reactor.NEVER
+        if not (self._ace
+                and self._ace.connected):
+            # Skip this poll rather than binding a move method on a disconnected
+            # or torn-down _ace, same as _reactive_pulse's own connection check.
+            return eventtime + self.reactive_unwind_poll_interval
         current = self.afc.function.get_extruder_pos(eventtime)
         moved = current - state["baseline"]
         slot = state["slot"]
@@ -2948,8 +2956,8 @@ class afcACE(afcUnit):
         self._operation_active = False
         self._prev_states_stale = True
 
-    def _ace_unload_sequence(self, cur_lane: AFCLane, cur_extruder: Any,
-                             net_reactive_retract: float = 0.0, *, gcmd: AFCGcmd) -> bool:
+    def _ace_unload_sequence(self, cur_lane: AFCLane, cur_extruder: Any, *,
+                             gcmd: AFCGcmd) -> bool:
         """
         ACE unload transport, ACE serial unwind back to hub.
 
@@ -2957,15 +2965,12 @@ class afcACE(afcUnit):
 
         :param cur_lane: Lane to unload.
         :param cur_extruder: Extruder the lane is synced to.
-        :param net_reactive_retract: mm already retracted (positive) or fed
-            (negative) by the reactive assist during cut/tip-form; see
-            _ace_unload_inner.
         :param gcmd: command context this unload is running under, if any.
         :return bool: True on a successful unload transport.
         """
         self._operation_active = True
         try:
-            return self._ace_unload_inner(cur_lane, cur_extruder, net_reactive_retract, gcmd=gcmd)
+            return self._ace_unload_inner(cur_lane, cur_extruder, gcmd=gcmd)
         finally:
             self._operation_active = False
             self._prev_states_stale = True
@@ -3054,8 +3059,8 @@ class afcACE(afcUnit):
             self._wait_for_feed_complete(slot, retract_dist, self.retract_speed)
         return True
 
-    def _ace_unload_inner(self, cur_lane: AFCLane, cur_extruder: Any,
-                          net_reactive_retract: float = 0.0, *, gcmd: AFCGcmd) -> bool:
+    def _ace_unload_inner(self, cur_lane: AFCLane, cur_extruder: Any, *,
+                          gcmd: AFCGcmd) -> bool:
         """
         ACE custom unload, filament transport only.
 
@@ -3067,9 +3072,6 @@ class afcACE(afcUnit):
         :param cur_lane: Lane to unload.
         :param cur_extruder: Extruder the lane is synced to; used for the
             tool_stn_unload retract before the serial unwind.
-        :param net_reactive_retract: mm already retracted (positive) or fed
-            (negative) by the reactive assist; shortens the final unwind so
-            it lands at the hub instead of past it.
         :param gcmd: command context this unload is running under, if any.
         :return bool: True once filament is staged near the hub; False on
             failure (handled via handle_lane_failure).
@@ -3091,9 +3093,8 @@ class afcACE(afcUnit):
         # A physical hub sensor's own hub-clear move already covers this; only
         # add it ourselves for a virtual hub, which has no such move.
         margin = hub.hub_clear_move_dis if (hub and hub.is_virtual_pin()) else 0
-        # Retract the hub->toolhead distance plus hub_clear_move_dis, minus what
-        # reactive assist already did.
-        retract_dist = max(bowden - net_reactive_retract + margin, 0.0)
+        # Retract the full hub->toolhead distance plus hub_clear_move_dis.
+        retract_dist = bowden + margin
         try:
             self._wait_for_ace_ready()
             # Clear the tip from the gears
