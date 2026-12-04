@@ -408,22 +408,22 @@ class TestSpoolmanClientFilamentsByTag:
 class TestSpoolmanClientTagHolder:
     def test_a_spool_holds_it(self):
         client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD"): [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
         assert client.tag_holder("CCDD") == ("spool", 5)
         # The filament lookup is never needed.
-        assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD", None, False)]
+        assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False)]
 
     def test_a_filament_holds_it(self):
         client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD"): [],
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
              ("GET", "/v1/filament?tag=CCDD"): [{"id": 7, "tags": [{"uid": "CCDD"}]}]})
         assert client.tag_holder("CCDD") == ("filament", 7)
-        assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD", None, False),
+        assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False),
                                    ("GET", "/v1/filament?tag=CCDD", None, False)]
 
     def test_a_free_tag_has_no_holder(self):
         client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD"): [], ("GET", "/v1/filament?tag=CCDD"): []})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [], ("GET", "/v1/filament?tag=CCDD"): []})
         assert client.tag_holder("CCDD") is None
         assert moonraker.logger.messages == []
 
@@ -452,7 +452,7 @@ class TestSpoolmanClientLinkSpoolTag:
 
 
 class TestSpoolmanClientEnsureTagLinked:
-    _FREE = {("GET", "/v1/spool?tag=CCDD"): [], ("GET", "/v1/filament?tag=CCDD"): []}
+    _FREE = {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [], ("GET", "/v1/filament?tag=CCDD"): []}
 
     @staticmethod
     def _client(routes: Dict[Tuple[str, str], Any], native: Optional[bool] = True
@@ -471,7 +471,7 @@ class TestSpoolmanClientEnsureTagLinked:
             {**self._FREE, ("POST", "/v1/spool/5/tag"): {"uid": "CCDD"}})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "cc:dd", "ntag") is True
         assert moonraker.calls == [
-            ("GET", "/v1/spool?tag=CCDD", None, False),
+            ("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False),
             ("GET", "/v1/filament?tag=CCDD", None, False),
             ("POST", "/v1/spool/5/tag", {"uid": "CCDD", "format": "ntag"}, True)]
         assert moonraker.logger.messages == []
@@ -501,9 +501,26 @@ class TestSpoolmanClientEnsureTagLinked:
         assert client.ensure_tag_linked(5, {"id": 5}, "CCDD") is False
         assert moonraker.calls == []
 
-    def test_an_unknown_server_does_nothing(self):
-        client, moonraker = self._client(dict(self._FREE), native=None)
+    def test_an_unknown_server_is_asked_its_version_once(self):
+        client, moonraker = self._client(
+            {**self._FREE, ("GET", "/v1/info"): {"version": "0.26.1"}}, native=None)
         assert client.ensure_tag_linked(5, {"id": 5}, "CCDD") is False
+        assert client.ensure_tag_linked(5, {"id": 5}, "CCDD") is False
+        assert moonraker.calls == [("GET", "/v1/info", None, False)]
+        assert client.native_tags is False
+
+    def test_an_unknown_server_reporting_0_27_links(self):
+        client, moonraker = self._client(
+            {**self._FREE, ("GET", "/v1/info"): {"version": "0.27.1"},
+             ("POST", "/v1/spool/5/tag"): {"uid": "CCDD"}}, native=None)
+        assert client.ensure_tag_linked(5, {"id": 5}, "CCDD") is True
+        assert client.native_tags is True
+        assert moonraker.sent("POST", "/v1/spool/5/tag") == [{"uid": "CCDD"}]
+
+    def test_an_odd_length_uid_does_nothing(self):
+        # Spoolman rejects a UID that is not whole bytes.
+        client, moonraker = self._client(dict(self._FREE))
+        assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "ABC") is False
         assert moonraker.calls == []
 
     def test_a_tag_the_spool_already_carries_does_nothing(self):
@@ -514,7 +531,7 @@ class TestSpoolmanClientEnsureTagLinked:
 
     def test_a_tag_on_another_spool_is_reported_not_moved(self):
         client, moonraker = self._client(
-            {("GET", "/v1/spool?tag=CCDD"): [{"id": 9, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 9, "tags": [{"uid": "CCDD"}]}]})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
         assert moonraker.sent("POST", "/v1/spool/5/tag") == []
         assert moonraker.logger.messages == [
@@ -522,21 +539,48 @@ class TestSpoolmanClientEnsureTagLinked:
                         "linked to spool #5. If this spool is the right one, use Move it "
                         "here in Spoolman.")]
 
-    def test_a_tag_on_a_filament_is_reported_not_moved(self):
+    def test_a_tag_on_a_filament_stays_there_quietly(self):
+        # A tag linked to a filament names the filament, not one spool.
         client, moonraker = self._client(
-            {("GET", "/v1/spool?tag=CCDD"): [],
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
              ("GET", "/v1/filament?tag=CCDD"): [{"id": 7, "tags": [{"uid": "CCDD"}]}]})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
         assert moonraker.sent("POST", "/v1/spool/5/tag") == []
         assert moonraker.logger.messages == [
-            ("warning", "Spoolman: tag CCDD is already linked to filament #7, so it was "
-                        "not linked to spool #5. If this spool is the right one, use Move "
-                        "it here in Spoolman.")]
+            ("debug", "Spoolman: tag CCDD identifies filament #7, so it is not linked to "
+                      "spool #5")]
+
+    def test_a_tag_on_an_archived_spool_is_moved_here(self):
+        archived = {"id": 9, "archived": True, "tags": [{"uid": "CCDD"}]}
+        client, moonraker = self._client(
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [archived],
+             ("DELETE", "/v1/spool/9/tag/CCDD"): None,
+             ("GET", "/v1/spool/9"): {"id": 9, "archived": True, "tags": []},
+             ("POST", "/v1/spool/5/tag"): {"uid": "CCDD"}})
+        assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD", "bambu") is True
+        assert moonraker.calls == [
+            ("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False),
+            ("DELETE", "/v1/spool/9/tag/CCDD", None, False),
+            ("GET", "/v1/spool/9", None, False),
+            ("POST", "/v1/spool/5/tag", {"uid": "CCDD", "format": "bambu"}, True)]
+        assert moonraker.logger.messages == [
+            ("info", "Spoolman: moved tag CCDD from archived spool #9 to spool #5")]
+
+    def test_a_tag_an_archived_spool_will_not_let_go_is_not_linked(self):
+        archived = {"id": 9, "archived": True, "tags": [{"uid": "CCDD"}]}
+        client, moonraker = self._client(
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [archived],
+             ("GET", "/v1/spool/9"): archived})
+        assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
+        assert moonraker.sent("POST", "/v1/spool/5/tag") == []
+        assert moonraker.logger.messages == [
+            ("error", "Spoolman DELETE /v1/spool/9/tag/CCDD failed; spool #9 still holds tag "
+                      "CCDD")]
 
     def test_a_stale_record_of_this_spool_says_nothing(self):
         # The record was read before the link landed: Spoolman already has it here.
         client, moonraker = self._client(
-            {("GET", "/v1/spool?tag=CCDD"): [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
         assert moonraker.sent("POST", "/v1/spool/5/tag") == []
         assert moonraker.logger.messages == []
@@ -617,9 +661,10 @@ class TestSpoolmanClientReportScan:
         assert moonraker.calls == [] and client._last_scans == {}
 
     def test_an_unknown_server_is_not_told(self):
+        # Its version is asked; one that does not answer is not told of the scan.
         client, moonraker = self._client(native=None)
         assert client.report_scan("r1", "CCDD", now=1.0) is None
-        assert moonraker.calls == []
+        assert moonraker.calls == [("GET", "/v1/info", None, False)]
 
     def test_a_non_hex_uid_is_not_reported(self):
         client, moonraker = self._client()
@@ -1120,7 +1165,7 @@ class TestSpoolmanClientWriteSpoolMetadata:
         assert client._fields_ensured is False
         assert moonraker.logger.messages == []
 
-    def test_uid_merged_into_card_uids(self):
+    def test_an_older_server_keeps_the_uid_in_card_uids(self):
         client, moonraker = rfid_spoolman_client({
             ("GET", "/v1/field/spool"): [],
             ("POST", "/v1/field/spool/card_uids"): {"ok": 1},
@@ -1128,10 +1173,10 @@ class TestSpoolmanClientWriteSpoolMetadata:
             ("PATCH", "/v1/spool/5"): {"ok": 1}})
         assert client.write_spool_metadata(5, lot_nr="2024-05", uid="cc:dd") == {"ok": 1}
         assert moonraker.calls == [
+            ("GET", "/v1/spool/5", None, True),
             ("GET", "/v1/field/spool", None, False),
             ("POST", "/v1/field/spool/card_uids",
              {"name": "Card UIDs", "field_type": "text"}, True),
-            ("GET", "/v1/spool/5", None, True),
             ("GET", "/v1/spool/5", None, True),
             ("PATCH", "/v1/spool/5",
              {"lot_nr": "2024-05", "extra": {"card_uids": '"AABB,CCDD"'}}, True)]
@@ -1139,25 +1184,45 @@ class TestSpoolmanClientWriteSpoolMetadata:
         assert client.native_tags is False
         assert moonraker.logger.messages == []
 
-    def test_a_native_server_also_links_the_tag(self):
+    def test_a_native_server_links_the_tag_and_empties_card_uids(self):
         spool = {"id": 5, "extra": {"card_uids": '"AABB"'}, "tags": [{"uid": "AABB"}]}
         client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/field/spool"): [{"key": "card_uids"}],
             ("GET", "/v1/spool/5"): spool,
-            ("GET", "/v1/spool?tag=CCDD"): [],
+            ("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
             ("GET", "/v1/filament?tag=CCDD"): [],
             ("POST", "/v1/spool/5/tag"): {"uid": "CCDD"},
             ("PATCH", "/v1/spool/5"): {"ok": 1}})
         assert client.write_spool_metadata(5, uid="cc:dd", tag_format="ntag") == {"ok": 1}
         assert moonraker.calls == [
-            ("GET", "/v1/field/spool", None, False),
             ("GET", "/v1/spool/5", None, True),
-            ("GET", "/v1/spool?tag=CCDD", None, False),
+            ("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False),
             ("GET", "/v1/filament?tag=CCDD", None, False),
             ("POST", "/v1/spool/5/tag", {"uid": "CCDD", "format": "ntag"}, True),
             ("GET", "/v1/spool/5", None, True),
-            ("PATCH", "/v1/spool/5", {"extra": {"card_uids": '"AABB,CCDD"'}}, True)]
+            ("PATCH", "/v1/spool/5", {"extra": {"card_uids": '""'}}, True)]
         assert client.native_tags is True
+        assert client._fields_ensured is False
+        assert moonraker.logger.messages == []
+
+    def test_a_native_server_moves_old_card_uids_to_native_links(self):
+        spool = {"id": 5, "extra": {"card_uids": '"AABB,S0395"'}, "tags": [{"uid": "CCDD"}]}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/5"): spool,
+            ("GET", "/v1/spool?tag=AABB&allow_archived=true"): [],
+            ("GET", "/v1/filament?tag=AABB"): [],
+            ("POST", "/v1/spool/5/tag"): {"uid": "AABB"},
+            ("PATCH", "/v1/spool/5"): {"ok": 1}})
+        assert client.write_spool_metadata(5, uid="CCDD") == {"ok": 1}
+        # CCDD is already linked; AABB is moved over; S0395 is not a UID Spoolman takes.
+        assert moonraker.sent("POST", "/v1/spool/5/tag") == [{"uid": "AABB"}]
+        assert moonraker.sent("PATCH", "/v1/spool/5") == [{"extra": {"card_uids": '""'}}]
+        assert moonraker.logger.messages == []
+
+    def test_a_native_server_with_no_card_uids_writes_nothing_more(self):
+        spool = {"id": 5, "extra": {}, "tags": [{"uid": "CCDD"}]}
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool/5"): spool})
+        assert client.write_spool_metadata(5, uid="CCDD") is None
+        assert moonraker.calls == [("GET", "/v1/spool/5", None, True)]
         assert moonraker.logger.messages == []
 
 
@@ -1510,11 +1575,29 @@ class TestMergeDuplicateSpool:
         :param routes: more routes, keyed "METHOD path"
         :return tuple: (merge result, moonraker)
         """
+        released: List[str] = []
+
+        def dupe_now(_body: Any) -> Dict[str, Any]:
+            """
+            :param _body: the request body (none for a GET)
+            :return dict: the duplicate, without the tags already unlinked from it
+            """
+            tags = [t for t in dupe.get("tags") or [] if t.get("uid") not in released]
+            return {**copy.deepcopy(dupe), "tags": tags}
+
+        def unlink(_body: Any) -> None:
+            """
+            Spoolman's 204 for an unlink, which moonraker's proxy answers as a failure.
+
+            :param _body: the request body (none)
+            """
+            released.append("BB22")
+
         answers: Dict[Tuple[str, str], Any] = {
-            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
+            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe_now,
             ("PATCH", "/v1/spool/10"): {**keep, "merged": True},
             ("PATCH", "/v1/spool/20"): {"id": 20},
-            ("DELETE", "/v1/spool/20/tag/BB22"): {},
+            ("DELETE", "/v1/spool/20/tag/BB22"): unlink,
             ("POST", "/v1/spool/10/tag"): {"uid": "BB22"}}
         for key, value in routes.items():
             method, path = key.split(" ", 1)
@@ -1530,8 +1613,9 @@ class TestMergeDuplicateSpool:
         assert [(m, p) for m, p, _, _ in moonraker.calls if m != "GET"] == [
             ("DELETE", "/v1/spool/20/tag/BB22"), ("PATCH", "/v1/spool/10"),
             ("POST", "/v1/spool/10/tag"), ("PATCH", "/v1/spool/20")]
+        # Native links carry the UIDs, so the old card_uids field is emptied.
         assert moonraker.sent("PATCH", "/v1/spool/10") == [
-            {"extra": {"tray_uid": '"cf34"', "card_uids": '"AA11,BB22"'}}]
+            {"extra": {"tray_uid": '"cf34"', "card_uids": '""'}}]
         assert moonraker.sent("PATCH", "/v1/spool/20") == [
             {"archived": True,
              "comment": "bought in May\nMerged into spool #10 by AFC: the same reel, "
@@ -2760,8 +2844,8 @@ class TestSyncRfidToSpoolman:
         assert afc.moonraker.calls == [
             ("GET", "/v1/info", None, False),
             ("GET", "/v1/spool", None, False),
-            ("GET", "/v1/field/spool", None, False),
             ("GET", "/v1/spool/300", None, True),
+            ("GET", "/v1/field/spool", None, False),
             ("GET", "/v1/spool/300", None, True),
             ("PATCH", "/v1/spool/300",
              {"lot_nr": "2024-01", "extra": {"card_uids": '"AABBCCDD"'}}, True)]
@@ -2779,7 +2863,7 @@ class TestSyncRfidToSpoolman:
         slot = {**self._FULL_TAG, "uid": "AABBCCDD", "tag_type": "MifareUltralight"}
         afc, lane, logger = self._run(slot, self._routes(
             [matched], **{"POST /v1/spool/300/tag": {"uid": "AABBCCDD"},
-                          "GET /v1/spool?tag=AABBCCDD": [],
+                          "GET /v1/spool?tag=AABBCCDD&allow_archived=true": [],
                           "GET /v1/filament?tag=AABBCCDD": []}))
         assert afc.moonraker.sent("POST", "/v1/spool/300/tag") == [
             {"uid": "AABBCCDD", "format": "ntag"}]
@@ -2798,13 +2882,75 @@ class TestSyncRfidToSpoolman:
         slot = {**self._FULL_TAG, "uid": "AABBCCDD"}
         afc, lane, logger = self._run(slot, self._routes(
             [matched], **{"POST /v1/spool/300/tag": {"uid": "AABBCCDD"},
-                          "GET /v1/spool?tag=AABBCCDD": [],
+                          "GET /v1/spool?tag=AABBCCDD&allow_archived=true": [],
                           "GET /v1/filament?tag=AABBCCDD": []}))
         assert afc.moonraker.sent("POST", "/v1/spool/300/tag") == [{"uid": "AABBCCDD"}]
         assert lane.spool_id == 300
         assert logger.messages == [
             ("info", "TEST: matched spool #300 by tag UID AABBCCDD"),
             ("info", "TEST: spool #300 ('Bambu PLA', #00ff00, 800g left) assigned to lane1")]
+
+    def test_a_tag_on_a_filament_with_one_spool_matches_it(self):
+        spool = {**self._matched(300, "", 800, self._FULL_FILAMENT), "tags": []}
+        slot = {**self._FULL_TAG, "uid": "AABBCCDD"}
+        fil = {"id": 88, "tags": [{"uid": "AABBCCDD"}]}
+        afc, lane, logger = self._run(slot, self._routes(
+            [spool], **{"GET /v1/spool?tag=AABBCCDD": [],
+                        "GET /v1/filament?tag=AABBCCDD": [fil],
+                        "GET /v1/spool?filament.id=88": [spool],
+                        "GET /v1/spool?tag=AABBCCDD&allow_archived=true": []}))
+        assert lane.spool_id == 300
+        # The tag stays on the filament.
+        assert afc.moonraker.sent("POST", "/v1/spool/300/tag") == []
+        assert logger.messages[0] == ("info", "TEST: matched spool #300 by tag UID AABBCCDD")
+
+    def test_a_tag_on_a_filament_with_several_spools_picks_none(self):
+        spools = [{**self._matched(sid, "", 800, self._FULL_FILAMENT), "tags": []}
+                  for sid in (300, 301)]
+        slot = {**self._FULL_TAG, "uid": "AABBCCDD"}
+        fil = {"id": 88, "tags": [{"uid": "AABBCCDD"}]}
+        afc, lane, logger = self._run(slot, self._routes(
+            spools, **{"GET /v1/spool?tag=AABBCCDD": [],
+                       "GET /v1/filament?tag=AABBCCDD": [fil],
+                       "GET /v1/spool?filament.id=88": spools}), allow_create=True)
+        assert lane.spool_id is None
+        assert afc.moonraker.sent("POST", "/v1/spool") == []
+        assert logger.messages == [
+            ("info", "TEST: tag UID AABBCCDD identifies filament #88, which has 2 spools; "
+                     "pick this lane's spool by hand")]
+
+    def test_a_tag_on_a_filament_with_no_spool_creates_one_of_it(self):
+        slot = {**self._FULL_TAG, "uid": "AABBCCDD"}
+        fil = {"id": 88, "name": "Bambu PLA", "material": "PLA",
+               "tags": [{"uid": "AABBCCDD"}]}
+        routes = self._routes(
+            [], **{"GET /v1/info": {"version": "0.27.1"},
+                   "GET /v1/filament?tag=AABBCCDD": [fil],
+                   "GET /v1/spool?tag=AABBCCDD": [],
+                   "GET /v1/spool?filament.id=88": [],
+                   "POST /v1/spool": {"id": 500, "remaining_weight": 1000},
+                   "GET /v1/spool/500": {"id": 500, "extra": {}, "tags": []},
+                   "GET /v1/spool?tag=AABBCCDD&allow_archived=true": [],
+                   "PATCH /v1/spool/500": {"id": 500}})
+        afc, lane, logger = self._run(slot, routes, allow_create=True)
+        assert afc.moonraker.sent("POST", "/v1/filament") == []
+        assert afc.moonraker.sent("POST", "/v1/spool")[0]["filament_id"] == 88
+        assert afc.moonraker.sent("POST", "/v1/spool/500/tag") == []
+        assert lane.spool_id == 500
+        assert logger.messages[0] == (
+            "info", "TEST: tag UID AABBCCDD identifies filament #88 (Bambu PLA); new spool "
+                    "of it in Spoolman")
+
+    def test_a_bambu_tag_links_with_spoolmans_bambu_format(self):
+        matched = {**self._matched(300, "AABBCCDD", 800, self._FULL_FILAMENT), "tags": []}
+        slot = {**self._FULL_TAG, "uid": "AABBCCDD", "brand": "Bambu",
+                "tag_type": "MifareClassic1k"}
+        afc, lane, logger = self._run(slot, self._routes(
+            [matched], **{"POST /v1/spool/300/tag": {"uid": "AABBCCDD"},
+                          "GET /v1/spool?tag=AABBCCDD&allow_archived=true": [],
+                          "GET /v1/filament?tag=AABBCCDD": []}))
+        assert afc.moonraker.sent("POST", "/v1/spool/300/tag") == [
+            {"uid": "AABBCCDD", "format": "bambu"}]
 
     def _roll_run(self, record_tray: Optional[str], tag_tray: Optional[str],
                   patch: Any = None) -> Tuple[Any, Any, AceLogger]:
@@ -3045,8 +3191,8 @@ class TestSyncRfidToSpoolman:
              True),
             ("POST", "/v1/spool",
              {"filament_id": 99, "initial_weight": 750.0, "remaining_weight": 750.0}, True),
-            ("GET", "/v1/field/spool", None, False),
             ("GET", "/v1/spool/500", None, True),
+            ("GET", "/v1/field/spool", None, False),
             ("GET", "/v1/spool/500", None, True),
             ("PATCH", "/v1/spool/500",
              {"lot_nr": "2024-01", "extra": {"card_uids": '"AABBCCDD"'}}, True)]
@@ -3290,8 +3436,8 @@ class TestSyncRfidToSpoolman:
         assert afc.moonraker.calls == [
             ("GET", "/v1/info", None, False),
             ("GET", "/v1/spool", None, False),
-            ("GET", "/v1/field/spool", None, False),
             ("GET", "/v1/spool/300", None, True),
+            ("GET", "/v1/field/spool", None, False),
             ("GET", "/v1/spool/300", None, True),
             ("PATCH", "/v1/spool/300",
              {"lot_nr": "2024-01", "extra": {"card_uids": '"AABB"'}}, True)]
@@ -3924,3 +4070,114 @@ class TestAFCUnitRFIDConsoleReadOut:
         reader._console_read_out(lane, {"material": "PLA"})
         assert reader.logger.messages == [
             ("debug", "ACE2 RFID console read-out skipped: ui down")]
+
+
+class TestSpoolmanNativeTagHelpers:
+    @pytest.mark.parametrize("version, want", [
+        ("0.27.1", (0, 27)), ("v1.2", (1, 2)), ("0.22.1-dev", (0, 22)), ("", None),
+        (None, None), ("abc", None)])
+    def test_version_tuple(self, version, want):
+        assert AFC_RFID._version_tuple(version) == want
+
+    @pytest.mark.parametrize("uid, ok", [
+        ("AABB", True), ("ABC", False), ("S0395", False), ("", False), ("A" * 66, False),
+        ("A" * 64, True)])
+    def test_spoolman_uid_ok(self, uid, ok):
+        assert AFC_RFID._spoolman_uid_ok(uid) is ok
+
+    @pytest.mark.parametrize("slot, want", [
+        ({"brand": "Bambu", "tag_type": "MifareClassic1k"}, "bambu"),
+        ({"brand": "Bambu Lab"}, "bambu"),
+        ({"brand": "Creality", "tag_type": "MifareClassic1k"}, "creality"),
+        ({"brand": "QIDI"}, "qidi"),
+        ({"brand": "Snapmaker", "tag_type": "MifareClassic1k"}, "mifare_classic"),
+        ({"brand": "Elegoo", "tag_type": "MifareUltralight"}, "ntag"),
+        ({}, None), (None, None)])
+    def test_spoolman_tag_format(self, slot, want):
+        assert AFC_RFID.spoolman_tag_format(slot) == want
+
+    def test_a_0_27_server_has_native_tags_before_any_spool_exists(self):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/info"): {"version": "0.27.0"}})
+        assert client.has_native_tags() is True
+        assert client.has_native_tags() is True
+        assert moonraker.calls == [("GET", "/v1/info", None, False)]
+
+    def test_a_spool_record_outranks_the_version(self):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/info"): {"version": "0.27.0"}})
+        client._learn_native_tags({"id": 1})
+        assert client.has_native_tags() is False
+        assert moonraker.calls == []
+
+    def test_an_unanswered_version_is_asked_again_after_a_minute(self, monkeypatch):
+        client, moonraker = rfid_spoolman_client()
+        clock = [100.0]
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        assert client.has_native_tags() is False
+        clock[0] += 30.0
+        assert client.has_native_tags() is False
+        clock[0] += 31.0
+        assert client.has_native_tags() is False
+        assert moonraker.calls == [("GET", "/v1/info", None, False)] * 2
+
+    def test_unlink_reads_the_spool_back_past_moonrakers_failed_204(self):
+        client, moonraker = rfid_spoolman_client(
+            {("GET", "/v1/spool/9"): {"id": 9, "tags": [{"uid": "EEFF"}]}})
+        assert client.unlink_spool_tag(9, "cc:dd") is True
+        assert moonraker.calls == [("DELETE", "/v1/spool/9/tag/CCDD", None, False),
+                                   ("GET", "/v1/spool/9", None, False)]
+        assert moonraker.logger.messages == []
+
+    def test_unlink_that_did_not_take_is_an_error(self):
+        client, moonraker = rfid_spoolman_client(
+            {("GET", "/v1/spool/9"): {"id": 9, "tags": [{"uid": "CCDD"}]}})
+        assert client.unlink_spool_tag(9, "CCDD") is False
+        assert moonraker.logger.messages == [
+            ("error", "Spoolman DELETE /v1/spool/9/tag/CCDD failed; spool #9 still holds tag "
+                      "CCDD")]
+
+    def test_match_finds_the_one_spool_of_a_tagged_filament(self):
+        spool = {"id": 4, "tags": []}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool?tag=CCDD"): [],
+            ("GET", "/v1/spool"): [spool],
+            ("GET", "/v1/filament?tag=CCDD"): [{"id": 2, "tags": [{"uid": "CCDD"}]}],
+            ("GET", "/v1/spool?filament.id=2"): [spool]})
+        client.native_tags = True
+        assert match_spool_for_tag(client, "CCDD") == (spool, False, None)
+
+    def test_match_ignores_a_tagged_filament_with_two_spools(self):
+        spools = [{"id": 4, "tags": []}, {"id": 5, "tags": []}]
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool?tag=CCDD"): [],
+            ("GET", "/v1/spool"): spools,
+            ("GET", "/v1/filament?tag=CCDD"): [{"id": 2, "tags": [{"uid": "CCDD"}]}],
+            ("GET", "/v1/spool?filament.id=2"): spools})
+        client.native_tags = True
+        assert match_spool_for_tag(client, "CCDD") == (None, False, None)
+
+    def test_an_older_server_merges_card_uids_as_before(self):
+        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"},
+                "extra": {"card_uids": '"AA11"'}}
+        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"},
+                "extra": {"card_uids": '"BB22"'}}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
+            ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20}})
+        merge_duplicate_spool(client, keep, 20, "cf34", moonraker.logger, "TEST")
+        assert moonraker.sent("PATCH", "/v1/spool/10") == [
+            {"extra": {"card_uids": '"AA11,BB22"', "tray_uid": '"cf34"'}}]
+        assert [m for m, _, _, _ in moonraker.calls if m in ("POST", "DELETE")] == []
+
+    def test_a_native_merge_links_card_uids_of_both_records(self):
+        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"}, "tags": [],
+                "extra": {"card_uids": '"AA11"'}}
+        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"}, "tags": [],
+                "extra": {"card_uids": '"BB22"'}}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
+            ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20},
+            ("POST", "/v1/spool/10/tag"): {"uid": "x"}})
+        merge_duplicate_spool(client, keep, 20, "cf34", moonraker.logger, "TEST")
+        assert moonraker.sent("POST", "/v1/spool/10/tag") == [{"uid": "AA11"}, {"uid": "BB22"}]
+        assert moonraker.sent("PATCH", "/v1/spool/10") == [
+            {"extra": {"card_uids": '""', "tray_uid": '"cf34"'}}]
