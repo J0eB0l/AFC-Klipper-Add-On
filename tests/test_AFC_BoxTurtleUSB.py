@@ -3314,6 +3314,82 @@ class TestFwHome:
         verify.assert_not_called()
 
 
+class TestLoadThenHome:
+    def _setup(self):
+        unit = make_unit()
+        unit.afc.homing_enabled = True
+        unit.afc.home_to_tool = True
+        lane = make_lane(unit, buffer=TurtleNeck(unit))
+        lane.load_then_home_var = True
+        lane.load_undershoot = 20.0
+        lane.homing_overshoot = 50.0
+        lane.extruder_obj.tool_start = "buffer"
+        lane.status = AFCLaneState.NONE
+        lane.get_active_assist = MagicMock(return_value=True)
+        lane.get_speed_accel = MagicMock(
+            side_effect=lambda mode: (150.0, 250.0) if mode == SpeedMode.LONG else (50.0, 300.0))
+        unit.select_lane = MagicMock()
+        return unit, lane
+
+    def test_fast_leg_stops_on_the_turtleneck(self):
+        unit, lane = self._setup()
+        with patch.object(unit, "fw_move", return_value=("triggered", 1900.0)) as move, \
+                patch.object(unit, "_verify_at_extruder",
+                             return_value=(True, 1903.0, False)) as verify:
+            result = unit.load_then_home(lane, 1938.0, AssistActive.DYNAMIC, "buffer", gcmd=GCMD)
+        assert result == (True, 1903.0, AFCMoveWarning.NONE)
+        move.assert_called_once_with(lane, 1918.0, 150.0, 250.0, True, until="tn_adv", gcmd=GCMD)
+        verify.assert_called_once_with(lane, 88.0, 50.0, 300.0, 1900.0, True, True, gcmd=GCMD)
+
+    def test_verify_error(self):
+        unit, lane = self._setup()
+        with patch.object(unit, "fw_move", return_value=("triggered", 1900.0)), \
+                patch.object(unit, "_verify_at_extruder", return_value=(False, 1950.0, True)):
+            assert unit.load_then_home(lane, 1938.0, AssistActive.DYNAMIC, "buffer",
+                                       gcmd=GCMD) == (False, 1950.0, AFCMoveWarning.ERROR)
+
+    def test_fast_leg_done_then_slow_leg(self):
+        unit, lane = self._setup()
+        lane.move_to = MagicMock(return_value=(True, 12.0, AFCMoveWarning.NONE))
+        with patch.object(unit, "fw_move", return_value=("no_trigger", 1918.0)):
+            assert unit.load_then_home(lane, 1938.0, AssistActive.DYNAMIC, "buffer",
+                                       gcmd=GCMD) == (True, 12.0, AFCMoveWarning.NONE)
+        lane.move_to.assert_called_once_with(20.0, SpeedMode.SHORT,
+                                             assist_active=AssistActive.DYNAMIC,
+                                             endstop="buffer", use_homing=True, gcmd=GCMD)
+
+    def test_fast_leg_fault(self):
+        unit, lane = self._setup()
+        lane.move_to = MagicMock()
+        with patch.object(unit, "fw_move", return_value=("fault", 300.0)):
+            assert unit.load_then_home(lane, 1938.0, AssistActive.DYNAMIC, "buffer",
+                                       gcmd=GCMD) == (False, 300.0, AFCMoveWarning.ERROR)
+        lane.move_to.assert_not_called()
+
+    @pytest.mark.parametrize("change", ["full_at_start", "calibrating", "no_buffer_start",
+                                        "other_endstop", "no_homing"])
+    def test_stock_load_then_home(self, change):
+        unit, lane = self._setup()
+        endstop = "buffer"
+        if change == "full_at_start":
+            unit.switches["tn_adv"] = 1
+        elif change == "calibrating":
+            lane.status = AFCLaneState.CALIBRATING
+        elif change == "no_buffer_start":
+            lane.extruder_obj.tool_start = "tool_start"
+        elif change == "other_endstop":
+            endstop = "tool_start"
+        else:
+            unit.afc.home_to_tool = False
+        with patch.object(mod.afcBoxTurtle, "load_then_home",
+                          return_value=(True, 5.0, AFCMoveWarning.NONE)) as stock, \
+                patch.object(unit, "fw_move") as move:
+            assert unit.load_then_home(lane, 1938.0, AssistActive.DYNAMIC, endstop,
+                                       gcmd=GCMD) == (True, 5.0, AFCMoveWarning.NONE)
+        stock.assert_called_once_with(lane, 1938.0, AssistActive.DYNAMIC, endstop, gcmd=GCMD)
+        move.assert_not_called()
+
+
 class TestVerifyAtExtruder:
     DRAG = {"ok": False, "code": "not_at_extruder", "mm": 800.0}
     FED_ON = "lane8: the filament was not at the extruder when the TurtleNeck filled, " \
