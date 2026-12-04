@@ -26,6 +26,7 @@ except ImportError:
 
 import extras.temperature_ace as temperature_ace_module  # noqa: E402
 import extras.temperature_bambu as temperature_bambu_module  # noqa: E402
+import extras.temperature_cfs as temperature_cfs_module  # noqa: E402
 import extras.temperature_oams as temperature_oams_module  # noqa: E402
 from extras.temperature_afc import (  # noqa: E402
     TemperatureAFC,
@@ -87,6 +88,26 @@ class TestTemperatureAFCNew:
         monkeypatch.setattr(temperature_bambu_module, "TemperatureBambu", _StubSensor)
         printer = make_ace_printer()
         config = AceConfig("temperature_sensor t", printer, {"bambu_unit": "Bambu_AMS_1"})
+
+        result = TemperatureAFC(config)
+
+        assert isinstance(result, _StubSensor)
+        assert result.config is config
+
+    def test_cfs_afc_type_dispatches_to_temperature_cfs(self, monkeypatch):
+        monkeypatch.setattr(temperature_cfs_module, "TemperatureCFS", _StubSensor)
+        printer = make_ace_printer()
+        config = AceConfig("temperature_sensor t", printer, {"afc_type": "CFS"})
+
+        result = TemperatureAFC(config)
+
+        assert isinstance(result, _StubSensor)
+        assert result.config is config
+
+    def test_cfs_unit_auto_detects_and_dispatches_to_temperature_cfs(self, monkeypatch):
+        monkeypatch.setattr(temperature_cfs_module, "TemperatureCFS", _StubSensor)
+        printer = make_ace_printer()
+        config = AceConfig("temperature_sensor t", printer, {"cfs_unit": "CFS_1"})
 
         result = TemperatureAFC(config)
 
@@ -184,6 +205,12 @@ class TestDetectAfcType:
         config = AceConfig("temperature_sensor t", printer, {"i2c_bus": "i2c0"})
 
         assert TemperatureAFC._detect_afc_type(config) == "OpenAMS"
+
+    def test_cfs_unit_present_detects_cfs(self):
+        printer = make_ace_printer()
+        config = AceConfig("temperature_sensor t", printer, {"cfs_unit": "CFS_1"})
+
+        assert TemperatureAFC._detect_afc_type(config) == "CFS"
 
     def test_no_signal_present_returns_none(self):
         printer = make_ace_printer()
