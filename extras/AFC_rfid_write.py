@@ -568,7 +568,7 @@ def _erase_blocking(target: RfidWriteTarget) -> Tuple[Optional[str], Optional[st
     Zero a tag's record so it reads blank, on a worker or reactor per target.
 
     Uses the register link or the U1's payload hand-off. Spoolman is not
-    touched, so the spool's card_uids keeps the UID.
+    touched, so the spool keeps its link to the tag.
 
     :param target: the reader holding the tag
     :return tuple: (uid, error)

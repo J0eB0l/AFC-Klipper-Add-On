@@ -350,7 +350,7 @@ class BambuSpoolman:
                                 by_tray = merged
                 if (spool is not None
                     and client is not None):
-                    # Union the chip UID into card_uids, or stamp the tray UID if none is saved.
+                    # Stamp the tray UID if none is saved.
                     try:
                         if (by_tray is None
                             and tray_uid):
@@ -375,7 +375,8 @@ class BambuSpoolman:
                         pass
                     # Off-reactor, so the next read matches directly.
                     try:
-                        client.write_spool_metadata(spool.get("id"), uid=uid)
+                        client.write_spool_metadata(spool.get("id"), uid=uid,
+                                                    tag_format="bambu")
                     except Exception:
                         pass
                 if not restored:

@@ -444,7 +444,7 @@ class TestBambuSpoolmanBindByUidBg:
         unit.afc.reactor.run_callbacks()
         assert unit.afc.spool.calls == [("set_spoolID", (lane, 132), {})]
         assert client.calls == [("write_spool_metadata",
-                                 (132, {"uid": "13f56d32"}))]
+                                 (132, {"uid": "13f56d32", "tag_format": "bambu"}))]
         assert sp._bound_uid == {2: "13f56d32"}
         assert sp._spoolman_inflight == set() and sp._bind_pending == set()
         assert unit.logger.messages == [
@@ -479,7 +479,7 @@ class TestBambuSpoolmanBindByUidBg:
         assert unit.afc.spool.calls == [("set_spoolID", (lane, 132), {})]
         assert client.calls == [
             ("write_tray_uid", (132, BRFID_TRAY)),
-            ("write_spool_metadata", (132, {"uid": "d34e4e39"}))]
+            ("write_spool_metadata", (132, {"uid": "d34e4e39", "tag_format": "bambu"}))]
         assert sp._bound_uid == {2: "d34e4e39"}
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
@@ -502,7 +502,7 @@ class TestBambuSpoolmanBindByUidBg:
         assert unit.afc.spool.calls == [("set_spoolID", (lane, 132), {})]
         assert client.calls == [
             ("write_tray_uid", (132, BRFID_TRAY)),
-            ("write_spool_metadata", (132, {"uid": "d34e4e39"}))]
+            ("write_spool_metadata", (132, {"uid": "d34e4e39", "tag_format": "bambu"}))]
         assert sp._bound_uid == {2: "d34e4e39"}
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
@@ -586,7 +586,7 @@ class TestBambuSpoolmanBindByUidBg:
         unit.afc.reactor.run_callbacks()
         assert unit.afc.spool.calls == [("set_spoolID", (lane, 132), {})]
         assert client.calls == [("write_spool_metadata",
-                                 (132, {"uid": "d34e4e39"}))]
+                                 (132, {"uid": "d34e4e39", "tag_format": "bambu"}))]
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: spool 132 carries tray UID "
                       "4e3177c3 but this tag says "
@@ -605,7 +605,7 @@ class TestBambuSpoolmanBindByUidBg:
         unit.afc.reactor.run_callbacks()
         assert unit.afc.spool.calls == [("set_spoolID", (lane, 77), {})]
         assert client.calls == [("write_spool_metadata",
-                                 (77, {"uid": "aabbccdd"}))]
+                                 (77, {"uid": "aabbccdd", "tag_format": "bambu"}))]
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
                       "77 by UID aabbccdd (no tag profile decoded)")]

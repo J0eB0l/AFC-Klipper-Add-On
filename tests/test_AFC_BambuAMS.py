@@ -3050,7 +3050,7 @@ class TestAfcBambuAMSCmdAFCBambuScan:
         assert client.asked == [("search_spools",), ("search_spools",)]
         assert unit.afc.spool.calls == [("set_spoolID", (lane, 136), {})]
         assert client.calls == [("write_spool_metadata",
-                                 (136, {"uid": "95f2c30c"}))]
+                                 (136, {"uid": "95f2c30c", "tag_format": "bambu"}))]
         assert unit.logger.messages == [
             self._verdict(3, "read", seq=2, res=1, **tagged),
             ("debug", "Bambu_AMS_1: lane15 tag -- PLA Basic GFA00 "
@@ -5269,7 +5269,7 @@ class TestAfcBambuAMSPrimeScanBaseline:
             ("set_spoolID", (lane, 71), {"save_vars": False}),
             ("set_spoolID", (lane, 200), {})]
         assert client.calls == [("write_spool_metadata",
-                                 (200, {"uid": "5EED0001"}))]
+                                 (200, {"uid": "5EED0001", "tag_format": "bambu"}))]
         by = (f"tray UID {self.REEL}" if tray else "UID 5EED0001")
         assert unit.logger.messages == self._link_replaced(
             f"Spoolman records this {what} on spool 200") + [
@@ -7212,7 +7212,7 @@ class TestAfcBambuAMSClaim:
         assert client.searches == 2, "one lookup for this claim"
         assert unit.afc.spool.calls == [("set_spoolID", (lane, sid), {})]
         assert client.calls == [("write_spool_metadata",
-                                 (sid, {"uid": shown.lower()}))]
+                                 (sid, {"uid": shown.lower(), "tag_format": "bambu"}))]
         assert unit.logger.messages == [
             self._looking(shown),
             ("debug", f"AMS: matched lane15 to Spoolman spool {sid} "
@@ -8842,7 +8842,7 @@ class TestAfcBambuAMSOnStatus:
                           f"scan of lane15, which ended the scan; lane15 is "
                           f"left as it is. Run AFC_BAMBU_SCAN LANE=lane15 to "
                           f"scan it again")
-    METADATA_136 = ("write_spool_metadata", (136, {"uid": _P2_UID15}))
+    METADATA_136 = ("write_spool_metadata", (136, {"uid": _P2_UID15, "tag_format": "bambu"}))
 
     @staticmethod
     def _unread(slot: int = 3) -> LogLine:
@@ -9069,7 +9069,7 @@ class TestAfcBambuAMSOnStatus:
         assert (lane.spool_id, lane.material, lane.color, lane.sub_type) == (
             200, "PETG", "#FF0000", "Basic")
         assert client.calls == [
-            ("write_spool_metadata", (200, {"uid": _P2_UID_NEW})),
+            ("write_spool_metadata", (200, {"uid": _P2_UID_NEW, "tag_format": "bambu"})),
             ("set_remaining_weight", (200, 800.0))]
         unit.logger.messages.clear()
         _p2_flap_feed(unit, self._new_reel(ht), dt=1.0, times=5)
@@ -11555,7 +11555,7 @@ class TestAfcBambuAMSSyncLanes:
         unit._spoolman_latched.add(slot)
 
     #: A bind by the tag records the chip on spool 163.
-    UID_163 = ("write_spool_metadata", (163, {"uid": _P3_UID}))
+    UID_163 = ("write_spool_metadata", (163, {"uid": _P3_UID, "tag_format": "bambu"}))
     #: The 89% measurement written to spool 163.
     SET_163 = ("set_remaining_weight", (163, 732.0))
 
@@ -13050,7 +13050,7 @@ class TestAfcBambuAMSSyncLanes:
     #: Spoolman's spool 136 as it stands, weighed.
     WEIGHED = {"remaining_weight": 670.8}
     #: A bind by the tag records the chip on spool 136.
-    UID_136 = ("write_spool_metadata", (136, {"uid": UID15}))
+    UID_136 = ("write_spool_metadata", (136, {"uid": UID15, "tag_format": "bambu"}))
     #: The 74% measurement written to spool 136.
     SET_136 = ("set_remaining_weight", (136, 611.0))
 
@@ -13449,7 +13449,7 @@ class TestAfcBambuAMSSyncLanes:
         lane = unit.lanes["lane15"]
         before = self._as_restored(lane)
         # Nothing is created: the only write is the chip UID recorded on the spool matched.
-        written = ([("write_spool_metadata", (136, {"uid": self.UID15}))]
+        written = ([("write_spool_metadata", (136, {"uid": self.UID15, "tag_format": "bambu"}))]
                    if spoolman == "zero-weight" else [])
         self._frames(unit, 3)
         assert client.searches == 1
