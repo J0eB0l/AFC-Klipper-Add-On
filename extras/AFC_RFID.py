@@ -46,6 +46,7 @@ class SpoolmanClient:
         self._tray_uid_field_ensured = False
         # Whether this Spoolman links tags natively (0.27+).
         self.native_tags: Optional[bool] = None
+        self._version_asked_at: Optional[float] = None
         self._last_scans: Dict[str, Tuple[str, float]] = {}
         self._thread_log = threading.local()
 
@@ -113,10 +114,50 @@ class SpoolmanClient:
 
         :return bool: True when Spoolman answered
         """
+        self._version_asked_at = time.monotonic()
         try:
-            return self._spoolman_proxy("GET", "/v1/info", print_error=False) is not None
+            info = self._spoolman_proxy("GET", "/v1/info", print_error=False)
         except Exception:
             return False
+        if info is None:
+            return False
+        self._learn_native_from_info(info)
+        return True
+
+    #: The first Spoolman release that links tags to spools natively.
+    NATIVE_TAGS_VERSION = (0, 27)
+
+    def _learn_native_from_info(self, info: Any) -> None:
+        """
+        Note whether Spoolman links tags natively, from the version its info reports.
+
+        A spool record says it more surely, so the version only fills in an unknown.
+
+        :param info: Spoolman's /v1/info answer
+        """
+        if (self.native_tags is not None
+            or not isinstance(info, dict)):
+            return
+        version = _version_tuple(info.get("version"))
+        if version is not None:
+            self.native_tags = version >= self.NATIVE_TAGS_VERSION
+
+    #: How long an unanswered version question waits before it is asked again.
+    VERSION_RETRY_S = 60.0
+
+    def has_native_tags(self) -> bool:
+        """
+        Whether this Spoolman links tags natively, asking its version when no record has said yet
+        (an empty Spoolman has no spool record to learn it from).
+
+        :return bool: True when tags can be linked natively
+        """
+        if self.native_tags is None:
+            now = time.monotonic()
+            if (self._version_asked_at is None
+                or now - self._version_asked_at >= self.VERSION_RETRY_S):
+                self.reachable()
+        return bool(self.native_tags)
 
     def search_spools(self, filament_id: Optional[int] = None) -> list:
         """
@@ -145,17 +186,19 @@ class SpoolmanClient:
         if isinstance(record, dict):
             self.native_tags = "tags" in record
 
-    def spools_by_tag(self, uid: Any) -> list:
+    def spools_by_tag(self, uid: Any, archived: bool = False) -> list:
         """
         Find the spools Spoolman has this tag linked to, by its indexed lookup.
 
         :param uid: tag UID, any separators or case
+        :param archived: also find an archived spool holding it (Spoolman hides those by default)
         :return list: the spool dicts holding the tag (empty if none or error)
         """
         norm = _norm_uid(uid)
         if not norm:
             return []
-        resp = self._spoolman_proxy("GET", f"/v1/spool?tag={norm}", print_error=False)
+        path = f"/v1/spool?tag={norm}" + ("&allow_archived=true" if archived else "")
+        resp = self._spoolman_proxy("GET", path, print_error=False)
         if not isinstance(resp, list):
             return []
         return [s for s in resp if norm in _spool_tag_uids(s)]
@@ -175,21 +218,34 @@ class SpoolmanClient:
             return []
         return [f for f in resp if norm in _spool_tag_uids(f)]
 
+    def tag_holder_record(self, uid: Any) -> Optional[Tuple[str, dict]]:
+        """
+        Say which spool (archived ones included) or filament a tag is linked to, if any.
+
+        :param uid: tag UID, any separators or case
+        :return Optional[Tuple[str, dict]]: ("spool", record) or ("filament", record), None when
+        the tag is free
+        """
+        spools = self.spools_by_tag(uid, archived=True)
+        if spools:
+            return "spool", spools[0]
+        filaments = self.filaments_by_tag(uid)
+        if filaments:
+            return "filament", filaments[0]
+        return None
+
     def tag_holder(self, uid: Any) -> Optional[Tuple[str, Any]]:
         """
-        Say which spool or filament a tag is linked to, if any.
+        Say which spool (archived ones included) or filament a tag is linked to, if any.
 
         :param uid: tag UID, any separators or case
         :return Optional[Tuple[str, Any]]: ("spool", id) or ("filament", id), None when the tag is
         free
         """
-        spools = self.spools_by_tag(uid)
-        if spools:
-            return "spool", spools[0].get("id")
-        filaments = self.filaments_by_tag(uid)
-        if filaments:
-            return "filament", filaments[0].get("id")
-        return None
+        holder = self.tag_holder_record(uid)
+        if holder is None:
+            return None
+        return holder[0], holder[1].get("id")
 
     def link_spool_tag(self, spool_id: Any, uid: Any,
                        tag_format: Optional[str] = None) -> Optional[dict]:
@@ -206,6 +262,30 @@ class SpoolmanClient:
             body["format"] = tag_format
         return self._spoolman_proxy("POST", f"/v1/spool/{int(spool_id)}/tag", body=body)
 
+    def unlink_spool_tag(self, spool_id: Any, uid: Any) -> bool:
+        """
+        Unlink a tag from a spool in Spoolman's own tag records.
+
+        Spoolman answers an unlink with 204 and no body, which moonraker's proxy cannot parse and
+        reports as a failure, so the spool is read back to see whether the tag is gone.
+
+        :param spool_id: Spoolman spool id
+        :param uid: tag UID, any separators or case
+        :return bool: True when the spool no longer holds the tag
+        """
+        norm = _norm_uid(uid)
+        if not norm:
+            return False
+        path = f"/v1/spool/{int(spool_id)}/tag/{norm}"
+        self._spoolman_proxy("DELETE", path, print_error=False, log_failure=False)
+        spool = self._spoolman_proxy("GET", f"/v1/spool/{int(spool_id)}", print_error=False)
+        if (isinstance(spool, dict)
+            and norm not in _spool_tag_uids(spool)):
+            return True
+        self._log().error(f"Spoolman DELETE {path} failed; spool #{spool_id} still holds tag "
+                          f"{norm}")
+        return False
+
     def ensure_tag_linked(self, spool_id: Any, spool: Optional[dict], uid: Any,
                           tag_format: Optional[str] = None) -> bool:
         """
@@ -219,18 +299,31 @@ class SpoolmanClient:
         """
         norm = _norm_uid(uid)
         if (not norm
-            or not self.native_tags
-            or not _HEX_UID.fullmatch(norm)
-            or norm in _spool_tag_uids(spool or {})):
+            or not _spoolman_uid_ok(norm)
+            or norm in _spool_tag_uids(spool or {})
+            or not self.has_native_tags()):
             return False
-        holder = self.tag_holder(norm)
+        holder = self.tag_holder_record(norm)
         if holder is not None:
-            if holder != ("spool", spool_id):
-                kind, hid = holder
-                self._log().warning(f"Spoolman: tag {norm} is already linked to {kind} #{hid}, "
+            kind, record = holder
+            hid = record.get("id")
+            if (kind, hid) == ("spool", spool_id):
+                return False
+            if kind == "filament":
+                # The tag names a filament, not one spool: it stays there by design.
+                self._log().debug(f"Spoolman: tag {norm} identifies filament #{hid}, so it "
+                                  f"is not linked to spool #{spool_id}")
+                return False
+            if not record.get("archived"):
+                self._log().warning(f"Spoolman: tag {norm} is already linked to spool #{hid}, "
                                     f"so it was not linked to spool #{spool_id}. If this spool "
                                     f"is the right one, use Move it here in Spoolman.")
-            return False
+                return False
+            # An archived spool has no use for its tag: the reel it was read on is this one now.
+            if not self.unlink_spool_tag(hid, norm):
+                return False
+            self._log().info(f"Spoolman: moved tag {norm} from archived spool #{hid} to "
+                             f"spool #{spool_id}")
         return self.link_spool_tag(spool_id, norm, tag_format) is not None
 
     #: A reader reporting the same tag again within this many seconds is not reported twice, so a
@@ -252,8 +345,8 @@ class SpoolmanClient:
         """
         norm = _norm_uid(uid)
         if (not norm
-            or not self.native_tags
-            or not _HEX_UID.fullmatch(norm)):
+            or not _spoolman_uid_ok(norm)
+            or not self.has_native_tags()):
             return None
         now = time.monotonic() if now is None else now
         last = self._last_scans.get(reader_id)
@@ -625,29 +718,57 @@ class SpoolmanClient:
                              uid: Optional[str] = None,
                              tag_format: Optional[str] = None) -> Optional[dict]:
         """
-        Write the tag's manufacturing date (-> lot_nr) and NFC UID (-> the 'card_uids' extra field,
-        merged into the spool's existing UID list as comma-separated uppercase hex).
+        Write the tag's manufacturing date (-> lot_nr) and NFC UID.
+
+        On a Spoolman that links tags natively (0.27+) the UID is linked to the spool there, and
+        any UIDs an older AFC kept in the spool's 'card_uids' extra field are moved over to native
+        links too. An older Spoolman keeps the UIDs in 'card_uids' as comma-separated uppercase
+        hex.
 
         :param spool_id: Spoolman spool id to update
         :param lot_nr: Manufacturing date string to store as lot_nr
-        :param uid: NFC tag UID to add to the spool's 'card_uids' list
-        :param tag_format: kind of tag for the native link, e.g.
+        :param uid: NFC tag UID to link to the spool
+        :param tag_format: kind of tag for the native link, e.g. "bambu"
         :return Optional[dict]: PATCH result dict, or None when there is nothing to write
         """
         extra = None
         norm = _norm_uid(uid)
         if norm:
-            self._ensure_spool_fields()
             spool = self.get_spool(spool_id) or {}
-            self.ensure_tag_linked(spool_id, spool, norm, tag_format)
-            uids = _spool_uids(spool)
-            uids.add(norm)
-            extra = {self.SPOOL_EXTRA_CARD_UIDS:
-                     json.dumps(",".join(sorted(uids)))}
+            if self.has_native_tags():
+                self.ensure_tag_linked(spool_id, spool, norm, tag_format)
+                extra = self._migrate_card_uids(spool_id, spool, done=norm)
+            else:
+                self._ensure_spool_fields()
+                uids = _spool_uids(spool)
+                uids.add(norm)
+                extra = {self.SPOOL_EXTRA_CARD_UIDS:
+                         json.dumps(",".join(sorted(uids)))}
         if (lot_nr is None
             and extra is None):
             return None
         return self._patch_spool(spool_id, lot_nr=lot_nr, extra_updates=extra)
+
+    def _migrate_card_uids(self, spool_id: Any, spool: dict,
+                           done: str = "") -> Optional[dict]:
+        """
+        Move the UIDs in a spool's 'card_uids' extra field to native links, then empty the field.
+
+        A UID another spool already holds stays there (it is warned about once, here), and one
+        Spoolman cannot take (not hex) is dropped: native links are the record from now on.
+
+        :param spool_id: Spoolman spool id
+        :param spool: that spool's record, as read before this scan's link
+        :param done: a UID this scan has already linked
+        :return Optional[dict]: extra-field update emptying 'card_uids', or None when it is
+        already empty
+        """
+        legacy = _card_uids(spool)
+        if not legacy:
+            return None
+        for old in sorted(legacy - _spool_tag_uids(spool) - {done}):
+            self.ensure_tag_linked(spool_id, spool, old)
+        return {self.SPOOL_EXTRA_CARD_UIDS: json.dumps("")}
 
     def get_spool(self, spool_id: int) -> Optional[dict]:
         """
@@ -811,6 +932,29 @@ def _norm_uid(uid: Any) -> str:
 _CARD_UIDS_FIELD = SpoolmanClient.SPOOL_EXTRA_CARD_UIDS
 #: What Spoolman accepts as a tag UID once separators are stripped.
 _HEX_UID = re.compile(r"[0-9A-F]+")
+
+
+def _spoolman_uid_ok(norm: str) -> bool:
+    """
+    Whether Spoolman takes this normalized UID: hex, whole bytes, at most 64 characters.
+
+    :param norm: UID from _norm_uid
+    :return bool: True when Spoolman accepts it
+    """
+    return (bool(_HEX_UID.fullmatch(norm or ""))
+            and len(norm) % 2 == 0
+            and len(norm) <= 64)
+
+
+def _version_tuple(version: Any) -> Optional[Tuple[int, int]]:
+    """
+    Read (major, minor) from a version string such as "0.27.1".
+
+    :param version: version string
+    :return Optional[Tuple[int, int]]: the pair, or None when it does not parse
+    """
+    m = re.match(r"\s*v?(\d+)\.(\d+)", str(version or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
 _TRAY_UID_FIELD = SpoolmanClient.SPOOL_EXTRA_TRAY_UID
 
 
@@ -936,7 +1080,7 @@ def match_spool_for_tag(client: SpoolmanClient, uid: Any, tray_uid: Any = "") ->
     uid_n = _norm_uid(uid)
     if (not tray
         and uid_n
-        and getattr(client, "native_tags", None)):
+        and _client_native_tags(client)):
         # Spoolman's indexed lookup.
         try:
             hits = client.spools_by_tag(uid_n)
@@ -961,7 +1105,50 @@ def match_spool_for_tag(client: SpoolmanClient, uid: Any, tray_uid: Any = "") ->
         dupe = next((s.get("id") for s in by_tray
                      if spool is None or s.get("id") != spool.get("id")), None)
         return spool, False, dupe
-    return (by_uid[0] if by_uid else None), False, None
+    if by_uid:
+        return by_uid[0], False, None
+    if (uid_n
+        and _client_native_tags(client)):
+        # A tag can name a filament rather than one spool: its only spool is this reel.
+        _filament, fil_spools = filament_for_tag(client, uid_n)
+        if len(fil_spools) == 1:
+            return fil_spools[0], False, None
+    return None, False, None
+
+
+def _client_native_tags(client: Any) -> bool:
+    """
+    Whether a Spoolman client links tags natively, asking the server once when unknown.
+
+    :param client: SpoolmanClient (or anything with a native_tags attribute)
+    :return bool: True when tags can be linked natively
+    """
+    ask = getattr(client, "has_native_tags", None)
+    if callable(ask):
+        return bool(ask())
+    return bool(getattr(client, "native_tags", None))
+
+
+def filament_for_tag(client: Any, uid: Any) -> Tuple[Optional[dict], list]:
+    """
+    Find the filament a tag is linked to in Spoolman, and that filament's spools.
+
+    :param client: SpoolmanClient used for the lookups
+    :param uid: tag UID
+    :return Tuple[Optional[dict], list]: (filament or None, its non-archived spools)
+    """
+    try:
+        filaments = client.filaments_by_tag(uid)
+    except Exception:
+        return None, []
+    if not filaments:
+        return None, []
+    filament = filaments[0]
+    try:
+        spools = client.search_spools(filament_id=filament.get("id"))
+    except Exception:
+        spools = []
+    return filament, spools
 
 
 #: Spool fields the kept record takes from the duplicate when it has none.
@@ -1038,9 +1225,15 @@ def merge_duplicate_spool(client: SpoolmanClient, keep: dict, dupe_id: Any,
 
         # Spoolman lets a tag belong to one spool only, so release the duplicate's native tags
         # before the kept record takes them.
-        moved_tags = sorted(_spool_tag_uids(dupe) - _spool_tag_uids(keep))
-        for uid in moved_tags:
-            client._spoolman_proxy("DELETE", f"/v1/spool/{int(dupe_id)}/tag/{uid}")
+        native = client.has_native_tags()
+        released = sorted(_spool_tag_uids(dupe) - _spool_tag_uids(keep))
+        for uid in released:
+            client.unlink_spool_tag(dupe_id, uid)
+        # On a native Spoolman the UIDs an older AFC kept in card_uids are linked too.
+        moved_tags = released
+        if native:
+            moved_tags = sorted(u for u in (_spool_uids(dupe) | _card_uids(keep))
+                                - _spool_tag_uids(keep) if _spoolman_uid_ok(u))
 
         body: Dict[str, Any] = {}
         extra = dict(keep.get("extra") or {})
@@ -1048,8 +1241,11 @@ def merge_duplicate_spool(client: SpoolmanClient, keep: dict, dupe_id: Any,
             if extra.get(key) in (None, ""):
                 extra[key] = value
         uids = _spool_uids(keep) | _spool_uids(dupe)
-        if uids:
-            extra[_CARD_UIDS_FIELD] = json.dumps(",".join(sorted(uids)))
+        if not native:
+            if uids:
+                extra[_CARD_UIDS_FIELD] = json.dumps(",".join(sorted(uids)))
+        elif extra.get(_CARD_UIDS_FIELD) not in (None, ""):
+            extra[_CARD_UIDS_FIELD] = json.dumps("")
         if tray:
             extra[_TRAY_UID_FIELD] = json.dumps(tray)
         if extra != (keep.get("extra") or {}):
@@ -1140,6 +1336,23 @@ def find_spool_by_uid(client: SpoolmanClient, uid: Any) -> Optional[dict]:
 
 #: Spoolman's free-form tag 'format' for each chip family a reader reports.
 TAG_FORMATS = {"MifareClassic1k": "mifare_classic", "MifareUltralight": "ntag"}
+
+#: Spoolman's tag format for the brands whose read-only tags only their own layout decodes.
+BRAND_TAG_FORMATS = {"bambu": "bambu", "bambu lab": "bambu", "creality": "creality",
+                     "qidi": "qidi", "prusa": "prusa"}
+
+
+def spoolman_tag_format(slot_info: Optional[dict]) -> Optional[str]:
+    """
+    Name a tag the way Spoolman lists tag formats: the brand for a vendor's own read-only tags,
+    else the chip family.
+
+    :param slot_info: decoded tag values (brand, tag_type)
+    :return Optional[str]: the format, or None when nothing says
+    """
+    info = slot_info or {}
+    brand = str(info.get("brand") or "").strip().lower()
+    return BRAND_TAG_FORMATS.get(brand) or TAG_FORMATS.get(info.get("tag_type") or "")
 
 
 def scan_reader(lane_name: str) -> Tuple[str, str]:
@@ -1945,6 +2158,19 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
             except Exception as e:
                 logger.debug(f"{prefix}: filament backfill skipped: {e}")
 
+        tag_filament = None
+        if (spool is None
+            and scanned_uid
+            and _client_native_tags(moonraker)):
+            # A tag linked to a filament names the filament, not one spool.
+            tag_filament, fil_spools = filament_for_tag(moonraker, scanned_uid)
+            if (tag_filament is not None
+                and fil_spools):
+                logger.info(f"{prefix}: tag UID {scanned_uid} identifies filament "
+                            f"#{tag_filament.get('id')}, which has {len(fil_spools)} spools; "
+                            f"pick this lane's spool by hand")
+                return
+
         if spool is None:
             # Unmatched: create only when permitted and the tag has a UID to re-match on.
             if not (allow_create and scanned_uid):
@@ -1956,8 +2182,9 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                        " (set 'auto_spoolman_create: True' to create one)"))
                 return
             has_color = bool(color_hex) or (is_multi and bool(scanned_colors))
-            if (not material
-                or not has_color):
+            if (tag_filament is None
+                and (not material
+                     or not has_color)):
                 missing = ", ".join(
                     m for m, ok in (("material", bool(material)),
                                     ("colour", has_color)) if not ok)
@@ -1966,40 +2193,48 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                 return
 
             vendor_id = None
-            if brand:
+            if (brand
+                and tag_filament is None):
                 vendor = moonraker.get_or_create_vendor(brand)
                 if vendor:
                     vendor_id = vendor.get("id")
             filament_name = build_filament_name(brand, material, sub_type)
             if not filament_name:
                 filament_name = material or "Unknown"
-            filament = moonraker.find_filament(
-                vendor_id, filament_name, material or None,
-                color_hex=color_hex if not is_multi else None,
-                multi_color_hexes=scanned_colors if is_multi else None)
-            if filament is not None:
-                logger.info(f"{prefix}: new spool of filament #{filament.get('id')} "
-                            f"({filament_name}) in Spoolman")
+            if tag_filament is not None:
+                filament = tag_filament
+                filament_name = filament.get("name") or filament_name
+                logger.info(f"{prefix}: tag UID {scanned_uid} identifies filament "
+                            f"#{filament.get('id')} ({filament_name}); new spool of it in "
+                            f"Spoolman")
             else:
-                filament = moonraker.create_filament(
-                    name=filament_name,
-                    vendor_id=vendor_id,
-                    material=material or None,
-                    density=density,
-                    diameter=diameter,
+                filament = moonraker.find_filament(
+                    vendor_id, filament_name, material or None,
                     color_hex=color_hex if not is_multi else None,
-                    multi_color_hexes=scanned_colors if is_multi else None,
-                    settings_extruder_temp=ext_temp,
-                    settings_bed_temp=bed_temp,
-                    weight=net_weight,
-                    article_number=sku or None,
-                )
-                if filament is None:
-                    logger.warning(f"{prefix}: Spoolman create_filament FAILED for "
-                                   f"'{filament_name}', check Spoolman/moonraker")
-                    return
-                log_new_filament(logger, prefix, filament, brand, material, color_hex, diameter,
-                                 ext_temp, bed_temp, sku)
+                    multi_color_hexes=scanned_colors if is_multi else None)
+                if filament is not None:
+                    logger.info(f"{prefix}: new spool of filament #{filament.get('id')} "
+                                f"({filament_name}) in Spoolman")
+                else:
+                    filament = moonraker.create_filament(
+                        name=filament_name,
+                        vendor_id=vendor_id,
+                        material=material or None,
+                        density=density,
+                        diameter=diameter,
+                        color_hex=color_hex if not is_multi else None,
+                        multi_color_hexes=scanned_colors if is_multi else None,
+                        settings_extruder_temp=ext_temp,
+                        settings_bed_temp=bed_temp,
+                        weight=net_weight,
+                        article_number=sku or None,
+                    )
+                    if filament is None:
+                        logger.warning(f"{prefix}: Spoolman create_filament FAILED for "
+                                       f"'{filament_name}', check Spoolman/moonraker")
+                        return
+                    log_new_filament(logger, prefix, filament, brand, material, color_hex,
+                                     diameter, ext_temp, bed_temp, sku)
 
             filament_id = (filament or {}).get("id")
             if filament_id is None:
@@ -2057,7 +2292,7 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                 or uid):
                 moonraker.write_spool_metadata(
                     spool_id, lot_nr=mfg_date, uid=uid,
-                    tag_format=TAG_FORMATS.get(slot_info.get("tag_type") or ""))
+                    tag_format=spoolman_tag_format(slot_info))
             if (scanned_tray
                 and not by_tray
                 and not tray_settled):
@@ -2158,7 +2393,7 @@ def _report_lane_scan(afc: Any, lane: Any, slot_info: dict) -> None:
     :param slot_info: decoded tag values (uid, tag_type)
     """
     report_tag_scan(_cached_spoolman_client(afc), getattr(lane, "name", ""), slot_info.get("uid"),
-                    TAG_FORMATS.get(slot_info.get("tag_type") or ""))
+                    spoolman_tag_format(slot_info))
 
 
 def sync_rfid_to_spoolman(afc: Any, lane: Any, slot_info: dict, logger: Any, prefix: str,
