@@ -2264,6 +2264,52 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             return False, moved, True
         return True, moved + max(0.0, float(result.get("mm", 0.0))), False
 
+    def load_then_home(self, lane: AFCLane, distance: float, assist_active: AssistActive,
+                       endstop, gcmd: AFCGcmd) -> tuple:
+        """
+        Like afcUnit.load_then_home, but the fast leg toward the onboard TurtleNeck also stops
+        on the board the moment the TurtleNeck fills. A plain fast move can't see it, so with a
+        bowden length close to the gears it ran into them at long_moves_speed. A fill during the
+        fast leg is then checked like the end of the slow leg (back off, push again), at
+        short_moves_speed.
+
+        :param lane: Lane to load
+        :param distance: Hub to toolhead, mm
+        :param assist_active: Espooler setting for the feed
+        :param endstop: Endstop the slow leg homes to
+        :param gcmd: Command context errors are reported through
+        :return tuple: (homed, distance moved, AFCMoveWarning) like afcUnit.load_then_home
+        """
+        if (not (self.afc.homing_enabled and self.afc.home_to_tool)
+                or not lane.load_then_home_var
+                or distance <= lane.load_undershoot
+                or lane.extruder_obj.tool_start != "buffer"
+                or lane.status == AFCLaneState.CALIBRATING
+                or self.endstop_switch(lane, endstop) != "tn_adv"
+                or self.switches.get("tn_adv")):
+            # A TurtleNeck already full when the feed starts can't show where the gears are.
+            return super().load_then_home(lane, distance, assist_active, endstop, gcmd=gcmd)
+        self.select_lane(lane, gcmd=gcmd)
+        load_length = distance - lane.load_undershoot
+        speed, accel = lane.get_speed_accel(SpeedMode.LONG)
+        assist = lane.get_active_assist(load_length, assist_active)
+        end, moved = self.fw_move(lane, load_length, speed, accel, assist, until="tn_adv",
+                                  gcmd=gcmd)
+        moved = abs(moved)
+        if end == "triggered":
+            self.logger.info(f"{lane.name}: the TurtleNeck filled {load_length - moved:.0f} mm "
+                             "before the end of the fast feed, checking the filament is at "
+                             "the extruder")
+            speed, accel = lane.get_speed_accel(SpeedMode.SHORT)
+            remaining = distance + float(lane.homing_overshoot or 0.0) - moved
+            homed, total, error = self._verify_at_extruder(lane, remaining, speed, accel, moved,
+                                                           True, assist, gcmd=gcmd)
+            return homed, total, AFCMoveWarning.ERROR if error else AFCMoveWarning.NONE
+        if end not in ("done", "no_trigger"):
+            return False, moved, AFCMoveWarning.ERROR
+        return lane.move_to(distance - load_length, SpeedMode.SHORT, assist_active=assist_active,
+                            endstop=endstop, use_homing=True, gcmd=gcmd)
+
     def move_to_hub(self, lane: AFCLane, dist: float, dir: MoveDirection,
                     use_homing: bool = True, speed_mode: SpeedMode = SpeedMode.HUB,
                     assist_active: AssistActive = AssistActive.DYNAMIC, *,
