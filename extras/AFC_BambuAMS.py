@@ -181,10 +181,9 @@ from extras.AFC_BambuAMS_firmware import (  # noqa: E402
     manager as firmware_manager,
     pull_back_answer,
     pull_back_frame,
-    PULL_BACK_FIRMWARE,
     PULL_BACK_MM,
+    takes_pull_back,
     version_answer,
-    version_key,
     version_query,
     )
 
@@ -8844,8 +8843,7 @@ class afcBambuAMS(afcUnit):
         """
         if (self._bridge is None
             or self._pull_back_misses >= PULL_BACK_TRIES
-            or self.fw_model != "AMS08"
-            or version_key(self.fw_version) < PULL_BACK_FIRMWARE):
+            or not takes_pull_back(self.fw_version, self.fw_model)):
             return
         lo, hi = PULL_BACK_MM
         want = int(round(min(max(mm, lo), hi)))

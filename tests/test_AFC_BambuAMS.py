@@ -29062,6 +29062,12 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         assert unit._pull_back_misses == 0
 
+    def test_the_v10_4_build_takes_the_length_too(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, self.PULLS_300, version="10.40.00.01")
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert unit._bridge.sent == self.TO_RETRACT[:4] + [self.PULL_BACK, self.RETRACT,
+                                                           self.STOP]
+
     def test_a_length_past_the_bmcus_range_is_sent_at_its_end(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch)
         unit.afc_unload_bowden_length = 8000.0
@@ -29071,6 +29077,8 @@ class TestAfcBambuAMSUnitUnloadLane:
 
     @pytest.mark.parametrize("version, model", [
         ("10.40.00.00", "AMS08"),   # a BMCU on a firmware that pulls back its own length
+        ("10.50.00.00", "AMS08"),   # V10.5, which pulls back its own length
+        ("10.40.00.01", "N3F05"),   # not an AMS 1 model
         ("00.00.06.49", "AMS08"),   # an AMS 1
         ("11.00.00.01", "N3F05"),   # not an AMS 1 model
         (None, None),               # not read yet
