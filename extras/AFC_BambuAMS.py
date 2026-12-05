@@ -930,6 +930,14 @@ PULL_BACK_MARGIN_S = 10.0
 #: A BMCU neither measures a spool nor reads its tag, so these start off on one unless the config
 #: sets them.
 BMCU_OFF = ("measure_on_insert", "auto_scan")
+#: A BMCU feeds on past the toolhead sensor until it stops on its own buffer, with the filament
+#: pressed into the extruder gears as a printer's load leaves it: at most this far and this long,
+#: and it counts as stopped once its odometer gains no more than BMCU_PRESS_STILL_MM in
+#: BMCU_PRESS_STILL_S.
+BMCU_PRESS_MAX_MM = 100.0
+BMCU_PRESS_MAX_S = 5.0
+BMCU_PRESS_STILL_MM = 3.0
+BMCU_PRESS_STILL_S = 0.6
 #: The bridge keeps its last odometer reading once one reaches 10 km. A BMCU's odometer counts from
 #: power on, so a reading this close to that may have stopped moving.
 BMCU_ODOM_TRUST_MM = 9999000.0
@@ -10076,6 +10084,9 @@ class afcBambuAMS(afcUnit):
         cur_lane.disable_buffer()
         self.set_feed_assist(cur_lane, False)
         self.stop()
+        if self._is_bmcu():
+            # A BMCU still in its feed ignores a pull back.
+            self.bridge_finish(cur_lane)
         self._clear_latched_error(cur_lane, "the grip retry")
         start = self._feed_odom_mm(cur_lane)
         # Queued first so the two overlap.
@@ -10144,7 +10155,8 @@ class afcBambuAMS(afcUnit):
         if not self._feed_until_sensor(cur_lane, timeout):
             self.stop()
             return None
-        self.bridge_finish(cur_lane)
+        if not self._is_bmcu():
+            self.bridge_finish(cur_lane)
         mark = self._grip_mark()
         self._advance_into_extruder(cur_lane, cur_extruder)
         return mark
@@ -10385,9 +10397,14 @@ class afcBambuAMS(afcUnit):
                 return True
             if (sensor
                 and self._toolhead_sensor_triggered(cur_lane)):
-                self.stop()  # so the AMS can't retract it
-                # It keeps climbing once the extruder takes over.
-                self._load_odom_at_sensor = self._feed_odom_mm(cur_lane)
+                if self._is_bmcu():
+                    # It keeps climbing once the extruder takes over.
+                    self._load_odom_at_sensor = self._feed_odom_mm(cur_lane)
+                    self._press_to_gears(cur_lane)
+                    self.stop()
+                else:
+                    self.stop()  # so the AMS can't retract it
+                    self._load_odom_at_sensor = self._feed_odom_mm(cur_lane)
                 gate_s = (f" ({self._describe_gate(gate)})"
                           if gate is not None else "")
                 # AFC's load path narrates a clean load.
@@ -10615,7 +10632,9 @@ class afcBambuAMS(afcUnit):
             waited = self._wait_arrival_settle()
         self._log_delta(f"Bambu: unit settled ({waited:.2f}s of "
                         f"{self.arrival_assist_delay_s:.2f}s)")
-        self.set_feed_assist(cur_lane, True)  # hold mode:4 via AP2 sync
+        if not self._is_bmcu():
+            # A BMCU still holds its feed against the gears, which pushes as the extruder pulls.
+            self.set_feed_assist(cur_lane, True)  # hold mode:4 via AP2 sync
         if tool_stn > bite:
             afc.move_e_pos(tool_stn - bite, speed, "tool stn")
             self._log_delta(f"Bambu: tool_stn queued ({tool_stn - bite:.0f}mm @ {speed:.0f}mm/s)")
@@ -10911,8 +10930,9 @@ class afcBambuAMS(afcUnit):
         # The bowden feed is the biggest and most variable part (it includes AMS retries).
         self._log_delta("Bambu: fed to toolhead sensor")
 
-        # mode-07 "STEP7:finish" so the load commits.
-        self.bridge_finish(cur_lane)
+        # mode-07 "STEP7:finish" so the load commits. A BMCU's waits until the extruder has it.
+        if not self._is_bmcu():
+            self.bridge_finish(cur_lane)
         if (lite
             and getattr(self, "_lite_fault_err", None) is not None):
             # A sensorless AMS Lite flagged a stall at the gears: clear it, hold the tray.
@@ -11004,6 +11024,14 @@ class afcBambuAMS(afcUnit):
             afc.error.handle_lane_failure(cur_lane, cause, pause=afc.function.in_print(),
                                           gcmd=gcmd)
             return False
+        if self._is_bmcu():
+            # The extruder has it now, so the BMCU leaves its feed for the follow.
+            try:
+                afc.toolhead.wait_moves()
+            except Exception:
+                pass
+            self.bridge_finish(cur_lane)
+            self.set_feed_assist(cur_lane, True)
         cur_lane.loaded_to_hub = True
         cur_lane.status = AFCLaneState.TOOL_LOADED
         self._failed_load_lane = None
@@ -11839,6 +11867,41 @@ class afcBambuAMS(afcUnit):
         except Exception:
             return None  # no tray selected yet, or a torn frame
         return odom if bmcu else -odom
+
+    def _press_to_gears(self, lane: Any) -> Optional[float]:
+        """
+        Keep a BMCU's feed running past the toolhead sensor until it stops on its own buffer, so the
+        filament is pressed into the extruder gears before they turn.
+
+        :param lane: the lane being loaded
+        :return float: how far it fed past the sensor in mm, or None when its odometer cannot be read
+        """
+        reactor = self.afc.reactor
+        start = self._feed_odom_mm(lane)
+        if start is None:
+            return None
+        now = reactor.monotonic()
+        end = now + BMCU_PRESS_MAX_S
+        top, still_since = start, now
+        why = f"after {BMCU_PRESS_MAX_S:.0f}s"
+        while now < end:
+            reactor.pause(now + 0.1)
+            now = reactor.monotonic()
+            pos = self._feed_odom_mm(lane)
+            if pos is None:
+                continue
+            if pos - start >= BMCU_PRESS_MAX_MM:
+                top, why = pos, f"at the {BMCU_PRESS_MAX_MM:.0f}mm limit"
+                break
+            if pos > top + BMCU_PRESS_STILL_MM:
+                top, still_since = pos, now
+            elif now - still_since >= BMCU_PRESS_STILL_S:
+                why = "on its own buffer"
+                break
+        fed = top - start
+        self.logger.debug(f"{self.name}: {lane.name} pressed {fed:.0f}mm past the toolhead sensor, "
+                          f"stopped {why}")
+        return fed
 
     def _hold_odom_start(self, lane: Any) -> None:
         """
