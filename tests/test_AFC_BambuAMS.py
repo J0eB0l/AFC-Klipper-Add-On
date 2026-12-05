@@ -45,7 +45,7 @@ from extras.AFC_BambuAMS import (
     prep_lane_state,
     unit_env,
 )
-from extras.AFC_BambuAMS_firmware import AmsFirmware
+from extras.AFC_BambuAMS_firmware import AmsFirmware, crc8, crc16
 from extras.AFC_BambuAMS_rfid import BambuSpoolman
 import extras.AFC_BambuAMS_rfid as rfid_mod
 from extras.AFC_lane import AFCLaneState
@@ -29039,6 +29039,25 @@ class TestAfcBambuAMSUnitUnloadLane:
                         "200mm"),
             self.DEADLINE]
 
+    def test_the_wait_lasts_the_bmcus_whole_pull_back(self, monkeypatch):
+        # Kicked again mid pull back, a BMCU feeds the filament forward. 5000mm at 50mm/s + 10s.
+        head = bytes((0x3D, 0xC0, 0x0B))
+        frame = head + bytes((crc8(head), 0x7C, 0x00, 0x88, 0x13, 0x01))
+        pulls_5000 = (frame + crc16(frame).to_bytes(2, "little")).hex()
+        unit, lane = self._bmcu(monkeypatch, pulls_5000)
+        unit.afc_unload_bowden_length = 5000.0
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        assert ("debug", "Bambu_AMS_1: the BMCU pulls back 5000mm") in unit.logger.messages
+        assert ("debug", "Bambu_AMS_1: move ended on the DEADLINE (110s) -- no signal "
+                         "arrived") in unit.logger.messages
+
+    def test_a_unit_not_told_a_length_keeps_the_usual_ceiling(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, version="10.40.00.00")
+        unit.afc_unload_bowden_length = 5000.0
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        assert ("debug", "Bambu_AMS_1: move ended on the DEADLINE (35s) -- no signal "
+                         "arrived") in unit.logger.messages
+
     def test_silence_twice_stops_the_sending(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch)
         silent = ("debug", "Bambu_AMS_1: no answer to the pull back length (bus id 0x00), so "
@@ -32370,6 +32389,27 @@ class TestAfcBambuAMSBmcu:
         bridge.status = _p6_frame(odom=2500, seltray=0)
         assert unit._feed_odom_mm(lane) == 2500.0
         assert unit.logger.messages == []
+
+    def test_a_reading_kept_from_before_a_restart_is_not_the_start(self, monkeypatch):
+        # The bridge still holds the lane's last reading from before the BMCU restarted.
+        bridge = FakeBridge(status=_p6_frame(odom=6900, seltray=0))
+        unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
+        lane = unit.lanes["lane1"]
+        unit._hold_odom_start(lane)
+        assert (unit._load_odom_held, unit._load_odom_start) == (6900.0, None)
+        _p6_at(unit, 100.2, lambda: setattr(
+            bridge, "status", _p6_frame(odom=1132, seltray=0)))
+        _p6_at(unit, 100.6, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2813, seltray=0)))
+        assert unit._feed_until_sensor(lane, 5.0) is True
+        assert (unit._load_odom_start, unit._load_odom_at_sensor) == (1132.0, 2813.0)
+        assert unit._path_measurement() == (1681.0, "odometer")
+
+    def test_another_unit_starts_from_its_reading_at_the_start(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, model="ams1",
+                        bridge=FakeBridge(status=_p6_frame(odom=40, seltray=0)))
+        unit._hold_odom_start(unit.lanes["lane1"])
+        assert (unit._load_odom_held, unit._load_odom_start) == (None, 40.0)
 
     def test_a_load_starts_where_it_first_reads_the_lane(self, monkeypatch):
         bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))

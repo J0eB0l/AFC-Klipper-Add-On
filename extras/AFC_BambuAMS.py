@@ -978,6 +978,10 @@ GRIP_RETRIES = 1
 #: wait for that answer, and how many unanswered unloads in a row before it is sent no more.
 PULL_BACK_WAIT_S = 1.0
 PULL_BACK_TRIES = 2
+#: The slowest a BMCU pulls back, in mm/s (its firmware runs at 60), and the time added on top, so an
+#: unload waits out the whole pull back before it checks the toolhead or kicks the unit again.
+PULL_BACK_MMPS = 50.0
+PULL_BACK_MARGIN_S = 10.0
 #: A BMCU neither measures a spool nor reads its tag, so these start off on one unless the config
 #: sets them.
 BMCU_OFF = ("measure_on_insert", "auto_scan")
@@ -8834,17 +8838,18 @@ class afcBambuAMS(afcUnit):
         """
         return self._move("feed", lane, mm, mmps if mmps is not None else NOMINAL_MMPS)
 
-    def _set_pull_back(self, mm: float) -> None:
+    def _set_pull_back(self, mm: float) -> Optional[int]:
         """
         Tell a BMCU that takes its pull back length from the host to pull back ``mm`` on this
         unload. Any other unit pulls back what its own firmware does, so it is sent nothing.
 
         :param mm: the unload length, in mm
+        :return int: the length the BMCU pulls back, in mm, or None when it was not told one
         """
         if (self._bridge is None
             or self._pull_back_misses >= PULL_BACK_TRIES
             or not takes_pull_back(self.fw_version, self.fw_model)):
-            return
+            return None
         lo, hi = PULL_BACK_MM
         want = int(round(min(max(mm, lo), hi)))
         unit_id = mc_id_for_index(self.ams_index)
@@ -8864,7 +8869,7 @@ class afcBambuAMS(afcUnit):
             self._pull_back_misses += 1
             self.logger.debug(f"{self.name}: no answer to the pull back length (bus id "
                               f"0x{unit_id:02x}), so it pulls back its own length")
-            return
+            return None
         self._pull_back_misses = 0
         now, taken = got
         if taken:
@@ -8872,6 +8877,7 @@ class afcBambuAMS(afcUnit):
         else:
             self.logger.warning(f"{self.name}: the BMCU refused a pull back of {want}mm and "
                                 f"pulls back {now}mm")
+        return now
 
     def retract(self, lane: Any, mm: float, mmps: Optional[float] = None) -> bool:
         """
@@ -9820,7 +9826,8 @@ class afcBambuAMS(afcUnit):
 
     def _wait_move(self, mm: float, mmps: Optional[float] = None, fault_mark: Optional[int] = None,
                    accept_switch_finish: bool = False,
-                   accept_tray_release: Optional[int] = None) -> bool:
+                   accept_tray_release: Optional[int] = None,
+                   max_s: float = MOVE_DEADLINE_MAX_S) -> bool:
         """
         Wait for a bridge move to finish, preferring the AMS's own report.
 
@@ -9832,6 +9839,7 @@ class afcBambuAMS(afcUnit):
         :param accept_tray_release: The AMS slot this move is retracting. The unit letting go of
         that tray ends the wait, as narrated or, from a unit that does not narrate it, as its status
         frame shows it: no tray selected, the bay still and its hub clear
+        :param max_s: the longest the wait may run, in seconds
         :return bool: True if the AMS reported a successful completion; False if it reported a stall
         or nothing arrived before the timeout
         """
@@ -9852,7 +9860,7 @@ class afcBambuAMS(afcUnit):
         speed = DEADLINE_MMPS if mmps is None else clamp_speed(mmps, MAX_MMPS)
         duration = (abs(mm) / speed) if speed > 0 else 0.0
         # The estimate is a lower bound on how long the AMS may take.
-        deadline_s = min(duration * 2.0 + 5.0, MOVE_DEADLINE_MAX_S)
+        deadline_s = min(duration * 2.0 + 5.0, max_s)
         bridge = self._bridge
         start_seq = bridge.last_finish()[0] if bridge is not None else 0
         # So a previous load's switch cannot end this wait.
@@ -10587,8 +10595,11 @@ class afcBambuAMS(afcUnit):
                                   f"unit runs its own recovery while the request continues")
             if (getattr(self, "_load_odom_start", None) is None
                 and self._is_bmcu()):
-                # A BMCU reads its odometer once it selects the lane, so the load starts there.
-                self._load_odom_start = self._feed_odom_mm(cur_lane)
+                # A BMCU reads its odometer once it selects the lane and answers this load, so the
+                # load starts at its first reading other than the one held at the start.
+                pos = self._feed_odom_mm(cur_lane)
+                if pos != getattr(self, "_load_odom_held", None):
+                    self._load_odom_start = pos
             if (not lite
                 and self._printer_arrival(cur_lane, gate)):
                 return True
@@ -10932,7 +10943,7 @@ class afcBambuAMS(afcUnit):
                          and self.afc_bowden_length != DEFAULT_BOWDEN_MM)
                      else None)
         self._load_overfed = None
-        self._load_odom_start = self._feed_odom_mm(cur_lane)
+        self._hold_odom_start(cur_lane)
         self._load_odom_at_sensor = None
         # So a reading left from an earlier load is not adopted as this one's.
         self._load_t0 = afc.reactor.monotonic()
@@ -11026,7 +11037,7 @@ class afcBambuAMS(afcUnit):
             if not _hot:
                 self.rehome()  # ~3 s mode-0F/0E reset
             # The odometer moves with the re-home.
-            self._load_odom_start = self._feed_odom_mm(cur_lane)
+            self._hold_odom_start(cur_lane)
             self._load_full_path = False
             self.feed(cur_lane, feed_dist)
             loaded = self._feed_until_sensor(cur_lane, timeout, limit_mm, expect_mm)
@@ -11752,11 +11763,16 @@ class afcBambuAMS(afcUnit):
                                                   gcmd=gcmd)
                     return False
                 return self._finish_unload(cur_lane, gcmd)
-            self._set_pull_back(retract_dist)
+            pulled = self._set_pull_back(retract_dist)
+            # A BMCU pulls back slower than the usual ceiling allows, and kicking it mid pull back
+            # sends the filament forward again.
+            wait_max = MOVE_DEADLINE_MAX_S
+            if pulled:
+                wait_max = max(wait_max, pulled / PULL_BACK_MMPS + PULL_BACK_MARGIN_S)
             self.retract(cur_lane, retract_dist)
             # The sensor check below decides whether the filament is home.
             self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
-                            accept_tray_release=self._slot_of(cur_lane))
+                            accept_tray_release=self._slot_of(cur_lane), max_s=wait_max)
 
             # Three checks, two re-kicks.
             RETRIES = 2
@@ -11796,7 +11812,8 @@ class afcBambuAMS(afcUnit):
                     break
                 self.select_lane(cur_lane, gcmd=gcmd)
                 self.retract(cur_lane, retract_dist)
-                self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True)
+                self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
+                                max_s=wait_max)
             if not cleared:
                 if latched:
                     # A latched unit polls a retract it will never finish.
@@ -12042,6 +12059,19 @@ class afcBambuAMS(afcUnit):
         except Exception:
             return None  # no tray selected yet, or a torn frame
         return odom if bmcu else -odom
+
+    def _hold_odom_start(self, lane: Any) -> None:
+        """
+        Take the odometer a load starts from. A BMCU's is left to the feed loop, because the bridge
+        keeps the last reading it had, even one from before the BMCU restarted.
+
+        :param lane: the lane being loaded
+        """
+        pos = self._feed_odom_mm(lane)
+        if self._is_bmcu():
+            self._load_odom_held, self._load_odom_start = pos, None
+        else:
+            self._load_odom_held, self._load_odom_start = None, pos
 
     def _load_fed_mm(self, lane: Any) -> Optional[float]:
         """

@@ -4086,6 +4086,15 @@ class TestBambuBridgeHandleLine:
         assert bridge.logger.messages == [("debug", line)]
         assert bridge.logger.file_only == [line]
 
+    def test_a_raw_frame_and_its_window_are_written(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, narration=True)
+        bridge.send({"cmd": "raw", "hex": "3DC50B", "us": 100000})
+        bridge.handle_line(json.dumps({"evt": "raw", "tx": 3, "rx": "3DC50B3DC00B"}))
+        assert bridge._nar_lg.messages == [
+            ("debug", '0x---- u? {"evt":"tx","dir":"raw","hex":"3DC50B"}'),
+            ("debug", '0x---- u? {"evt":"tx","dir":"rawrx","hex":"3DC50B3DC00B"}')]
+        assert bridge.logger.messages == []
+
     def test_a_slow_pass_is_logged_to_file_only(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch)
         bridge.handle_line('{"evt":"slow","ms":1460,"rr_ms":1402,"rr_n":31,'
