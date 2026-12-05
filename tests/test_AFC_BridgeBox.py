@@ -16085,6 +16085,21 @@ class TestAfcBridgeBoxPumpPopups:
                                      "// action:prompt_begin AMS removed: Charlie")
         assert m._popup_queue == []
 
+    def test_the_switch_offer_waits_for_the_other_popups(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        m._queue_popup(("switch", "chain1"))
+        m._queue_popup(("removed", D, "Charlie"))
+        _p6_quiet(m)
+        m._pump_popups(50.0)
+        # The switch offer stays until answered, so it would hide what comes after it.
+        assert _p6_console(m)[0] == ("respond_raw",
+                                     "// action:prompt_begin AMS removed: Charlie")
+        assert (m._popup_queue, m._popup_active_until) == ([("switch", "chain1")], 70.0)
+        _p6_quiet(m)
+        m._pump_popups(70.0)
+        assert _p6_console(m) == _FS_OFFER
+        assert (m._popup_queue, m._popup_active_until) == ([], 90.0)
+
     #: CCCC's queued offer of 01.02.03.05 to Bravo, which runs 01.02.03.04.
     BRAVO_OFFER = ("firmware", C, "Bravo", "01.02.03.04",
                    {"version": "01.02.03.05", "file": ""})

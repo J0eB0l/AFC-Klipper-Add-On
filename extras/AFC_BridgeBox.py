@@ -5803,6 +5803,10 @@ class afcBridgeBox:
             if (ev[0] in ("firmware", "switch")
                 and self._is_printing()):
                 continue
+            # The switch offer stays until it is answered, so it goes after the others.
+            if (ev[0] == "switch"
+                and any(e[0] != "switch" for e in q)):
+                continue
             q.remove(ev)
             if ev[0] == "firmware":
                 self._prompt_firmware(*ev[1:])
