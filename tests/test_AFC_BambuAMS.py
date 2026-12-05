@@ -45,7 +45,7 @@ from extras.AFC_BambuAMS import (
     prep_lane_state,
     unit_env,
 )
-from extras.AFC_BambuAMS_firmware import AmsFirmware
+from extras.AFC_BambuAMS_firmware import AmsFirmware, crc8, crc16
 from extras.AFC_BambuAMS_rfid import BambuSpoolman
 import extras.AFC_BambuAMS_rfid as rfid_mod
 from extras.AFC_lane import AFCLaneState
@@ -27834,6 +27834,25 @@ class TestAfcBambuAMSUnitUnloadLane:
             ("warning", "Bambu_AMS_1: the BMCU refused a pull back of 300mm and pulls back "
                         "200mm"),
             self.DEADLINE]
+
+    def test_the_wait_lasts_the_bmcus_whole_pull_back(self, monkeypatch):
+        # Kicked again mid pull back, a BMCU feeds the filament forward. 5000mm at 50mm/s + 10s.
+        head = bytes((0x3D, 0xC0, 0x0B))
+        frame = head + bytes((crc8(head), 0x7C, 0x00, 0x88, 0x13, 0x01))
+        pulls_5000 = (frame + crc16(frame).to_bytes(2, "little")).hex()
+        unit, lane = self._bmcu(monkeypatch, pulls_5000)
+        unit.afc_unload_bowden_length = 5000.0
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        assert ("debug", "Bambu_AMS_1: the BMCU pulls back 5000mm") in unit.logger.messages
+        assert ("debug", "Bambu_AMS_1: move ended on the DEADLINE (110s) -- no signal "
+                         "arrived") in unit.logger.messages
+
+    def test_a_unit_not_told_a_length_keeps_the_usual_ceiling(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, version="10.40.00.00")
+        unit.afc_unload_bowden_length = 5000.0
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        assert ("debug", "Bambu_AMS_1: move ended on the DEADLINE (35s) -- no signal "
+                         "arrived") in unit.logger.messages
 
     def test_silence_twice_stops_the_sending(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch)
