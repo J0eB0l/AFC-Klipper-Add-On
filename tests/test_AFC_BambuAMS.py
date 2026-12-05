@@ -26936,6 +26936,36 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert unit.afc.afcDeltaTime.messages == _P6_ARRIVAL_MARKS
         assert unit.logger.messages == [self.KICKED, self.ARRIVED]
 
+    def test_a_bmcu_is_finished_once_the_extruder_has_it(self, monkeypatch):
+        # Until then it holds its own feed against the gears.
+        unit, lane = self._rig(monkeypatch, model="ht", sensor=[False, False, True])
+        unit.fw_version, unit.fw_model = "10.40.00.01", "AMS08"
+        rig_send = unit._bridge.on_send
+        pushed = []
+
+        def on_send(bridge: FakeBridge, frame: dict) -> None:
+            rig_send(bridge, frame)
+            if frame["cmd"] in ("raw", "assist"):
+                pushed.append(any(m[2] == "tool stn" for m in unit.afc.e_moves))
+        unit._bridge.on_send = on_send
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        assert unit._bridge.sent == [self.SELECT, self.BULK] + self.ARRIVAL
+        assert pushed == [True] * 4
+        assert lane.status == AFCLaneState.TOOL_LOADED
+
+    def test_another_unit_is_finished_before_the_push(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch, model="ht", sensor=[False, False, True])
+        rig_send = unit._bridge.on_send
+        pushed = []
+
+        def on_send(bridge: FakeBridge, frame: dict) -> None:
+            rig_send(bridge, frame)
+            if frame["cmd"] in ("raw", "assist"):
+                pushed.append(any(m[2] == "tool stn" for m in unit.afc.e_moves))
+        unit._bridge.on_send = on_send
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        assert pushed == [False] * 4
+
     def test_an_idle_ht_still_rehomes_a_stalled_load(self, monkeypatch):
         unit, lane = self._rig(monkeypatch, model="ht",
                                values={"load_recover_attempts": 1})
@@ -29074,6 +29104,23 @@ class TestAfcBambuAMSUnitUnloadLane:
         lane.tool_loaded = True
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
+
+    def test_a_length_lost_on_the_bus_goes_out_again(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch)
+        rig_send = unit._bridge.on_send
+        raws: List[dict] = []
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            rig_send(br, frame)
+            if frame["cmd"] == "raw":
+                raws.append(frame)
+                if len(raws) == 2:   # the first is lost, the second answered
+                    br._last_raw_reply = frame["hex"] + self.PULLS_300
+        unit._bridge.on_send = on_send
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert raws == [self.PULL_BACK, self.PULL_BACK]
+        assert ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm") in unit.logger.messages
+        assert unit._pull_back_misses == 0
 
     def test_an_answer_ends_a_run_of_silence(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
@@ -32411,6 +32458,92 @@ class TestAfcBambuAMSBmcu:
         unit._hold_odom_start(unit.lanes["lane1"])
         assert (unit._load_odom_held, unit._load_odom_start) == (None, 40.0)
 
+    def test_it_presses_on_past_the_sensor_until_its_own_buffer_stops_it(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=2000, seltray=0))
+        unit = self._bmcu(monkeypatch, bridge=bridge)
+        t0 = unit.reactor.now
+        _p6_at(unit, t0 + 0.15, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2030, seltray=0)))
+        _p6_at(unit, t0 + 0.35, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2060, seltray=0)))
+        assert unit._press_to_gears(unit.lanes["lane1"]) == 60.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1 pressed 60mm past the toolhead sensor, stopped on its "
+                      "own buffer")]
+
+    def test_its_press_stops_at_the_limit(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=2000, seltray=0))
+        unit = self._bmcu(monkeypatch, bridge=bridge)
+        t0 = unit.reactor.now
+        for i in range(1, 8):
+            _p6_at(unit, t0 + 0.15 * i, lambda mm=2000 + 25 * i: setattr(
+                bridge, "status", _p6_frame(odom=mm, seltray=0)))
+        assert unit._press_to_gears(unit.lanes["lane1"]) == 100.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1 pressed 100mm past the toolhead sensor, stopped at the "
+                      "100mm limit")]
+
+    def test_no_odometer_means_no_press(self, monkeypatch):
+        unit = self._bmcu(monkeypatch, bridge=FakeBridge(status=_p6_frame(odom=2000, seltray=255)))
+        assert unit._press_to_gears(unit.lanes["lane1"]) is None
+        assert unit.logger.messages == []
+
+    def _stepping(self, monkeypatch: pytest.MonkeyPatch, steps: Sequence[float],
+                  forward: float = 0.0) -> Tuple[afcBambuAMS, Any, FakeBridge]:
+        """
+        :param steps: how far each pull back the unit is sent moves it back, in order
+        :param forward: how far it feeds forward again after each pull back
+        :return tuple: (unit, lane1, bridge), the odometer at 2800mm
+        """
+        bridge = FakeBridge(status=_p6_frame(odom=2800, seltray=0))
+        unit = self._bmcu(monkeypatch, bridge=bridge)
+        moves = list(steps)
+        pos = [2800.0]
+
+        def on_send(b: FakeBridge, frame: dict) -> None:
+            if (frame["cmd"] != "retract"
+                    or not moves):
+                return
+            step = moves.pop(0)
+            t = unit.reactor.now
+            for i in range(1, 5):
+                mm = pos[0] - step * i / 4
+                _p6_at(unit, t + 0.2 * i, lambda mm=mm: setattr(
+                    b, "status", _p6_frame(odom=mm, seltray=0)))
+            pos[0] -= step
+            if forward:
+                pos[0] += forward
+                _p6_at(unit, t + 1.2, lambda mm=pos[0]: setattr(
+                    b, "status", _p6_frame(odom=mm, seltray=0)))
+        bridge.on_send = on_send
+        return unit, unit.lanes["lane1"], bridge
+
+    def test_it_is_asked_again_until_the_whole_length_is_back(self, monkeypatch):
+        unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 10)
+        unit.retract(lane, 1611)
+        assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 1600.0
+        assert [f["mm"] for f in bridge.sent if f["cmd"] == "retract"] == [
+            1611, 1411, 1211, 1011, 811, 611, 411, 211]
+        assert unit.logger.messages[-1] == (
+            "debug", "Bambu_AMS_1: lane1 pulled back 1600 of 1611mm in 8 pull back(s)")
+
+    def test_it_stops_at_its_own_lane_sensor(self, monkeypatch):
+        unit, lane, bridge = self._stepping(monkeypatch, [200.0, 200.0, 5.0, 200.0])
+        unit.retract(lane, 1611)
+        assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 405.0
+        assert len([f for f in bridge.sent if f["cmd"] == "retract"]) == 3
+        assert unit.logger.messages[-1] == (
+            "debug", "Bambu_AMS_1: lane1 pulled back 405mm, to the BMCU's own lane sensor")
+
+    def test_a_unit_fed_forward_again_is_not_asked_again(self, monkeypatch):
+        unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 3, forward=200.0)
+        unit.retract(lane, 1611)
+        assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 200.0
+        assert len([f for f in bridge.sent if f["cmd"] == "retract"]) == 1
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: the BMCU fed lane1 forward again after pulling it back "
+                        "200mm. Bridge firmware AFC-3.05 or later stops that.")]
+
     def test_a_load_starts_where_it_first_reads_the_lane(self, monkeypatch):
         bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
         unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
@@ -32426,4 +32559,6 @@ class TestAfcBambuAMSBmcu:
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: feeding lane1 to sensor (kick 1); letting the AMS run its "
                       "own retry"),
+            ("debug", "Bambu_AMS_1: lane1 pressed 0mm past the toolhead sensor, stopped on its "
+                      "own buffer"),
             ("debug", "Bambu_AMS_1: lane1 reached the toolhead sensor after 1 feed kick(s)")]
