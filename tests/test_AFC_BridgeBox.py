@@ -15980,6 +15980,77 @@ class TestAfcBridgeBoxQueuePopup:
         assert _p6_log(m) == []
 
 
+class _P6Feeder:
+    """A U1 feeder ([filament_feed <module>]) with two channels."""
+
+    def __init__(self, module: str, channels: Sequence[int],
+                 auto: bool = True) -> None:
+        """
+        :param module: its name, left or right
+        :param channels: the extruder index of each channel
+        :param auto: whether automatic loading starts on
+        """
+        self.module_name = module
+        self.filament_ch = list(channels)
+        self.auto = [auto] * len(channels)
+
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+        """:return dict: per extruder, whether automatic loading is off"""
+        return {f"extruder{idx}": {"disable_auto": not self.auto[ch]}
+                for ch, idx in enumerate(self.filament_ch)}
+
+
+class TestAfcBridgeBoxQuietU1Feeders:
+    """A head the chain feeds has the U1's own automatic loading turned off."""
+
+    @staticmethod
+    def _fed(tmp_path, monkeypatch, auto: bool = True,
+             claim: bool = True) -> Tuple[afcBridgeBox, _P6Feeder]:
+        """:return tuple: the chain, with a left feeder on extruder 0 and 1"""
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        if claim:
+            assert m._claim_pool_unit(C, "boxed", "callback") is not None
+        feeder = _P6Feeder("left", [0, 1], auto=auto)
+        m.printer.add_object("filament_feed left", feeder)
+        m.printer.gcode.scripts.clear()
+        return m, feeder
+
+    def test_a_fed_head_has_automatic_loading_turned_off(self, tmp_path,
+                                                         monkeypatch):
+        m, _feeder = self._fed(tmp_path, monkeypatch)
+        m._quiet_u1_feeders()
+        m.printer.reactor.run_callbacks()
+        assert m.printer.gcode.scripts == ["FEED_AUTO MODULE=left CHANNEL=0 AUTO=0"]
+
+    def test_a_head_already_off_is_left_alone(self, tmp_path, monkeypatch):
+        m, _feeder = self._fed(tmp_path, monkeypatch, auto=False)
+        m._quiet_u1_feeders()
+        m.printer.reactor.run_callbacks()
+        assert m.printer.gcode.scripts == []
+
+    def test_a_chain_with_no_unit_leaves_the_feeder_alone(self, tmp_path,
+                                                          monkeypatch):
+        m, _feeder = self._fed(tmp_path, monkeypatch, claim=False)
+        m._quiet_u1_feeders()
+        m.printer.reactor.run_callbacks()
+        assert m.printer.gcode.scripts == []
+
+    def test_one_command_waits_at_a_time(self, tmp_path, monkeypatch):
+        m, _feeder = self._fed(tmp_path, monkeypatch)
+        m._quiet_u1_feeders()
+        m._quiet_u1_feeders()
+        m.printer.reactor.run_callbacks()
+        assert m.printer.gcode.scripts == ["FEED_AUTO MODULE=left CHANNEL=0 AUTO=0"]
+
+    def test_a_claim_turns_it_off(self, tmp_path, monkeypatch):
+        m, feeder = self._fed(tmp_path, monkeypatch, claim=False)
+        ext = m.printer.lookup_object("AFC_extruder extruder")
+        ext.no_lanes = True
+        assert m._claim_pool_unit(C, "boxed", "callback") is not None
+        m.printer.reactor.run_callbacks()
+        assert "FEED_AUTO MODULE=left CHANNEL=0 AUTO=0" in m.printer.gcode.scripts
+
+
 class TestAfcBridgeBoxPumpPopups:
     """One queued popup shows per hold."""
 

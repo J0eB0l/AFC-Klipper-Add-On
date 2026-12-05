@@ -4942,6 +4942,10 @@ class afcBridgeBox:
                 except Exception:
                     pass
         try:
+            self._quiet_u1_feeders()
+        except Exception:
+            pass
+        try:
             if self._roster_source == "scout":
                 bridge = getattr(self, "_bridge", None) or self._ensure_bridge()
             else:
@@ -6979,6 +6983,97 @@ class afcBridgeBox:
             self._free_stand_in(tc)
             self.logger.debug(f"{self.name}: {ext.name} left standalone mode "
                               f"(claimed lanes attached)")
+        self._quiet_u1_feeders()
+
+    def _fed_extruders(self) -> List[Any]:
+        """
+        The extruders this chain's units feed: each one a lane of the chain is attached to, and
+        each outlet of its filament switch once a lane of the chain is.
+
+        :return list: AFC_extruder objects, each once
+        """
+        afc = self.printer.lookup_object("AFC", None)
+        names = {str(pu.get("name")) for pu in getattr(self, "_pool_units", None) or []}
+        found: Dict[int, Any] = {}
+        for lane in list((getattr(afc, "lanes", None) or {}).values()):
+            ext = getattr(lane, "extruder_obj", None)
+            if (getattr(lane, "unit", None) not in names
+                or getattr(lane, "unassigned", False)
+                or ext is None
+                or lane.name not in (getattr(ext, "lanes", None) or {})):
+                continue
+            found[id(ext)] = ext
+        if found:
+            for _name, switch in self.printer.lookup_objects("AFC_BridgeBox_switch"):
+                if getattr(switch, "chain", None) is not self:
+                    continue
+                for name in switch.extruders():
+                    ext = self.printer.lookup_object(f"AFC_extruder {name}", None)
+                    if ext is not None:
+                        found[id(ext)] = ext
+        return list(found.values())
+
+    def _u1_feeder(self, ext: Any) -> Optional[Tuple[Any, int, Dict[str, Any]]]:
+        """
+        The U1 feeder channel ([filament_feed left|right]) that loads an extruder.
+
+        :param ext: an AFC_extruder
+        :return tuple: (feeder, channel, channel status), None where no feeder loads it
+        """
+        kext = getattr(ext, "toolhead_extruder", None)
+        idx = getattr(kext, "extruder_index", None)
+        if idx is None:
+            suffix = str(getattr(ext, "th_extruder_name", None) or "extruder")[len("extruder"):]
+            idx = int(suffix) if suffix.isdigit() else 0
+        for _name, feeder in self.printer.lookup_objects("filament_feed"):
+            chans = list(getattr(feeder, "filament_ch", None) or [])
+            if idx not in chans:
+                continue
+            try:
+                st = feeder.get_status(self.printer.get_reactor().monotonic()).get(
+                    f"extruder{idx}") or {}
+            except Exception:
+                return None
+            return feeder, chans.index(idx), st
+        return None
+
+    def _quiet_u1_feeders(self) -> None:
+        """
+        Turn off the U1's own automatic loading on every head this chain feeds. With it on, the
+        head's feeder grabs the filament a unit pushes in as soon as its sensor sees it and loads
+        it itself, against the unit.
+        """
+        # Only a U1 has a feeder.
+        if not self.printer.lookup_objects("filament_feed"):
+            return
+        pending = getattr(self, "_feed_auto_pending", None)
+        if pending is None:
+            pending = self._feed_auto_pending = set()
+        for ext in self._fed_extruders():
+            found = self._u1_feeder(ext)
+            if found is None:
+                continue
+            feeder, channel, st = found
+            module = getattr(feeder, "module_name", None)
+            key = (module, channel)
+            if (not module
+                or st.get("disable_auto", True)
+                or key in pending):
+                continue
+            pending.add(key)
+            cmd = f"FEED_AUTO MODULE={module} CHANNEL={channel} AUTO=0"
+
+            def _off(_et, cmd=cmd, key=key, ext_name=ext.name):
+                try:
+                    self.printer.lookup_object("gcode").run_script(cmd)
+                    self.logger.info(f"{self.name}: turned off the U1's automatic loading on "
+                                     f"{ext_name}, which this chain's units feed.")
+                except Exception as e:
+                    self.logger.debug(f"{self.name}: {cmd} failed ({e}); trying again shortly")
+                finally:
+                    pending.discard(key)
+
+            self.printer.get_reactor().register_callback(_off)
 
     def _free_stand_in(self, lane: Optional[Any]) -> None:
         """
