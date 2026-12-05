@@ -30280,6 +30280,27 @@ class TestAfcBambuAMSBmcu:
         assert unit._feed_odom_mm(lane) == 2500.0
         assert unit.logger.messages == []
 
+    def test_a_reading_kept_from_before_a_restart_is_not_the_start(self, monkeypatch):
+        # The bridge still holds the lane's last reading from before the BMCU restarted.
+        bridge = FakeBridge(status=_p6_frame(odom=6900, seltray=0))
+        unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
+        lane = unit.lanes["lane1"]
+        unit._hold_odom_start(lane)
+        assert (unit._load_odom_held, unit._load_odom_start) == (6900.0, None)
+        _p6_at(unit, 100.2, lambda: setattr(
+            bridge, "status", _p6_frame(odom=1132, seltray=0)))
+        _p6_at(unit, 100.6, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2813, seltray=0)))
+        assert unit._feed_until_sensor(lane, 5.0) is True
+        assert (unit._load_odom_start, unit._load_odom_at_sensor) == (1132.0, 2813.0)
+        assert unit._path_measurement() == (1681.0, "odometer")
+
+    def test_another_unit_starts_from_its_reading_at_the_start(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, model="ams1",
+                        bridge=FakeBridge(status=_p6_frame(odom=40, seltray=0)))
+        unit._hold_odom_start(unit.lanes["lane1"])
+        assert (unit._load_odom_held, unit._load_odom_start) == (None, 40.0)
+
     def test_a_load_starts_where_it_first_reads_the_lane(self, monkeypatch):
         bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
         unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])

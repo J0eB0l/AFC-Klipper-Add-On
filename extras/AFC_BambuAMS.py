@@ -10369,8 +10369,11 @@ class afcBambuAMS(afcUnit):
                                   f"unit runs its own recovery while the request continues")
             if (getattr(self, "_load_odom_start", None) is None
                 and self._is_bmcu()):
-                # A BMCU reads its odometer once it selects the lane, so the load starts there.
-                self._load_odom_start = self._feed_odom_mm(cur_lane)
+                # A BMCU reads its odometer once it selects the lane and answers this load, so the
+                # load starts at its first reading other than the one held at the start.
+                pos = self._feed_odom_mm(cur_lane)
+                if pos != getattr(self, "_load_odom_held", None):
+                    self._load_odom_start = pos
             if (not lite
                 and self._printer_arrival(cur_lane, gate)):
                 return True
@@ -10714,7 +10717,7 @@ class afcBambuAMS(afcUnit):
                          and self.afc_bowden_length != DEFAULT_BOWDEN_MM)
                      else None)
         self._load_overfed = None
-        self._load_odom_start = self._feed_odom_mm(cur_lane)
+        self._hold_odom_start(cur_lane)
         self._load_odom_at_sensor = None
         # So a reading left from an earlier load is not adopted as this one's.
         self._load_t0 = afc.reactor.monotonic()
@@ -10808,7 +10811,7 @@ class afcBambuAMS(afcUnit):
             if not _hot:
                 self.rehome()  # ~3 s mode-0F/0E reset
             # The odometer moves with the re-home.
-            self._load_odom_start = self._feed_odom_mm(cur_lane)
+            self._hold_odom_start(cur_lane)
             self._load_full_path = False
             self.feed(cur_lane, feed_dist)
             loaded = self._feed_until_sensor(cur_lane, timeout, limit_mm, expect_mm)
@@ -11830,6 +11833,19 @@ class afcBambuAMS(afcUnit):
         except Exception:
             return None  # no tray selected yet, or a torn frame
         return odom if bmcu else -odom
+
+    def _hold_odom_start(self, lane: Any) -> None:
+        """
+        Take the odometer a load starts from. A BMCU's is left to the feed loop, because the bridge
+        keeps the last reading it had, even one from before the BMCU restarted.
+
+        :param lane: the lane being loaded
+        """
+        pos = self._feed_odom_mm(lane)
+        if self._is_bmcu():
+            self._load_odom_held, self._load_odom_start = pos, None
+        else:
+            self._load_odom_held, self._load_odom_start = None, pos
 
     def _load_fed_mm(self, lane: Any) -> Optional[float]:
         """
