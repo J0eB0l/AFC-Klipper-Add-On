@@ -921,6 +921,8 @@ GRIP_RETRIES = 1
 #: wait for that answer, and how many unanswered unloads in a row before it is sent no more.
 PULL_BACK_WAIT_S = 1.0
 PULL_BACK_TRIES = 2
+#: Sends of the pull back length on one unload before it counts as unanswered.
+PULL_BACK_SENDS = 2
 #: The slowest a BMCU pulls back, in mm/s (its firmware runs at 60), and the time added on top, so an
 #: unload waits out the whole pull back before it checks the toolhead or kicks the unit again.
 PULL_BACK_MMPS = 50.0
@@ -8696,18 +8698,22 @@ class afcBambuAMS(afcUnit):
         lo, hi = PULL_BACK_MM
         want = int(round(min(max(mm, lo), hi)))
         unit_id = mc_id_for_index(self.ams_index)
-        with self._bridge._lock:
-            self._bridge._last_raw_reply = ""
-        self._bridge.send({"cmd": "raw", "hex": pull_back_frame(unit_id, want), "us": 100000})
         reactor = self.afc.reactor
-        deadline = reactor.monotonic() + PULL_BACK_WAIT_S
         got = None
-        while (got is None
-               and reactor.monotonic() < deadline):
-            reactor.pause(reactor.monotonic() + 0.05)
+        # A frame can be lost on a busy bus, so it goes out again before it counts as unanswered.
+        for _send in range(PULL_BACK_SENDS):
             with self._bridge._lock:
-                rx = self._bridge._last_raw_reply
-            got = pull_back_answer(rx, unit_id)
+                self._bridge._last_raw_reply = ""
+            self._bridge.send({"cmd": "raw", "hex": pull_back_frame(unit_id, want), "us": 100000})
+            deadline = reactor.monotonic() + PULL_BACK_WAIT_S
+            while (got is None
+                   and reactor.monotonic() < deadline):
+                reactor.pause(reactor.monotonic() + 0.05)
+                with self._bridge._lock:
+                    rx = self._bridge._last_raw_reply
+                got = pull_back_answer(rx, unit_id)
+            if got is not None:
+                break
         if got is None:
             self._pull_back_misses += 1
             self.logger.debug(f"{self.name}: no answer to the pull back length (bus id "

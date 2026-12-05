@@ -27871,6 +27871,23 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
 
+    def test_a_length_lost_on_the_bus_goes_out_again(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch)
+        rig_send = unit._bridge.on_send
+        raws: List[dict] = []
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            rig_send(br, frame)
+            if frame["cmd"] == "raw":
+                raws.append(frame)
+                if len(raws) == 2:   # the first is lost, the second answered
+                    br._last_raw_reply = frame["hex"] + self.PULLS_300
+        unit._bridge.on_send = on_send
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert raws == [self.PULL_BACK, self.PULL_BACK]
+        assert ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm") in unit.logger.messages
+        assert unit._pull_back_misses == 0
+
     def test_an_answer_ends_a_run_of_silence(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
         unit._pull_back_misses = 1
