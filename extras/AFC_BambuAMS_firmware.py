@@ -156,6 +156,8 @@ PULL_BACK_OP = 0x7C
 PULL_BACK_MM = (20, 5000)
 #: The first BMCU firmware (model code AMS08) that takes it.
 PULL_BACK_FIRMWARE = (11, 0, 0, 1)
+#: The V10.4 BMCU build that takes it too.
+PULL_BACK_FIRMWARE_V10 = (10, 40, 0, 1)
 #: A BMCU answers the version query as an AMS 1 (AMS08) on 10.00.00.00 or later; Bambu's own AMS 1
 #: images are 00.xx.
 BMCU_FIRMWARE = (10,)
@@ -246,6 +248,20 @@ def is_bmcu(version: Optional[str], model: Optional[str]) -> bool:
     """
     return (model == "AMS08"
             and version_key(version) >= BMCU_FIRMWARE)
+
+
+def takes_pull_back(version: Optional[str], model: Optional[str]) -> bool:
+    """
+    Whether a unit's firmware takes its pull back length from the host (op 7C).
+
+    :param version: the version it answered, such as 11.00.00.01 or 10.40.00.01
+    :param model: the model code it answered
+    :return bool: True for a BMCU built to take it
+    """
+    if model != "AMS08":
+        return False
+    key = version_key(version)
+    return key >= PULL_BACK_FIRMWARE or key == PULL_BACK_FIRMWARE_V10
 
 
 def updater_dir(printer: Any) -> Optional[str]:
