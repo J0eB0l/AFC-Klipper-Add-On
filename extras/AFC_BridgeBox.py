@@ -5793,8 +5793,10 @@ class afcBridgeBox:
         :param eventtime: reactor time of the watch tick
         """
         q = getattr(self, "_popup_queue", None)
+        # Before PREP the web UIs are not connected yet, so a popup shown then is never seen.
         if (not q
-            or eventtime < getattr(self, "_popup_active_until", 0.0)):
+            or eventtime < getattr(self, "_popup_active_until", 0.0)
+            or not self._prep_settled()):
             return
         for ev in list(q):
             # An update offer and a filament switch offer wait for an idle printer.
