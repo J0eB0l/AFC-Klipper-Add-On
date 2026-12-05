@@ -12427,10 +12427,28 @@ class afcBambuAMS(afcUnit):
             now = reactor.monotonic()
         return True
 
+    def _tag_answered(self, slot: int) -> bool:
+        """
+        Whether the unit has answered the tag scan open on a bay, with a read or with no tag. The
+        measurement that may follow is not waited for.
+
+        :param slot: 0-based AMS slot index on this unit
+        :return bool: True once the tag answer is in
+        """
+        if self._scan_notag[slot]:
+            return True
+        info = (self._slots[slot]
+                if 0 <= slot < len(getattr(self, "_slots", []) or [])
+                else None) or {}
+        seq = info.get("scan_seq")
+        return (seq is not None
+                and seq != (getattr(self, "_scan_seq0", None) or {}).get(slot)
+                and info.get("scan_res") == 1)
+
     def _wait_scan(self, slot: Optional[int]) -> float:
         """
-        Wait while the unit scans the spool in a bay, for `SCAN_VERDICT_CAP` at the most: a unit
-        does not feed a spool it is scanning.
+        Wait while the unit reads the tag of the spool in a bay, for `SCAN_VERDICT_CAP` at the
+        most: a unit does not feed a spool it is reading.
 
         :param slot: 0-based AMS slot index on this unit, None for a lane that has none
         :return float: seconds waited
@@ -12440,6 +12458,7 @@ class afcBambuAMS(afcUnit):
         now = began
         while (slot is not None
                and self._scan_t0[slot] is not None
+               and not self._tag_answered(slot)
                and now - began < self.SCAN_VERDICT_CAP):
             reactor.pause(now + 0.5)
             now = reactor.monotonic()

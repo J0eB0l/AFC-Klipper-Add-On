@@ -31707,6 +31707,31 @@ class TestAfcBambuAMSWaitScan:
         assert unit._scan_t0[0] is None
         assert unit.logger.messages == [self._said(7.5)]
 
+    def test_a_bay_that_answered_no_tag_is_not_waited_for(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        unit._scan_notag[0] = True
+        # The measurement that may follow is not waited for.
+        assert unit._wait_scan(0) == 0.0
+        assert unit.reactor.pauses == []
+        assert unit.logger.messages == []
+
+    def test_a_bay_whose_tag_was_read_is_not_waited_for(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        unit._scan_seq0 = {0: 4}
+        unit._slots[0] = {"present": True, "scan_seq": 5, "scan_res": 1}
+        assert unit._wait_scan(0) == 0.0
+        assert unit.reactor.pauses == []
+
+    def test_an_old_read_still_waits_for_the_new_answer(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        unit._scan_seq0 = {0: 5}
+        unit._slots[0] = {"present": True, "scan_seq": 5, "scan_res": 1}
+        _p6_at(unit, 103.2, lambda: unit._scan_notag.__setitem__(0, True))
+        assert unit._wait_scan(0) == pytest.approx(3.5)
+
     def test_a_scan_that_does_not_end_is_waited_for_ninety_seconds(self, monkeypatch):
         unit = _p6_unit(monkeypatch)
         unit._scan_t0[0] = 100.0
