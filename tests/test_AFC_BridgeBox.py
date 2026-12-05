@@ -15180,6 +15180,24 @@ class TestAfcBridgeBoxPumpPopups:
         assert (m._popup_queue, m._popup_active_until) == ([], 131.0)
         assert _p6_log(m) == []
 
+    def test_nothing_shows_before_prep(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        m._queue_popup(("removed", D, "Charlie"))
+        m.printer.afc.prep_done = False
+        m._ready_at = 50.0
+        m.printer.reactor.now = 50.0
+        _p6_quiet(m)
+        m._pump_popups(50.0)
+        # The web UIs connect only after PREP, so the popup keeps its place.
+        assert _p6_console(m) == []
+        assert (m._popup_queue, getattr(m, "_popup_active_until", 0.0)) == (
+            [("removed", D, "Charlie")], 0.0)
+        m.printer.afc.prep_done = True
+        m._pump_popups(51.0)
+        assert _p6_console(m)[0] == ("respond_raw",
+                                     "// action:prompt_begin AMS removed: Charlie")
+        assert m._popup_queue == []
+
     #: CCCC's queued offer of 01.02.03.05 to Bravo, which runs 01.02.03.04.
     BRAVO_OFFER = ("firmware", C, "Bravo", "01.02.03.04",
                    {"version": "01.02.03.05", "file": ""})
