@@ -1603,6 +1603,10 @@ class BambuBridge:
             self._expect_reset = True
         try:
             self._wq.put_nowait((json.dumps(obj) + "\n").encode())
+            if obj.get("cmd") == "raw":
+                # The bridge's echo never sees a raw frame, so the capture gets it here.
+                self._narrate_to_file(f'{{"evt":"tx","dir":"raw","hex":"{obj.get("hex", "")}"}}',
+                                      None, always=True)
             return
         except queue.Full:
             self.logger.warning(f"BridgeBox: write queue full, dropped {obj.get('cmd')}")
@@ -1791,6 +1795,10 @@ class BambuBridge:
         elif obj.get("evt") in ("reply", "raw"):
             with self._lock:
                 self._last_raw_reply = str(obj.get("hex") or obj.get("rx") or "")
+            if obj.get("evt") == "raw":
+                # What the bus carried in the raw frame's window: its own echo, then any reply.
+                self._narrate_to_file(f'{{"evt":"tx","dir":"rawrx","hex":"{obj.get("rx", "")}"}}',
+                                      None, always=True)
         elif obj.get("evt") == "error":
             since = (time.monotonic() - self._connected_t
                      if self._connected_t is not None else None)
