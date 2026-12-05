@@ -809,13 +809,14 @@ class TestAmsFirmwareInit:
 
 
 class TestAmsFirmwareHandleReady:
-    def test_no_updater_reads_nothing(self):
+    def test_the_reads_run_without_the_updater(self):
+        # A BMCU's pull back length and its defaults hang on its version.
         printer = make_printer()
         mgr = AmsFirmware(printer)
         before = list(printer.reactor.timers)
         mgr._handle_ready()
-        assert mgr._timer is None
-        assert printer.reactor.timers == before
+        assert printer.reactor.timers == before + [mgr._timer]
+        assert mgr._timer.callback == mgr._tick
 
     def test_the_updater_starts_the_reads_at_once(self, tmp_path):
         printer = make_printer()
