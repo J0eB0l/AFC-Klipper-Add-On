@@ -396,10 +396,10 @@ class AmsFirmware:
 
     def _handle_ready(self) -> None:
         """
-        Start reading versions, when the updater is set up to use them.
+        Start reading versions. A unit's version tells AFC it is a BMCU and whether it takes its
+        pull back length, so the reads run with or without the updater.
         """
-        if updater_dir(self.printer) is not None:
-            self._timer = self.reactor.register_timer(self._tick, self.reactor.NOW)
+        self._timer = self.reactor.register_timer(self._tick, self.reactor.NOW)
 
     def _units(self) -> List[Any]:
         """
