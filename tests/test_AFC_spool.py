@@ -1111,12 +1111,10 @@ class TestResyncAfcMappingFromExtruderMapTable:
         spool.afc.run_script.assert_not_called()
         assert spool.logger.messages == []
 
-    def test_multiple_lanes_on_same_extruder_resolves_via_currently_loaded_lane(self):
-        """Regression test: lane2 and lane3 both feed extruder0. T2 already
-        points at lane2, whose index matches the screen's target extruder, but
-        lane3 is the one actually loaded there. An index match alone must not
-        be trusted to skip for a unit-attached extruder: the currently loaded
-        lane must still be resolved and compared."""
+    def test_multiple_lanes_on_same_extruder_keeps_the_lane_the_table_left(self):
+        """lane2 and lane3 both feed extruder0 with lane3 loaded. T2 points at
+        lane2 and the table still has T2 on extruder0: the table names an
+        extruder, not a lane, so nothing remapped T2 and it keeps lane2."""
         spool = self._make()
         lane2 = _make_lane("lane2", extruder_index=0)
         lane3 = _make_lane("lane3", extruder_index=0)
@@ -1130,13 +1128,8 @@ class TestResyncAfcMappingFromExtruderMapTable:
         spool.print_task_config_obj.print_task_config_2 = {
             "filament_used_g": [0.0, 0.0, 1.0], "filament_used_mm": [0.0, 0.0, 0.0]}
         spool.resync_afc_mapping_from_extruder_map_table(gcmd="callback")
-        spool._set_map.assert_called_once_with(lane3, lane2, "T2", sync=False)
-        assert spool.logger.messages == [(
-            "warning",
-            "The following mappings were changed from the printer's screen or slicer:\n"
-            "T2 was lane2 (extruder 0), now lane3 (extruder 0).\n"
-            "AFC's mapping has been updated to match."
-        )]
+        spool._set_map.assert_not_called()
+        assert spool.logger.messages == []
 
     def _make_shared_extruder(self, spool, lane2_index):
         """lane0 and lane2 feed extruder0 with lane0 loaded, and the print uses T0 on lane0 and
