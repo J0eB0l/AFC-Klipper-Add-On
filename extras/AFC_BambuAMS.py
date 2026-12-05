@@ -938,6 +938,17 @@ BMCU_PRESS_MAX_MM = 100.0
 BMCU_PRESS_MAX_S = 5.0
 BMCU_PRESS_STILL_MM = 3.0
 BMCU_PRESS_STILL_S = 0.6
+#: A BMCU that did not take the unload length pulls back its own (200mm on most) and is asked again
+#: until the whole length is back: at most BMCU_STEPS_MAX asks, each over once its odometer has held
+#: still BMCU_STEP_STILL_S (or never started within BMCU_STEP_START_S, or ran BMCU_STEP_MAX_S). A
+#: pull back that gains under BMCU_STEP_MIN_MM reached the unit's own lane sensor; one that ends more
+#: than BMCU_STEP_FORWARD_MM ahead of its furthest point back was fed forward again.
+BMCU_STEPS_MAX = 12
+BMCU_STEP_STILL_S = 1.0
+BMCU_STEP_START_S = 3.0
+BMCU_STEP_MAX_S = 20.0
+BMCU_STEP_MIN_MM = 20.0
+BMCU_STEP_FORWARD_MM = 50.0
 #: The bridge keeps its last odometer reading once one reaches 10 km. A BMCU's odometer counts from
 #: power on, so a reading this close to that may have stopped moving.
 BMCU_ODOM_TRUST_MM = 9999000.0
@@ -11572,6 +11583,10 @@ class afcBambuAMS(afcUnit):
                     return False
                 return self._finish_unload(cur_lane, gcmd)
             pulled = self._set_pull_back(retract_dist)
+            # A BMCU that did not take the length pulls back its own, so it is asked again.
+            steps_from = (self._feed_odom_mm(cur_lane)
+                          if (pulled is None
+                              and self._is_bmcu()) else None)
             # A BMCU pulls back slower than the usual ceiling allows, and kicking it mid pull back
             # sends the filament forward again.
             wait_max = MOVE_DEADLINE_MAX_S
@@ -11579,8 +11594,11 @@ class afcBambuAMS(afcUnit):
                 wait_max = max(wait_max, pulled / PULL_BACK_MMPS + PULL_BACK_MARGIN_S)
             self.retract(cur_lane, retract_dist)
             # The sensor check below decides whether the filament is home.
-            self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
-                            accept_tray_release=self._slot_of(cur_lane), max_s=wait_max)
+            if steps_from is not None:
+                self._pull_back_in_steps(cur_lane, retract_dist, steps_from, gcmd)
+            else:
+                self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
+                                accept_tray_release=self._slot_of(cur_lane), max_s=wait_max)
 
             # Three checks, two re-kicks.
             RETRIES = 2
@@ -11867,6 +11885,73 @@ class afcBambuAMS(afcUnit):
         except Exception:
             return None  # no tray selected yet, or a torn frame
         return odom if bmcu else -odom
+
+    def _wait_pull_back_step(self, lane: Any) -> Tuple[Optional[float], Optional[float]]:
+        """
+        Wait out one of a BMCU's own pull backs by its odometer.
+
+        :param lane: the lane pulling back
+        :return tuple: (furthest point back, where it ended) in odometer mm, or (None, None) when the
+        odometer cannot be read
+        """
+        reactor = self.afc.reactor
+        now = reactor.monotonic()
+        end = now + BMCU_STEP_MAX_S
+        ref = low = last = self._feed_odom_mm(lane)
+        since, moved = now, False
+        while now < end:
+            reactor.pause(now + 0.1)
+            now = reactor.monotonic()
+            pos = self._feed_odom_mm(lane)
+            if pos is None:
+                continue
+            if ref is None:
+                ref = low = pos
+            last, low = pos, min(low, pos)
+            if abs(pos - ref) > BMCU_PRESS_STILL_MM:
+                ref, since, moved = pos, now, True
+            elif now - since >= (BMCU_STEP_STILL_S if moved else BMCU_STEP_START_S):
+                break
+        return low, last
+
+    def _pull_back_in_steps(self, lane: Any, want: float, start: float, gcmd: AFCGcmd) -> float:
+        """
+        Pull a BMCU's lane back ``want`` mm through as many of its own pull backs as that takes, for a
+        BMCU that pulls back a fixed length of its own.
+
+        :param lane: the lane being unloaded, its first pull back already sent
+        :param want: the unload length in mm
+        :param start: the odometer before that first pull back
+        :param gcmd: command context the lane select runs through
+        :return float: how far it pulled back, in mm
+        """
+        got, back = 0.0, start
+        for step in range(1, BMCU_STEPS_MAX + 1):
+            low, last = self._wait_pull_back_step(lane)
+            if low is None:
+                return got
+            gained, back = back - low, min(back, low)
+            got = start - back
+            if last - low > BMCU_STEP_FORWARD_MM:
+                self.logger.warning(f"{self.name}: the BMCU fed {lane.name} forward again after "
+                                    f"pulling it back {got:.0f}mm. Bridge firmware AFC-3.05 or "
+                                    f"later stops that.")
+                return got
+            if got >= want - BMCU_STEP_MIN_MM:
+                break
+            if gained < BMCU_STEP_MIN_MM:
+                self.logger.debug(f"{self.name}: {lane.name} pulled back {got:.0f}mm, to the "
+                                  f"BMCU's own lane sensor")
+                return got
+            if step == BMCU_STEPS_MAX:
+                break
+            self.logger.debug(f"{self.name}: {lane.name} pulled back {got:.0f} of {want:.0f}mm; "
+                              f"asking the BMCU for the rest (pull back {step + 1})")
+            self.select_lane(lane, gcmd=gcmd)
+            self.retract(lane, want - got)
+        self.logger.debug(f"{self.name}: {lane.name} pulled back {got:.0f} of {want:.0f}mm in "
+                          f"{step} pull back(s)")
+        return got
 
     def _press_to_gears(self, lane: Any) -> Optional[float]:
         """

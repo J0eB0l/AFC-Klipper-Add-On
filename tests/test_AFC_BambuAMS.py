@@ -30378,6 +30378,62 @@ class TestAfcBambuAMSBmcu:
         assert unit._press_to_gears(unit.lanes["lane1"]) is None
         assert unit.logger.messages == []
 
+    def _stepping(self, monkeypatch: pytest.MonkeyPatch, steps: Sequence[float],
+                  forward: float = 0.0) -> Tuple[afcBambuAMS, Any, FakeBridge]:
+        """
+        :param steps: how far each pull back the unit is sent moves it back, in order
+        :param forward: how far it feeds forward again after each pull back
+        :return tuple: (unit, lane1, bridge), the odometer at 2800mm
+        """
+        bridge = FakeBridge(status=_p6_frame(odom=2800, seltray=0))
+        unit = self._bmcu(monkeypatch, bridge=bridge)
+        moves = list(steps)
+        pos = [2800.0]
+
+        def on_send(b: FakeBridge, frame: dict) -> None:
+            if (frame["cmd"] != "retract"
+                    or not moves):
+                return
+            step = moves.pop(0)
+            t = unit.reactor.now
+            for i in range(1, 5):
+                mm = pos[0] - step * i / 4
+                _p6_at(unit, t + 0.2 * i, lambda mm=mm: setattr(
+                    b, "status", _p6_frame(odom=mm, seltray=0)))
+            pos[0] -= step
+            if forward:
+                pos[0] += forward
+                _p6_at(unit, t + 1.2, lambda mm=pos[0]: setattr(
+                    b, "status", _p6_frame(odom=mm, seltray=0)))
+        bridge.on_send = on_send
+        return unit, unit.lanes["lane1"], bridge
+
+    def test_it_is_asked_again_until_the_whole_length_is_back(self, monkeypatch):
+        unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 10)
+        unit.retract(lane, 1611)
+        assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 1600.0
+        assert [f["mm"] for f in bridge.sent if f["cmd"] == "retract"] == [
+            1611, 1411, 1211, 1011, 811, 611, 411, 211]
+        assert unit.logger.messages[-1] == (
+            "debug", "Bambu_AMS_1: lane1 pulled back 1600 of 1611mm in 8 pull back(s)")
+
+    def test_it_stops_at_its_own_lane_sensor(self, monkeypatch):
+        unit, lane, bridge = self._stepping(monkeypatch, [200.0, 200.0, 5.0, 200.0])
+        unit.retract(lane, 1611)
+        assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 405.0
+        assert len([f for f in bridge.sent if f["cmd"] == "retract"]) == 3
+        assert unit.logger.messages[-1] == (
+            "debug", "Bambu_AMS_1: lane1 pulled back 405mm, to the BMCU's own lane sensor")
+
+    def test_a_unit_fed_forward_again_is_not_asked_again(self, monkeypatch):
+        unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 3, forward=200.0)
+        unit.retract(lane, 1611)
+        assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 200.0
+        assert len([f for f in bridge.sent if f["cmd"] == "retract"]) == 1
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: the BMCU fed lane1 forward again after pulling it back "
+                        "200mm. Bridge firmware AFC-3.05 or later stops that.")]
+
     def test_a_load_starts_where_it_first_reads_the_lane(self, monkeypatch):
         bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
         unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
