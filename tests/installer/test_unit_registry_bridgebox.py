@@ -19,6 +19,7 @@ from installer.unit_registry.units.bridgebox import (
     ConnectionOption,
     PoolOption,
     SerialOption,
+    SwitchOption,
     connection_label,
     list_bridgebox_ports,
 )
@@ -114,6 +115,17 @@ class TestFirstInstall:
     def test_wifi_only_keeps_a_port_the_user_gave(self, printer_tree: PrinterTree) -> None:
         sel = selection(bridgebox_connection="wifi", bridgebox_address="bridge.local:9000")
         assert "serial_port: tcp://bridge.local:9000" in settings(install(printer_tree, sel))
+
+    def test_a_filament_switch_turns_the_pool_switch_line_on(
+        self, printer_tree: PrinterTree
+    ) -> None:
+        lines = settings(install(printer_tree, selection(bridgebox_switch=True)))
+        assert "pool_switch: 1" in lines
+
+    def test_no_filament_switch_leaves_the_pool_switch_line_commented(
+        self, printer_tree: PrinterTree
+    ) -> None:
+        assert "pool_switch: 1" not in settings(install(printer_tree, selection()))
 
     def test_a_file_without_a_final_newline_gets_one(self, printer_tree: PrinterTree) -> None:
         template = printer_tree.afc_path / "templates" / TEMPLATE
@@ -258,6 +270,7 @@ class TestMessageAndRows:
             "Units on this chain : 4 AMS, 8 AMS HT",
             "Connection : WiFi at 10.0.0.9",
             "USB serial port : none (WiFi only)",
+            "Filament switch : No",
         ]
 
     @pytest.mark.parametrize(
@@ -471,3 +484,46 @@ class TestSerialOption:
 
     def test_value_is_the_port_otherwise(self) -> None:
         assert SerialOption().value(selection(bridgebox_serial="/dev/x")) == "/dev/x"
+
+
+class TestSwitchOption:
+    def test_the_note_is_shown_before_the_prompt(self, printer_tree: PrinterTree) -> None:
+        sel = selection()
+        message, console, prompter = activate(SwitchOption(), printer_tree, sel, ["y"])
+        assert [text for _, text in console.messages] == [
+            "A filament switch on this chain's bus is set up from a prompt as soon as it "
+            "answers, and can be plugged in or taken out later, with no restart."
+        ]
+        assert prompter.prompts == [
+            "Will this chain have a filament switch? (y/n, Enter keeps No): "
+        ]
+        assert (message, sel.bridgebox_switch) == ("Filament switch: Yes", True)
+
+    @pytest.mark.parametrize("answer", ["Y", "yes"])
+    def test_yes(self, printer_tree: PrinterTree, answer: str) -> None:
+        sel = selection()
+        activate(SwitchOption(), printer_tree, sel, [answer])
+        assert sel.bridgebox_switch is True
+
+    @pytest.mark.parametrize("answer", ["n", "NO"])
+    def test_no(self, printer_tree: PrinterTree, answer: str) -> None:
+        sel = selection(bridgebox_switch=True)
+        message, _, _ = activate(SwitchOption(), printer_tree, sel, [answer])
+        assert (message, sel.bridgebox_switch) == ("Filament switch: No", False)
+
+    def test_enter_keeps_the_answer(self, printer_tree: PrinterTree) -> None:
+        sel = selection(bridgebox_switch=True)
+        message, _, prompter = activate(SwitchOption(), printer_tree, sel, [""])
+        assert prompter.prompts == [
+            "Will this chain have a filament switch? (y/n, Enter keeps Yes): "
+        ]
+        assert (message, sel.bridgebox_switch) == ("Filament switch: Yes", True)
+
+    def test_anything_else_is_refused(self, printer_tree: PrinterTree) -> None:
+        sel = selection()
+        message, _, _ = activate(SwitchOption(), printer_tree, sel, ["maybe"])
+        assert (message, sel.bridgebox_switch) == (f"{RED}Enter y or n.{NC}", False)
+
+    def test_end_of_input_stops_the_installer(self, printer_tree: PrinterTree) -> None:
+        with pytest.raises(InstallerExit):
+            activate(SwitchOption(), printer_tree, selection(), [])

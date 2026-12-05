@@ -234,6 +234,10 @@ auto_drop: True
 # inserted. It is on by default for every model. Set it False here to turn
 # it off for a model. AFC_BAMBU_CAPSCAN
 # LANE=<lane> measures on demand either way.
+#
+# A BMCU can neither measure a spool nor read its tag, so on one
+# measure_on_insert and auto_scan (the tag scan on insert) start off,
+# unless a section here sets them.
 #[AFC_BridgeBox ht]
 #measure_on_insert: False
 
