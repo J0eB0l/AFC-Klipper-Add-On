@@ -199,6 +199,7 @@ except:
 
 try: from extras.AFC_RFID import (
     apply_filament_defaults,
+    bambu_multi_color,
     bed_temp_for_material,
     build_filament_name,
     default_bed_temp_for_material,
@@ -454,6 +455,8 @@ def bridge_slot_to_info(slot: dict) -> dict:
         "state": slot.get("state") or "empty",
         "material": material,
         "sku": sku,                         # Bambu profile code, e.g.
+        # The tag's material variant id ("A00-M7"), which names its color.
+        "variant_id": slot.get("vid") or None,
         "color": bridge_color_to_rgb(slot.get("color")),
         # A black tag, which "color" cannot say (it maps 000000 to None).
         "color_black": (isinstance(slot.get("color"), str)
@@ -7519,7 +7522,7 @@ class afcBambuAMS(afcUnit):
         """
         afc = getattr(self, "afc", None)
         info = {k: v for k, v in (info or {}).items()
-                if k not in ("material", "sku", "color", "color_hex",
+                if k not in ("material", "sku", "variant_id", "color", "color_hex",
                              "temp_min", "temp_max", "weight",
                              "extruder_temp", "bed_temp")}
         apply_filament_defaults(
@@ -7934,6 +7937,14 @@ class afcBambuAMS(afcUnit):
             lane.filament_name = build_filament_name(BAMBU_BRAND, material, sub_type)
             if color_hex:
                 lane.color = color_hex
+            # The AMS reports a multi-color spool's first color only; Bambu's list has the rest.
+            entry = bambu_multi_color(info)
+            if (entry
+                and entry[1]
+                and not getattr(lane, "multi_color", None)):
+                lane.multi_color = list(entry[1])
+                lane.color_mode = "coaxial" if entry[0] == "coaxial" else "gradient"
+                changed = True
             if tmin is not None:
                 try:
                     lane.extruder_temp = float(tmin)

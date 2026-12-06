@@ -24,6 +24,8 @@ from extras.AFC_RFID import (
     _spool_tag_uids,
     _spool_uids,
     apply_filament_defaults,
+    BAMBU_MULTI_COLORS,
+    bambu_multi_color,
     bed_temp_for_material,
     build_filament_name,
     default_bed_temp_for_material,
@@ -40,12 +42,14 @@ from extras.AFC_RFID import (
     map_tag_to_slot_info,
     match_spool_for_tag,
     merge_duplicate_spool,
+    multi_color_direction,
     prompt_hold_spool,
     resolve_rfid_keys,
     report_tag_scan,
     rgb_array_to_hex,
     scan_reader,
     SpoolmanClient,
+    spoolmandb_multi_color_direction,
     sync_rfid_to_spoolman,
 )
 from extras.AFC_lane import AFCLane
@@ -1849,6 +1853,144 @@ class TestDensityForMaterial:
         assert density_for_material("PLA Basic") == 1.24
 
 
+class TestBambuMultiColor:
+    _DAWN = BAMBU_MULTI_COLORS["A05-M8"]
+    _SOUTH_BEACH = BAMBU_MULTI_COLORS["A05-M1"]
+
+    def test_the_variant_id_names_the_entry(self):
+        assert bambu_multi_color({"variant_id": "A05-M8"}) == (
+            "longitudinal", ("ec984c", "6cd4bc", "a66eb9", "d87694"))
+        assert bambu_multi_color({"variant_id": "a05-t1"}) == (
+            "coaxial", ("ff9425", "c16784"))
+
+    def test_a_bay_record_carries_the_variant_id_as_its_sku(self):
+        assert bambu_multi_color({"sku": "A00-M7"}) == BAMBU_MULTI_COLORS["A00-M7"]
+
+    def test_a_single_color_variant_has_no_entry(self):
+        # PLA Basic Gray, as a real tag spells it.
+        assert bambu_multi_color({"variant_id": "A00-D00", "material_id": "GFA00",
+                                  "multi_color": ["8e9089"]}) is None
+        assert bambu_multi_color({"sku": "A00-D00", "color": "8E9089"}) is None
+
+    def test_a_longer_color_code_is_found_by_its_first_color(self):
+        # Some tags spell the code with an extra digit: the material and first color still match.
+        assert bambu_multi_color({"variant_id": "A00-M00", "multi_color": ["9cdbd9"]}) == (
+            BAMBU_MULTI_COLORS["A00-M0"])
+        assert bambu_multi_color({"sku": "A05-M80", "color": "EC984C"}) == self._DAWN
+
+    def test_the_material_id_and_first_color_find_the_entry(self):
+        assert bambu_multi_color({"material_id": "GFA05",
+                                  "multi_color": ["F772A4", "00918b"]}) == self._SOUTH_BEACH
+        # A Bambu bay's record: the GF code as its sku, one color.
+        assert bambu_multi_color({"sku": "GFA05", "color": "EC984C"}) == self._DAWN
+
+    def test_a_black_first_color_finds_its_entry(self):
+        assert bambu_multi_color({"sku": "GFA05", "color": None, "color_black": True}) == (
+            BAMBU_MULTI_COLORS["A05-T5"])
+
+    def test_a_shared_first_color_gives_the_direction_only(self):
+        # Midnight Blaze and Neon City both start 0047bb.
+        assert bambu_multi_color({"sku": "GFA05", "color": "0047BB"}) == ("coaxial", ())
+
+    def test_another_material_or_color_has_no_entry(self):
+        assert bambu_multi_color({"sku": "GFA00", "color": "F772A4"}) is None
+        assert bambu_multi_color({"sku": "GFA05", "color": "123456"}) is None
+        assert bambu_multi_color({"sku": "GFA05"}) is None
+        assert bambu_multi_color({"color": "F772A4"}) is None
+        assert bambu_multi_color(None) is None
+
+    def test_only_a_bambu_tag_is_looked_up(self):
+        assert bambu_multi_color({"brand": "Bambu Lab", "variant_id": "A05-M1"}) == (
+            self._SOUTH_BEACH)
+        assert bambu_multi_color({"brand": "Elegoo", "variant_id": "A05-M1"}) is None
+        assert bambu_multi_color({"brand": "Elegoo", "material_id": "GFA05",
+                                  "multi_color": ["f772a4"]}) is None
+
+
+class TestMultiColorDirection:
+    def test_bambu_list_beats_the_silk_name(self):
+        # Silk gradients: the old silk rule took them as coaxial.
+        for variant in ("A05-M1", "A05-M4", "A05-M8"):
+            assert multi_color_direction({"variant_id": variant, "material": "PLA",
+                                          "sub_type": "Silk"}) == "longitudinal"
+        assert multi_color_direction({"sku": "GFA05", "color": "0047BB",
+                                      "sub_type": "Silk"}) == "coaxial"
+
+    def test_a_direction_from_spoolmandb_is_used(self):
+        assert multi_color_direction({"brand": "Elegoo", "sub_type": "Silk",
+                                      "multi_color_direction": "longitudinal"}) == (
+            "longitudinal")
+        assert multi_color_direction({"brand": "Elegoo", "sub_type": "Basic",
+                                      "multi_color_direction": "coaxial"}) == "coaxial"
+
+    def test_an_unlisted_bambu_code_goes_by_its_letter(self):
+        assert multi_color_direction({"variant_id": "A00-M9", "sub_type": "Silk"}) == (
+            "longitudinal")
+        assert multi_color_direction({"variant_id": "A05-T8"}) == "coaxial"
+
+    def test_without_any_of_those_silk_is_coaxial(self):
+        assert multi_color_direction({"brand": "Elegoo", "sub_type": "PLA Silk+"}) == "coaxial"
+        assert multi_color_direction({"brand": "Elegoo", "sub_type": "PLA"}) == "longitudinal"
+        assert multi_color_direction(None) == "longitudinal"
+
+
+class TestSpoolmandbMultiColorDirection:
+    _PATH = "/v1/external/filament/search?query=Elegoo%20PLA&limit=100"
+    _RAINBOW = {"id": "elegoo_pla_rainbow", "color_hexes": ["FF0000", "00FF00", "0000FF"],
+                "multi_color_direction": "longitudinal"}
+    _DUAL = {"id": "elegoo_pla_silk_dual", "color_hexes": ["FF0000", "00FF00"],
+             "multi_color_direction": "coaxial"}
+    _TAG = {"brand": "Elegoo", "material": "PLA", "multi_color": ["ff0000", "#0000ff"]}
+
+    def test_the_filament_holding_every_tag_color_gives_the_direction(self):
+        client, moonraker = rfid_spoolman_client({("GET", self._PATH): [
+            self._DUAL, self._RAINBOW, {"color_hex": "FF0000"}]})
+        assert spoolmandb_multi_color_direction(client, self._TAG) == "longitudinal"
+        assert moonraker.calls == [("GET", self._PATH, None, False)]
+
+    def test_filaments_that_disagree_give_nothing(self):
+        client, _ = rfid_spoolman_client({("GET", self._PATH): [self._DUAL, self._RAINBOW]})
+        tag = dict(self._TAG, multi_color=["ff0000", "00ff00"])
+        assert spoolmandb_multi_color_direction(client, tag) is None
+
+    def test_no_matching_filament_gives_nothing(self):
+        client, _ = rfid_spoolman_client({("GET", self._PATH): [self._DUAL]})
+        assert spoolmandb_multi_color_direction(client, self._TAG) is None
+
+    def test_an_answer_is_asked_once(self):
+        client, moonraker = rfid_spoolman_client({("GET", self._PATH): [self._RAINBOW]})
+        for _ in range(3):
+            assert spoolmandb_multi_color_direction(client, self._TAG) == "longitudinal"
+        assert len(moonraker.calls) == 1
+
+    def test_a_failed_search_waits_ten_minutes_before_asking_again(self, monkeypatch):
+        # A Spoolman with no internet that never synced its SpoolmanDB copy fails the search.
+        clock = [100.0]
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        client, moonraker = rfid_spoolman_client()
+        assert spoolmandb_multi_color_direction(client, self._TAG) is None
+        clock[0] += 599.0
+        assert spoolmandb_multi_color_direction(client, self._TAG) is None
+        assert len(moonraker.calls) == 1
+        moonraker.routes[("GET", self._PATH)] = [self._RAINBOW]
+        clock[0] += 1.0
+        assert spoolmandb_multi_color_direction(client, self._TAG) == "longitudinal"
+        assert len(moonraker.calls) == 2
+
+    def test_older_spoolman_is_never_asked(self):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/info"): {"version": "0.25.1"}})
+        assert client.reachable()
+        assert spoolmandb_multi_color_direction(client, self._TAG) is None
+        assert moonraker.calls == [("GET", "/v1/info", None, False)]
+
+    def test_nothing_asked_for_a_bambu_or_single_color_or_unknown_material_tag(self):
+        client, moonraker = rfid_spoolman_client()
+        for tag in (dict(self._TAG, brand=""), dict(self._TAG, brand="Bambu Lab"),
+                    dict(self._TAG, multi_color=["ff0000"]), dict(self._TAG, material="")):
+            assert spoolmandb_multi_color_direction(client, tag) is None
+        assert moonraker.calls == []
+
+
 class TestBuildFilamentName:
     def test_build_filament_name_full(self):
         assert build_filament_name("Bambu", "PLA", "Basic") == "Bambu PLA Basic"
@@ -1926,6 +2068,27 @@ class TestMapTagToSlotInfo:
             **self._DEFAULTS, "uid": "aabb", "tag_type": "MifareClassic1k"}
         assert map_tag_to_slot_info({"uid": "aabb", "tag_type": ""}) == {
             **self._DEFAULTS, "uid": "aabb"}
+
+    def test_map_bambu_codes_and_every_color_of_the_spool(self):
+        # A tag holds two colors; Bambu's list gives all four of Dawn Radiance.
+        info = map_tag_to_slot_info({"filament": {
+            "manufacturer": "Bambu Lab", "variant_id": "A05-M8", "material_id": "GFA05",
+            "color_argb": 0xFFEC984C, "colors_argb": [0xFFEC984C, 0xFF6CD4BC]}})
+        assert info == {**self._DEFAULTS, "brand": "Bambu Lab", "color_hex": "ec984c",
+                        "variant_id": "A05-M8", "material_id": "GFA05",
+                        "multi_color": ["ec984c", "6cd4bc", "a66eb9", "d87694"],
+                        "is_dual_color": True}
+
+    def test_map_bambu_gradient_read_with_one_color_gets_both(self):
+        info = map_tag_to_slot_info({"filament": {
+            "manufacturer": "Bambu Lab", "variant_id": "A00-M7", "color_argb": 0xFFE7C1D5}})
+        assert (info["multi_color"], info["is_dual_color"]) == (["e7c1d5", "8ec9e9"], True)
+
+    def test_map_single_color_bambu_tag_stays_single(self):
+        info = map_tag_to_slot_info({"filament": {
+            "manufacturer": "Bambu Lab", "variant_id": "A00-K0", "material_id": "GFA00",
+            "color_argb": 0xFF000000}})
+        assert (info["multi_color"], info["is_dual_color"]) == (["000000"], False)
 
     def test_map_brand_from_decode_only(self):
         assert map_tag_to_slot_info({"filament": {"manufacturer": "Elegoo"}}) == {
@@ -2536,6 +2699,12 @@ class TestMissingFilamentFields:
         out = _missing_filament_fields({}, {"multi_color": ["#AA0000", "00bb00"],
                                             "sub_type": "PLA Basic"})
         assert out == {"multi_color_hexes": "aa0000,00bb00",
+                       "multi_color_direction": "longitudinal"}
+
+    def test_multi_color_bambu_silk_gradient_is_longitudinal(self):
+        out = _missing_filament_fields({}, {"multi_color": ["f772a4", "00918b"],
+                                            "sub_type": "Silk", "material_id": "GFA05"})
+        assert out == {"multi_color_hexes": "f772a4,00918b",
                        "multi_color_direction": "longitudinal"}
 
     def test_multi_color_silk_is_coaxial(self):
@@ -3151,6 +3320,21 @@ class TestSyncRfidToSpoolman:
         body = afc.moonraker.sent("POST", "/v1/filament")[0]
         assert (body["multi_color_hexes"], body["multi_color_direction"]) == (
             "e7c1d5,8ec9e9", "longitudinal")
+
+    def test_another_brands_multi_color_spool_takes_spoolmandbs_direction(self):
+        # A silk dual-color with no silk rule to go on: SpoolmanDB says how it runs.
+        slot = {"uid": "AABB", "brand": "Elegoo", "material": "PLA", "sub_type": "Silk",
+                "color_hex": "ff0000", "multi_color": ["ff0000", "00ff00"]}
+        # SpoolmanDB search came with Spoolman 0.26.
+        routes = self._routes([], **{
+            "GET /v1/info": {"version": "0.26.0"},
+            "GET /v1/vendor?name=Elegoo": [{"id": 7, "name": "Elegoo"}],
+            "GET /v1/external/filament/search?query=Elegoo%20PLA&limit=100": [
+                {"color_hexes": ["FF0000", "00FF00"], "multi_color_direction": "longitudinal"}]})
+        afc, lane, logger = self._run(slot, routes, allow_create=True)
+        body = afc.moonraker.sent("POST", "/v1/filament")[0]
+        assert (body["multi_color_hexes"], body["multi_color_direction"]) == (
+            "ff0000,00ff00", "longitudinal")
 
     def test_created_filament_no_id_warns(self):
         routes = self._create_routes({"name": "X"})
@@ -4131,6 +4315,15 @@ class TestSpoolmanNativeTagHelpers:
         client._learn_native_tags({"id": 1})
         assert client.has_native_tags() is False
         assert moonraker.calls == []
+
+    @pytest.mark.parametrize("version, search", [
+        ("0.25.1", False), ("0.26.0", True), ("0.27.1", True), ("dev", None)])
+    def test_the_version_says_whether_spoolmandb_can_be_searched(self, version, search):
+        client, _ = rfid_spoolman_client({("GET", "/v1/info"): {"version": version}})
+        # A spool record already said how tags link; the version still answers search.
+        client._learn_native_tags({"id": 1})
+        assert client.reachable() is True
+        assert (client.external_search, client.native_tags) == (search, False)
 
     def test_an_unanswered_version_is_asked_again_after_a_minute(self, monkeypatch):
         client, moonraker = rfid_spoolman_client()

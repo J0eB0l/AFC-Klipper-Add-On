@@ -165,6 +165,8 @@ def rfid_bambu_image(nozzle: float = 0.4, spool_width: int = 6620,
     :return bytes: the 1024-byte image
     """
     d = bytearray(1024)
+    d[16:22] = b"A00-K0"
+    d[24:29] = b"GFA00"
     d[32:35] = b"PLA"
     d[64:73] = b"PLA Basic"
     d[80:84] = bytes([0x12, 0x34, 0x56, 0xFF])          # R, G, B, A
@@ -191,7 +193,8 @@ def rfid_bambu_fields(**changes: object) -> dict:
     :return dict: the expected decode
     """
     fields = {
-        "manufacturer": "Bambu", "type": "PLA", "detailed": "PLA Basic",
+        "manufacturer": "Bambu", "variant_id": "A00-K0", "material_id": "GFA00",
+        "type": "PLA", "detailed": "PLA Basic",
         "color_argb": 0xFF123456, "weight_g": 1000, "diameter_mm": 1.75,
         "drying_temp_c": 55, "drying_time_h": 8, "bed_temp_c": 55,
         "hotend_max_c": 230, "hotend_min_c": 190, "nozzle_diameter": 0.4,

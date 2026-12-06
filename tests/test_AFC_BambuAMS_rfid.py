@@ -217,6 +217,38 @@ class TestBambuSpoolmanInit:
         assert unit.logger.messages == []
 
 
+class TestBambuSpoolmanSlotInfo:
+    """A bay's record in the shape the shared Spoolman sync reads, with a spool's every color."""
+
+    @pytest.mark.parametrize("fields, want", [
+        ({"sku": "GFA05", "vid": "A05-M8", "color": "ec984cff"},
+         {"variant_id": "A05-M8", "material_id": "GFA05",
+          "multi_color": ["ec984c", "6cd4bc", "a66eb9", "d87694"]}),
+        # The bus record's sku is the variant id when the tag gives no GF code.
+        ({"sku": "A00-M7", "color": "e7c1d5ff"},
+         {"variant_id": "A00-M7", "multi_color": ["e7c1d5", "8ec9e9"]}),
+        ({"sku": "GFA05", "color": "f772a4ff"},
+         {"material_id": "GFA05", "multi_color": ["f772a4", "00918b"]}),
+        ({"sku": "GFA05", "color": "0047bbff"}, {"material_id": "GFA05"}),
+        ({"sku": "GFA00", "color": "00ae42ff"}, {"material_id": "GFA00"})],
+        ids=["variant", "variant-as-sku", "material", "shared-first", "single"])
+    def test_the_codes_and_colors_reach_the_sync(self, monkeypatch, fields, want):
+        unit = brfid_unit(monkeypatch)
+        si = unit._spool._spoolman_slot_info(slot_info(0, material="PLA Silk", **fields))
+        got = {k: si[k] for k in ("variant_id", "material_id", "multi_color") if k in si}
+        assert got == want
+
+    @pytest.mark.parametrize("fields, direction", [
+        ({"sku": "GFA05", "color": "f772a4ff"}, "longitudinal"),
+        ({"sku": "GFA05", "color": "ff9425ff"}, "coaxial"),
+        ({"sku": "GFA05", "color": "0047bbff"}, "coaxial")],
+        ids=["silk-gradient", "silk-dual", "shared-first"])
+    def test_the_direction_comes_from_bambus_list(self, monkeypatch, fields, direction):
+        unit = brfid_unit(monkeypatch)
+        si = unit._spool._spoolman_slot_info(slot_info(0, material="PLA Silk", **fields))
+        assert afc_rfid_mod.multi_color_direction(si) == direction
+
+
 class TestBambuSpoolmanForgetSpoolmanMiss:
     """A spool leaving a bay forgets every "Spoolman has no spool" memo."""
 
