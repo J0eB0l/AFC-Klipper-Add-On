@@ -46,8 +46,13 @@ class SpoolmanClient:
         self._tray_uid_field_ensured = False
         # Whether this Spoolman links tags natively (0.27+).
         self.native_tags: Optional[bool] = None
+        # Whether this Spoolman can search its SpoolmanDB copy (0.26+).
+        self.external_search: Optional[bool] = None
         self._version_asked_at: Optional[float] = None
         self._last_scans: Dict[str, Tuple[str, float]] = {}
+        # SpoolmanDB search answers by query; the list changes only when Spoolman resyncs it.
+        self._external_cache: Dict[str, list] = {}
+        self._external_failed_at: Optional[float] = None
         self._thread_log = threading.local()
 
     @contextmanager
@@ -127,6 +132,12 @@ class SpoolmanClient:
     #: The first Spoolman release that links tags to spools natively.
     NATIVE_TAGS_VERSION = (0, 27)
 
+    #: The first Spoolman release that searches its SpoolmanDB copy.
+    EXTERNAL_SEARCH_VERSION = (0, 26)
+
+    #: How long a failed SpoolmanDB search waits before it is asked again.
+    EXTERNAL_RETRY_S = 600.0
+
     def _learn_native_from_info(self, info: Any) -> None:
         """
         Note whether Spoolman links tags natively, from the version its info reports.
@@ -135,11 +146,13 @@ class SpoolmanClient:
 
         :param info: Spoolman's /v1/info answer
         """
-        if (self.native_tags is not None
-            or not isinstance(info, dict)):
+        if not isinstance(info, dict):
             return
         version = _version_tuple(info.get("version"))
-        if version is not None:
+        if version is None:
+            return
+        self.external_search = version >= self.EXTERNAL_SEARCH_VERSION
+        if self.native_tags is None:
             self.native_tags = version >= self.NATIVE_TAGS_VERSION
 
     #: How long an unanswered version question waits before it is asked again.
@@ -176,6 +189,34 @@ class SpoolmanClient:
             return []
         self._learn_native_tags(resp[0] if resp else None)
         return resp
+
+    def external_filaments(self, query: str) -> list:
+        """
+        SpoolmanDB filaments from Spoolman's own copy whose maker, name and material hold every
+        word of a query. Needs Spoolman 0.26 or newer.
+
+        :param query: The words to look for, e.g. "Snapmaker PLA"
+        :return list: Matching SpoolmanDB filaments, the first 100 (empty list if none/error)
+        """
+        cached = self._external_cache.get(query)
+        if cached is not None:
+            return cached
+        # Older Spoolman has no search, so don't ask it on every scan.
+        if self.external_search is False:
+            return []
+        # A Spoolman that has never synced its copy (no internet) fails the search: wait a while.
+        now = time.monotonic()
+        if (self._external_failed_at is not None
+            and now - self._external_failed_at < self.EXTERNAL_RETRY_S):
+            return []
+        resp = self._spoolman_proxy("GET", f"/v1/external/filament/search?query={quote(query)}"
+                                           f"&limit=100", print_error=False)
+        if resp is None:
+            self._external_failed_at = now
+            return []
+        found = resp if isinstance(resp, list) else []
+        self._external_cache[query] = found
+        return found
 
     def _learn_native_tags(self, record: Any) -> None:
         """
@@ -1426,18 +1467,166 @@ def build_filament_name(brand: str, material: str, sub_type: str) -> str:
     return " ".join(parts).strip()
 
 
+#: Bambu's multi-color filaments by the material variant id on the tag: Spoolman's
+#: multi_color_direction and every color, as Bambu Studio's filament color list gives them.
+BAMBU_MULTI_COLORS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "A00-M0": ("longitudinal", ("9cdbd9", "ffffff")),  # PLA Basic Arctic Whisper
+    "A00-M1": ("longitudinal", ("e94b3c", "ffffff")),  # PLA Basic Solar Breeze
+    "A00-M2": ("longitudinal", ("307fe2", "54ff9b")),  # PLA Basic Ocean to Meadow
+    "A00-M3": ("longitudinal", ("f78f77", "e4505a")),  # PLA Basic Pink Citrus
+    "A00-M4": ("longitudinal", ("b6ff43", "4ec939")),  # PLA Basic Mint Lime
+    "A00-M5": ("longitudinal", ("6fcaef", "8573dd")),  # PLA Basic Blueberry Bubblegum
+    "A00-M6": ("longitudinal", ("ce4406", "ed9558")),  # PLA Basic Dusk Glare
+    "A00-M7": ("longitudinal", ("e7c1d5", "8ec9e9")),  # PLA Basic Cotton Candy Cloud
+    "A05-M1": ("longitudinal", ("f772a4", "00918b")),  # PLA Silk South Beach
+    "A05-M4": ("longitudinal", ("7f3696", "006ec9")),  # PLA Silk Aurora Purple
+    "A05-M8": ("longitudinal", ("ec984c", "6cd4bc", "a66eb9", "d87694")),  # PLA Silk Dawn Radiance
+    "A05-T1": ("coaxial", ("ff9425", "c16784")),  # PLA Silk Gilded Rose
+    "A05-T2": ("coaxial", ("0047bb", "7d1b49")),  # PLA Silk Midnight Blaze
+    "A05-T3": ("coaxial", ("0047bb", "bb22a3")),  # PLA Silk Neon City
+    "A05-T4": ("coaxial", ("418fde", "70c884")),  # PLA Silk Blue Hawaii
+    "A05-T5": ("coaxial", ("000000", "a34342")),  # PLA Silk Velvet Eclipse
+    "A05-T7": ("coaxial", ("720062", "3a913f")),  # PLA Silk Mystic Magenta
+    "A05-T9": ("coaxial", ("00629b", "000000")),  # PLA Silk Phantom Blue
+    "U03-M0": ("longitudinal", ("40b6e4", "ffffff")),  # TPU 90A Frozen
+    "U03-M1": ("longitudinal", ("d21b3c", "f1aaa8")),  # TPU 90A Blaze
+}
+
+#: A Bambu color code's letter says how a multi-color spool the table doesn't list yet runs.
+_BAMBU_CODE_DIRECTION = {"M": "longitudinal", "T": "coaxial"}
+
+#: A Bambu material variant id: the material id without its "GF", then the color code.
+_BAMBU_VARIANT_ID = re.compile(r"^([A-Z]\d{2})-([A-Z])\w*$")
+
+
+def _bambu_tag(slot_info: dict) -> bool:
+    """
+    Whether a tag is Bambu's: a Bambu bay's record names no brand.
+
+    :param slot_info: A slot_info dict, or a Bambu bay's record
+    :return bool: True for a Bambu tag
+    """
+    brand = str(slot_info.get("brand") or "").lower()
+    return not brand or "bambu" in brand
+
+
+def bambu_variant_id(slot_info: Optional[dict]) -> str:
+    """
+    The Bambu material variant id a tag names, e.g. `A00-M7`.
+
+    :param slot_info: A slot_info dict, or a Bambu bay's record
+    :return str: The variant id, or "" when the tag names none
+    """
+    info = slot_info or {}
+    if not _bambu_tag(info):
+        return ""
+    for key in ("variant_id", "sku"):
+        value = str(info.get(key) or "").strip().upper()
+        if _BAMBU_VARIANT_ID.match(value):
+            return value
+    return ""
+
+
+def _first_tag_color(slot_info: dict) -> str:
+    """
+    The tag's first color as lowercase hex with no `#`.
+
+    :param slot_info: A slot_info dict, or a Bambu bay's record
+    :return str: The color, or "" when the tag gives none
+    """
+    colors = slot_info.get("multi_color") or [slot_info.get("color_hex") or slot_info.get("color")]
+    first = str(colors[0] or "").lstrip("#").lower() if colors else ""
+    if (not first
+        and slot_info.get("color_black")):
+        first = "000000"
+    return first
+
+
+def bambu_multi_color(slot_info: Optional[dict]) -> Optional[Tuple[str, Tuple[str, ...]]]:
+    """
+    Bambu's entry for a multi-color spool: how its colors run and every color.
+
+    Found by the tag's variant id, or else by its material id and first color, since some tags
+    spell the color code longer than Bambu Studio's list does (A00-D00 for D0). No single-color
+    Bambu filament shares a material and first color with a multi-color one. Midnight Blaze
+    and Neon City share a first color, so that match gives the direction with no colors.
+
+    :param slot_info: A slot_info dict, or a Bambu bay's record
+    :return Optional[tuple]: (multi_color_direction, colors), or None for no multi-color spool
+    """
+    info = slot_info or {}
+    variant = bambu_variant_id(info)
+    if variant in BAMBU_MULTI_COLORS:
+        return BAMBU_MULTI_COLORS[variant]
+    if not _bambu_tag(info):
+        return None
+    material_id = str(info.get("material_id") or info.get("sku") or "").strip().upper()
+    if (not material_id.startswith("GF")
+        and variant):
+        material_id = "GF" + variant.split("-", 1)[0]
+    first = _first_tag_color(info)
+    if (not material_id.startswith("GF")
+        or not first):
+        return None
+    prefix = material_id[2:] + "-"
+    hits = [entry for key, entry in BAMBU_MULTI_COLORS.items()
+            if key.startswith(prefix) and entry[1][0] == first]
+    if len(hits) == 1:
+        return hits[0]
+    directions = {direction for direction, _colors in hits}
+    if len(directions) == 1:
+        return directions.pop(), ()
+    return None
+
+
 def multi_color_direction(slot_info: Optional[dict]) -> str:
     """
-    Spoolman's multi_color_direction for a multi-color tag, which never says which kind it is.
+    Spoolman's multi_color_direction for a multi-color tag.
 
-    Silk multi-color spools run their colors side by side; others, such as PLA Basic
-    Gradient, change color along the filament's length.
+    A Bambu tag's variant id gives it, from Bambu's own list or its color code's letter. A tag
+    with neither is taken as silk running its colors side by side, anything else as a gradient.
 
     :param slot_info: The AFC slot_info dict
-    :return str: `coaxial` for silk, else `longitudinal`
+    :return str: `coaxial` or `longitudinal`
     """
+    entry = bambu_multi_color(slot_info)
+    if entry is not None:
+        return entry[0]
+    found = str((slot_info or {}).get("multi_color_direction") or "")
+    if found in ("coaxial", "longitudinal"):
+        return found
+    match = _BAMBU_VARIANT_ID.match(bambu_variant_id(slot_info))
+    if (match
+        and match.group(2) in _BAMBU_CODE_DIRECTION):
+        return _BAMBU_CODE_DIRECTION[match.group(2)]
     name = " ".join(str((slot_info or {}).get(k) or "") for k in ("material", "sub_type"))
     return "coaxial" if "silk" in name.lower() else "longitudinal"
+
+
+def spoolmandb_multi_color_direction(client: Any, slot_info: dict) -> Optional[str]:
+    """
+    How another brand's multi-color spool runs its colors, from SpoolmanDB: the filaments of its
+    brand and material that hold every color the tag gives, if they all agree.
+
+    :param client: The SpoolmanClient
+    :param slot_info: The AFC slot_info dict
+    :return Optional[str]: `coaxial` or `longitudinal`, or None when SpoolmanDB doesn't say
+    """
+    if _bambu_tag(slot_info):
+        return None
+    colors = {str(c).lstrip("#").lower() for c in (slot_info.get("multi_color") or []) if c}
+    brand = str(slot_info.get("brand") or "").strip()
+    material = str(slot_info.get("material") or "").strip()
+    if (len(colors) < 2
+        or not material):
+        return None
+    directions = set()
+    for filament in client.external_filaments(f"{brand} {material}"):
+        hexes = {str(h).lower() for h in (filament.get("color_hexes") or [])}
+        if (colors <= hexes
+            and filament.get("multi_color_direction") in ("coaxial", "longitudinal")):
+            directions.add(filament["multi_color_direction"])
+    return directions.pop() if len(directions) == 1 else None
 
 
 def map_tag_to_slot_info(tag: dict) -> dict:
@@ -1496,10 +1685,17 @@ def map_tag_to_slot_info(tag: dict) -> dict:
     for src, dst in (("serial", "serial"), ("tray_uid", "tray_uid"), ("density", "density"),
                      ("drying_temp_c", "drying_temp"), ("drying_time_h", "drying_time_h"),
                      ("color_count", "color_count"), ("nozzle_diameter", "nozzle_diameter"),
-                     ("spool_width_mm", "spool_width_mm"), ("length_m", "length_m"), ("td", "td")):
+                     ("spool_width_mm", "spool_width_mm"), ("length_m", "length_m"), ("td", "td"),
+                     ("variant_id", "variant_id"), ("material_id", "material_id")):
         v = f.get(src)
         if v not in (None, "", 0):
             info[dst] = v
+    # A tag holds two colors at most; Bambu's list has every color of the spool.
+    entry = bambu_multi_color(info)
+    if (entry
+        and len(entry[1]) > len(multi_color)):
+        info["multi_color"] = list(entry[1])
+        info["is_dual_color"] = True
     tag_type = (tag or {}).get("tag_type")
     if tag_type:
         info["tag_type"] = tag_type
@@ -2119,6 +2315,12 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
         logger.info(f"{prefix}: Spoolman unreachable, using the tag's own values on the "
                     f"lane (no Spoolman match this scan)")
         return
+
+    # Another brand's multi-color spool: how its colors run, from SpoolmanDB.
+    if is_multi:
+        direction = spoolmandb_multi_color_direction(moonraker, slot_info)
+        if direction:
+            slot_info = dict(slot_info, multi_color_direction=direction)
 
     try:
         # Match the roll (tray_uid) first when the tag carries one, so a reel with a tag on each

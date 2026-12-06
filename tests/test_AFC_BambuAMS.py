@@ -1300,8 +1300,8 @@ class TestBridgeSlotToInfo:
     #: The record bridge_slot_to_info makes of a slot that says nothing.
     BLANK = {
         "index": 0, "present": False, "state": "empty", "material": None,
-        "sku": None, "color": None, "color_black": False, "temp_min": None,
-        "temp_max": None, "weight": None, "bed_temp": None,
+        "sku": None, "variant_id": None, "color": None, "color_black": False,
+        "temp_min": None, "temp_max": None, "weight": None, "bed_temp": None,
         "bed_temp_source": None, "remain_pct": None, "rfid_uid": None,
         "tray_uid": None, "scan_seq": None, "scan_res": None,
         "meas_pct": None, "meas_seq": None, "meas_radius_mm": None,
@@ -1356,6 +1356,13 @@ class TestBridgeSlotToInfo:
         info = bridge_slot_to_info({"i": 0, "present": True, "color": raw})
         assert info == dict(self.BLANK, present=True, color=colour,
                             color_black=black)
+
+    def test_the_tag_variant_id_is_carried(self):
+        # The tag's own material variant id (block 1, e.g. A00-M7): what the
+        # multi-color list is keyed on. A blank one is no id.
+        assert bridge_slot_to_info(self._tag(vid="A00-M7"))["variant_id"] == "A00-M7"
+        assert bridge_slot_to_info(self._tag(vid=""))["variant_id"] is None
+        assert bridge_slot_to_info(self._tag())["variant_id"] is None
 
     def test_no_uid_ever(self):
         # Bambu never exposes a per-spool UID in 'rfid'.
@@ -19029,6 +19036,32 @@ class TestAfcBambuAMSSurfaceSlotInfo:
         assert lane.bed_temp == 55.0
         assert unit.afc.save_vars.call_count == 1
         assert unit.logger.messages == self._green_lines()
+
+    @pytest.mark.parametrize("fields, colors, mode", [
+        # The AMS reports one color; Bambu's list has all of them and how they run.
+        ({"sku": "GFA05", "vid": "A05-M8", "color": "ec984cff"},
+         ["ec984c", "6cd4bc", "a66eb9", "d87694"], "gradient"),
+        # An older bridge sends no variant id: the material id and first color find it.
+        ({"sku": "GFA05", "color": "f772a4ff"}, ["f772a4", "00918b"], "gradient"),
+        ({"sku": "GFA05", "color": "ff9425ff"}, ["ff9425", "c16784"], "coaxial"),
+        # Two coaxial spools start with the same color: no colors to give.
+        ({"sku": "GFA05", "color": "0047bbff"}, [], ""),
+        ({"sku": "GFA00", "color": "00ae42ff"}, [], "")],
+        ids=["variant", "material-gradient", "material-coaxial", "shared-first", "single"])
+    def test_a_multi_color_spool_gets_every_color(self, monkeypatch, fields, colors, mode):
+        unit = self._unit(monkeypatch)
+        lane = unit.lanes["lane1"]
+        unit._surface_slot_info(lane, slot_info(0, material="PLA Silk", **fields),
+                                gcmd="callback")
+        assert (lane.multi_color, lane.color_mode) == (colors, mode)
+
+    def test_a_lanes_own_colors_are_kept(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        lane = unit.lanes["lane1"]
+        lane.multi_color, lane.color_mode = ["111111", "222222"], "coaxial"
+        unit._surface_slot_info(lane, slot_info(0, material="PLA Silk", sku="GFA05",
+                                                color="f772a4ff"), gcmd="callback")
+        assert (lane.multi_color, lane.color_mode) == (["111111", "222222"], "coaxial")
 
     def test_tag_overrides_previous_value(self, monkeypatch):
         # Once the bay is scanned the tag is authoritative and wins over a value set elsewhere, such

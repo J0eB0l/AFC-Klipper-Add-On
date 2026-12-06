@@ -640,6 +640,7 @@ def decode_bambu(d: bytes) -> dict:
     spool_width = _u16(d, 164)                        # blk10 @164, mm*100
     return dict(
         manufacturer="Bambu",
+        variant_id=_s(d, 16, 8), material_id=_s(d, 24, 8),   # blk1, e.g. A00-M7, GFA00
         type=_s(d, 32, 16), detailed=_s(d, 64, 16),
         color_argb=(a << 24) | (r << 16) | (g << 8) | b,
         weight_g=_u16(d, 84), diameter_mm=round(_f32(d, 88), 3),
@@ -1138,10 +1139,10 @@ def decode_elegoo(d: bytes) -> Optional[dict]:
 # Unified entry: read the UID of any tag, decode the brand when we can
 SAK_CLASSIC_1K = 0x08
 SAK_ULTRALIGHT = 0x00
-# The exact blocks decode_bambu reads (type@32=blk2, detailed@64=blk4,
-# color/weight/diameter@80=blk5, temps@96=blk6, nozzle@140=blk8, tray_uid@144=blk9,
-# spool-width@164=blk10, production@192=blk12, length@228=blk14).
-BAMBU_READ_BLOCKS = (2, 4, 5, 6, 8, 9, 10, 12, 14)
+# The exact blocks decode_bambu reads (variant and material ids@16=blk1, type@32=blk2,
+# detailed@64=blk4, color/weight/diameter@80=blk5, temps@96=blk6, nozzle@140=blk8,
+# tray_uid@144=blk9, spool-width@164=blk10, production@192=blk12, length@228=blk14).
+BAMBU_READ_BLOCKS = (1, 2, 4, 5, 6, 8, 9, 10, 12, 14)
 # Max tags to enumerate/halt in one shared-reader activation (2 slots per reader, so at most the
 # neighbour + this lane's tag.
 MAX_FIELD_TAGS = 4

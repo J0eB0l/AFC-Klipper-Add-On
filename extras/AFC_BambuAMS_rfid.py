@@ -31,7 +31,8 @@ try: from extras.AFC_RFID import (sync_rfid_to_spoolman,
                                   density_for_material,
                                   _spool_uids, _norm_uid, _norm_tray_uid,
                                   _spool_tray_uid, _set_spoolid_takes_on_done,
-                                  _cached_spoolman_client, report_tag_scan)
+                                  _cached_spoolman_client, report_tag_scan,
+                                  bambu_multi_color, bambu_variant_id)
 except:
     error_str = ERROR_STR.format(import_lib="AFC_RFID", trace=traceback.format_exc())
     raise error(error_str)
@@ -201,6 +202,17 @@ class BambuSpoolman:
         }
         if info.get("tray_uid"):
             si["tray_uid"] = info["tray_uid"]
+        variant = bambu_variant_id(info)
+        if variant:
+            si["variant_id"] = variant
+        sku = str(info.get("sku") or "").upper()
+        if sku.startswith("GF"):
+            si["material_id"] = sku
+        # The AMS reports a multi-color spool's first color only.
+        entry = bambu_multi_color(si)
+        if (entry
+            and entry[1]):
+            si["multi_color"] = list(entry[1])
         return si
 
     def _binding_contradicted(self, spool_id: Any, uid: str) -> bool:
