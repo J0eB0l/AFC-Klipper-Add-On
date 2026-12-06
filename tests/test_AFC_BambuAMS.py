@@ -26699,6 +26699,36 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert unit._lite_fault() is None
 
 
+def _bmcu_pull_back_hex(mm: int, answer: bool = False) -> str:
+    """
+    :param mm: the pull back length, in mm
+    :param answer: the BMCU's answer taking it, not the frame sent to unit 0
+    :return str: the frame in hex
+    """
+    head = bytes((0x3D, 0xC0 if answer else 0xC5, 0x0B))
+    frame = head + bytes((crc8(head), 0x7C, 0x00, mm & 0xFF, mm >> 8, 1 if answer else 0))
+    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+
+
+def _as_bmcu(unit: afcBambuAMS, bridge: Any) -> None:
+    """
+    Make ``unit`` a BMCU that takes every pull back length it is sent.
+
+    :param unit: the unit
+    :param bridge: its fake bridge
+    """
+    unit.fw_version, unit.fw_model = "10.40.00.01", "AMS08"
+    rig_send = bridge.on_send
+
+    def on_send(br: FakeBridge, frame: dict) -> None:
+        if rig_send is not None:
+            rig_send(br, frame)
+        if frame["cmd"] == "raw" and frame["hex"][8:10] == "7c":
+            mm = int(frame["hex"][14:16] + frame["hex"][12:14], 16)
+            br._last_raw_reply = frame["hex"] + _bmcu_pull_back_hex(mm, answer=True)
+    bridge.on_send = on_send
+
+
 class TestAfcBambuAMSBoxedGrip:
     """After a boxed unit's load, the extruder must pull the buffer down."""
 
@@ -26710,6 +26740,14 @@ class TestAfcBambuAMSBoxedGrip:
               "is not in the extruder gears.")
     CHECK = ("\nCheck that the filament reaches the extruder gears and that "
              f"they turn. {_P6_RETRY}.")
+
+    def test_a_bmcu_is_told_the_back_off_length_first(self, monkeypatch):
+        # It keeps the last length it was sent, an unload's whole path for one.
+        unit, lane, bridge = self._unit(monkeypatch)
+        _as_bmcu(unit, bridge)
+        unit._grip_back_off(lane, lane.extruder_obj, "callback")
+        told = {"cmd": "raw", "hex": _bmcu_pull_back_hex(50), "us": 100000}
+        assert bridge.sent.index(told) < bridge.sent.index(self.BACK)
 
     @staticmethod
     def _frame(buff: int = 92, odom: float = 0.0) -> Dict[str, Any]:
@@ -27754,6 +27792,10 @@ class TestAfcBambuAMSUnitUnloadLane:
     ISSUED = ("debug", "Bambu_AMS_1: toolhead retract issued for "
                        "lane1: 100mm at 25mm/s from E=-102.0 (queued, overlaps "
                        "the AMS reel)")
+    #: The same line on a BMCU, whose toolhead retract ends before it pulls back.
+    BMCU_ISSUED = ("debug", "Bambu_AMS_1: toolhead retract issued for "
+                            "lane1: 100mm at 25mm/s from E=-102.0 (done before the BMCU "
+                            "pulls back)")
     #: A 300mm retract at the 60mm/s deadline rate: 5s * 2 + 5s.
     DEADLINE = ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
                          "(15s) -- no signal arrived")
@@ -27864,7 +27906,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit._bridge.sent == [self.SELECT, self.ASSIST_ON, self.ASSIST_OFF, self.STOP,
                                      self.PULL_BACK, self.RETRACT, self.STOP]
         assert unit.logger.messages == [
-            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
+            self.BMCU_ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
 
     def test_a_refused_length_is_warned_and_the_unload_goes_on(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.KEEPS_200)
@@ -27872,7 +27914,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit._bridge.sent == self.TO_RETRACT[:4] + [self.PULL_BACK, self.RETRACT,
                                                            self.STOP]
         assert unit.logger.messages == [
-            self.ISSUED,
+            self.BMCU_ISSUED,
             ("warning", "Bambu_AMS_1: the BMCU refused a pull back of 300mm and pulls back "
                         "200mm"),
             self.DEADLINE]
@@ -27936,7 +27978,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         # It never moved, so the wait ended once it had not started in 10s.
         assert unit.logger.messages == [
-            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"),
+            self.BMCU_ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"),
             ("debug", "Bambu_AMS_1: lane1 pulled back 0mm")]
 
     def test_an_answer_ends_a_run_of_silence(self, monkeypatch):
@@ -27970,6 +28012,14 @@ class TestAfcBambuAMSUnitUnloadLane:
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300, version=version, model=model)
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         assert unit._bridge.sent == self.TO_RETRACT[:4] + [dict(self.RETRACT, mm=mm), self.STOP]
+
+    def test_a_bmcus_toolhead_retract_ends_before_it_pulls_back(self, monkeypatch):
+        # It pulls back faster than the toolhead lets go, so overlapped the two fight.
+        unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        assert unit.afc.e_moves == [(-2, 25.0, "Quick Pull", False),
+                                    (-100.0, 25.0, "STN unload", True),
+                                    (-100.0, 25.0, "STN unload", True)]
 
     def test_a_bmcu_stops_short_of_the_unload_length(self, monkeypatch):
         # The whole length can leave the tip behind the BMCU's own lane switch.
@@ -29771,6 +29821,36 @@ class TestAfcBambuAMSEjectLane:
                         "the filament may not be fully back in the bay. Check "
                         "the bay before loading it again.")]
 
+    # a BMCU
+
+    def test_a_bmcu_is_told_the_eject_length(self, monkeypatch):
+        # It keeps the last length it was sent, an unload's for one.
+        unit, lane, _ = self._rig(monkeypatch)
+        _as_bmcu(unit, unit._bridge)
+        unit.eject_lane(lane, FakeGcmd())
+        assert unit._bridge.sent == [
+            self.STOP, self.SELECT, {"cmd": "raw", "hex": _bmcu_pull_back_hex(950),
+                                     "us": 100000},
+            self.RETRACT, self.STOP]
+
+    def test_a_bmcu_eject_is_waited_for_by_its_odometer(self, monkeypatch):
+        # It says nothing when its pull back ends.
+        unit, lane, _ = self._rig(monkeypatch, answers=False)
+        _as_bmcu(unit, unit._bridge)
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: 2800.0)
+        assert unit.eject_lane(lane, FakeGcmd()) is True
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: the BMCU pulls back 950mm"),
+            ("debug", "Bambu_AMS_1: lane20 pulled back 0mm")]
+
+    def test_a_bmcu_lane_moved_back_is_told_the_length(self, monkeypatch):
+        unit, lane, _ = self._rig(monkeypatch)
+        _as_bmcu(unit, unit._bridge)
+        assert unit.lane_move(lane, -30.0) is True
+        assert unit._bridge.sent == [
+            {"cmd": "raw", "hex": _bmcu_pull_back_hex(30), "us": 100000},
+            dict(self.RETRACT, mm=30.0)]
+
     # an AMS Lite cannot reel a lane home
 
     LITE_LET_GO = ("info", "Bambu_AMS_1: an AMS Lite cannot reel "
@@ -30454,6 +30534,15 @@ class TestAfcBambuAMSBmcu:
         assert unit.reactor.now - t0 < 3.0
         assert [f["mm"] for f in bridge.sent if f["cmd"] == "retract"] == [1611]
         assert unit.logger.messages == [("debug", "Bambu_AMS_1: lane1 pulled back 1611mm")]
+
+    def test_a_pull_back_that_turns_into_a_feed_ends_the_wait(self, monkeypatch):
+        # Pulled past its own lane switch, a BMCU feeds forward to find the filament again.
+        unit, lane, bridge = self._stepping(monkeypatch, [88.0], forward=2000.0)
+        unit.retract(lane, 1611)
+        t0 = unit.reactor.now
+        unit._wait_bmcu_pull_back(lane, 2800.0, 42.0)
+        assert unit.reactor.now - t0 < 1.5
+        assert unit.logger.messages == [("debug", "Bambu_AMS_1: lane1 pulled back 88mm")]
 
     def test_it_is_asked_again_until_the_whole_length_is_back(self, monkeypatch):
         unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 10)

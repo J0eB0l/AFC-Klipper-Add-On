@@ -8711,12 +8711,25 @@ class afcBambuAMS(afcUnit):
         """
         return self._move("feed", lane, mm, mmps if mmps is not None else NOMINAL_MMPS)
 
-    def _set_pull_back(self, mm: float) -> Optional[int]:
+    @staticmethod
+    def _bmcu_pull_back_mm(mm: float) -> float:
         """
-        Tell a BMCU that takes its pull back length from the host to pull back ``mm`` on this
-        unload. Any other unit pulls back what its own firmware does, so it is sent nothing.
+        How far a BMCU pulls back for an unload of ``mm``: BMCU_PULL_SHORT_MM less, never under
+        half of it.
 
         :param mm: the unload length, in mm
+        :return float: the length the BMCU is asked to pull back, in mm
+        """
+        return mm - min(BMCU_PULL_SHORT_MM, mm / 2)
+
+    def _set_pull_back(self, mm: float) -> Optional[int]:
+        """
+        Tell a BMCU that takes its pull back length from the host to pull back ``mm`` on its next
+        retract. It keeps a length until it is powered off and a stop does not end its pull back,
+        so every retract of one is sent its own. Any other unit pulls back what its own firmware
+        does, so it is sent nothing.
+
+        :param mm: the retract length, in mm
         :return int: the length the BMCU pulls back, in mm, or None when it was not told one
         """
         if (self._bridge is None
@@ -9702,6 +9715,7 @@ class afcBambuAMS(afcUnit):
         """
         if distance >= 0:
             return self.feed(lane, distance)
+        self._set_pull_back(abs(distance))
         return self.retract(lane, abs(distance))
 
     def _wait_move(self, mm: float, mmps: Optional[float] = None, fault_mark: Optional[int] = None,
@@ -10108,6 +10122,7 @@ class afcBambuAMS(afcUnit):
             # A BMCU still in its feed ignores a pull back.
             self.bridge_finish(cur_lane)
         self._clear_latched_error(cur_lane, "the grip retry")
+        self._set_pull_back(GRIP_BACK_MM)
         start = self._feed_odom_mm(cur_lane)
         # Queued first so the two overlap.
         speed = float(getattr(cur_extruder, "tool_unload_speed", 0) or 0)
@@ -10881,6 +10896,7 @@ class afcBambuAMS(afcUnit):
             elif self.reel_back_on_load_fail:
                 self.stop()
                 try:
+                    self._set_pull_back(feed_dist)
                     self.retract(cur_lane, feed_dist)
                     self._wait_move(feed_dist)
                     self.bridge_unload(cur_lane)  # multi-stage unwind to bay
@@ -11552,8 +11568,11 @@ class afcBambuAMS(afcUnit):
                                "STN unload", wait_tool=True)
             # 2) Reel while an async STN retract keeps the gears driving toward the AMS.
             retract_dist = self.afc_unload_bowden_length
-            if self._is_bmcu():
-                retract_dist -= min(BMCU_PULL_SHORT_MM, retract_dist / 2)
+            # A BMCU pulls back at its own fixed speed from the start, faster than the toolhead
+            # lets go, so the toolhead retract ends before it starts.
+            bmcu = self._is_bmcu()
+            if bmcu:
+                retract_dist = self._bmcu_pull_back_mm(retract_dist)
             if cur_extruder.tool_stn_unload > 0:
                 # move_e_pos ignores its log_string.
                 try:
@@ -11564,9 +11583,11 @@ class afcBambuAMS(afcUnit):
                                   f"{cur_lane.name}: {cur_extruder.tool_stn_unload:.0f}mm at "
                                   f"{cur_extruder.tool_unload_speed:.0f}mm/s from E="
                                   f"{'?' if _e0 is None else format(_e0, '.1f')} "
-                                  f"(queued, overlaps the AMS reel)")
+                                  + ("(done before the BMCU pulls back)" if bmcu
+                                     else "(queued, overlaps the AMS reel)"))
                 afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
-                               "STN unload (concurrent with AMS reel)", wait_tool=False)
+                               "STN unload" if bmcu else "STN unload (concurrent with AMS reel)",
+                               wait_tool=bmcu)
             # Anything past this is a fault this unload provoked.
             fault0 = self._ams_fault_seq()
             tray0 = self._tray_release_seq()
@@ -11926,6 +11947,9 @@ class afcBambuAMS(afcUnit):
             if ref is None:
                 ref = low = pos
             last, low = pos, min(low, pos)
+            if last - low > BMCU_STEP_FORWARD_MM:
+                # Pulled past its own lane switch, it feeds forward to find the filament again.
+                break
             if abs(pos - ref) > BMCU_PRESS_STILL_MM:
                 ref, since, moved = pos, now, True
             elif now - since >= (BMCU_STEP_STILL_S if moved else start_s):
@@ -12238,9 +12262,18 @@ class afcBambuAMS(afcUnit):
             self.stop()
             self.select_lane(lane, gcmd=gcmd)
             dist = self._eject_distance()
+            # A BMCU pulls back that far or until its own lane switch clears.
+            pulled = self._set_pull_back(dist)
+            odom0 = self._feed_odom_mm(lane) if pulled else None
             fault0 = self._ams_fault_seq()
             self.retract(lane, dist)
-            finished = self._wait_move(dist, fault_mark=fault0)
+            if odom0 is not None:
+                # It says nothing when its pull back ends.
+                self._wait_bmcu_pull_back(lane, odom0,
+                                          pulled / PULL_BACK_MMPS + PULL_BACK_MARGIN_S)
+                finished = True
+            else:
+                finished = self._wait_move(dist, fault_mark=fault0)
             self.stop()
             # The follower tick's fault check is muted while _unload_in_progress.
             latched = self._ams_fault_since(fault0)
