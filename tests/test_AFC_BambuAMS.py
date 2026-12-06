@@ -10894,6 +10894,17 @@ class TestAfcBambuAMSSyncLanes:
         assert unit.logger.messages == [
             self._verdict("Bambu_AMS_1", 0, "none")]
 
+    def test_a_tooled_lane_stays_tooled(self, monkeypatch):
+        # A lane in its toolhead is not knocked back to hub-loaded.
+        unit = self._staged(monkeypatch, slot_info(0),
+                            status=AFCLaneState.TOOLED, tool_loaded=True)
+        lane = unit.lanes["lane1"]
+        unit._sync_lanes("callback")
+        assert lane.status == AFCLaneState.TOOLED
+        assert lane.loaded_to_hub is True
+        assert unit.logger.messages == [
+            self._verdict("Bambu_AMS_1", 0, "none")]
+
     def test_staged_lane_keeps_hub_clear(self, monkeypatch):
         # Present but not at the toolhead.
         unit = self._staged(monkeypatch, slot_info(0, hubv=0x40))
