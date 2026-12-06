@@ -3521,9 +3521,9 @@ class afcBambuAMS(afcUnit):
 
     def _prep_tooled_lane(self, lane: Any, current: Optional[str], gcmd: AFCGcmd) -> None:
         """
-        Give a lane AFC records in its toolhead what AFC_BoxTurtle's PREP gives it: Tooled, the
-        tool loaded LED and Spoolman's active spool when it is AFC's current lane, the idle LED
-        on a docked tool.
+        Give a lane AFC records in its toolhead what PREP gives it: Tooled, with the tool loaded
+        LED and Spoolman's active spool when it is AFC's current lane and the idle LED on a
+        docked tool.
 
         :param lane: a lane its extruder records as loaded
         :param current: AFC's current lane
@@ -3532,9 +3532,9 @@ class afcBambuAMS(afcUnit):
         if lane.name == current:
             self.afc.spool.set_active_spool(lane.spool_id)
             self.lane_tool_loaded(lane, gcmd=gcmd)
-            lane.status = AFCLaneState.TOOLED
         else:
             self.lane_tool_loaded_idle(lane, gcmd=gcmd)
+        lane.status = AFCLaneState.TOOLED
 
     def _lane_on_defaults(self, lane: Any) -> bool:
         """

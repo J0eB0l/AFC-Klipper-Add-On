@@ -10,6 +10,8 @@ import json
 
 from typing import TYPE_CHECKING
 
+from extras.AFC_lane import AFCLaneState
+
 if TYPE_CHECKING:
     from extras.AFC import afc
     from extras.AFC_utils import AFCGcmd
@@ -282,6 +284,15 @@ class afcPrep:
         if current_lane is not None:
             current_lane.unit_obj.select_lane(current_lane, gcmd=gcmd)
             current_lane.sync_to_extruder(gcmd=gcmd)
+
+        # Units mark only the current lane Tooled, so a lane left in a docked tool keeps the
+        # Tooled it had before the restart here.
+        for extruder in self.afc.tools.values():
+            lane = self.afc.lanes.get(extruder.lane_loaded)
+            if (lane is not None
+                and lane.tool_loaded
+                and lane.status == AFCLaneState.LOADED):
+                lane.status = AFCLaneState.TOOLED
 
         # Restore previous bypass state if virtual bypass is active
         bypass_name = "Bypass"
