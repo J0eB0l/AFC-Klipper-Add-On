@@ -949,6 +949,9 @@ BMCU_STEP_START_S = 3.0
 BMCU_STEP_MAX_S = 20.0
 BMCU_STEP_MIN_MM = 20.0
 BMCU_STEP_FORWARD_MM = 50.0
+#: A BMCU that took the unload length says nothing when its pull back ends, so the unload waits for
+#: its odometer to stop instead: started within this long, or not at all.
+BMCU_PULL_START_S = 10.0
 #: The bridge keeps its last odometer reading once one reaches 10 km. A BMCU's odometer counts from
 #: power on, so a reading this close to that may have stopped moving.
 BMCU_ODOM_TRUST_MM = 9999000.0
@@ -11586,10 +11589,11 @@ class afcBambuAMS(afcUnit):
                     return False
                 return self._finish_unload(cur_lane, gcmd)
             pulled = self._set_pull_back(retract_dist)
-            # A BMCU that did not take the length pulls back its own, so it is asked again.
-            steps_from = (self._feed_odom_mm(cur_lane)
-                          if (pulled is None
-                              and self._is_bmcu()) else None)
+            # A BMCU is followed by its odometer. One that did not take the length pulls back its
+            # own, so it is asked again.
+            odom0 = (self._feed_odom_mm(cur_lane)
+                     if self._is_bmcu() else None)
+            steps_from = odom0 if pulled is None else None
             # A BMCU pulls back slower than the usual ceiling allows, and kicking it mid pull back
             # sends the filament forward again.
             wait_max = MOVE_DEADLINE_MAX_S
@@ -11599,6 +11603,8 @@ class afcBambuAMS(afcUnit):
             # The sensor check below decides whether the filament is home.
             if steps_from is not None:
                 self._pull_back_in_steps(cur_lane, retract_dist, steps_from, gcmd)
+            elif odom0 is not None:
+                self._wait_bmcu_pull_back(cur_lane, odom0, wait_max)
             else:
                 self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
                                 accept_tray_release=self._slot_of(cur_lane), max_s=wait_max)
@@ -11889,17 +11895,21 @@ class afcBambuAMS(afcUnit):
             return None  # no tray selected yet, or a torn frame
         return odom if bmcu else -odom
 
-    def _wait_pull_back_step(self, lane: Any) -> Tuple[Optional[float], Optional[float]]:
+    def _wait_pull_back_step(self, lane: Any, max_s: float = BMCU_STEP_MAX_S,
+                             start_s: float = BMCU_STEP_START_S
+                             ) -> Tuple[Optional[float], Optional[float]]:
         """
         Wait out one of a BMCU's own pull backs by its odometer.
 
         :param lane: the lane pulling back
+        :param max_s: the longest the pull back may run, in s
+        :param start_s: how long it may take to start moving, in s
         :return tuple: (furthest point back, where it ended) in odometer mm, or (None, None) when the
         odometer cannot be read
         """
         reactor = self.afc.reactor
         now = reactor.monotonic()
-        end = now + BMCU_STEP_MAX_S
+        end = now + max_s
         ref = low = last = self._feed_odom_mm(lane)
         since, moved = now, False
         while now < end:
@@ -11913,9 +11923,21 @@ class afcBambuAMS(afcUnit):
             last, low = pos, min(low, pos)
             if abs(pos - ref) > BMCU_PRESS_STILL_MM:
                 ref, since, moved = pos, now, True
-            elif now - since >= (BMCU_STEP_STILL_S if moved else BMCU_STEP_START_S):
+            elif now - since >= (BMCU_STEP_STILL_S if moved else start_s):
                 break
         return low, last
+
+    def _wait_bmcu_pull_back(self, lane: Any, start: float, max_s: float) -> None:
+        """
+        Wait out the pull back of a BMCU that took the unload length, until its odometer stops.
+
+        :param lane: the lane being unloaded, its pull back already sent
+        :param start: the odometer before that pull back
+        :param max_s: the longest the pull back may run, in s
+        """
+        low, _ = self._wait_pull_back_step(lane, max_s=max_s, start_s=BMCU_PULL_START_S)
+        if low is not None:
+            self.logger.debug(f"{self.name}: {lane.name} pulled back {start - low:.0f}mm")
 
     def _pull_back_in_steps(self, lane: Any, want: float, start: float, gcmd: AFCGcmd) -> float:
         """

@@ -27928,6 +27928,15 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm") in unit.logger.messages
         assert unit._pull_back_misses == 0
 
+    def test_a_bmcu_that_took_the_length_is_waited_for_by_its_odometer(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: 2800.0)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        # It never moved, so the wait ended once it had not started in 10s.
+        assert unit.logger.messages == [
+            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"),
+            ("debug", "Bambu_AMS_1: lane1 pulled back 0mm")]
+
     def test_an_answer_ends_a_run_of_silence(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
         unit._pull_back_misses = 1
@@ -30417,6 +30426,16 @@ class TestAfcBambuAMSBmcu:
                     b, "status", _p6_frame(odom=mm, seltray=0)))
         bridge.on_send = on_send
         return unit, unit.lanes["lane1"], bridge
+
+    def test_a_pull_back_of_the_whole_length_ends_when_its_odometer_stops(self, monkeypatch):
+        unit, lane, bridge = self._stepping(monkeypatch, [1611.0])
+        unit.retract(lane, 1611)
+        t0 = unit.reactor.now
+        unit._wait_bmcu_pull_back(lane, 2800.0, 42.0)
+        # The odometer stops 0.8s in and holds still 1s, well before the 42s ceiling.
+        assert unit.reactor.now - t0 < 3.0
+        assert [f["mm"] for f in bridge.sent if f["cmd"] == "retract"] == [1611]
+        assert unit.logger.messages == [("debug", "Bambu_AMS_1: lane1 pulled back 1611mm")]
 
     def test_it_is_asked_again_until_the_whole_length_is_back(self, monkeypatch):
         unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 10)
