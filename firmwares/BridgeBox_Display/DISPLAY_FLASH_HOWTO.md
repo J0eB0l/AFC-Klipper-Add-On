@@ -11,7 +11,7 @@ AMS bus, so unplugging it, even mid-print, changes nothing on the printer.
 
 ## The files
 
-Both are version AFC-1.66, in this folder, `firmwares/BridgeBox_Display/`.
+Both are version AFC-1.67, in this folder, `firmwares/BridgeBox_Display/`.
 
 | file | flash at | keeps the saved WiFi and printer | use it for |
 |---|---|---|---|
@@ -164,7 +164,8 @@ The panel also leaves that address and its version with the printer it shows,
 in Moonraker's database (namespace `bridgebox_display`, one item per panel
 under its MAC address). It writes them once the printer answers, again when
 the address changes, and every ten minutes. OrcaSlicer's Update page lists the
-panel from there and updates it through this page.
+panel from there and updates it through this page. Switching to another
+printer, or Log out, takes the panel's item off the printer it leaves.
 
 **Over USB**, with the port and esptool from the first flash:
 
