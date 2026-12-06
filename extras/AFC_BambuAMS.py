@@ -5472,10 +5472,11 @@ class afcBambuAMS(afcUnit):
             status = getattr(lane, "status", None)
             active = status in self._ACTIVE_STATES
             if present:
-                # Never rendered as "detected but not loaded".
+                # Never rendered as "detected but not loaded". A lane in its
+                # toolhead keeps Tooled, as on every other unit.
                 lane.loaded_to_hub = True
                 if (not active
-                    and status != AFCLaneState.LOADED):
+                    and status not in (AFCLaneState.LOADED, AFCLaneState.TOOLED)):
                     try:
                         self.lane_loaded(lane, gcmd=gcmd)
                         self.lane_illuminate_spool(lane)
