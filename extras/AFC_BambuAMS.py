@@ -11794,10 +11794,7 @@ class afcBambuAMS(afcUnit):
                                "STN unload", wait_tool=True)
             # 2) Reel while an async STN retract keeps the gears driving toward the AMS.
             retract_dist = self.afc_unload_bowden_length
-            # A BMCU pulls back at its own fixed speed from the start, faster than the toolhead
-            # lets go, so the toolhead retract ends before it starts.
-            bmcu = self._is_bmcu()
-            if bmcu:
+            if self._is_bmcu():
                 retract_dist = self._bmcu_pull_back_mm(retract_dist)
             if cur_extruder.tool_stn_unload > 0:
                 # move_e_pos ignores its log_string.
@@ -11809,11 +11806,9 @@ class afcBambuAMS(afcUnit):
                                   f"{cur_lane.name}: {cur_extruder.tool_stn_unload:.0f}mm at "
                                   f"{cur_extruder.tool_unload_speed:.0f}mm/s from E="
                                   f"{'?' if _e0 is None else format(_e0, '.1f')} "
-                                  + ("(done before the BMCU pulls back)" if bmcu
-                                     else "(queued, overlaps the AMS reel)"))
+                                  f"(queued, overlaps the AMS reel)")
                 afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
-                               "STN unload" if bmcu else "STN unload (concurrent with AMS reel)",
-                               wait_tool=bmcu)
+                               "STN unload (concurrent with AMS reel)", wait_tool=False)
             # Anything past this is a fault this unload provoked.
             fault0 = self._ams_fault_seq()
             tray0 = self._tray_release_seq()
