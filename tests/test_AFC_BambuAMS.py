@@ -27792,10 +27792,6 @@ class TestAfcBambuAMSUnitUnloadLane:
     ISSUED = ("debug", "Bambu_AMS_1: toolhead retract issued for "
                        "lane1: 100mm at 25mm/s from E=-102.0 (queued, overlaps "
                        "the AMS reel)")
-    #: The same line on a BMCU, whose toolhead retract ends before it pulls back.
-    BMCU_ISSUED = ("debug", "Bambu_AMS_1: toolhead retract issued for "
-                            "lane1: 100mm at 25mm/s from E=-102.0 (done before the BMCU "
-                            "pulls back)")
     #: A 300mm retract at the 60mm/s deadline rate: 5s * 2 + 5s.
     DEADLINE = ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
                          "(15s) -- no signal arrived")
@@ -27906,7 +27902,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit._bridge.sent == [self.SELECT, self.ASSIST_ON, self.ASSIST_OFF, self.STOP,
                                      self.PULL_BACK, self.RETRACT, self.STOP]
         assert unit.logger.messages == [
-            self.BMCU_ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
+            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
 
     def test_a_refused_length_is_warned_and_the_unload_goes_on(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.KEEPS_200)
@@ -27914,7 +27910,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit._bridge.sent == self.TO_RETRACT[:4] + [self.PULL_BACK, self.RETRACT,
                                                            self.STOP]
         assert unit.logger.messages == [
-            self.BMCU_ISSUED,
+            self.ISSUED,
             ("warning", "Bambu_AMS_1: the BMCU refused a pull back of 300mm and pulls back "
                         "200mm"),
             self.DEADLINE]
@@ -27978,7 +27974,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         # It never moved, so the wait ended once it had not started in 10s.
         assert unit.logger.messages == [
-            self.BMCU_ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"),
+            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"),
             ("debug", "Bambu_AMS_1: lane1 pulled back 0mm")]
 
     def test_an_answer_ends_a_run_of_silence(self, monkeypatch):
@@ -28013,13 +28009,11 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         assert unit._bridge.sent == self.TO_RETRACT[:4] + [dict(self.RETRACT, mm=mm), self.STOP]
 
-    def test_a_bmcus_toolhead_retract_ends_before_it_pulls_back(self, monkeypatch):
-        # It pulls back faster than the toolhead lets go, so overlapped the two fight.
+    def test_a_bmcus_second_toolhead_retract_goes_with_its_pull_back(self, monkeypatch):
+        # A tip still in the gears is let go by a toolhead turning back, held by a stopped one.
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
         unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
-        assert unit.afc.e_moves == [(-2, 25.0, "Quick Pull", False),
-                                    (-100.0, 25.0, "STN unload", True),
-                                    (-100.0, 25.0, "STN unload", True)]
+        assert unit.afc.e_moves == self.E_MOVES
 
     def test_a_bmcu_stops_short_of_the_unload_length(self, monkeypatch):
         # The whole length can leave the tip behind the BMCU's own lane switch.
