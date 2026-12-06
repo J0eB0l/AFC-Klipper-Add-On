@@ -17,6 +17,7 @@ import tempfile
 from unittest.mock import MagicMock, patch, call
 import pytest
 
+from extras.AFC_lane import AFCLaneState
 from extras.AFC_prep import afcPrep
 
 
@@ -355,6 +356,29 @@ class TestPREP:
         warnings = [msg for kind, msg in prep.logger.messages
                     if kind == "raw" and "Both advance and trailing" in msg]
         assert bool(warnings) == warned
+
+
+class TestPrepLaneInADockedTool:
+    """A lane its extruder holds keeps Tooled; units mark only the current lane."""
+
+    @pytest.mark.parametrize("tool_loaded, status, expected", [
+        (True, AFCLaneState.LOADED, AFCLaneState.TOOLED),
+        (False, AFCLaneState.LOADED, AFCLaneState.LOADED),
+        (True, AFCLaneState.NONE, AFCLaneState.NONE),
+    ], ids=["in-its-tool", "not-in-its-tool", "not-loaded"])
+    def test_status(self, tmp_path, tool_loaded, status, expected):
+        prep, lane = TestPREP._prep(tmp_path, {"tool_loaded": tool_loaded})
+        lane.status = status
+        prep.afc.tools = {"extruder1": MagicMock(lane_loaded="lane1")}
+        prep.PREP(MagicMock())
+        assert lane.status == expected
+
+    def test_a_lane_no_extruder_holds_is_left(self, tmp_path):
+        prep, lane = TestPREP._prep(tmp_path, {"tool_loaded": True})
+        lane.status = AFCLaneState.LOADED
+        prep.afc.tools = {"extruder1": MagicMock(lane_loaded=None)}
+        prep.PREP(MagicMock())
+        assert lane.status == AFCLaneState.LOADED
 
 
 class TestPrepSelectCurrentLane(TestPrepRestoreFilamentInfo):

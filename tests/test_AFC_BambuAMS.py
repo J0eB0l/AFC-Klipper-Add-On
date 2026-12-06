@@ -9128,7 +9128,7 @@ class TestAfcBambuAMSSystemTest:
         assert unit.afc.spool.calls == [("set_active_spool", (109,), {})]
         assert unit.logger.messages == [self.LOADED]
 
-    def test_a_docked_tools_lane_preps_loaded(self, monkeypatch):
+    def test_a_docked_tools_lane_preps_tooled(self, monkeypatch):
         # Its tool is off the shuttle, so it is not AFC's current lane.
         unit = self._unit(monkeypatch, material="PLA", spool_id=109,
                           tool_loaded=True)
@@ -9137,7 +9137,7 @@ class TestAfcBambuAMSSystemTest:
         lane.extruder_obj = add_extruder(unit.printer, "extruder1")
         lane.extruder_obj.lane_loaded = "lane21"
         assert unit.system_Test(lane, 0.0, False, False, FakeGcmd()) is True
-        assert lane.status == AFCLaneState.LOADED
+        assert lane.status == AFCLaneState.TOOLED
         assert unit.afc.spool.calls == []
         assert unit.logger.messages == [self.LOADED]
 
