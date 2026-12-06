@@ -11,7 +11,7 @@ AMS bus, so unplugging it, even mid-print, changes nothing on the printer.
 
 ## The files
 
-Both are version AFC-1.60, in this folder, `firmwares/BridgeBox_Display/`.
+Both are version AFC-1.66, in this folder, `firmwares/BridgeBox_Display/`.
 
 | file | flash at | keeps the saved WiFi and printer | use it for |
 |---|---|---|---|
@@ -80,7 +80,8 @@ The panel walks through this on its first start:
 2. **Password**, then the tick. Leave it blank for an open network. The panel
    joins the network to check the password before going on.
 3. **Moonraker address**: the printer the BridgeBox is plugged into, for
-   example `http://192.168.1.50`.
+   example `http://192.168.1.50`. A port typed on the end (`:7125`) moves to
+   the next step, and a missing `http://` is added.
 4. **Port**: `7125` unless you moved Moonraker.
 5. **API key**: usually blank. See the table below if the panel reports
    `HTTP 401 -- API key?`.
@@ -107,8 +108,33 @@ ACE and ViViD lanes read in place.
 A unit with more than four lanes has a **Lanes 1-4 of N** button that shows the
 next four.
 
-To move the panel to another network or printer, press **Log out** in the top
-bar and confirm. It forgets both and starts setup again.
+## Filament switch
+
+A unit on a filament switch inlet carries a **SWITCH** chip naming the
+extruders its outlets feed (`SWITCH E0/E1`), and each of its bays says which
+extruder that lane loads to (`Loads to E1`). **Load** on such a lane asks which
+extruder to load it into. Picking the one the lane is set to loads it; picking
+the other moves the lane there first, unloading it if needed, then loads it
+(`AFC_BRIDGEBOX_SWITCH_ASSIGN LANE=... EXTRUDER=... UNLOAD=1`, then
+`CHANGE_TOOL LANE=...`, the same commands OrcaSlicer sends). The question only
+comes up while the switch is present, answering and calibrated with both
+outlets set.
+
+## Printers
+
+The panel keeps every printer it has logged into, up to eight. The printer
+button in the top bar names the one it shows, the way Mainsail or Fluidd names
+it (their printer name, else the printer's hostname). Tap it for the list, with
+each printer's state and print progress, then tap a printer to switch to it.
+The panel switches on the spot, without restarting, on the same WiFi.
+
+**+ Add printer** asks for the new printer's address, port and API key, as in
+setup, then restarts on it. Swipe a saved printer left to show its **Delete**
+button. The printer on screen cannot be deleted; switch to another first.
+
+**Settings > Change WiFi** moves the panel to another network and keeps the
+saved printers. **Settings > Log out** forgets the network and every saved
+printer and starts setup again.
 
 ## Flash AMS
 
@@ -166,9 +192,9 @@ works on any panel that had its first flash from this folder.
 
 | the panel shows | meaning |
 |---|---|
-| `No WiFi` | It cannot join the saved network: out of range, or the password changed. Log out and run setup again. |
-| `No answer at that address` | The Moonraker address or port is wrong, or the printer is off. |
-| `HTTP 401 -- API key?` | Moonraker does not trust the panel. Either add the panel's network to `trusted_clients` under `[authorization]` in `moonraker.conf`, or log out and enter Moonraker's API key in setup. |
+| `No WiFi` | It cannot join the saved network: out of range, or the password changed. Use **Settings > Change WiFi**. |
+| `No answer at that address` | The Moonraker address or port is wrong, or the printer is off. A printer with a static address whose netmask is narrower than the network (a `/24` on a `/22` network, say) does not answer a panel outside that range. |
+| `HTTP 401 -- API key?` | Moonraker does not trust the panel. Either add the panel's network to `trusted_clients` under `[authorization]` in `moonraker.conf`, or add the printer again with Moonraker's API key (**+ Add printer**, then delete the old entry). |
 | no units | The panel shows the Bambu AMS units the printer reports online, up to twelve (4 AMS and 8 AMS HT). Check the units are online in Mainsail or Fluidd first. |
 | nothing, or it keeps restarting, after a USB flash | Flash the full image again. |
 
