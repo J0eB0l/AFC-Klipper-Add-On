@@ -27843,10 +27843,12 @@ class TestAfcBambuAMSUnitUnloadLane:
         :param answer: what the bridge captures once the pull back length is out, "" for silence
         :param version: the firmware the unit reported
         :param model: its model code
-        :return tuple: (unit, lane1), the unit having reported ``version`` and ``model``
+        :return tuple: (unit, lane1), the unit having reported ``version`` and ``model``, its
+          unload length 350mm, which a BMCU pulls back 50mm short of
         """
         unit, lane, _ = self._rig(monkeypatch, **kwargs)
         unit.fw_version, unit.fw_model = version, model
+        unit.afc_unload_bowden_length = 350.0
         rig_send = unit._bridge.on_send
 
         def on_send(br: FakeBridge, frame: dict) -> None:
@@ -27881,7 +27883,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         frame = head + bytes((crc8(head), 0x7C, 0x00, 0x88, 0x13, 0x01))
         pulls_5000 = (frame + crc16(frame).to_bytes(2, "little")).hex()
         unit, lane = self._bmcu(monkeypatch, pulls_5000)
-        unit.afc_unload_bowden_length = 5000.0
+        unit.afc_unload_bowden_length = 5050.0
         unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
         assert ("debug", "Bambu_AMS_1: the BMCU pulls back 5000mm") in unit.logger.messages
         assert ("debug", "Bambu_AMS_1: move ended on the DEADLINE (110s) -- no signal "
@@ -27956,18 +27958,34 @@ class TestAfcBambuAMSUnitUnloadLane:
         # 5000mm is 88 13.
         assert {"cmd": "raw", "hex": "3dc50b677c008813000970", "us": 100000} in unit._bridge.sent
 
-    @pytest.mark.parametrize("version, model", [
-        ("10.40.00.00", "AMS08"),   # a BMCU on a firmware that pulls back its own length
-        ("10.50.00.00", "AMS08"),   # V10.5, which pulls back its own length
-        ("10.40.00.01", "N3F05"),   # not an AMS 1 model
-        ("00.00.06.49", "AMS08"),   # an AMS 1
-        ("11.00.00.01", "N3F05"),   # not an AMS 1 model
-        (None, None),               # not read yet
+    @pytest.mark.parametrize("version, model, mm", [
+        ("10.40.00.00", "AMS08", 300.0),   # a BMCU on a firmware that pulls back its own length
+        ("10.50.00.00", "AMS08", 300.0),   # V10.5, which pulls back its own length
+        ("10.40.00.01", "N3F05", 350.0),   # not an AMS 1 model
+        ("00.00.06.49", "AMS08", 350.0),   # an AMS 1
+        ("11.00.00.01", "N3F05", 350.0),   # not an AMS 1 model
+        (None, None, 350.0),               # not read yet
         ])
-    def test_other_units_are_sent_nothing(self, monkeypatch, version, model):
+    def test_other_units_are_sent_nothing(self, monkeypatch, version, model, mm):
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300, version=version, model=model)
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert unit._bridge.sent == self.TO_RETRACT + [self.STOP]
+        assert unit._bridge.sent == self.TO_RETRACT[:4] + [dict(self.RETRACT, mm=mm), self.STOP]
+
+    def test_a_bmcu_stops_short_of_the_unload_length(self, monkeypatch):
+        # The whole length can leave the tip behind the BMCU's own lane switch.
+        unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        assert self.PULL_BACK in unit._bridge.sent
+        assert self.RETRACT in unit._bridge.sent
+
+    def test_a_short_unload_length_is_cut_by_half_at_most(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch)
+        unit.afc_unload_bowden_length = 80.0
+        unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
+        # 40mm is 28 00.
+        assert any(frame["cmd"] == "raw" and frame["hex"].startswith("3dc50b677c002800")
+                   for frame in unit._bridge.sent)
+        assert dict(self.RETRACT, mm=40.0) in unit._bridge.sent
 
     # stop asking once the reel is done
 
