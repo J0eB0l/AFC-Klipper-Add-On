@@ -3508,12 +3508,33 @@ class afcBambuAMS(afcUnit):
                     lane.sync_to_extruder(gcmd=gcmd)
                 except Exception:
                     pass
+            try:
+                self._prep_tooled_lane(lane, current, gcmd)
+            except Exception as e:
+                self.logger.debug(f"{self.name}: claim tooled {name}: {e}")
             params = getattr(getattr(afc, "spool", None), "set_snapmaker_filament_params", None)
             if callable(params):
                 try:
                     params(lane)
                 except Exception as e:
                     self.logger.debug(f"{self.name}: print task config for {name}: {e}")
+
+    def _prep_tooled_lane(self, lane: Any, current: Optional[str], gcmd: AFCGcmd) -> None:
+        """
+        Give a lane AFC records in its toolhead what AFC_BoxTurtle's PREP gives it: Tooled, the
+        tool loaded LED and Spoolman's active spool when it is AFC's current lane, the idle LED
+        on a docked tool.
+
+        :param lane: a lane its extruder records as loaded
+        :param current: AFC's current lane
+        :param gcmd: command context the LED macros run through
+        """
+        if lane.name == current:
+            self.afc.spool.set_active_spool(lane.spool_id)
+            self.lane_tool_loaded(lane, gcmd=gcmd)
+            lane.status = AFCLaneState.TOOLED
+        else:
+            self.lane_tool_loaded_idle(lane, gcmd=gcmd)
 
     def _lane_on_defaults(self, lane: Any) -> bool:
         """
@@ -4911,6 +4932,10 @@ class afcBambuAMS(afcUnit):
                 self.lane_loaded(cur_lane, gcmd=gcmd)
                 cur_lane.status = AFCLaneState.LOADED
                 self.lane_illuminate_spool(cur_lane)
+                if (getattr(cur_lane, "tool_loaded", False)
+                    and getattr(getattr(cur_lane, "extruder_obj", None),
+                                "lane_loaded", None) == cur_lane.name):
+                    self._prep_tooled_lane(cur_lane, self.afc.current, gcmd)
                 # AFC_prep does not restore sub_type.
                 self._restore_sub_type(cur_lane)
                 if (getattr(cur_lane, "material", "")
