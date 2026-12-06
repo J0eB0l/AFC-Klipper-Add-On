@@ -1,7 +1,8 @@
 # BridgeBox display
 
 A touchscreen that shows what the BridgeBox's AMS units hold: each bay's
-color, material, weight and state, and each unit's humidity and temperature,
+color (every color of a multi-color spool, as a gradient or side by side),
+material, weight and state, and each unit's humidity and temperature,
 with the dryer controls one tap away. It runs on a **BTT K-Touch**. A **BTT
 Panda Touch** is the same board under another name, so one left over from a
 Bambu printer works too.
@@ -11,7 +12,7 @@ AMS bus, so unplugging it, even mid-print, changes nothing on the printer.
 
 ## The files
 
-Both are version AFC-1.67, in this folder, `firmwares/BridgeBox_Display/`.
+Both are version AFC-1.68, in this folder, `firmwares/BridgeBox_Display/`.
 
 | file | flash at | keeps the saved WiFi and printer | use it for |
 |---|---|---|---|
