@@ -6472,7 +6472,9 @@ class TestAfcBambuAMSApplyHeldLanes:
         assert (lane.tool_loaded, unit.lanes["lane25"].tool_loaded) == (
             True, False)
         assert sync.calls == [((), {"gcmd": "callback"})]
+        assert lane.status == AFCLaneState.TOOLED
         assert unit.afc.spool.calls == [
+            ("set_active_spool", (lane.spool_id,), {}),
             ("set_snapmaker_filament_params", (lane,), {})]
         assert master.asked == ["lane24"]
         assert unit._toolhead_records == {"lane24"}
@@ -7410,7 +7412,8 @@ class TestAfcBambuAMSClaim:
         assert unit.claim(self.UID, "ams1", "callback") is True
         assert lane.tool_loaded is True
         assert synced == ([((), {"gcmd": "callback"})] if named else [])
-        assert unit.afc.spool.calls == [
+        assert unit.afc.spool.calls == (
+            [("set_active_spool", (None,), {})] if named else []) + [
             ("set_snapmaker_filament_params", (lane,), {})]
         assert unit.logger.messages == self._claimed_lines()
 
@@ -7425,7 +7428,7 @@ class TestAfcBambuAMSClaim:
                                         tool_loaded=True)})
         assert unit.claim(self.UID, "ams1", "callback") is True
         assert lane.tool_loaded is True
-        assert unit.afc.spool.calls == []
+        assert unit.afc.spool.calls == [("set_active_spool", (None,), {})]
         assert unit.logger.messages == self._claimed_lines()
 
     def test_the_claim_keeps_what_the_master_handed_it(self, monkeypatch):
@@ -9113,6 +9116,41 @@ class TestAfcBambuAMSSystemTest:
         assert unit.logger.messages == [
             self.LOADED,
             ("warning", "BridgeBox: set_afc_prep_done failed: lane gone")]
+
+    def test_the_lane_in_the_active_toolhead_preps_tooled(self, monkeypatch):
+        # As AFC_BoxTurtle preps it: Tooled, and Spoolman's active spool.
+        unit = self._unit(monkeypatch, material="PLA", spool_id=109,
+                          tool_loaded=True)
+        lane = unit.lanes["lane21"]
+        unit.afc.tools["extruder"].lane_loaded = "lane21"
+        assert unit.system_Test(lane, 0.0, False, False, FakeGcmd()) is True
+        assert lane.status == AFCLaneState.TOOLED
+        assert unit.afc.spool.calls == [("set_active_spool", (109,), {})]
+        assert unit.logger.messages == [self.LOADED]
+
+    def test_a_docked_tools_lane_preps_loaded(self, monkeypatch):
+        # Its tool is off the shuttle, so it is not AFC's current lane.
+        unit = self._unit(monkeypatch, material="PLA", spool_id=109,
+                          tool_loaded=True)
+        lane = unit.lanes["lane21"]
+        unit.afc.tools["extruder"].lane_loaded = None
+        lane.extruder_obj = add_extruder(unit.printer, "extruder1")
+        lane.extruder_obj.lane_loaded = "lane21"
+        assert unit.system_Test(lane, 0.0, False, False, FakeGcmd()) is True
+        assert lane.status == AFCLaneState.LOADED
+        assert unit.afc.spool.calls == []
+        assert unit.logger.messages == [self.LOADED]
+
+    def test_a_lane_its_extruder_does_not_record_preps_loaded(
+            self, monkeypatch):
+        unit = self._unit(monkeypatch, material="PLA", spool_id=109,
+                          tool_loaded=True)
+        lane = unit.lanes["lane21"]
+        unit.afc.tools["extruder"].lane_loaded = None
+        assert unit.system_Test(lane, 0.0, False, False, FakeGcmd()) is True
+        assert lane.status == AFCLaneState.LOADED
+        assert unit.afc.spool.calls == []
+        assert unit.logger.messages == [self.LOADED]
 
     def test_an_empty_bay_leaves_the_lane_idle(self, monkeypatch):
         unit = self._unit(monkeypatch, present=False, material="PLA",
