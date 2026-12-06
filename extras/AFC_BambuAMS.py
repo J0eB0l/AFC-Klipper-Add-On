@@ -984,6 +984,9 @@ PULL_BACK_SENDS = 2
 #: unload waits out the whole pull back before it checks the toolhead or kicks the unit again.
 PULL_BACK_MMPS = 50.0
 PULL_BACK_MARGIN_S = 10.0
+#: A BMCU pulls back this much less than the unload length (never more than half of it), so the tip
+#: stays at its lane switch and the lane still reads loaded.
+BMCU_PULL_SHORT_MM = 50.0
 #: A BMCU neither measures a spool nor reads its tag, so these start off on one unless the config
 #: sets them.
 BMCU_OFF = ("measure_on_insert", "auto_scan")
@@ -11775,6 +11778,8 @@ class afcBambuAMS(afcUnit):
                                "STN unload", wait_tool=True)
             # 2) Reel while an async STN retract keeps the gears driving toward the AMS.
             retract_dist = self.afc_unload_bowden_length
+            if self._is_bmcu():
+                retract_dist -= min(BMCU_PULL_SHORT_MM, retract_dist / 2)
             if cur_extruder.tool_stn_unload > 0:
                 # move_e_pos ignores its log_string.
                 try:
