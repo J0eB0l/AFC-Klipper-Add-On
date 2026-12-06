@@ -15812,6 +15812,16 @@ class TestAfcBambuAMSCheckRunoutDrain:
         assert unit._runout_cleared is None
         assert unit.logger.messages == said
 
+    def test_a_lane_being_unloaded_is_left_alone(self, monkeypatch):
+        # A BMCU's pull back takes the filament past its own lane switch.
+        unit = self._unit(monkeypatch, model="ams1")
+        unit._unload_in_progress = True
+        for _ in range(20):
+            self._frame(unit, 0xB1)
+        assert unit._runout_cleared is None
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
     def test_a_loaded_lane_with_its_spool_is_left_alone(self, monkeypatch):
         unit = self._unit(monkeypatch, bay_empty=False)
         for _ in range(20):

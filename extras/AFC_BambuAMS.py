@@ -6166,6 +6166,9 @@ class afcBambuAMS(afcUnit):
             drain = (lane is not None
                      and afcBambuAMS._slot_of(self, lane) == slot)
             if not drain:
+                # A lane being unloaded empties its bay on purpose.
+                if getattr(self, "_unload_in_progress", False):
+                    return
                 lane = None
                 for name, s in (getattr(self, "_slot_map", None)
                                 or {}).items():
