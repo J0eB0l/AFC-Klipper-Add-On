@@ -3377,6 +3377,10 @@ class afcBambuAMS(afcUnit):
     _CLAIM_RESTORE_FIELDS = (
         ("material", "material"),
         ("color", "color"),
+        ("multi_color_hexes", "multi_color"),
+        ("color_mode", "color_mode"),
+        ("filament_name", "filament_name"),
+        ("spool_vendor", "spool_vendor"),
         ("weight", "weight"),
         ("density", "filament_density"),
         ("diameter", "filament_diameter"),
@@ -3427,6 +3431,8 @@ class afcBambuAMS(afcUnit):
                     val = float(val)
                 except (TypeError, ValueError):
                     continue
+            if isinstance(val, list):
+                val = list(val)
             try:
                 setattr(lane, attr, val)
             except Exception:
@@ -7424,8 +7430,9 @@ class afcBambuAMS(afcUnit):
 
         :param lane: The AFC lane object
         """
-        for attr, val in (("material", ""), ("color", ""), ("weight", 0), ("filament_name", ""),
-                          ("sub_type", ""), ("spool_vendor", ""), ("filament_id", "")):
+        for attr, val in (("material", ""), ("color", ""), ("multi_color", []), ("color_mode", ""),
+                          ("weight", 0), ("filament_name", ""), ("sub_type", ""),
+                          ("spool_vendor", ""), ("filament_id", "")):
             try:
                 setattr(lane, attr, val)
             except Exception:

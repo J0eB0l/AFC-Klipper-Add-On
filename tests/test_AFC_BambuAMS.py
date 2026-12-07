@@ -6317,6 +6317,24 @@ class TestAfcBambuAMSRestoreClaimedLaneVars:
         assert unit.afc.spool.calls == []
         assert unit.logger.messages == []
 
+    def test_a_multi_color_spool_gets_every_color_and_its_name_back(self):
+        rec = {"material": "PLA", "color": "#E94B3C",
+               "multi_color_hexes": ["e94b3c", "ffffff"],
+               "color_mode": "gradient", "filament_name": "Bambu PLA Basic",
+               "spool_vendor": "Bambu"}
+        unit = self._held({"lane15": rec})
+        lane = unit.lanes["lane15"]
+        assert unit._restore_claimed_lane_vars(lane, gcmd="callback") is True
+        assert (lane.color, lane.multi_color, lane.color_mode) == (
+            "#E94B3C", ["e94b3c", "ffffff"], "gradient")
+        assert (lane.filament_name, lane.spool_vendor) == (
+            "Bambu PLA Basic", "Bambu")
+        # The lane's list is its own.
+        rec["multi_color_hexes"].append("000000")
+        unit._held_lanes["lane15"]["multi_color_hexes"].append("000000")
+        assert lane.multi_color == ["e94b3c", "ffffff"]
+        assert unit.logger.messages == []
+
     def test_a_number_that_does_not_read_is_skipped(self):
         # Read as AFC_prep reads them: numbers from text, "" and NONE as none.
         unit = self._held({"lane15": {"material": "PLA", "weight": "750.5",
@@ -6899,6 +6917,40 @@ class TestAfcBambuAMSResolveHeldLanes:
         assert unit.logger.messages == [
             _p2_dropped("PLA", "PETG"),
             *_p2_applied("PLA", "", "0A1B2C3D", "55C (material)")]
+
+
+    #: lane15's record of a two-color PLA Basic (Solar Breeze), as save_vars wrote it.
+    SOLAR = {"spool_id": None, "material": "PLA", "color": "#E94B3C",
+             "multi_color_hexes": ["e94b3c", "ffffff"], "color_mode": "gradient",
+             "filament_name": "Bambu PLA Basic", "spool_vendor": "Bambu",
+             "sub_type": "Basic"}
+
+    def test_a_restart_keeps_a_multi_color_spools_colors(self, monkeypatch):
+        # The tag reports the first color only, and a kept record is not re-read from it.
+        unit = _p2_held_claim(monkeypatch, {"lane15": dict(self.SOLAR)},
+                              bays=[{"material": "PLA Basic", "color": "E94B3C",
+                                     "uid": "808FCB2D", "sku": "GFA00"}])
+        lane = unit.lanes["lane15"]
+        unit._resolve_held_lanes(gcmd="callback")
+        assert unit._afc_owned == {0}
+        assert (lane.color, lane.multi_color, lane.color_mode) == (
+            "#E94B3C", ["e94b3c", "ffffff"], "gradient")
+        unit.afc.save_vars()
+        saved = drain_var_writes(unit.printer)[-1]["AMS"]["lane15"]
+        assert (saved["multi_color_hexes"], saved["color_mode"]) == (
+            ["e94b3c", "ffffff"], "gradient")
+        assert unit.logger.messages == [_p2_keeps("PLA Basic")]
+
+    def test_another_spools_tag_drops_the_saved_colors(self, monkeypatch):
+        unit = _p2_held_claim(monkeypatch, {"lane15": dict(self.SOLAR)},
+                              bays=[{"material": "PLA Basic", "color": "3A7BD5",
+                                     "uid": "0A1B2C3D"}])
+        lane = unit.lanes["lane15"]
+        unit._resolve_held_lanes(gcmd="callback")
+        assert (lane.color, lane.multi_color, lane.color_mode) == (
+            "#3A7BD5", [], "")
+        assert unit.logger.messages[0] == _p2_dropped(
+            "PLA Basic #3A7BD5", "PLA #E94B3C")
 
 
 class TestAfcBambuAMSSettleRestoredBay:
@@ -18293,10 +18345,14 @@ class TestAfcBambuAMSClearLaneFilament:
     def test_every_tag_written_field_is_cleared(self, monkeypatch):
         unit = self._unit(monkeypatch)
         lane = unit.lanes["lane19"]
+        lane.multi_color = ["7a7a7a", "ffffff"]
+        lane.color_mode = "gradient"
         unit._clear_lane_filament(lane)
         assert lane.filament_name == ""
         assert (lane.material, lane.color, lane.sub_type,
                 lane.spool_vendor) == ("", "", "", "")
+        # The next spool's tag gives its own colors.
+        assert (lane.multi_color, lane.color_mode) == ([], "")
         assert lane.weight == 0
         assert unit.logger.messages == []
 
