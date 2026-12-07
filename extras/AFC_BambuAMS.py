@@ -6968,6 +6968,7 @@ class afcBambuAMS(afcUnit):
             if fi is None:
                 fi = self._fresh_insert = {}
             fi[slot] = 1
+            afcBambuAMS._take_staged_spool(self, slot)
             # Or a measurement lost mid-way silently skips the next spool.
             if getattr(self, "_auto_cali_slot", None) == slot:
                 self._auto_cali_slot = None
@@ -6977,6 +6978,7 @@ class afcBambuAMS(afcUnit):
                               f"(AMS bay {slot + 1})")
             # The spool's tail has passed the feeder's sensor.
             afcBambuAMS._arm_presence_runout(self, slot, gcmd=gcmd)
+            afcBambuAMS._return_staged_spool(self, slot)
         elif (present
               and was_present):
             # The AMS 2 still reads the bay present but said its inlet cleared.
@@ -7387,6 +7389,7 @@ class afcBambuAMS(afcUnit):
         info = self._slots[slot]
         if (not info
             or not info.get("present")):
+            afcBambuAMS._return_staged_spool(self, slot)
             self._release_scan_hold(slot)
             return
         # A link or material on the lane describes the previous spool.
@@ -7424,6 +7427,8 @@ class afcBambuAMS(afcUnit):
             self._unbind_spool(lane, "the scan read no tag, so this link is the previous spool's")
         try:
             afcBambuAMS._apply_lane_defaults(self, lane, info)
+            if afcBambuAMS._give_staged_spool(self, lane, slot):
+                return
             # The chip UID usually reads when the profile does not.
             _uid = None
             try:
@@ -7475,6 +7480,67 @@ class afcBambuAMS(afcUnit):
                 self._save_lane_vars()
         except Exception as e:
             self.logger.warning(f"{self.name}: default apply for slot {slot} failed: {e}")
+
+    def _take_staged_spool(self, slot: int) -> None:
+        """
+        Keep the spool set for the next load (SET_NEXT_SPOOL_ID, a spool scanner) for the spool
+        just put into this bay, until the bay is read.
+
+        :param slot: 0-based AMS slot index the spool went into
+        """
+        afc = getattr(self, "afc", None)
+        spool = getattr(afc, "spool", None)
+        spool_id = getattr(spool, "next_spool_id", None)
+        if (spool_id is None
+            or getattr(afc, "spoolman", None) is None):
+            return
+        lane = self._lane_for_slot(slot)
+        if lane is None:
+            return
+        spool.next_spool_id = None
+        staged = getattr(self, "_staged_spool", None)
+        if staged is None:
+            staged = self._staged_spool = {}
+        staged[slot] = spool_id
+        self.logger.debug(f"{self.name}: {lane.name} gets spool #{spool_id}, set for the next "
+                          f"load, once its bay is read")
+
+    def _give_staged_spool(self, lane: Any, slot: int) -> bool:
+        """
+        Link a lane to the spool kept for its bay's insert, in place of its tag's spool or none.
+
+        :param lane: the lane mapped to the bay
+        :param slot: 0-based AMS slot index
+        :return bool: True when a kept spool was linked
+        """
+        spool_id = (getattr(self, "_staged_spool", None) or {}).pop(slot, None)
+        if spool_id is None:
+            return False
+        try:
+            self.afc.spool.set_spoolID(lane, spool_id, on_done=self._save_lane_vars,
+                                       gcmd="callback")
+        except Exception as e:
+            self.logger.warning(f"{self.name}: could not link {lane.name} to spool "
+                                f"#{spool_id}: {e}")
+            return False
+        self.logger.info(f"{self.name}: {lane.name} is spool #{spool_id}, set for the next load")
+        return True
+
+    def _return_staged_spool(self, slot: int) -> None:
+        """
+        Set the spool kept for a bay for the next load again, when its spool came out unread.
+
+        :param slot: 0-based AMS slot index
+        """
+        spool_id = (getattr(self, "_staged_spool", None) or {}).pop(slot, None)
+        spool = getattr(getattr(self, "afc", None), "spool", None)
+        if (spool_id is None
+            or spool is None
+            or getattr(spool, "next_spool_id", None) is not None):
+            return
+        spool.next_spool_id = spool_id
+        self.logger.info(f"{self.name}: the spool came out of slot {slot} before it was read, "
+                         f"so spool #{spool_id} is set for the next load again")
 
     def _apply_lane_defaults(self, lane: Any, info: dict) -> None:
         """
@@ -7826,6 +7892,13 @@ class afcBambuAMS(afcUnit):
                 self._unbind_spool(lane, "nothing has read the spool in the bay, so this "
                                    "link is the previous spool's")
             afcBambuAMS._apply_lane_defaults(self, lane, info)
+            # A held scan links it when it reads the bay.
+            defer = getattr(self, "_scan_defer", None)
+            if (not (defer is not None
+                     and 0 <= slot < len(defer)
+                     and defer[slot])
+                and afcBambuAMS._give_staged_spool(self, lane, slot)):
+                return
             if not say:
                 return
             routine_info(self.logger, f"{self.name}: spool INSERTED in slot {slot} during "
@@ -7952,10 +8025,11 @@ class afcBambuAMS(afcUnit):
                 latch = self._spoolman_latched = set()
             if slot_i not in latch:
                 latch.add(slot_i)
-                if slot_i in (getattr(self, "_match_only_bays", None) or ()):
-                    self._spoolman_sync(lane, info, restored=True, gcmd=gcmd)
-                else:
-                    self._spoolman_sync(lane, info, gcmd=gcmd)
+                if not afcBambuAMS._give_staged_spool(self, lane, slot_i):
+                    if slot_i in (getattr(self, "_match_only_bays", None) or ()):
+                        self._spoolman_sync(lane, info, restored=True, gcmd=gcmd)
+                    else:
+                        self._spoolman_sync(lane, info, gcmd=gcmd)
         # No readable tag yet: a default would show the wrong material and lock out the tag.
         elif info.get("rfid_uid"):
             # Only once the unit has answered, since a bay's UID outlives its cleared profile.
@@ -7965,7 +8039,8 @@ class afcBambuAMS(afcUnit):
                 latch = self._spoolman_latched = set()
             if slot_i not in latch:
                 latch.add(slot_i)
-                self._spoolman_sync(lane, info, gcmd=gcmd)
+                if not afcBambuAMS._give_staged_spool(self, lane, slot_i):
+                    self._spoolman_sync(lane, info, gcmd=gcmd)
 
         # Nothing else touches the weight.
         self._apply_remain_weight(lane, info)
