@@ -18148,6 +18148,150 @@ class TestAfcBambuAMSMaybeAutoScan:
                       "scanning tag")]
 
 
+class TestAfcBambuAMSStagedSpool:
+    """A spool set for the next load (a spool scanner, SET_NEXT_SPOOL_ID) goes to the next bay a spool
+    is put into, once the bay is read."""
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, spoolman: bool = True,
+              printing: bool = False) -> afcBambuAMS:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param spoolman: AFC has Spoolman
+        :param printing: print_stats reads printing
+        :return afcBambuAMS: a unit with a blank lane1 on bay 0, scans primed, spool 174 set for the
+        next load
+        """
+        unit = _p4_unit(monkeypatch, scan_primed=True,
+                        print_state="printing" if printing else None,
+                        lanes=[LaneSpec("lane1", 0)])
+        unit.afc.default_material_type = "Unknown"
+        unit.afc.default_color = "#FFFFFF"
+        if spoolman:
+            unit.afc.spoolman = "http://spoolman:7912"
+        unit.afc.spool.next_spool_id = 174
+        return unit
+
+    @staticmethod
+    def _links(unit: afcBambuAMS) -> List[Tuple[Any, Any, Any]]:
+        """
+        :param unit: the unit
+        :return list: (lane, spool id, on_done) of every set_spoolID
+        """
+        return [(args[0].name, args[1], kwargs.get("on_done"))
+                for name, args, kwargs in unit.afc.spool.calls
+                if name == "set_spoolID"]
+
+    LINKED = ("info", "Bambu_AMS_1: lane1 is spool #174, set for the next load")
+
+    def _insert(self, unit: afcBambuAMS, info: Optional[dict] = None) -> None:
+        """
+        Put a spool into bay 0.
+
+        :param unit: the unit
+        :param info: the bay's record at the insert
+        """
+        info = info or slot_info(0)
+        unit._slots[0] = info
+        unit._maybe_auto_scan(0, True, info, "callback")
+
+    def test_an_insert_keeps_the_spool_for_its_bay(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        self._insert(unit)
+        assert unit.afc.spool.next_spool_id is None
+        assert unit._staged_spool == {0: 174}
+        assert self._links(unit) == []
+
+    def test_without_spoolman_the_next_load_keeps_it(self, monkeypatch):
+        # As AFC's own load does.
+        unit = self._unit(monkeypatch, spoolman=False)
+        self._insert(unit)
+        assert unit.afc.spool.next_spool_id == 174
+        assert "_staged_spool" not in vars(unit)
+
+    def test_a_bay_with_no_readable_tag_gets_the_kept_spool(self, monkeypatch):
+        # Printer 3: a Snapmaker reel, scanned at the U1's reader, into an AMS 1 bay.
+        unit = self._unit(monkeypatch)
+        self._insert(unit)
+        bind = Recorder()
+        monkeypatch.setattr(unit, "_bind_by_uid_bg", bind)
+        unit.logger.messages.clear()
+        unit._finalize_scan(0)
+        assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
+        assert unit.afc.spool.gcmds == ["callback"]
+        assert unit._staged_spool == {}
+        assert bind.calls == []
+        assert unit.logger.messages[-1] == self.LINKED
+
+    def test_a_read_tag_gets_the_kept_spool_instead_of_its_own(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        info = slot_info(0, material="PLA", color="ff0000ff", uid="0BADF00D")
+        self._insert(unit, info)
+        delegate = make_bambu_spoolman(unit)
+        sync = GcmdRecorder()
+        monkeypatch.setattr(delegate, "_spoolman_sync", sync)
+        unit._surface_slot_info(unit.lanes["lane1"], info, gcmd="callback")
+        assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
+        assert sync.calls == []
+        # The next spool in the bay is its own again.
+        unit._surface_slot_info(unit.lanes["lane1"], info, gcmd="callback")
+        assert len(self._links(unit)) == 1
+
+    HANDED_BACK = ("info", "Bambu_AMS_1: the spool came out of slot 0 before it was read, so "
+                           "spool #174 is set for the next load again")
+
+    def test_a_spool_taken_out_during_its_scan_hands_it_back(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        self._insert(unit)
+        unit.logger.messages.clear()
+        unit._slots[0] = slot_info(0, present=False)
+        unit._finalize_scan(0)
+        assert unit.afc.spool.next_spool_id == 174
+        assert unit._staged_spool == {}
+        assert self._links(unit) == []
+        assert unit.logger.messages == [self.HANDED_BACK]
+
+    def test_a_spool_taken_out_outside_a_scan_hands_it_back(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        self._insert(unit)
+        # The scan is over, so the bay switch is the spool again.
+        unit._release_scan_hold(0)
+        unit._scan_motion_t0[0] = None
+        unit.logger.messages.clear()
+        out = slot_info(0, present=False)
+        unit._slots[0] = out
+        unit._maybe_auto_scan(0, False, out, "callback")
+        assert unit.afc.spool.next_spool_id == 174
+        assert unit._staged_spool == {}
+        assert self.HANDED_BACK in unit.logger.messages
+
+    def test_a_spool_set_since_is_not_overwritten(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        self._insert(unit)
+        unit.afc.spool.next_spool_id = 175
+        unit._slots[0] = slot_info(0, present=False)
+        unit._finalize_scan(0)
+        assert unit.afc.spool.next_spool_id == 175
+        assert unit._staged_spool == {}
+
+    def test_defaults_for_an_unscanned_insert_link_it(self, monkeypatch):
+        # A mid-print insert is never scanned, so its defaults are the end of it.
+        unit = self._unit(monkeypatch, printing=True)
+        self._insert(unit)
+        unit._removed_bays = {0}
+        unit._defaults_until_read(0, {"present": True})
+        assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
+
+    def test_defaults_before_a_held_scan_leave_it_for_the_scan(self, monkeypatch):
+        unit = self._unit(monkeypatch, printing=True)
+        self._insert(unit)
+        unit._removed_bays = {0}
+        unit._scan_defer[0] = True
+        unit._defaults_until_read(0, {"present": True})
+        assert self._links(unit) == []
+        assert unit._staged_spool == {0: 174}
+
+
 class TestAfcBambuAMSChainPathGate:
     """
     An insert is not scanned while another unit on the chain has a lane in a toolhead: the scan
