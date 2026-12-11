@@ -274,6 +274,8 @@ class afcBridgeBoxSwitch:
         # and the ones that read filament since.
         self._watched: Dict[str, AFCExtruder] = {}
         self._read: List[str] = []
+        # A button that puts right an outlet a measure found feeding another toolhead.
+        self._fix: List[Tuple[str, str, str]] = []
         # The check of the feed that runs now with AFC's own moves, and the steppers that were
         # given the endstop that reads it.
         self._check: Optional[Callable[[], bool]] = None
@@ -1822,7 +1824,10 @@ class afcBridgeBoxSwitch:
         The lane's unit runs its own tube length calibration through each outlet, so the lane
         has to be loaded in its unit and the toolheads empty. A unit that counts the way of
         its own feed has the lane fed to each toolhead and pulled back instead, with nothing
-        loaded.
+        loaded. On a Snapmaker U1 with `park_pre_load` on, each toolhead is picked up and parked
+        where AFC loads before the lane is fed to it, and docked after. When the sensor of
+        another toolhead reads the lane, the outlet feeds that one: nothing is measured, and
+        the prompt offers to set the outlet to it.
         Each run also checks the lane shows at the inlet its unit is configured on. Without
         LANE a prompt offers the units that can measure, and with UNIT the lanes of that unit.
         A switch with units whose inlet is found by loading first offers what to calibrate, the
@@ -1975,6 +1980,9 @@ class afcBridgeBoxSwitch:
         if self._to_find():
             buttons.append(("Set by hand", f"AFC_BRIDGEBOX_SWITCH_OUTLET SWITCH={self.name}",
                             "default"))
+        if self._fix:
+            buttons = self._fix + buttons
+            self._fix = []
         if outcome:
             text = f"{outcome}\n{text}"
         AFCprompt(gcmd, self.logger).create_custom_p(f"{self.name} Outlets", text, buttons,
@@ -2091,11 +2099,13 @@ class afcBridgeBoxSwitch:
         with self._own():
             self.set_inlet(inlet, outlet)
         self._seen = {letter: False for letter in LETTERS}
-        if self._by_feed(lane):
-            done, why, length = self._feed_to_measure(lane, inlet, gcmd)
-        else:
-            done, why, length = lane.unit_obj.calibrate_bowden(lane, _MEASURE_STEP,
-                                                               _MEASURE_TOLERANCE, gcmd=gcmd)
+        with self._picked(extruder, gcmd):
+            if self._by_feed(lane):
+                done, why, length = self._feed_to_measure(lane, inlet, gcmd)
+            else:
+                done, why, length = lane.unit_obj.calibrate_bowden(lane, _MEASURE_STEP,
+                                                                   _MEASURE_TOLERANCE,
+                                                                   gcmd=gcmd)
         self._look()
         error_str = ""
         if not done:
@@ -2146,7 +2156,9 @@ class afcBridgeBoxSwitch:
         way the unit counted it going. The feed ends when the toolhead's sensor reads the
         lane, or where the unit itself finds it at an extruder, as one that loads by buffer
         ramming has no sensor to read. A toolhead whose sensor reads filament already is not
-        fed.
+        fed. The sensors of the other toolheads the switch can feed are watched too: when one
+        of them reads the lane, the outlet feeds that toolhead and not the one it is set to,
+        and nothing is measured.
 
         :param lane: the lane to measure with, on the extruder to measure to
         :param inlet: the lane's inlet
@@ -2158,15 +2170,83 @@ class afcBridgeBoxSwitch:
         if reads:
             return False, (f"The toolhead sensor of {extruder.name} reads filament, so nothing "
                            "was fed. Unload that toolhead first"), 0.0
-        self._watched = {}
-        if reads is False:
-            self._watched = {extruder.name: extruder}
+        self._watched = dict(self._toolheads())
+        if reads is None:
+            self._watched.pop(extruder.name, None)
         self._read = []
         length = lane.unit_obj.measure_to(lane, self._saw_toolhead, gcmd)
         self._wait_clear(inlet)
+        others = [name for name in self._read if name != extruder.name]
+        if (others
+            and extruder.name not in self._read):
+            return False, self._elsewhere(extruder.name, others[0]), 0.0
         if length is None:
             return False, f"{lane.unit} counted no length to the toolhead, and pulled it back", 0.0
         return True, "", float(length)
+
+    def _elsewhere(self, extruder: str, read: str) -> str:
+        """
+        Say that the outlet set to one toolhead fed another, and offer to set it to the one
+        that read the lane.
+
+        :param extruder: the extruder the outlet is set to
+        :param read: the extruder whose toolhead sensor read the lane
+        :return str: why nothing was measured
+        """
+        outlet = self.outlet_of(extruder)
+        why = f"Outlet {outlet} feeds {read}, not {extruder}: its toolhead sensor read the lane"
+        if outlet in self._to_find():
+            self._fix = [(f"Set outlet {outlet} to {read}",
+                          f"AFC_BRIDGEBOX_SWITCH_OUTLET SWITCH={self.name} OUTLET={outlet} "
+                          f"EXTRUDER={read}", "primary")]
+            return why
+        return f"{why}. Set {self._key(f'outlet_{outlet.lower()}')} in [{self.section}]"
+
+    def _picks_up(self) -> bool:
+        """
+        Whether a feed to a toolhead picks that toolhead up first. A docked toolhead of a
+        Snapmaker U1 often stops a feed short of its sensor, so there, with `park_pre_load`
+        on, the toolhead is picked up and parked where AFC loads, as AFC's own tube
+        calibration does.
+
+        :return bool: True on a Snapmaker printer with park_pre_load on
+        """
+        return bool(self.afc.snapmaker_printer
+                    and self.afc.park_pre_load)
+
+    @contextmanager
+    def _picked(self, name: str, gcmd: GCodeCommand) -> Iterator[None]:
+        """
+        Hold a toolhead picked up and parked where AFC loads, for one feed to it, and dock it
+        after. Does nothing where `_picks_up` is False.
+
+        :param name: AFC extruder name of the toolhead
+        :param gcmd: the command the moves run through
+        """
+        if not self._picks_up():
+            yield
+            return
+        function = self.afc.function
+        if (not function.is_homed()
+            and not self.afc.auto_home):
+            error_str = (f"{self.name}: home the printer first. {name} is picked up before a "
+                         "lane is fed to it.")
+            raise SwitchError(error_str)
+        if not function.check_homed(gcmd=gcmd):
+            error_str = f"{self.name}: the printer did not home, so {name} was not picked up"
+            raise SwitchError(error_str)
+        try:
+            self.afc.run_script(f"AFC_SELECT_TOOL TOOL={name}", gcmd=gcmd)
+            held = function.get_current_extruder_obj()
+            if (held is None
+                or held.name != name):
+                error_str = f"{self.name}: {name} was not picked up, so no lane was fed to it"
+                raise SwitchError(error_str)
+            if self.afc.park_pre_load_cmd:
+                self.afc.run_script(self.afc.park_pre_load_cmd, gcmd=gcmd)
+            yield
+        finally:
+            self.afc.run_script("AFC_UNSELECT_TOOL", gcmd=gcmd)
 
     def _restore_tube(self, tube: Any, lengths: Tuple[float, float]) -> None:
         """
@@ -2638,11 +2718,14 @@ class afcBridgeBoxSwitch:
         have to be empty. An outlet the chain's section sets stays as it is set, and one
         through which no sensor read the lane stays as it was. A toolhead with no sensor of its
         own, as one that loads by buffer ramming has none, is not found: its outlet is set by
-        hand with AFC_BRIDGEBOX_SWITCH_OUTLET. A unit whose inlet is not found does not keep
-        the rest from being set up. OUTLETS=1 leaves the inlets out and finds the toolheads,
-        also when they are known, and LANE names the lane that is fed through the outlets. A
-        prompt says what is being done, and the calibration prompt opens again with the
-        outcome: the one for the outlets when the tube lengths are all that is left to do.
+        hand with AFC_BRIDGEBOX_SWITCH_OUTLET. So are the outlets on a Snapmaker U1 with
+        `park_pre_load` on, whose docked toolheads often stop a feed short of their sensor: the
+        outlet measure then picks up each toolhead and checks it. A unit whose inlet is not
+        found does not keep the rest from being set up. OUTLETS=1 leaves the inlets out and
+        finds the toolheads, also when they are known, and LANE names the lane that is fed
+        through the outlets. A prompt says what is being done, and the calibration prompt opens
+        again with the outcome: the one for the outlets when the tube lengths are all that is
+        left to do.
 
         Usage
         -------
@@ -2668,8 +2751,12 @@ class afcBridgeBoxSwitch:
                 except SwitchError as ex:
                     failed.append(str(ex))
                     done.append(str(ex))
-            if (outlets
-                or not self.extruders()):
+            no_sensor = self._no_sensor() if self._to_find() else ""
+            if (no_sensor
+                and not self.extruders()):
+                done.append(no_sensor)
+            elif (outlets
+                  or not self.extruders()):
                 try:
                     self._find_toolheads(name, done, prompt, gcmd)
                 except SwitchError as ex:
@@ -2749,6 +2836,11 @@ class afcBridgeBoxSwitch:
         ramming = self._ramming()
         if ramming:
             return ramming
+        if self._picks_up():
+            return (f"{self.name}: the toolhead each outlet feeds is not found by feeding a "
+                    "lane, as a docked toolhead often stops a feed short of its sensor. "
+                    f"{self._by_hand()} Then measuring the outlets picks up each toolhead, "
+                    "feeds a lane to it, and checks the outlet feeds that toolhead.")
         if len(self._sensorless()) < len(self._reachable()):
             return ""
         return (f"{self.name}: the toolhead each outlet feeds cannot be found by feeding a "
@@ -3091,6 +3183,12 @@ class afcBridgeBoxSwitch:
                  for letter in LETTERS]
         text = ("Sets the toolhead an outlet feeds by hand, for a toolhead that has no sensor "
                 f"to find it with. Now {' and '.join(feeds)}. Pick the outlet to set.")
+        if all(self.outlets[letter] for letter in LETTERS):
+            buttons.append(("Verify and measure",
+                            f"AFC_BRIDGEBOX_SWITCH_CALIBRATION SWITCH={self.name} OUTLETS=1",
+                            "default"))
+            text += (" Verify and measure feeds a lane through each outlet to its toolhead, "
+                     "checks it reads there, and measures the tube.")
         if outcome:
             text = f"{outcome}\n{text}"
         back = [("Back", f"AFC_BRIDGEBOX_SWITCH_CALIBRATION SWITCH={self.name} OUTLETS=1",
