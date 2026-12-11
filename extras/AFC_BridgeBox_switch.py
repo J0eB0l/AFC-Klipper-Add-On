@@ -276,6 +276,8 @@ class afcBridgeBoxSwitch:
         self._read: List[str] = []
         # A button that puts right an outlet a measure found feeding another toolhead.
         self._fix: List[Tuple[str, str, str]] = []
+        # The mm a unit that counts its own feed went to the toolhead found through each outlet.
+        self._fed_mm: Dict[str, float] = {}
         # The check of the feed that runs now with AFC's own moves, and the steppers that were
         # given the endstop that reads it.
         self._check: Optional[Callable[[], bool]] = None
@@ -2721,7 +2723,9 @@ class afcBridgeBoxSwitch:
         hand with AFC_BRIDGEBOX_SWITCH_OUTLET. So are the outlets on a Snapmaker U1 with
         `park_pre_load` on, whose docked toolheads often stop a feed short of their sensor: the
         outlet measure then picks up each toolhead and checks it. A unit whose inlet is not
-        found does not keep the rest from being set up. OUTLETS=1 leaves the inlets out and
+        found does not keep the rest from being set up. A lane whose unit counts the way of its
+        own feed also measures the tube through each outlet whose toolhead it finds, so the
+        outlets need no measure of their own. OUTLETS=1 leaves the inlets out and
         finds the toolheads, also when they are known, and LANE names the lane that is fed
         through the outlets. A prompt says what is being done, and the calibration prompt opens
         again with the outcome: the one for the outlets when the tube lengths are all that is
@@ -3012,6 +3016,7 @@ class afcBridgeBoxSwitch:
             raise SwitchError(error_str)
         found: Dict[str, str] = {}
         lines: List[str] = []
+        self._fed_mm = {}
         try:
             with self._own():
                 self._clear(gcmd)
@@ -3040,6 +3045,7 @@ class afcBridgeBoxSwitch:
                         raise SwitchError(error_str)
         finally:
             self._set_outlets(found)
+        lines += self._keep_fed(lane, found)
         if len(found) < len(letters):
             lines.append(self._missed())
         if not self.extruders():
@@ -3075,7 +3081,13 @@ class afcBridgeBoxSwitch:
         self._watched = dict(watch)
         self._read = []
         self.set_inlet(inlet, outlet)
-        self._feed(lane, self._saw_toolhead, gcmd)
+        if self._measures_on_find(lane):
+            length = lane.unit_obj.measure_to(lane, self._saw_toolhead, gcmd)
+            if (length is not None
+                and len(self._read) == 1):
+                self._fed_mm[outlet] = float(length)
+        else:
+            self._feed(lane, self._saw_toolhead, gcmd)
         self._wait_clear(inlet)
         if len(self._read) > 1:
             error_str = (f"{self.name}: the toolhead sensors of {' and '.join(self._read)} read "
@@ -3083,6 +3095,39 @@ class afcBridgeBoxSwitch:
                          "toolhead is not known.")
             raise SwitchError(error_str)
         return self._read[0] if self._read else None
+
+    def _measures_on_find(self, lane: AFCLane) -> bool:
+        """
+        Whether the feed that finds an outlet's toolhead also measures its tube: for a lane
+        whose unit counts the way of its own feed, as the outlet measure feeds it the same way,
+        and that has a tube that holds a length.
+
+        :param lane: the lane fed through the outlets
+        :return bool: True when the find's feed counts the tube
+        """
+        return (self._by_feed(lane)
+                and self._tube(lane) is not None)
+
+    def _keep_fed(self, lane: AFCLane, found: Dict[str, str]) -> List[str]:
+        """
+        Save the tube lengths the find counted through the outlets whose toolhead it found, as
+        the outlet measure does, but for one the chain's section sets.
+
+        :param lane: the lane that was fed
+        :param found: outlet letter -> the extruder found for it
+        :return list: the line that says what was measured, none when nothing was
+        """
+        measured = {letter: round(mm, 1) for letter, mm in self._fed_mm.items()
+                    if (letter in found
+                        and f"outlet_{letter.lower()}_length" not in self.by_hand)}
+        self._fed_mm = {}
+        if not measured:
+            return []
+        self.lengths.update(measured)
+        self._save({f"outlet_{letter.lower()}_length": mm for letter, mm in measured.items()})
+        tubes = " and ".join(f"through outlet {letter} {mm} mm"
+                             for letter, mm in sorted(measured.items()))
+        return [f"{self.name}: with {lane.name} the tube {tubes}."]
 
     def _set_outlets(self, found: Dict[str, str]) -> None:
         """

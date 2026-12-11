@@ -10028,3 +10028,73 @@ class TestAfcBridgeBoxSwitchPickingUpSetsOutletsByHand:
         switch.cmd_AFC_BRIDGEBOX_SWITCH_SETUP(MockGCodeCommand({"SWITCH": "Chain_1"}))
         switch._find_toolheads.assert_not_called()
         assert switch._open_menu.call_args.args[2] == self.SAID
+
+
+class TestAfcBridgeBoxSwitchFindMeasures:
+    @staticmethod
+    def _switch(counts: Dict[str, Optional[float]],
+                toolheads: Optional[Dict[str, List[str]]] = None, tube: bool = True,
+                **values: Any) -> Tuple[afcBridgeBoxSwitch, FakeLane, MagicMock]:
+        """
+        :return tuple: a switch with every inlet known, Bambu_AMS_1's lane, whose unit counts
+        ``counts`` mm (by outlet) on its feed to the toolhead, and the unit's measure_to
+        """
+        switch = known(**values)
+        lane = lane_of(switch, "Bambu_AMS_1")
+        lane.load_state = True
+        feed = reaching(switch, "Bambu_AMS_1", PLUMBING if toolheads is None else toolheads)
+        unit = lane.unit_obj
+        if tube:
+            unit.afc_bowden_length = 2000.0
+            unit.afc_unload_bowden_length = 2000.0
+
+        def measure_to(cur_lane: FakeLane, seen: Any, gcmd: Any) -> Optional[float]:
+            outlet = switch.state()["inlets"]["A"]["outlet"]
+            feed(cur_lane, seen, gcmd)
+            return counts.get(outlet)
+
+        unit.measure_to = MagicMock(side_effect=measure_to)
+        return switch, lane, unit.measure_to
+
+    def test_the_feed_that_finds_each_toolhead_measures_its_tube_too(self):
+        switch, lane, measure = self._switch({"A": 2150.04, "B": 2156.0})
+        gcmd = MockGCodeCommand()
+        assert switch._find_outlets(lane, gcmd) == [
+            "Chain_1: outlet A feeds extruder1.", "Chain_1: outlet B feeds extruder.",
+            "Chain_1: with lane_Bambu_AMS_1 the tube through outlet A 2150.0 mm and through "
+            "outlet B 2156.0 mm."]
+        assert measure.call_args_list == [call(lane, switch._saw_toolhead, gcmd)] * 2
+        assert switch.lengths == {"A": 2150.0, "B": 2156.0}
+        assert switch.calibrated() is True
+        assert chain_of(switch).saved == [TestAfcBridgeBoxSwitchFindOutlets.SAVED,
+                                          {"outlet_a_length": 2150.0, "outlet_b_length": 2156.0}]
+
+    def test_an_outlet_no_sensor_read_or_with_no_count_measures_nothing(self):
+        switch, lane, _measure = self._switch({"A": 2150.0, "B": None}, {"A": ["extruder1"]})
+        lines = switch._find_outlets(lane, MockGCodeCommand())
+        assert lines[2] == ("Chain_1: with lane_Bambu_AMS_1 the tube through outlet A "
+                            "2150.0 mm.")
+        assert switch.lengths == {"A": 2150.0, "B": None}
+
+    def test_a_count_with_no_toolhead_found_is_not_kept(self):
+        switch, lane, _measure = self._switch({"A": None, "B": 2156.0}, {"A": ["extruder1"]})
+        lines = switch._find_outlets(lane, MockGCodeCommand())
+        assert not any("the tube through" in line for line in lines)
+        assert switch.lengths == {"A": None, "B": None}
+
+    def test_a_length_the_chains_section_sets_is_kept(self):
+        switch, lane, _measure = self._switch({"A": 2150.0, "B": 2156.0},
+                                              outlet_b_length=2100.0,
+                                              by_hand=["outlet_b_length"])
+        lines = switch._find_outlets(lane, MockGCodeCommand())
+        assert lines[-1] == ("Chain_1: with lane_Bambu_AMS_1 the tube through outlet A "
+                             "2150.0 mm.")
+        assert switch.lengths == {"A": 2150.0, "B": 2100.0}
+
+    def test_a_unit_with_no_tube_length_is_only_fed(self):
+        switch, lane, measure = self._switch({"A": 2150.0, "B": 2156.0}, tube=False)
+        lines = switch._find_outlets(lane, MockGCodeCommand())
+        measure.assert_not_called()
+        assert lane.unit_obj.feed_to.call_count == 2
+        assert len(lines) == 2
+        assert switch.lengths == {"A": None, "B": None}
