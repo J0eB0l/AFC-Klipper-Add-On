@@ -48,8 +48,8 @@ class TemperatureBambu:
         self._callback: Optional[Callable[[float, float], None]] = None
         self._warned = False
 
-        # Register as "aht10 <name>" so Mainsail and Fluidd show humidity, same as temperature_oams
-        # and temperature_ace.
+        # Register as "aht10 <name>" so Mainsail and Fluidd show humidity, same as the OpenAMS,
+        # ACE and CFS sensors.
         self.simulate_aht = config.getboolean("simulate_supported_sensor_mainsail", True)
         if self.simulate_aht:
             self.printer.add_object("aht10 " + self.name, self)
@@ -70,6 +70,12 @@ class TemperatureBambu:
     def _handle_ready(self) -> None:
         """
         Start sampling once the printer is up and units exist.
+        """
+        self.start()
+
+    def start(self) -> None:
+        """
+        Start sampling now: at ready, or when the sensor is made after ready (a claimed spare).
         """
         self.reactor.update_timer(self.sample_timer, self.reactor.NOW)
 

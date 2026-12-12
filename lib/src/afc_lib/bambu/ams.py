@@ -1538,7 +1538,7 @@ class afcBambuAMS(afcUnit):
         # Humidity and chamber temperature on the Mainsail/Fluidd card.
         try:
             from afc_lib.bambu.temperature import TemperatureBambu
-            from extras.temperature_afc import register_on_heaters
+            from afc_lib.sensors.temperature import register_on_heaters
             pheaters = self.printer.load_object(config, "heaters")
             pheaters.add_sensor_factory("temperature_bambu", TemperatureBambu)
             # Fluidd shows humidity only for sensor types it knows.

@@ -11,28 +11,22 @@
 # Adapted from Kobra-S1/ACEPRO temperature_ace.py for the AFC_ACE
 # driver used in this project.
 #
-# Configuration example (place AFTER your [AFC_ACE ...] section):
-#
-#   [temperature_sensor ace_temp]
-#   sensor_type: temperature_ace
-#   ace_unit: Ace1           # Name of your AFC_ACE unit (default: Ace1)
-#   min_temp: 0
-#   max_temp: 70
-#
-# On an ACE 2 Pro you can add extra sensors for the individual thermal
-# channels the unit reports (box1/box2 chamber, ptc1/ptc2 dryer heater, env),
-# cached each heartbeat via GET_TEMP. Handy for watching the dryer heaters
-# during a drying cycle:
+# Each [AFC_ACE]/[AFC_ACE2] unit makes its own [temperature_sensor <unit>]
+# (afc_lib.sensors.temperature.add_unit_sensor). On an ACE 2 Pro you can add
+# sensors for the individual thermal channels the unit reports (box1/box2
+# chamber, ptc1/ptc2 dryer heater, env), cached each heartbeat via GET_TEMP.
+# Place them after the unit's section:
 #
 #   [temperature_sensor ace_dryer_ptc1]
-#   sensor_type: temperature_ace
-#   ace_unit: Ace1
+#   sensor_type: aht2x
+#   afc_type: ACE2
+#   ace_unit: Ace2_1
 #   channel: ptc1            # default | box1 | box2 | ptc1 | ptc2 | env
 #   min_temp: 0
 #   max_temp: 120
 #
-# channel defaults to 'default' (the single box/env temp from get_status,
-# unchanged from before). The other channels are ACE2-only.
+# channel defaults to 'default' (the single box/env temp from get_status).
+# The other channels are ACE2-only.
 
 import logging
 from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
@@ -40,7 +34,6 @@ from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from extras.AFC import afc
-    from extras.heaters import PrinterHeaters
     from mcu import MCU
 
 ACE_REPORT_TIME = 1.0
@@ -301,41 +294,3 @@ class TemperatureACE:
         if self._has_humidity:
             status["humidity"] = round(self.humidity, 2)
         return status
-
-
-def load_config(config: "ConfigWrapper") -> None:
-    """
-    Register the temperature_ace sensor factory with Klipper (config hook).
-
-    :param config: Klipper config wrapper (used only to reach the printer).
-    """
-    _register_sensor_factory(config)
-
-
-def _register_sensor_factory(config: "ConfigWrapper") -> None:
-    """
-    Idempotently register the temperature_ace sensor factory.
-
-    :param config: the config being loaded; its printer's `heaters` object
-        gets the `temperature_ace` sensor factory, and Klipper's
-        `load_object` needs the config itself to load heaters if they are
-        not loaded yet.
-    """
-    printer = config.get_printer()
-    heaters: PrinterHeaters
-    try:
-        heaters = printer.lookup_object("heaters")
-    except Exception:
-        try:
-            heaters = printer.load_object(config, "heaters")
-        except Exception as e:
-            _fallback_logger.warning(f"temperature_ace: failed to load heaters: {e}")
-            return
-
-    if getattr(heaters, "_temperature_ace_registered", False):
-        return
-    heaters.add_sensor_factory("temperature_ace", TemperatureACE)
-    # Also register the shared aht2x alias in case AFC_ACE never loads.
-    from extras.temperature_afc import register_on_heaters
-    register_on_heaters(heaters)
-    heaters._temperature_ace_registered = True

@@ -24,6 +24,7 @@ import inspect
 import json
 import logging
 import logging.handlers
+import types
 import weakref
 from dataclasses import dataclass, field
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple,
@@ -40,7 +41,7 @@ from extras.AFC_ACE2 import ACE2Connection, afcACE2
 # Uncomment below once RFID and spoolman creation support is added
 # from afc_lib.rfid.ace2 import AFC_ACE2_RFID, Ace2Link, _Ace2RegLink
 from extras.AFC_lane import AFCLane, AFCLaneState
-from extras.temperature_ace import TemperatureACE
+from afc_lib.ace.temperature import TemperatureACE
 
 
 class Recorder:
@@ -1894,6 +1895,13 @@ class AcePrinter:
         """
         if section in self.objects:
             return self.objects[section]
+        fileconfig = getattr(config, "fileconfig", None)
+        if (section.startswith("temperature_sensor ")
+                and fileconfig is not None and fileconfig.has_section(section)):
+            # A unit's own sensor section: kept as the options it was made with.
+            obj = types.SimpleNamespace(name=section, options=dict(fileconfig.items(section)))
+            self.objects[section] = obj
+            return obj
         if default is _NO_DEFAULT:
             error_str = f"Unable to load module '{section}'"
             raise self.config_error(error_str)

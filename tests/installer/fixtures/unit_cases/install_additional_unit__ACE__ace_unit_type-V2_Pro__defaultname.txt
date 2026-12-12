@@ -225,18 +225,6 @@ afc_bowden_length: 900      # mm from where a lane parks (dist_hub) to the
 #[AFC_hub Ace_1_hub4]
 #switch_pin: virtual
 #afc_bowden_length: 900
-
-# Optional: the ACE 2's temperature and humidity on the Mainsail/Fluidd
-# card. Keep this after [AFC_ACE2 Ace_1], which registers the sensor
-# type. Fluidd shows the humidity only with sensor_type: aht2x (the same
-# sensor).
-[temperature_sensor Ace_1]
-sensor_type: aht2x
-afc_type: ACE2
-ace_unit: Ace_1            # the [AFC_ACE2] section name
-min_temp: 0
-max_temp: 85                # Klipper shuts down above this, so keep it
-                            # well above max_dryer_temperature
 --- end AFC_Ace_1.cfg ---
 --- AFC_Turtle_1.cfg ---
 placeholder

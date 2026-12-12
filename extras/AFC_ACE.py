@@ -41,7 +41,6 @@ if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
     from reactor import SelectReactor as Reactor
     from extras.AFC_lane import AFCLane
-    from extras.heaters import PrinterHeaters
 
 try: from afc_lib.utils import ERROR_STR
 except:
@@ -68,6 +67,10 @@ except:
     error_str = ERROR_STR.format(import_lib="afc_lib.hub.link", trace=traceback.format_exc())
     raise error(error_str)
 
+try: from afc_lib.sensors.temperature import add_unit_sensor
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.sensors.temperature", trace=traceback.format_exc())
+    raise error(error_str)
 try:
     from afc_lib.rfid.core import (
         rgb_array_to_hex, apply_filament_defaults,
@@ -274,6 +277,10 @@ class afcACE(afcUnit):
     # V1 ACE reads tags through the firmware (get_filament_info); AFC_ACE2 sets
     # this False since it reads them host-side (AFC_ACE2_rfid).
     _uses_firmware_rfid = True
+    # The unit's own [temperature_sensor <unit>]: its afc_type, and a max_temp
+    # (Klipper shuts down above it) kept above the dryer's ceiling.
+    _SENSOR_AFC_TYPE = "ACE"
+    _SENSOR_MAX_TEMP = 70
     stage_initial_dist = 0.0
 
     def __init__(self, config: ConfigWrapper) -> None:
@@ -284,7 +291,7 @@ class afcACE(afcUnit):
             serial port, mode, feed/retract speeds, dryer and stuck-detection
             limits, feed-assist options, calibration step sizes and FPS
             thresholds, then registers the per-unit and base AFC_ACE_* gcode
-            commands and the temperature_ace sensor factory.
+            commands and the unit's [temperature_sensor <unit>].
         """
         super().__init__(config)
         self.type = config.get('type', 'ACE')
@@ -398,7 +405,7 @@ class afcACE(afcUnit):
         self._dry_rotate_hold = ""
         self._cached_hw_status: Dict[str, Any] = {}
         # GET_TEMP channels (ACE2 only), polled each heartbeat and read by
-        # temperature_ace sensors configured with a specific channel.
+        # temperature sensors configured with a specific channel.
         self._cached_temp_info: Dict[str, Any] = {}
         self._cached_sensor_state: Dict[str, Any] = {}
         self._current_action = ""
@@ -498,16 +505,9 @@ class afcACE(afcUnit):
                                                self.cmd_AFC_ACE_DRY_STOP_help,
                                                self.cmd_AFC_ACE_DRY_STOP_options)
 
-        try:
-            from extras.temperature_ace import TemperatureACE
-            from extras.temperature_afc import register_on_heaters
-            pheaters: PrinterHeaters = self.printer.load_object(config, "heaters")
-            pheaters.add_sensor_factory("temperature_ace", TemperatureACE)
-            # Also register the shared aht2x alias.
-            register_on_heaters(pheaters)
-        except Exception as e:
-            logging.info("AFC_ACE: temperature_ace factory not registered (%s); "
-                         "use [temperature_ace <name>] config sections instead", e)
+        # Temperature (and on an ACE 2 humidity) on the Mainsail/Fluidd card.
+        add_unit_sensor(config, self.name, {"afc_type": self._SENSOR_AFC_TYPE, "ace_unit": self.name,
+                                            "min_temp": 0, "max_temp": self._SENSOR_MAX_TEMP})
 
     def handle_connect(self) -> None:
         """

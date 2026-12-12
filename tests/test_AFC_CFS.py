@@ -25,7 +25,7 @@ import pytest
 from extras.AFC_lane import AFCLaneState, AFCMoveWarning
 from tests.conftest import CommandError, MockLogger
 from extras import AFC_CFS as P
-from extras.temperature_afc import TemperatureAFC
+from afc_lib.sensors.temperature import TemperatureAFC
 from extras.AFC_CFS import (
     CFSBus,
     CFSTrace,
@@ -1690,6 +1690,18 @@ def msgs(unit):
 # Construction and config
 
 class TestAfcCFSInit:
+    def test_makes_its_own_temperature_sensor(self):
+        printer = make_printer()
+        printer._objects["heaters"] = SimpleNamespace(add_sensor_factory=Recorder())
+        loaded = []
+        real_load_object = printer.load_object
+        printer.load_object = lambda cfg, name, *a: (loaded.append((cfg, name))
+                                                     or real_load_object(cfg, name, *a))
+        make_unit(printer=printer)
+        [sensor] = [c for c, n in loaded if n == "temperature_sensor CFS_1"]
+        assert dict(sensor.fileconfig.items("temperature_sensor CFS_1")) == {
+            "sensor_type": "aht2x", "afc_type": "CFS", "cfs_unit": "CFS_1"}
+
     def test_builds_through_afc_unit(self):
         printer = make_printer()
         printer._afc.function.register_mux_command = Recorder()

@@ -67,9 +67,9 @@ except Exception:
     raise CONFIG_ERROR(error_str)
 
 try:
-    from extras.temperature_afc import register_on_heaters
+    from afc_lib.sensors.temperature import add_unit_sensor
 except Exception:
-    error_str = ERROR_STR.format(import_lib="temperature_afc", trace=traceback.format_exc())
+    error_str = ERROR_STR.format(import_lib="afc_lib.sensors.temperature", trace=traceback.format_exc())
     raise CONFIG_ERROR(error_str)
 
 try:
@@ -1198,8 +1198,8 @@ class afcCFS(afcUnit):
 
     def __init__(self, config: ConfigWrapper) -> None:
         """
-        Read the config, set up the shared serial link and register the unit's commands and
-        AFC's aht2x temperature sensor type.
+        Read the config, set up the shared serial link, register the unit's commands and
+        make its [temperature_sensor <unit>].
 
         :param config: [AFC_CFS] config section
         """
@@ -1207,7 +1207,7 @@ class afcCFS(afcUnit):
         self.type = config.get("type", "CFS")
         self.reactor = self.printer.get_reactor()
         self._load_cfs_config(config)
-        register_on_heaters(self.printer.load_object(config, "heaters"))
+        add_unit_sensor(config, self.name, {"afc_type": "CFS", "cfs_unit": self.name})
 
         if self.cutter_sensor_pin is not None:
             buttons = self.printer.load_object(config, "buttons")
