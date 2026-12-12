@@ -260,6 +260,8 @@ class afcBridgeBoxSwitch:
         self.confirmed: List[str] = []
         # The units found by loading, each with its chain, None for a unit that is on none.
         self._floating: Dict[str, Optional[afcBridgeBox]] = {}
+        # The units on no chain that were put on the switch from its prompt, not by its section.
+        self._taken_on: List[str] = []
         # The inlet found for each AMS, by its uid, and for a unit on no chain, by its name.
         self._found: Dict[str, str] = {}
         # What each of those units' inlet was kept for at the last look, by unit (see _id).
@@ -418,6 +420,10 @@ class afcBridgeBoxSwitch:
         self._place_chains()
         self._check_section()
         saved = self._saved()
+        # A unit on no chain that was put on the switch from its prompt is saved by its name.
+        for name in self._others(list(saved["found"]), feeding=False):
+            self._floating[name] = None
+            self._taken_on.append(name)
         if self.pool:
             self.present = saved["present"]
         self._found = saved["found"]
@@ -1913,10 +1919,17 @@ class afcBridgeBoxSwitch:
         buttons = [("Inlets", f"AFC_BRIDGEBOX_SWITCH_IDENTIFY SWITCH={self.name}", "primary"),
                    ("Outlets", f"AFC_BRIDGEBOX_SWITCH_CALIBRATION SWITCH={self.name} OUTLETS=1",
                     "secondary")]
+        if self._others():
+            buttons.append(("Other units",
+                            f"AFC_BRIDGEBOX_SWITCH_IDENTIFY SWITCH={self.name} OTHER=1",
+                            "default"))
         without = [letter for letter in self._to_find() if self.outlets[letter] is None]
         text = ("Inlets finds the inlet each unit is plumbed into, by feeding one of its lanes "
                 "to the switch. Outlets measures the tube from each outlet to its toolhead, "
                 "with a lane of a unit whose inlet is known.")
+        if self._others():
+            text += (" Other units puts a unit that is on no BridgeBox, such as a BoxTurtle, on "
+                     "the switch by finding its inlet.")
         unfound = self.unfound()
         if unfound:
             text += f" Inlet not known yet: {', '.join(unfound)}."
@@ -2269,7 +2282,8 @@ class afcBridgeBoxSwitch:
         self.afc.function.ConfigRewrite(tube.fullname, "afc_unload_bowden_length", lengths[1])
 
     cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY_help = ("AFC_BRIDGEBOX_SWITCH_IDENTIFY [SWITCH=<switch>] "
-                                              "[UNIT=<unit>] [LANE=<lane>]. Feeds a lane to a "
+                                              "[UNIT=<unit>] [LANE=<lane>] [OTHER=1] [OFF=1]. "
+                                              "Feeds a lane to a "
                                               "filament switch to find the inlet its unit is "
                                               "plumbed into")
 
@@ -2289,10 +2303,16 @@ class afcBridgeBoxSwitch:
         fed. UNIT=all runs every unit whose inlet is not known, one after the other until one
         fails, and every unit once all are known. A prompt says what is being done, and the
         prompt that offers the units opens again with the outcome, for the next unit.
+        A unit that is on no BridgeBox and on no switch, such as a BoxTurtle, is put on the
+        switch the same way: OTHER=1 offers those units, and UNIT naming one feeds its lane.
+        It stays on the switch, also after a restart, once an inlet reads it, and stays off
+        when none does. UNIT with OFF=1 takes such a unit off the switch again, its lanes back
+        on its own extruder.
 
         Usage
         -------
-        `AFC_BRIDGEBOX_SWITCH_IDENTIFY [SWITCH=<switch>] [UNIT=<unit>] [LANE=<lane>]`
+        `AFC_BRIDGEBOX_SWITCH_IDENTIFY [SWITCH=<switch>] [UNIT=<unit>] [LANE=<lane>] [OTHER=1]
+        [OFF=1]`
 
         Example
         -------
@@ -2304,21 +2324,47 @@ class afcBridgeBoxSwitch:
         unit = gcmd.get("UNIT", None)
         if (name is None
             and unit is None):
-            self._identify_menu(gcmd)
+            if gcmd.get_int("OTHER", 0):
+                self._others_menu(gcmd)
+            else:
+                self._identify_menu(gcmd)
+            return
+        if (unit is not None
+            and gcmd.get_int("OFF", 0)):
+            try:
+                outcome = self._take_off_by_hand(unit)
+            except SwitchError as ex:
+                self._identify_menu(gcmd, str(ex))
+                raise gcmd.error(str(ex))
+            gcmd.respond_info(outcome)
+            self._identify_menu(gcmd, outcome)
             return
         units = [unit]
         if (name is None
             and unit.lower() == "all"):
             units = self._all()
+        # A unit on no chain that is picked from the other units is on the switch from now on,
+        # unless its inlet is not found.
+        fresh = ([unit] if (name is None
+                            and unit in self._others())
+                 else [])
+        for other in fresh:
+            self._take_on(other)
         prompt = AFCprompt(gcmd, self.logger)
         # What each unit before the one that is being found gave.
         done: List[str] = []
         try:
             self._identify_units(units, name, done, prompt, gcmd)
         except SwitchError as ex:
+            for other in fresh:
+                if self.inlet_of(other) is None:
+                    self._take_off(other)
             self._identify_menu(gcmd, "\n".join(done + [str(ex)]))
             raise gcmd.error(str(ex))
         except Exception:
+            for other in fresh:
+                if self.inlet_of(other) is None:
+                    self._take_off(other)
             # The prompt has no button, so it is not left open.
             prompt.p_end()
             raise
@@ -2389,6 +2435,8 @@ class afcBridgeBoxSwitch:
                 buttons.append((f"{unit}: new", f"{command} UNIT={unit}", "primary"))
             else:
                 buttons.append((f"{unit}: inlet {inlet}", f"{command} UNIT={unit}", "secondary"))
+            if unit in self._taken_on:
+                buttons.append((f"{unit}: take off", f"{command} UNIT={unit} OFF=1", "default"))
         if len(self._all()) > 1:
             buttons.append(("All new units" if self.unfound() else "All units",
                             f"{command} UNIT=all", "default"))
@@ -2397,10 +2445,134 @@ class afcBridgeBoxSwitch:
                 "first. Put a spool in the unit, then pick it.")
         if not buttons:
             text = f"No unit's inlet is found by loading. {self._by_loading()}"
+        if self._others():
+            buttons.append(("Other units", f"{command} OTHER=1", "default"))
+            text += (" Other units offers the units that are on no BridgeBox, such as a "
+                     "BoxTurtle, to find their inlet the same way.")
         if outcome:
             text = f"{outcome}\n{text}"
         AFCprompt(gcmd, self.logger).create_custom_p(f"{self.name} Inlets", text, buttons, True,
                                                      None, self._back())
+
+    def _others(self, names: Optional[List[str]] = None, feeding: bool = True) -> List[str]:
+        """
+        The AFC units that can be put on the switch from its prompt: on no chain and on no
+        switch, with a lane that can be fed to a sensor and reeled back.
+
+        :param names: the names to look at, None for every unit AFC has now
+        :param feeding: whether a lane has to be able to feed, False while the lanes do not
+        have their steppers yet
+        :return list: unit names
+        """
+        units = {obj.name: obj for _name, obj in self.printer.lookup_objects()
+                 if isinstance(obj, afcUnit)}
+        chains = self._chains()
+        taken = set(self.units())
+        taken.update(chains)
+        taken.update(bay for chain in chains.values() for bay in chain.unit_names())
+        for _name, switch in self.printer.lookup_objects("AFC_BridgeBox_switch"):
+            if switch is not self:
+                taken.update(switch.units())
+        lanes = [obj for _name, obj in self.printer.lookup_objects()
+                 if isinstance(obj, AFCLane)]
+        if names is None:
+            names = [name for name in self.afc.units
+                     if not getattr(self.afc.units[name], "pool", False)]
+        return [name for name in names
+                if (name in units
+                    and name not in taken
+                    and any(lane.unit == name
+                            and (not feeding
+                                 or self._feeds(lane))
+                            for lane in lanes))]
+
+    def _others_menu(self, gcmd: GCodeCommand) -> None:
+        """
+        Open the prompt that offers the units that are on no chain, to put one on the switch by
+        finding its inlet.
+
+        :param gcmd: the command the prompt answers
+        """
+        command = f"AFC_BRIDGEBOX_SWITCH_IDENTIFY SWITCH={self.name}"
+        others = self._others()
+        buttons = [(unit, f"{command} UNIT={unit}", "primary" if index % 2 == 0 else "secondary")
+                   for index, unit in enumerate(others)]
+        text = ("Pick a unit that is plumbed into the switch. One of its lanes that holds "
+                "filament is fed to the switch and reeled back, and the unit is on the inlet "
+                "that reads it from then on, its lanes on the toolhead that inlet starts on. A "
+                "unit no inlet reads stays off the switch.")
+        if not buttons:
+            text = "Every unit that is on no BridgeBox and can feed a lane is on a switch already."
+        back = [("Back", command, "info")]
+        AFCprompt(gcmd, self.logger).create_custom_p(f"{self.name} Other units", text, buttons,
+                                                     True, None, back)
+
+    def _take_on(self, unit: str) -> None:
+        """
+        Put a unit that is on no chain on the switch, as a unit whose inlet is found by loading.
+
+        :param unit: one of `_others`
+        """
+        self._floating[unit] = None
+        self._taken_on.append(unit)
+        self.lanes += [obj for _name, obj in self.printer.lookup_objects()
+                       if (isinstance(obj, AFCLane)
+                           and obj.unit == unit
+                           and obj not in self.lanes)]
+
+    def _take_off(self, unit: str) -> None:
+        """
+        Take a unit that was put on the switch from its prompt off it again: its found inlet is
+        forgotten and its lanes go back on the extruder the unit itself names.
+
+        :param unit: one of `_taken_on`
+        """
+        for letter in LETTERS:
+            self.inlets[letter] = [name for name in self.inlets[letter] if name != unit]
+        self._floating.pop(unit, None)
+        self._found.pop(unit, None)
+        self._held.pop(unit, None)
+        self._taken_on = [name for name in self._taken_on if name != unit]
+        self.confirmed = [name for name in self.confirmed if name != unit]
+        mine = [lane for lane in self.lanes if lane.unit == unit]
+        names = [lane.name for lane in mine]
+        self._saved_lanes = {name: extruder for name, extruder in self._saved_lanes.items()
+                             if name not in names}
+        self._by_print = [name for name in self._by_print if name not in names]
+        self._due_back = [name for name in self._due_back if name not in names]
+        self.lanes = [lane for lane in self.lanes if lane.unit != unit]
+        unit_obj = self.afc.units.get(unit)
+        own = getattr(unit_obj, "extruder_obj", None)
+        if own is not None:
+            for lane in mine:
+                if lane.extruder_obj is not own:
+                    lane.set_extruder(own)
+
+    def _take_off_by_hand(self, unit: str) -> str:
+        """
+        Take a unit that was put on the switch from its prompt off it, when none of its lanes is
+        loaded and no print runs.
+
+        :param unit: the unit
+        :return str: what was done
+        """
+        error_str = ""
+        if unit not in self._taken_on:
+            error_str = (f"{self.name}: {unit} was not put on the switch from its prompt, so it "
+                         "is not taken off here.")
+        elif self.afc.function.in_print():
+            error_str = f"{self.name}: {unit} is not taken off the switch while a print runs"
+        else:
+            loaded = [lane.name for lane in self.lanes
+                      if lane.unit == unit and lane.tool_loaded]
+            if loaded:
+                error_str = (f"{self.name}: {', '.join(loaded)} is loaded. Unload it, then take "
+                             f"{unit} off the switch.")
+        if error_str:
+            raise SwitchError(error_str)
+        self._take_off(unit)
+        self.afc.save_vars()
+        return f"{self.name}: {unit} is off the switch. Its lanes load into its own extruder."
 
     def _identify_lane(self, unit: Optional[str], name: Optional[str]) -> AFCLane:
         """
@@ -3362,6 +3534,8 @@ class afcBridgeBoxSwitch:
         AMS and unit, and the units seen at their inlet. A switch that is taken out live also
         drops what it holds of its outlets now, as it is not made again at a restart.
         """
+        for unit in list(self._taken_on):
+            self._take_off(unit)
         self._found = {}
         self.confirmed = []
         if self.pool:
