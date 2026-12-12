@@ -31,9 +31,9 @@ from afc_lib.rfid.readers import (
     ndef_records,
     read_tag,
 )
-from tests.test_AFC_rfid_readers import RfidSimLink, RfidSimTag
+from tests.lib.rfid.test_rfid_readers import RfidSimLink, RfidSimTag
 
-TAGS = Path(__file__).parent / "fixtures" / "rfid_tags"
+TAGS = Path(__file__).parents[2] / "fixtures" / "rfid_tags"
 
 
 def _dump(name: str) -> bytes:
