@@ -1183,14 +1183,9 @@ class afcBridgeBox:
                 "afc_unload_bowden_length": self.afc_bowden_length,
                 "td1_bowden_length": self.td1_bowden_length,
             }))
-            # A spare gets no temperature card, so it shows nothing until claimed.
+            # A spare gets its temperature card when an AMS is claimed onto it.
             if not b["spare"]:
-                sections.append((f"temperature_sensor {name}", {
-                    "sensor_type": "aht2x",
-                    "bambu_unit": name,
-                    "min_temp": 0,
-                    "max_temp": 90,
-                }))
+                sections.append((f"temperature_sensor {name}", self._sensor_keys(name)))
             self._pool_units.append({
                 "name": name,
                 "lanes": [f"lane{lane_no + slot}" for slot in range(slots)],
@@ -6008,12 +6003,9 @@ class afcBridgeBox:
         :param entries: the roster entries just recorded, `<model>:<uid>`
         """
         on_bay = {_norm_uid(pu.get("bound")) for pu in self._pool_units}
-        on_spare = {_norm_uid(pu.get("bound")) for pu in self._pool_units
-                    if pu.get("spare")}
         uids = [_norm_uid(e.partition(":")[2]) for e in entries]
         waiting = [u for u in uids
                    if u not in on_bay and u not in self._no_bay_told]
-        placed = [u for u in uids if u in on_spare]
         text = (f"{self.name}: NEW unit(s) on the chain: "
                 f"{', '.join(entries)} -- recorded.")
         if len(waiting) == 1:
@@ -6021,14 +6013,6 @@ class afcBridgeBox:
         elif waiting:
             text += (f" {', '.join(waiting)} have no bay yet and take the "
                      f"next free ones of their family.")
-        if (placed
-            and waiting):
-            text += (f" A restart adds the temperature card{'s' if len(placed) > 1 else ''} of "
-                     f"{', '.join(placed)}.")
-        elif placed:
-            text += (" A restart adds its temperature card."
-                     if len(placed) == 1
-                     else " A restart adds their temperature cards.")
         self.logger.info(text)
 
     def _save_refusal(self, pu: Dict[str, Any], uid: str,
@@ -6217,6 +6201,50 @@ class afcBridgeBox:
                         and (family is None or pu.get("family") == family)
                         and owners.get(pu.get("name")) == uid), None)
 
+    @staticmethod
+    def _sensor_keys(name: str) -> Dict[str, Any]:
+        """
+        :param name: the pool unit's name, also its sensor's
+        :return dict: the options of the unit's [temperature_sensor <name>]
+        """
+        return {"sensor_type": "aht2x", "bambu_unit": name, "min_temp": 0, "max_temp": 90}
+
+    def _add_live_sensor(self, name: str) -> None:
+        """
+        Make a claimed spare's [temperature_sensor <name>] after startup, and list it in
+        configfile.settings, where Mainsail and Fluidd read its sensor_type. They show the card
+        after a browser refresh.
+
+        :param name: the pool unit's name
+        """
+        section = f"temperature_sensor {name}"
+        if self.printer.lookup_object(section, None) is not None:
+            return
+        import configfile
+        fileconfig = configparser.RawConfigParser()
+        fileconfig.add_section(section)
+        keys = self._sensor_keys(name)
+        for k, v in keys.items():
+            fileconfig.set(section, k, str(v))
+        tracking: Dict[Any, Any] = {}
+        try:
+            wrapper = configfile.ConfigWrapper(self.printer, fileconfig, tracking, section)
+            self.printer.load_object(wrapper, section)
+        except Exception as e:
+            self.logger.warning(f"{self.name}: no temperature sensor for {name} ({e})")
+            return
+        sensor = self.printer.lookup_object(f"aht10 {name}", None)
+        start = getattr(sensor, "start", None)
+        if callable(start):
+            start()
+        cf = self.printer.lookup_object("configfile", None)
+        settings = getattr(getattr(cf, "validate", None), "status_settings", None)
+        if isinstance(settings, dict):
+            entry = settings.setdefault(section.lower(), {})
+            entry.update(keys)
+            entry.update({opt: value for (sec, opt), value in tracking.items()
+                          if sec == section.lower()})
+
     def _live_access_tracking(self, config: Any = None) -> dict:
         """
         The printer's own config access-tracking dict, or a throwaway.
@@ -6375,6 +6403,7 @@ class afcBridgeBox:
         self._replace_offered.discard(uid)
         self._apply_model_dryer(unit, model)
         self._apply_learned(unit, uid, model)
+        self._add_live_sensor(chosen["name"])
         self.logger.info(f"{self.name}: CLAIMED {uid} as {model} onto "
                          f"{chosen['name']} ({len(activated)} lanes) -- live, no restart.")
         return unit
