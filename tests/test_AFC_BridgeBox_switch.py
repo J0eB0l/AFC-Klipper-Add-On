@@ -10098,3 +10098,153 @@ class TestAfcBridgeBoxSwitchFindMeasures:
         assert lane.unit_obj.feed_to.call_count == 2
         assert len(lines) == 2
         assert switch.lengths == {"A": None, "B": None}
+
+
+def with_turtle(switch: afcBridgeBoxSwitch, extruder: str = "extruder1") -> FakeLane:
+    """
+    Add Turtle_1, a unit on no chain whose lane AFC homes, with that lane on ``extruder``, the
+    extruder the unit itself names.
+
+    :return FakeLane: the unit's lane, which holds filament
+    """
+    printer = switch.printer
+    unit = FakeUnit("Turtle_1")
+    unit.extruder_obj = printer._objects[f"AFC_extruder {extruder}"]
+    printer._objects["AFC_Unit Turtle_1"] = printer._afc.units["Turtle_1"] = unit
+    lane = add_lane(printer, "lane_Turtle_1", "Turtle_1", extruder)
+    lane.load_state = True
+    homed(lane)
+    return lane
+
+
+def feeding_to(switch: afcBridgeBoxSwitch, inlet: Optional[str]) -> MagicMock:
+    """
+    Script a feed whose filament shows at ``inlet``, None for neither, and is gone when it is
+    reeled back.
+
+    :return MagicMock: the switch's _feed
+    """
+    chain = chain_of(switch)
+
+    def feed(lane: FakeLane, seen: Any, gcmd: Any) -> float:
+        if inlet is not None:
+            chain.fill(**{inlet.lower(): True})
+        seen()
+        chain.fill(a=False, b=False)
+        return 120.0
+
+    switch._feed = MagicMock(side_effect=feed)
+    return switch._feed
+
+
+class TestAfcBridgeBoxSwitchOtherUnits:
+    """A unit on no chain, such as a BoxTurtle, put on the switch from its prompt."""
+
+    def test_a_unit_on_no_chain_with_a_lane_that_feeds_is_offered(self):
+        switch = pooled()
+        with_turtle(switch)
+        assert switch._others() == ["Turtle_1"]
+
+    def test_a_unit_whose_lanes_cannot_feed_is_not_offered(self):
+        switch = pooled()
+        with_turtle(switch).drive_stepper = None
+        assert switch._others() == []
+
+    def test_picking_it_puts_it_on_the_inlet_that_reads_its_lane(self):
+        switch = pooled()
+        lane = with_turtle(switch)
+        feeding_to(switch, "B")
+        gcmd = MockGCodeCommand({"UNIT": "Turtle_1"})
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(gcmd)
+        assert switch.inlet_of("Turtle_1") == "B"
+        assert switch._taken_on == ["Turtle_1"]
+        assert switch._found["Turtle_1"] == "B"
+        assert lane in switch.lanes
+        # Inlet B starts on the outlet that feeds extruder1.
+        assert lane.extruder_obj is extruder_of(switch, "extruder1")
+        gcmd.respond_info.assert_called_once_with(
+            "Chain_1: Turtle_1 enters inlet B. Its lanes start on extruder1.")
+        assert switch._others() == []
+
+    def test_its_lanes_move_to_the_extruder_its_inlet_starts_on(self):
+        switch = pooled()
+        lane = with_turtle(switch, extruder="extruder1")
+        feeding_to(switch, "A")
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand({"UNIT": "Turtle_1"}))
+        assert lane.extruder_obj is extruder_of(switch, "extruder")
+
+    def test_a_unit_no_inlet_reads_stays_off_the_switch(self):
+        switch = pooled()
+        lane = with_turtle(switch)
+        feeding_to(switch, None)
+        with pytest.raises(CommandError):
+            switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand({"UNIT": "Turtle_1"}))
+        assert "Turtle_1" not in switch._floating
+        assert switch._taken_on == []
+        assert lane not in switch.lanes
+        assert switch._others() == ["Turtle_1"]
+
+    def test_it_is_back_on_its_inlet_after_a_restart(self):
+        switch = pooled()
+        with_turtle(switch)
+        switch._saved = MagicMock(return_value={
+            "lanes": {}, "confirmed": ["Turtle_1"], "by_print": [], "due_back": [],
+            "found": {"AAAA": "A", "BBBB": "B", "Turtle_1": "B"}, "present": True})
+        switch._floating = {}
+        switch.inlets = {"A": [], "B": []}
+        switch.handle_connect()
+        assert switch._taken_on == ["Turtle_1"]
+        assert switch.inlet_of("Turtle_1") == "B"
+        assert lane_of(switch, "Turtle_1") in switch.lanes
+
+    def test_take_off_puts_its_lanes_back_on_its_own_extruder(self):
+        switch = pooled()
+        lane = with_turtle(switch, extruder="extruder1")
+        feeding_to(switch, "A")
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand({"UNIT": "Turtle_1"}))
+        gcmd = MockGCodeCommand({"UNIT": "Turtle_1", "OFF": 1})
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(gcmd)
+        assert switch.inlet_of("Turtle_1") is None
+        assert "Turtle_1" not in switch._found
+        assert lane not in switch.lanes
+        assert lane.extruder_obj is extruder_of(switch, "extruder1")
+        gcmd.respond_info.assert_called_once_with(
+            "Chain_1: Turtle_1 is off the switch. Its lanes load into its own extruder.")
+
+    def test_take_off_is_refused_while_a_lane_of_it_is_loaded(self):
+        switch = pooled()
+        lane = with_turtle(switch)
+        feeding_to(switch, "A")
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand({"UNIT": "Turtle_1"}))
+        lane.tool_loaded = True
+        with pytest.raises(CommandError) as err:
+            switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(
+                MockGCodeCommand({"UNIT": "Turtle_1", "OFF": 1}))
+        assert str(err.value) == ("Chain_1: lane_Turtle_1 is loaded. Unload it, then take "
+                                  "Turtle_1 off the switch.")
+        assert switch.inlet_of("Turtle_1") == "A"
+
+    def test_forget_takes_it_off(self):
+        switch = pooled()
+        lane = with_turtle(switch, extruder="extruder1")
+        feeding_to(switch, "A")
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand({"UNIT": "Turtle_1"}))
+        switch.forget()
+        assert switch._taken_on == []
+        assert "Turtle_1" not in switch._floating
+        assert lane.extruder_obj is extruder_of(switch, "extruder1")
+
+    def test_the_inlets_prompt_offers_other_units(self):
+        switch = pooled()
+        with_turtle(switch)
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand())
+        assert ("raw", "// action:prompt_button Other units|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                       "SWITCH=Chain_1 OTHER=1|default") in switch.logger.messages
+
+    def test_other_units_prompt_offers_each_one(self):
+        switch = pooled()
+        with_turtle(switch)
+        switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand({"OTHER": 1}))
+        assert ("raw", "// action:prompt_begin Chain_1 Other units") in switch.logger.messages
+        assert ("raw", "// action:prompt_button Turtle_1|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                       "SWITCH=Chain_1 UNIT=Turtle_1|primary") in switch.logger.messages
