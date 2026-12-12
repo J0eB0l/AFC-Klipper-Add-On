@@ -1019,7 +1019,7 @@ class ACE2Connection(ACEConnection):
     def _poll_extras(self) -> None:
         """
         Poll GET_TEMP and GET_SENSOR_STATE each heartbeat so the unit caches
-        the box/PTC/env thermal channels (for temperature_ace sensors) and the
+        the box/PTC/env thermal channels (for the unit's temperature sensors) and the
         per-lane buffer/filament sensor state (for get_status). Fire-and-forget:
         the replies are routed to the unit's caches by _on_hw_status_callback.
         ACE2 only (the V1 firmware has neither command).
@@ -1280,6 +1280,8 @@ class afcACE2(afcACE):
     # (AFC_ACE2_rfid), not through the firmware's get_filament_info, so it must
     # not do the V1 firmware inventory sweep at startup prep.
     _uses_firmware_rfid = False
+    _SENSOR_AFC_TYPE = "ACE2"
+    _SENSOR_MAX_TEMP = 85
 
     def __init__(self, config: ConfigWrapper) -> None:
         """

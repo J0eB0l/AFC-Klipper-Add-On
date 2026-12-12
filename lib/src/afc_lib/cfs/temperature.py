@@ -4,12 +4,9 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# Creality CFS box temperature and humidity as a temperature_sensor. Place it after the
-# [AFC_CFS ...] section:
-#
-#   [temperature_sensor CFS_1]
-#   sensor_type: aht2x
-#   cfs_unit: CFS_1
+# Creality CFS box temperature and humidity as a temperature_sensor. Each [AFC_CFS]
+# unit makes its own [temperature_sensor <unit>]
+# (afc_lib.sensors.temperature.add_unit_sensor).
 
 from __future__ import annotations
 

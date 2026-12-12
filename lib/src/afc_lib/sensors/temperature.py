@@ -4,27 +4,27 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# Shared "aht2x" Fluidd/Mainsail sensor_type alias for AFC temperature sensors.
-# Only this module ever registers "aht2x", so multiple AFC unit types don't
-# clobber each other's factory for it. Backing class is auto-detected from
-# ace_unit, i2c_mcu/i2c_bus, cfs_unit or bambu_unit; afc_type is only needed if
-# that's ambiguous.
+# The one sensor_type every AFC unit's temperature sensor uses: "aht2x", so
+# Fluidd and Mainsail show humidity. Only this module registers it, so unit
+# types don't clobber each other's factory. Each unit makes its own
+# [temperature_sensor <unit>] with add_unit_sensor; the backing class comes
+# from afc_type, else from ace_unit, i2c_mcu/i2c_bus, cfs_unit or bambu_unit.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from extras.heaters import PrinterHeaters
 
 # afc_type values mapped to the (module, class) backing the sensor. Looked
-# up lazily inside __new__ to avoid importing AFC_ACE/AFC_OpenAMS's deps.
+# up lazily inside __new__ so only the unit types in use are imported.
 AFC_TYPE_FACTORIES = {
-    "ACE": ("extras.temperature_ace", "TemperatureACE"),
-    "ACE2": ("extras.temperature_ace", "TemperatureACE"),
+    "ACE": ("afc_lib.ace.temperature", "TemperatureACE"),
+    "ACE2": ("afc_lib.ace.temperature", "TemperatureACE"),
     "OpenAMS": ("afc_lib.openams.temperature", "TemperatureOAMS"),
-    "CFS": ("extras.temperature_cfs", "TemperatureCFS"),
+    "CFS": ("afc_lib.cfs.temperature", "TemperatureCFS"),
     "Bambu": ("afc_lib.bambu.temperature", "TemperatureBambu"),
 }
 
@@ -92,16 +92,7 @@ class TemperatureAFC:
         return matches[0] if len(matches) == 1 else None
 
 
-def load_config(config: "ConfigWrapper") -> None:
-    """
-    Register the shared aht2x sensor factory with Klipper (config hook).
-
-    :param config: Klipper config wrapper (used only to reach the printer).
-    """
-    _register_sensor_factory(config)
-
-
-def _register_sensor_factory(config: "ConfigWrapper") -> None:
+def register_sensor_factory(config: "ConfigWrapper") -> None:
     """
     Resolve heaters from config and idempotently register the aht2x factory.
 
@@ -128,3 +119,32 @@ def register_on_heaters(heaters: "PrinterHeaters") -> None:
         return
     heaters.add_sensor_factory("aht2x", TemperatureAFC)
     heaters._temperature_afc_registered = True
+
+
+def add_unit_sensor(config: "ConfigWrapper", unit_name: str, options: Dict[str, Any]) -> None:
+    """
+    Make a unit's [temperature_sensor <unit_name>] with sensor_type aht2x, so
+    no sensor section is written by hand.
+
+    :param config: the unit's config section
+    :param unit_name: the unit's name, also the sensor's name
+    :param options: the sensor's other options (afc_type, the unit link, min_temp, max_temp, ...)
+    """
+    import configfile
+    import configparser
+
+    register_sensor_factory(config)
+    section = f"temperature_sensor {unit_name}"
+    fileconfig = configparser.RawConfigParser()
+    fileconfig.add_section(section)
+    fileconfig.set(section, "sensor_type", "aht2x")
+    for key, value in options.items():
+        fileconfig.set(section, key, str(value))
+    # configfile.settings is built from the live tracking dict, and Mainsail/Fluidd read
+    # sensor_type there.
+    tracking = getattr(config, "access_tracking", None)
+    if not isinstance(tracking, dict):
+        tracking = {}
+    printer = config.get_printer()
+    wrapper = configfile.ConfigWrapper(printer, fileconfig, tracking, section)
+    printer.load_object(wrapper, section)

@@ -1,10 +1,10 @@
-"""Unit tests for extras/temperature_cfs.py."""
+"""Unit tests for afc_lib/cfs/temperature.py."""
 
 from __future__ import annotations
 
 import pytest
 
-from extras.temperature_cfs import TemperatureCFS
+from afc_lib.cfs.temperature import TemperatureCFS
 from tests.cfs_helpers import Recorder, make_printer, make_unit, reset_buses
 from tests.conftest import MockConfig
 

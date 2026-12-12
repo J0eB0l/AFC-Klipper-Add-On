@@ -2080,38 +2080,15 @@ class TestAfcAMSInit:
         assert ams is not None
 
 
-    def test_temperature_sensor_factory_registration_failure_is_swallowed(self):
-        config, printer, afc = self._config()
-        real_load_object = printer.load_object
-
-        def load_object(cfg, name):
-            if name == "heaters":
-                raise Exception("no heaters object")
-            return real_load_object(cfg, name)
-        printer.load_object = load_object
-
-        ams = self._build(config)  # must not raise
-        assert ams is not None
-
-    def test_registers_temperature_oams_sensor_factory(self):
-        from afc_lib.openams.temperature import TemperatureOAMS
-        config, printer, afc = self._config()
-        heaters = MagicMock()
-        heaters._temperature_oams_registered = False
-        printer._objects["heaters"] = heaters
-        self._build(config)
-        heaters.add_sensor_factory.assert_any_call("temperature_oams", TemperatureOAMS)
-
     def test_registers_shared_aht2x_alias(self):
         """OpenAMS-only printers must still get the shared aht2x Fluidd/Mainsail
         alias registered, since no AFC_ACE unit may ever load to do it."""
-        from extras.temperature_afc import TemperatureAFC
+        from afc_lib.sensors.temperature import TemperatureAFC
         config, printer, afc = self._config()
         heaters = MagicMock()
         # A bare MagicMock auto-creates any attribute (truthy), which would make
         # register_on_heaters' "already registered" check pass by accident.
         heaters._temperature_afc_registered = False
-        heaters._temperature_oams_registered = False
         printer._objects["heaters"] = heaters
         self._build(config)
         heaters.add_sensor_factory.assert_any_call("aht2x", TemperatureAFC)

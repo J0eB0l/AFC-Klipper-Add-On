@@ -2221,7 +2221,7 @@ class TestAfcBambuAMSInit:
         assert u.logger.messages == []
 
     def test_the_unit_registers_its_sensor_types(self):
-        from extras.temperature_afc import TemperatureAFC
+        from afc_lib.sensors.temperature import TemperatureAFC
         from afc_lib.bambu.temperature import TemperatureBambu
 
         class _Heaters:

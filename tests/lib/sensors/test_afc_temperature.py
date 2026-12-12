@@ -1,4 +1,4 @@
-"""Unit tests for extras/temperature_afc.py."""
+"""Unit tests for afc_lib/sensors/temperature.py."""
 
 from __future__ import annotations
 
@@ -24,15 +24,15 @@ try:
 except ImportError:
     pass
 
-import extras.temperature_ace as temperature_ace_module  # noqa: E402
+import afc_lib.ace.temperature as temperature_ace_module  # noqa: E402
 import afc_lib.bambu.temperature as temperature_bambu_module  # noqa: E402
-import extras.temperature_cfs as temperature_cfs_module  # noqa: E402
+import afc_lib.cfs.temperature as temperature_cfs_module  # noqa: E402
 import afc_lib.openams.temperature as temperature_oams_module  # noqa: E402
-from extras.temperature_afc import (  # noqa: E402
+from afc_lib.sensors.temperature import (  # noqa: E402
     TemperatureAFC,
-    _register_sensor_factory,
-    load_config,
+    add_unit_sensor,
     register_on_heaters,
+    register_sensor_factory,
 )
 from tests.ace_helpers import (  # noqa: E402
     ace_isolation, AceConfig, Hook, make_ace_printer, Recorder)
@@ -228,24 +228,12 @@ class TestDetectAfcType:
         assert TemperatureAFC._detect_afc_type(config) is None
 
 
-class TestLoadConfig:
-    def test_registers_aht2x_factory(self):
-        printer = make_ace_printer()
-        add = printer.heaters.add_sensor_factory = Hook(printer.heaters.add_sensor_factory)
-
-        load_config(AceConfig("temperature_afc", printer))
-
-        assert add.calls == [(("aht2x", TemperatureAFC), {})]
-        assert printer.heaters.factories == {"aht2x": TemperatureAFC}
-        assert printer.heaters._temperature_afc_registered is True
-
-
 class TestRegisterSensorFactory:
     def test_registers_on_loaded_heaters(self):
         printer = make_ace_printer()
         add = printer.heaters.add_sensor_factory = Hook(printer.heaters.add_sensor_factory)
 
-        _register_sensor_factory(AceConfig("temperature_afc", printer))
+        register_sensor_factory(AceConfig("temperature_afc", printer))
 
         assert add.calls == [(("aht2x", TemperatureAFC), {})]
         assert printer.heaters.factories == {"aht2x": TemperatureAFC}
@@ -258,7 +246,7 @@ class TestRegisterSensorFactory:
         printer.load_object = Recorder(result=heaters)
         config = AceConfig("temperature_afc", printer)
 
-        _register_sensor_factory(config)
+        register_sensor_factory(config)
 
         # Klipper's load_object takes the config being loaded.
         assert printer.load_object.calls == [((config, "heaters"), {})]
@@ -312,3 +300,28 @@ class TestRegisterOnHeaters:
 
         assert printer1.heaters._temperature_afc_registered is True
         assert not getattr(printer2.heaters, "_temperature_afc_registered", False)
+
+
+class TestAddUnitSensor:
+    def test_builds_the_units_sensor_section(self):
+        printer = make_ace_printer()
+        loaded = []
+        printer.load_object = lambda cfg, name, *a: loaded.append((cfg, name))
+
+        add_unit_sensor(AceConfig("AFC_ACE Ace_1", printer), "Ace_1",
+                        {"afc_type": "ACE", "ace_unit": "Ace_1", "min_temp": 0, "max_temp": 70})
+
+        [(sensor, name)] = loaded
+        assert name == "temperature_sensor Ace_1"
+        assert dict(sensor.fileconfig.items(name)) == {
+            "sensor_type": "aht2x", "afc_type": "ACE", "ace_unit": "Ace_1",
+            "min_temp": "0", "max_temp": "70"}
+
+    def test_registers_the_aht2x_factory_first(self):
+        printer = make_ace_printer()
+        printer.load_object = lambda cfg, name, *a: None
+
+        add_unit_sensor(AceConfig("AFC_CFS CFS_1", printer), "CFS_1",
+                        {"afc_type": "CFS", "cfs_unit": "CFS_1"})
+
+        assert printer.heaters.factories == {"aht2x": TemperatureAFC}

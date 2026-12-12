@@ -551,16 +551,20 @@ class TestAfcACEInit:
         assert str(exc_info.value) == (
             "[AFC_ACE Ace_1] invalid mode 'bogus'. Use 'combined' or 'direct'.")
 
-    def test_temperature_ace_registration_failure_is_logged(self, caplog):
+    @pytest.mark.parametrize("make_unit, afc_type, max_temp", [
+        (make_ace_unit, "ACE", "70"), (make_ace2_unit, "ACE2", "85")])
+    def test_makes_its_own_temperature_sensor(self, make_unit, afc_type, max_temp):
         printer = make_ace_printer()
-        printer.heaters.add_sensor_factory = Recorder(raises=RuntimeError("heaters boom"))
-
-        with caplog.at_level(logging.INFO):
-            ace_p1_unit("lane0", printer=printer)
-
-        assert [r.getMessage() for r in caplog.records] == [
-            "AFC_ACE: temperature_ace factory not registered (heaters boom); "
-            "use [temperature_ace <name>] config sections instead"]
+        loaded = []
+        real_load_object = printer.load_object
+        printer.load_object = lambda cfg, name, *a: (loaded.append((cfg, name))
+                                                     or real_load_object(cfg, name, *a))
+        unit = make_unit(lanes=("lane0",), printer=printer)
+        section = f"temperature_sensor {unit.name}"
+        [sensor] = [c for c, n in loaded if n == section]
+        assert dict(sensor.fileconfig.items(section)) == {
+            "sensor_type": "aht2x", "afc_type": afc_type, "ace_unit": unit.name,
+            "min_temp": "0", "max_temp": max_temp}
 
     def test_load_gear_push_defaults_to_20mm(self):
         assert ace_p1_unit("lane0").load_gear_push == 20.0

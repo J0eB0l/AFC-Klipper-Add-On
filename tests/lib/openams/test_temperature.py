@@ -36,7 +36,6 @@ try:
 except ImportError:
     pass
 
-from extras.temperature_afc import TemperatureAFC  # noqa: E402
 from afc_lib.openams.temperature import (  # noqa: E402
     TemperatureOAMS,
     TEMP_REG,
@@ -51,7 +50,6 @@ from afc_lib.openams.temperature import (  # noqa: E402
     HUMI_RES_14,
     HUMI_RES_11,
     HUMI_RES_8,
-    register_sensor_factory,
 )
 from tests.conftest import MockAFC, MockPrinter, MockReactor, MockConfig
 
@@ -615,69 +613,3 @@ class TestGetStatus:
         sensor.humidity = 55.6789
         status = sensor.get_status(0.0)
         assert status == {"temperature": 21.23, "humidity": 55.68}
-
-
-# register_sensor_factory
-
-def _make_config_with_heaters():
-    """MockConfig wired to a printer whose "heaters" is a MagicMock, with the
-    registration flags a bare MagicMock would otherwise auto-create as
-    truthy (breaking the "already registered" checks) explicitly cleared."""
-    afc = MockAFC()
-    printer = MockPrinter(afc=afc)
-    heaters = MagicMock()
-    heaters._temperature_oams_registered = False
-    heaters._temperature_afc_registered = False
-    printer._objects["heaters"] = heaters
-    config = MockConfig(name="temperature_sensor oams1", printer=printer)
-    return config, heaters
-
-
-class TestRegisterSensorFactory:
-    def test_registers_both_factories_on_loaded_heaters(self):
-        config, heaters = _make_config_with_heaters()
-
-        register_sensor_factory(config)
-
-        heaters.add_sensor_factory.assert_any_call("temperature_oams", TemperatureOAMS)
-        heaters.add_sensor_factory.assert_any_call("aht2x", TemperatureAFC)
-        assert heaters._temperature_oams_registered is True
-
-    def test_already_registered_returns_early(self):
-        """Tracked on the heaters object (not a module flag) so a fresh
-        heaters object after a Klipper RESTART is never mistaken for an
-        already-registered one; see register_sensor_factory's docstring."""
-        config, heaters = _make_config_with_heaters()
-        heaters._temperature_oams_registered = True
-
-        register_sensor_factory(config)
-
-        heaters.add_sensor_factory.assert_not_called()
-        assert heaters._temperature_oams_registered is True
-
-    def test_load_object_fallback_when_lookup_fails(self):
-        config, heaters = _make_config_with_heaters()
-        printer = config.get_printer()
-        printer.lookup_object = MagicMock(side_effect=Exception("not loaded yet"))
-        printer.load_object = MagicMock(return_value=heaters)
-
-        register_sensor_factory(config)
-
-        printer.load_object.assert_called_once_with(config, "heaters")
-        heaters.add_sensor_factory.assert_any_call("temperature_oams", TemperatureOAMS)
-        assert heaters._temperature_oams_registered is True
-
-    def test_load_object_failure_logs_warning(self, caplog):
-        import logging
-        config, heaters = _make_config_with_heaters()
-        printer = config.get_printer()
-        printer.lookup_object = MagicMock(side_effect=Exception("not loaded yet"))
-        printer.load_object = MagicMock(side_effect=Exception("no heaters"))
-
-        with caplog.at_level(logging.WARNING):
-            register_sensor_factory(config)  # must not raise
-
-        heaters.add_sensor_factory.assert_not_called()
-        assert [r.getMessage() for r in caplog.records] == [
-            "temperature_oams: failed to load heaters: no heaters"
-        ]

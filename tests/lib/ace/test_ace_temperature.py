@@ -1,4 +1,4 @@
-"""Unit tests for extras/temperature_ace.py."""
+"""Unit tests for afc_lib/ace/temperature.py."""
 
 from __future__ import annotations
 
@@ -9,11 +9,8 @@ from typing import Any, Dict, Optional, Tuple
 import pytest
 
 from extras.AFC_ACE import afcACE
-from extras.temperature_afc import TemperatureAFC
-from extras.temperature_ace import (
+from afc_lib.ace.temperature import (
     ACE_STALE_AFTER,
-    _register_sensor_factory,
-    load_config,
     TemperatureACE,
 )
 from tests.ace_helpers import (
@@ -689,71 +686,3 @@ class TestTemperatureACEGetStatus:
             assert sensor.get_status(200.0) == {"temperature": 21.24, "humidity": 55.68}
         assert sensor.printer.logger.messages == []
         assert fallback.messages == []
-
-
-class TestLoadConfig:
-    def test_registers_both_factories(self):
-        printer = make_ace_printer()
-        add = printer.heaters.add_sensor_factory = Hook(printer.heaters.add_sensor_factory)
-        with capture_log("temperature_ace") as fallback:
-            load_config(AceConfig("temperature_ace", printer))
-        assert add.calls == [(("temperature_ace", TemperatureACE), {}),
-                             (("aht2x", TemperatureAFC), {})]
-        assert printer.heaters.factories == {"temperature_ace": TemperatureACE,
-                                             "aht2x": TemperatureAFC}
-        assert printer.heaters._temperature_ace_registered is True
-        assert fallback.messages == []
-
-
-class TestRegisterSensorFactory:
-    def test_registers_both_factories_on_loaded_heaters(self):
-        printer = make_ace_printer()
-        add = printer.heaters.add_sensor_factory = Hook(printer.heaters.add_sensor_factory)
-        with capture_log("temperature_ace") as fallback:
-            _register_sensor_factory(AceConfig("temperature_ace", printer))
-        assert add.calls == [(("temperature_ace", TemperatureACE), {}),
-                             (("aht2x", TemperatureAFC), {})]
-        assert printer.heaters.factories == {"temperature_ace": TemperatureACE,
-                                             "aht2x": TemperatureAFC}
-        assert printer.heaters._temperature_ace_registered is True
-        assert fallback.messages == []
-
-    def test_already_registered_returns_early(self):
-        """Tracked on the heaters object (not a module flag) so a fresh
-        heaters object after a Klipper RESTART is never mistaken for an
-        already-registered one; see _register_sensor_factory's docstring."""
-        printer = make_ace_printer()
-        printer.heaters._temperature_ace_registered = True
-        with capture_log("temperature_ace") as fallback:
-            _register_sensor_factory(AceConfig("temperature_ace", printer))
-        assert printer.heaters.factories == {}
-        assert printer.heaters._temperature_ace_registered is True
-        assert fallback.messages == []
-
-    def test_load_object_fallback_when_lookup_fails(self):
-        printer = make_ace_printer()
-        heaters = printer.objects.pop("heaters")  # not loaded yet, so lookup_object raises
-        add = heaters.add_sensor_factory = Hook(heaters.add_sensor_factory)
-        printer.load_object = Recorder(result=heaters)
-        config = AceConfig("temperature_ace", printer)
-        with capture_log("temperature_ace") as fallback:
-            _register_sensor_factory(config)
-        # Klipper's load_object takes the config being loaded.
-        assert printer.load_object.calls == [((config, "heaters"), {})]
-        assert add.calls == [(("temperature_ace", TemperatureACE), {}),
-                             (("aht2x", TemperatureAFC), {})]
-        assert heaters.factories == {"temperature_ace": TemperatureACE,
-                                     "aht2x": TemperatureAFC}
-        assert heaters._temperature_ace_registered is True
-        assert fallback.messages == []
-
-    def test_load_object_failure_logs_warning(self):
-        printer = make_ace_printer()
-        del printer.objects["heaters"]
-        with capture_log("temperature_ace") as fallback:
-            _register_sensor_factory(AceConfig("temperature_ace", printer))
-        assert fallback.messages == [
-            ("warning", "temperature_ace: failed to load heaters: "
-                        "Unable to load module 'heaters'")]
-        assert printer.heaters.factories == {}
-        assert not getattr(printer.heaters, "_temperature_ace_registered", False)

@@ -49,8 +49,10 @@ try:
     from afc_lib.openams.hardware import AMSHardwareService
     from afc_lib.openams.monitor import FPSLoadState, FPSState, OAMSMonitor
     from afc_lib.openams.protocol import OAMSOpCode, OAMSStatus, _oams_enum_name
-    from afc_lib.openams.temperature import add_unit_sensor, register_sensor_factory
 except: raise error(ERROR_STR.format(import_lib="afc_lib.openams", trace=traceback.format_exc()))
+
+try: from afc_lib.sensors.temperature import add_unit_sensor
+except: raise error(ERROR_STR.format(import_lib="afc_lib.sensors.temperature", trace=traceback.format_exc()))
 
 # Seconds to let a status message land before reading the encoder after an
 # engagement move, since the count only arrives with the unit's status.
@@ -268,9 +270,10 @@ class afcAMS(afcUnit):
         self._rfid_scanned: set[str] = set()
 
         # Temperature and humidity on the Mainsail/Fluidd card, read from the board's own sensor.
-        register_sensor_factory(config)
         oams_mcu = config.fileconfig.get(f"AFC_OAMS {self.oams_name}", "mcu", fallback="mcu")
-        add_unit_sensor(config, self.name, oams_mcu)
+        add_unit_sensor(config, self.name, {"afc_type": "OpenAMS", "i2c_mcu": oams_mcu,
+                                            "i2c_bus": "i2c0", "i2c_speed": 200000,
+                                            "min_temp": 0, "max_temp": 100})
 
         # klippy:ready is registered by afcUnit.__init__ (upstream core) and
         # dispatches to our handle_ready override below, don't register it
