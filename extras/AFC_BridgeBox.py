@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 from afc_lib.bambu.ams import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
 import afc_lib.bambu.ams as bambu_ams
-from extras.AFC_BambuAMS_bridge import routine_info
+from afc_lib.bambu.protocol import routine_info
 
 #: Every option the chain master consumes.
 _MASTER_OPTIONS = frozenset({
@@ -649,7 +649,7 @@ class afcBridgeBox:
         self.serial_port = config.get("serial_port")
         # The key belongs to the link, so every unit on one bridge shares it.
         self._tcp_key_raw = config.get("tcp_key", None)
-        from extras.AFC_BambuAMS_bridge import split_tcp_key
+        from afc_lib.bambu.protocol import split_tcp_key
         self.tcp_key, self._tcp_key_store = split_tcp_key(self._tcp_key_raw)
         self.extruder = config.get("extruder")
         # Persisted state lives in a #~# block in the file that holds this section, unless
@@ -2890,7 +2890,7 @@ class afcBridgeBox:
             raise gcmd.error(error_str)
         bridge.send({"cmd": "wifi", "clear": 1})
         bridge.send({"cmd": "reset"})
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         sec = f"{self._BASE_SECTION} {self.name}"
         updates: Dict[str, Dict[str, str]] = {sec: {}}
         if self._state_get(sec, "wifi_addr"):
@@ -3724,7 +3724,7 @@ class afcBridgeBox:
 
         :return Any: the BambuBridge, or None when none is registered
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         return _bridge_mod._BRIDGES.get(self.serial_port)
 
     def _uid_online_now(self, uid: str) -> bool:
@@ -4652,7 +4652,7 @@ class afcBridgeBox:
         """
         Register this chain's WifiLink when its bridge keys itself.
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         _bridge_mod._WIFI_LINKS.pop(str(self.serial_port), None)
         is_tcp = str(self.serial_port or "").strip().lower() \
             .startswith("tcp://")
@@ -4684,7 +4684,7 @@ class afcBridgeBox:
         :param key: the link key
         :return bool: whether the board stored it
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         addresses = {host}
         try:
             addresses.add(socket.gethostbyname(host))
@@ -4736,7 +4736,7 @@ class afcBridgeBox:
         """
         Turn serial_port: auto into the board this chain saved.
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         key = f"auto:{self.name}"
         _bridge_mod._AUTO_FINDERS.pop(key, None)
         saved = self._state_get(f"{self._BASE_SECTION} {self.name}", "usb_port")
@@ -4759,7 +4759,7 @@ class afcBridgeBox:
         if (self._auto_board is not None
             or not probe):
             return self._auto_board
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         with _AUTO_LOCK:
             ports, hosts = self._ports_in_use()
             now = time.monotonic()
@@ -4787,7 +4787,7 @@ class afcBridgeBox:
 
         :param path: the board's /dev/serial/by-id port
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         self._auto_board = path
         link = _bridge_mod._WIFI_LINKS.get(str(self.serial_port))
         if link is not None:
@@ -4804,7 +4804,7 @@ class afcBridgeBox:
 
         :return tuple: the ports, as written and resolved, and the hosts
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
+        import afc_lib.bambu.protocol as _bridge_mod
         values: List[str] = []
         try:
             raw = self.printer.lookup_object("configfile").get_status(None)["config"]
@@ -4850,8 +4850,8 @@ class afcBridgeBox:
         """
         bridge = self._chain_bridge()
         if bridge is None:
-            from extras import AFC_BambuAMS_bridge as _bridge_mod
-            from extras.AFC_BambuAMS_bridge import BambuBridge, TcpPort
+            import afc_lib.bambu.protocol as _bridge_mod
+            from afc_lib.bambu.protocol import BambuBridge, TcpPort
             is_tcp = str(self.serial_port or "").strip().lower() \
                 .startswith("tcp://")
 

@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
-from extras import AFC_BambuAMS_bridge as bridge_mod
+import afc_lib.bambu.protocol as bridge_mod
 import afc_lib.bambu.ams as unit_mod
 from afc_lib.bambu.ams import _BambuBufferChip, afcBambuAMS
 from tests.bambu_helpers import (
@@ -279,7 +279,7 @@ class TestRepoLayout:
             self, tmp_path: pathlib.Path,
             monkeypatch: pytest.MonkeyPatch) -> None:
         # A site holding its own binding of the table would not see a rebind
-        # of AFC_BambuAMS_bridge._BRIDGES: every store and read must see it.
+        # of afc_lib.bambu.protocol._BRIDGES: every store and read must see it.
         # raising=True: a renamed registry fails here instead of being added.
         table: Dict[str, Any] = {}
         monkeypatch.setattr(bridge_mod, "_BRIDGES", table)

@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_BambuAMS_bridge.py."""
+"""Unit tests for afc_lib/bambu/protocol.py."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ from unittest.mock import patch
 
 import pytest
 
-from extras import AFC_BambuAMS_bridge as bridge_mod
-from extras.AFC_BambuAMS_bridge import (
+import afc_lib.bambu.protocol as bridge_mod
+from afc_lib.bambu.protocol import (
     _ams_is_noise,
     _CHMB_STATE_RE,
     _DBG_AMSTIME_RE,

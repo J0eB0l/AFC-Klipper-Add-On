@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import pytest
 
 import afc_lib.bambu.ams as bambu_mod
-from extras import AFC_BambuAMS_bridge as bambu_bridge_mod
+import afc_lib.bambu.protocol as bambu_bridge_mod
 import afc_lib.bambu.spoolman as AFC_BambuAMS_rfid
 import afc_lib.bambu.spoolman as bambu_rfid
 import afc_lib.bambu.spoolman as bambu_rfid_mod
@@ -32228,8 +32228,8 @@ class TestModuleImport:
         return caught.value
 
     @pytest.mark.parametrize("blocked,head", [
-        ("extras.AFC_BambuAMS_bridge",
-         "Error trying to import AFC_BambuAMS_bridge, please rerun "
+        ("afc_lib.bambu.protocol",
+         "Error trying to import afc_lib.bambu.protocol, please rerun "
          "install-afc.sh script in your AFC-Klipper-Add-On directory then "
          "restart klipper\n\nTraceback (most recent call last):\n"),
         ("afc_lib.utils",
@@ -32247,7 +32247,7 @@ class TestModuleImport:
          "Error trying to import AFC_RFID, please rerun "
          "install-afc.sh script in your AFC-Klipper-Add-On directory then "
          "restart klipper\n\nTraceback (most recent call last):\n"),
-    ], ids=["AFC_BambuAMS-needs-AFC_BambuAMS_bridge",
+    ], ids=["AFC_BambuAMS-needs-afc_lib.bambu.protocol",
             "AFC_BambuAMS-needs-afc_lib.utils",
             "AFC_BambuAMS-needs-AFC_unit",
             "AFC_BambuAMS-needs-AFC_lane",
@@ -32270,7 +32270,7 @@ class TestModuleImport:
 
     def test_the_guards_do_not_fire_on_a_healthy_install(self):
         # Re-executed from source with nothing it needs refused.
-        import extras.AFC_BambuAMS_bridge as bridge_mod
+        import afc_lib.bambu.protocol as bridge_mod
         with _p6_fresh_import("afc_lib.bambu.ams",
                               "extras.AFC_no_such_module") as (fresh,):
             assert fresh.BambuBridge is bridge_mod.BambuBridge

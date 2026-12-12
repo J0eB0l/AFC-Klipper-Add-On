@@ -18,7 +18,7 @@ import time
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from extras import AFC_BambuAMS_bridge as _bridge_mod
+import afc_lib.bambu.protocol as _bridge_mod
 from extras.AFC_respond import AFCprompt
 
 #: The AMS updater's shell command, and the files beside the updater.
