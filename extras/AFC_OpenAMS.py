@@ -49,6 +49,7 @@ try:
     from afc_lib.openams.hardware import AMSHardwareService
     from afc_lib.openams.monitor import FPSLoadState, FPSState, OAMSMonitor
     from afc_lib.openams.protocol import OAMSOpCode, OAMSStatus, _oams_enum_name
+    from afc_lib.openams.temperature import add_unit_sensor, register_sensor_factory
 except: raise error(ERROR_STR.format(import_lib="afc_lib.openams", trace=traceback.format_exc()))
 
 # Seconds to let a status message land before reading the encoder after an
@@ -119,8 +120,8 @@ class afcAMS(afcUnit):
         """
         Initialize an OpenAMS unit from its config section.
         Reads the hardware name, stuck-spool/clog/engagement options, registers
-        the unit's custom load/unload and calibration gcode commands, and wires
-        up the `temperature_oams` sensor factory.
+        the unit's custom load/unload and calibration gcode commands, and makes
+        the unit's temperature sensor.
 
         :param config: ConfigWrapper for this unit's `[AFC_OpenAMS ...]` section.
         """
@@ -266,15 +267,10 @@ class afcAMS(afcUnit):
         self._rfid_scan_timers: Dict[str, Any] = {}
         self._rfid_scanned: set[str] = set()
 
-        try:
-            from extras.temperature_oams import TemperatureOAMS
-            from extras.temperature_afc import register_on_heaters
-            pheaters = self.printer.load_object(config, "heaters")
-            pheaters.add_sensor_factory("temperature_oams", TemperatureOAMS)
-            # Also register the shared aht2x alias.
-            register_on_heaters(pheaters)
-        except Exception:
-            pass
+        # Temperature and humidity on the Mainsail/Fluidd card, read from the board's own sensor.
+        register_sensor_factory(config)
+        oams_mcu = config.fileconfig.get(f"AFC_OAMS {self.oams_name}", "mcu", fallback="mcu")
+        add_unit_sensor(config, self.name, oams_mcu)
 
         # klippy:ready is registered by afcUnit.__init__ (upstream core) and
         # dispatches to our handle_ready override below, don't register it

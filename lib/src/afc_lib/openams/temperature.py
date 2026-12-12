@@ -4,21 +4,18 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# Configuration example:
-#
-#   [temperature_sensor oams1]
-#   sensor_type: temperature_oams
-#   i2c_mcu: oams_mcu1
-#   i2c_bus: i2c0
-#   i2c_speed: 200000
-#   min_temp: 0
-#   max_temp: 100
+# Each [AFC_OpenAMS] unit makes its own [temperature_sensor <unit>] on its
+# [AFC_OAMS] board's mcu (add_unit_sensor), so no section is written by hand.
 
 from __future__ import annotations
 
 import logging
-from typing import Callable, Dict, Optional, Tuple, TYPE_CHECKING
-from . import bus
+from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
+
+try:
+    from extras import bus
+except ImportError:
+    import bus
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
@@ -307,16 +304,7 @@ class TemperatureOAMS:
         }
 
 
-def load_config(config: ConfigWrapper) -> None:
-    """
-    Register the temperature_oams sensor factory with Klipper (config hook).
-
-    :param config: Klipper config wrapper (used only to reach the printer).
-    """
-    _register_sensor_factory(config)
-
-
-def _register_sensor_factory(config: ConfigWrapper) -> None:
+def register_sensor_factory(config: ConfigWrapper) -> None:
     """
     Idempotently register the temperature_oams sensor factory.
 
@@ -339,7 +327,43 @@ def _register_sensor_factory(config: ConfigWrapper) -> None:
     if getattr(heaters, "_temperature_oams_registered", False):
         return
     heaters.add_sensor_factory("temperature_oams", TemperatureOAMS)
-    # Also register the shared aht2x alias in case AFC_OpenAMS never loads.
+    # The shared aht2x alias, so Mainsail and Fluidd show humidity.
     from extras.temperature_afc import register_on_heaters
     register_on_heaters(heaters)
     heaters._temperature_oams_registered = True
+
+
+def add_unit_sensor(config: ConfigWrapper, unit_name: str, mcu_name: str) -> None:
+    """
+    Make the [temperature_sensor <unit_name>] of an OpenAMS unit, read over
+    i2c0 of its board's mcu.
+
+    :param config: the unit's config section
+    :param unit_name: the OpenAMS unit's name, also the sensor's name
+    :param mcu_name: the [mcu] of the unit's [AFC_OAMS] board
+    """
+    import configfile
+    import configparser
+
+    section = f"temperature_sensor {unit_name}"
+    keys: Dict[str, Any] = {
+        "sensor_type": "aht2x",
+        "afc_type": "OpenAMS",
+        "i2c_mcu": mcu_name,
+        "i2c_bus": "i2c0",
+        "i2c_speed": 200000,
+        "min_temp": 0,
+        "max_temp": 100,
+    }
+    fileconfig = configparser.RawConfigParser()
+    fileconfig.add_section(section)
+    for key, value in keys.items():
+        fileconfig.set(section, key, str(value))
+    # configfile.settings is built from the live tracking dict, and Mainsail/Fluidd read
+    # sensor_type there.
+    tracking = getattr(config, "access_tracking", None)
+    if not isinstance(tracking, dict):
+        tracking = {}
+    printer = config.get_printer()
+    wrapper = configfile.ConfigWrapper(printer, fileconfig, tracking, section)
+    printer.load_object(wrapper, section)

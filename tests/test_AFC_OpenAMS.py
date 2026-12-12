@@ -52,7 +52,7 @@ _mcu_stub = types.ModuleType("mcu")
 _mcu_stub.get_printer_mcu = MagicMock()
 sys.modules.setdefault("mcu", _mcu_stub)
 
-# afcAMS.__init__ opportunistically imports extras.temperature_oams to
+# afcAMS.__init__ opportunistically imports afc_lib.openams.temperature to
 # register its sensor factory; that module needs `extras.bus` (Klipper core,
 # not vendored here) stubbed the same way test_temperature_oams.py does, or
 # the import silently no-ops and that code path never gets exercised.
@@ -2094,9 +2094,10 @@ class TestAfcAMSInit:
         assert ams is not None
 
     def test_registers_temperature_oams_sensor_factory(self):
-        from extras.temperature_oams import TemperatureOAMS
+        from afc_lib.openams.temperature import TemperatureOAMS
         config, printer, afc = self._config()
         heaters = MagicMock()
+        heaters._temperature_oams_registered = False
         printer._objects["heaters"] = heaters
         self._build(config)
         heaters.add_sensor_factory.assert_any_call("temperature_oams", TemperatureOAMS)
@@ -2110,10 +2111,36 @@ class TestAfcAMSInit:
         # A bare MagicMock auto-creates any attribute (truthy), which would make
         # register_on_heaters' "already registered" check pass by accident.
         heaters._temperature_afc_registered = False
+        heaters._temperature_oams_registered = False
         printer._objects["heaters"] = heaters
         self._build(config)
         heaters.add_sensor_factory.assert_any_call("aht2x", TemperatureAFC)
         assert heaters._temperature_afc_registered is True
+
+    def test_makes_its_temperature_sensor_on_the_boards_mcu(self):
+        config, printer, afc = self._config(values={"oams": "OAMS1"})
+        config.fileconfig.add_section("AFC_OAMS OAMS1")
+        config.fileconfig.set("AFC_OAMS OAMS1", "mcu", "oams_mcu1")
+        loaded = []
+        real_load_object = printer.load_object
+        printer.load_object = lambda cfg, name, *a: (loaded.append((cfg, name))
+                                                     or real_load_object(cfg, name, *a))
+        self._build(config)
+        sensor = next(c for c, n in loaded if n == "temperature_sensor ams1")
+        assert {k: sensor.fileconfig.get("temperature_sensor ams1", k)
+                for k in ("sensor_type", "afc_type", "i2c_mcu", "i2c_bus")} == {
+            "sensor_type": "aht2x", "afc_type": "OpenAMS",
+            "i2c_mcu": "oams_mcu1", "i2c_bus": "i2c0"}
+
+    def test_temperature_sensor_uses_the_default_mcu_without_a_board_section(self):
+        config, printer, afc = self._config()
+        loaded = []
+        real_load_object = printer.load_object
+        printer.load_object = lambda cfg, name, *a: (loaded.append((cfg, name))
+                                                     or real_load_object(cfg, name, *a))
+        self._build(config)
+        sensor = next(c for c, n in loaded if n == "temperature_sensor ams1")
+        assert sensor.fileconfig.get("temperature_sensor ams1", "i2c_mcu") == "mcu"
 
     def test_registers_mux_commands(self):
         config, printer, afc = self._config()

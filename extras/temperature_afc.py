@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 AFC_TYPE_FACTORIES = {
     "ACE": ("extras.temperature_ace", "TemperatureACE"),
     "ACE2": ("extras.temperature_ace", "TemperatureACE"),
-    "OpenAMS": ("extras.temperature_oams", "TemperatureOAMS"),
+    "OpenAMS": ("afc_lib.openams.temperature", "TemperatureOAMS"),
     "CFS": ("extras.temperature_cfs", "TemperatureCFS"),
     "Bambu": ("afc_lib.bambu.temperature", "TemperatureBambu"),
 }

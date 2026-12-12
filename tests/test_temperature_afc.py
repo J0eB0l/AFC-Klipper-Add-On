@@ -10,10 +10,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-# temperature_oams.py does `from . import bus`, which resolves to
+# afc_lib.openams.temperature imports `extras.bus`, which resolves to
 # `extras.bus`. That module is part of Klipper core and isn't vendored in
 # this repo, so it must be stubbed before the module under test is imported
-# (mirrors the same stub in test_temperature_oams.py).
+# (mirrors the same stub in tests/lib/openams/test_temperature.py).
 _bus_stub = types.ModuleType("extras.bus")
 _bus_stub.MCU_I2C_from_config = MagicMock()
 sys.modules.setdefault("extras.bus", _bus_stub)
@@ -27,7 +27,7 @@ except ImportError:
 import extras.temperature_ace as temperature_ace_module  # noqa: E402
 import afc_lib.bambu.temperature as temperature_bambu_module  # noqa: E402
 import extras.temperature_cfs as temperature_cfs_module  # noqa: E402
-import extras.temperature_oams as temperature_oams_module  # noqa: E402
+import afc_lib.openams.temperature as temperature_oams_module  # noqa: E402
 from extras.temperature_afc import (  # noqa: E402
     TemperatureAFC,
     _register_sensor_factory,

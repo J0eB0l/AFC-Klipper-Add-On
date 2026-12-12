@@ -1,5 +1,5 @@
 """
-Unit tests for extras/temperature_oams.py
+Unit tests for afc_lib/openams/temperature.py
 
 Covers:
   - TemperatureOAMS.__init__: config plumbing, resolution validation,
@@ -13,7 +13,6 @@ Covers:
   - _sample: all (temp_ok, humi_ok) branch combinations, consecutive
     error backoff, and out-of-range shutdown
   - get_status: rounding
-  - load_config: registers sensor factory
 """
 
 from __future__ import annotations
@@ -23,8 +22,8 @@ import types
 from unittest.mock import MagicMock, patch
 import pytest
 
-# temperature_oams.py does `from . import bus`, which resolves to
-# `extras.bus`. That module is part of Klipper core and isn't vendored in
+# temperature.py imports `extras.bus`, Klipper core
+# code that isn't vendored in
 # this repo, so it must be stubbed before the module under test is imported
 # (mirrors the extras.led / extras.force_move stubs in conftest.py).
 _bus_stub = types.ModuleType("extras.bus")
@@ -38,7 +37,7 @@ except ImportError:
     pass
 
 from extras.temperature_afc import TemperatureAFC  # noqa: E402
-from extras.temperature_oams import (  # noqa: E402
+from afc_lib.openams.temperature import (  # noqa: E402
     TemperatureOAMS,
     TEMP_REG,
     HUMI_REG,
@@ -52,8 +51,7 @@ from extras.temperature_oams import (  # noqa: E402
     HUMI_RES_14,
     HUMI_RES_11,
     HUMI_RES_8,
-    load_config,
-    _register_sensor_factory,
+    register_sensor_factory,
 )
 from tests.conftest import MockAFC, MockPrinter, MockReactor, MockConfig
 
@@ -80,7 +78,7 @@ def _make_sensor(report_time=5, init_sent=False, config_values=None):
     config = MockConfig(
         name="temperature_sensor oams1", printer=printer, values=values)
 
-    with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+    with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
         sensor = TemperatureOAMS(config)
 
     sensor.max_temp = 100.0
@@ -109,32 +107,32 @@ class TestInit:
 
     def test_sets_name_from_config(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.name == "oams1"
 
     def test_default_report_time(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.report_time == 5
 
     def test_custom_report_time(self):
         config, printer = self._config(values={"report_time": 10})
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.report_time == 10
 
     def test_initial_temp_humidity_zero(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.temp == 0.0
         assert sensor.humidity == 0.0
 
     def test_registers_sample_timer(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.sample_timer is not None
 
@@ -145,7 +143,7 @@ class TestInit:
         directly."""
         config, printer = self._config(values={"afc_type": "OpenAMS"})
         config.get = MagicMock(wraps=config.get)
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             TemperatureOAMS(config)
         config.get.assert_called_once_with("afc_type", None)
 
@@ -154,55 +152,55 @@ class TestInit:
         is keyed off sensor_type aht2x, which maps onto aht10 (matching
         temperature_ace's TemperatureACE, not a distinct aht3x alias)."""
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         printer.add_object.assert_called_once_with("aht10 oams1", sensor)
 
     def test_simulate_aht3x_false_registers_temperature_oams_object(self):
         config, printer = self._config(values={"simulate_supported_sensor_mainsail": False})
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         printer.add_object.assert_called_once_with("temperature_oams oams1", sensor)
 
     def test_registers_klippy_connect_handler(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.handle_connect in printer._event_handlers["klippy:connect"]
 
     def test_default_temp_resolution_is_14(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.temp_resolution == TEMP_RES_14
 
     def test_custom_temp_resolution_11(self):
         config, printer = self._config(values={"temp_resolution": 11})
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.temp_resolution == TEMP_RES_11
 
     def test_invalid_temp_resolution_raises(self):
         config, printer = self._config(values={"temp_resolution": 12})
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             with pytest.raises(ValueError):
                 TemperatureOAMS(config)
 
     def test_default_humidity_resolution_is_14(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.humidity_resolution == HUMI_RES_14
 
     def test_custom_humidity_resolution_8(self):
         config, printer = self._config(values={"humidity_resolution": 8})
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.humidity_resolution == HUMI_RES_8
 
     def test_invalid_humidity_resolution_raises(self):
         config, printer = self._config(values={"humidity_resolution": 9})
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             with pytest.raises(ValueError):
                 TemperatureOAMS(config)
 
@@ -210,26 +208,26 @@ class TestInit:
         config, printer = self._config(
             values={"temp_offset": 1.5, "humidity_offset": -2.0}
         )
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.temp_offset == 1.5
         assert sensor.humidity_offset == -2.0
 
     def test_heater_enabled_default_false(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.heater_enabled is False
 
     def test_heater_enabled_true(self):
         config, printer = self._config(values={"heater_enabled": True})
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.heater_enabled is True
 
     def test_initial_state_flags(self):
         config, printer = self._config()
-        with patch("extras.temperature_oams.bus.MCU_I2C_from_config", MagicMock()):
+        with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
             sensor = TemperatureOAMS(config)
         assert sensor.is_calibrated is False
         assert sensor.init_sent is False
@@ -619,7 +617,7 @@ class TestGetStatus:
         assert status == {"temperature": 21.23, "humidity": 55.68}
 
 
-# load_config / _register_sensor_factory
+# register_sensor_factory
 
 def _make_config_with_heaters():
     """MockConfig wired to a printer whose "heaters" is a MagicMock, with the
@@ -635,22 +633,11 @@ def _make_config_with_heaters():
     return config, heaters
 
 
-class TestLoadConfig:
-    def test_registers_both_factories(self):
-        config, heaters = _make_config_with_heaters()
-
-        load_config(config)
-
-        heaters.add_sensor_factory.assert_any_call("temperature_oams", TemperatureOAMS)
-        heaters.add_sensor_factory.assert_any_call("aht2x", TemperatureAFC)
-        assert heaters._temperature_oams_registered is True
-
-
 class TestRegisterSensorFactory:
     def test_registers_both_factories_on_loaded_heaters(self):
         config, heaters = _make_config_with_heaters()
 
-        _register_sensor_factory(config)
+        register_sensor_factory(config)
 
         heaters.add_sensor_factory.assert_any_call("temperature_oams", TemperatureOAMS)
         heaters.add_sensor_factory.assert_any_call("aht2x", TemperatureAFC)
@@ -659,11 +646,11 @@ class TestRegisterSensorFactory:
     def test_already_registered_returns_early(self):
         """Tracked on the heaters object (not a module flag) so a fresh
         heaters object after a Klipper RESTART is never mistaken for an
-        already-registered one; see _register_sensor_factory's docstring."""
+        already-registered one; see register_sensor_factory's docstring."""
         config, heaters = _make_config_with_heaters()
         heaters._temperature_oams_registered = True
 
-        _register_sensor_factory(config)
+        register_sensor_factory(config)
 
         heaters.add_sensor_factory.assert_not_called()
         assert heaters._temperature_oams_registered is True
@@ -674,7 +661,7 @@ class TestRegisterSensorFactory:
         printer.lookup_object = MagicMock(side_effect=Exception("not loaded yet"))
         printer.load_object = MagicMock(return_value=heaters)
 
-        _register_sensor_factory(config)
+        register_sensor_factory(config)
 
         printer.load_object.assert_called_once_with(config, "heaters")
         heaters.add_sensor_factory.assert_any_call("temperature_oams", TemperatureOAMS)
@@ -688,7 +675,7 @@ class TestRegisterSensorFactory:
         printer.load_object = MagicMock(side_effect=Exception("no heaters"))
 
         with caplog.at_level(logging.WARNING):
-            _register_sensor_factory(config)  # must not raise
+            register_sensor_factory(config)  # must not raise
 
         heaters.add_sensor_factory.assert_not_called()
         assert [r.getMessage() for r in caplog.records] == [
