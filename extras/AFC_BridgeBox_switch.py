@@ -2726,6 +2726,7 @@ class afcBridgeBoxSwitch:
             self._homing.append(stepper)
         moved = 0.0
         warn = AFCMoveWarning.NONE
+        staged = bool(getattr(lane, "loaded_to_hub", False))
         lane.set_load_current(gcmd=gcmd)
         try:
             _homed, moved, warn = lane.move_to(self._limit(lane), SpeedMode.CALIBRATION,
@@ -2733,7 +2734,7 @@ class afcBridgeBoxSwitch:
         finally:
             # Also when the move failed: what is known to be fed comes back.
             if moved:
-                lane.move_advanced(-moved, SpeedMode.LONG, AssistActive.YES, gcmd=gcmd)
+                self._reel_back(lane, moved, staged, gcmd)
             lane.do_enable(False)
             lane.unit_obj.return_to_home(gcmd=gcmd)
         if warn == AFCMoveWarning.ERROR:
@@ -2743,6 +2744,33 @@ class afcBridgeBoxSwitch:
                          "out of its unit, then try again.")
             raise SwitchError(error_str)
         return moved
+
+    def _reel_back(self, lane: AFCLane, moved: float, staged: bool,
+                   gcmd: GCodeCommand) -> None:
+        """
+        Bring back a lane that a homing move fed: back until its load switch lets go, then the
+        unit's own forward home onto the switch, and on to the hub again for a lane that was
+        staged there. A drive that slipped on the way out counts more than went, so a reel
+        back by the count alone can pull the filament out of the unit. A lane with no load
+        switch to home to is pulled back by the count.
+
+        :param lane: the lane that was fed
+        :param moved: the mm the move counted
+        :param staged: whether the lane was staged at its hub before it was fed
+        :param gcmd: the command the moves run through
+        """
+        unit = lane.unit_obj
+        load_es = getattr(lane, "load_es", None)
+        if (not load_es
+                or not callable(getattr(unit, "prep_load", None))):
+            lane.move_advanced(-moved, SpeedMode.LONG, AssistActive.YES, gcmd=gcmd)
+            return
+        lane.move_to(-(moved + lane.dist_hub), SpeedMode.LONG, endstop=load_es,
+                     assist_active=AssistActive.YES, use_homing=True, gcmd=gcmd)
+        unit.prep_load(lane, gcmd=gcmd)
+        if (staged
+                and callable(getattr(unit, "prep_post_load", None))):
+            unit.prep_post_load(lane, gcmd=gcmd)
 
     def _step_to(self, lane: AFCLane, gcmd: GCodeCommand) -> float:
         """
