@@ -1,32 +1,12 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 J0eB0l. All Rights Reserved.
+# Copyright (C) 2024-2026 J0eB0l
 #
-# LIMITED USE LICENSE
+# This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# This file is NOT distributed under the GNU GPL.
-#
-# Permission is granted, free of charge, to download, install and execute this
-# file solely as an add-on component of the official, unmodified AFC
-# (Automated Filament Control) distribution hosted at:
-#
-#     https://github.com/AFCProject/AFC-Klipper-Add-On
-#
-# The AFC Project is granted permission to host and distribute this file as
-# part of that repository, unmodified and with this notice intact.
-#
-# RESTRICTIONS
-#   1. You may NOT modify, reverse-engineer, decompile or create derivative
-#      works of this file.
-#   2. You may NOT bundle, redistribute, re-host or include this file in any
-#      third-party software, installer or package manager without express
-#      written consent of the copyright holder.
-#   3. You may NOT use this file with modified forks or unauthorised
-#      distributions of the AFC ecosystem.
-#
-# THIS FILE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED. THE COPYRIGHT HOLDER IS NOT LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY ARISING FROM ITS USE.
+# The host side of the BridgeBox link: the newline-JSON protocol to the bridge
+# board over USB or TCP (WiFi), its ports, the link key, and the shared bridge
+# registry the Bambu units and the BridgeBox chain use.
 
 from __future__ import annotations
 import glob

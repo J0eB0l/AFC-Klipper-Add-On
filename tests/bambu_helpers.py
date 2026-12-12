@@ -18,12 +18,12 @@ from unittest.mock import patch
 import pytest
 
 import afc_lib.bambu.ams as unit_mod
-from extras import AFC_BambuAMS_bridge as bridge_mod
+import afc_lib.bambu.protocol as bridge_mod
 import afc_lib.bambu.spoolman as rfid_mod
 import afc_lib.rfid.boxturtle as bt_rfid_mod
 from extras.AFC import State
 from afc_lib.bambu.ams import afcBambuAMS, bridge_slot_to_info, build_slot_map
-from extras.AFC_BambuAMS_bridge import BambuBridge, TcpPort
+from afc_lib.bambu.protocol import BambuBridge, TcpPort
 from afc_lib.bambu.spoolman import AFC_BambuAMS_RFID, BambuSpoolman
 from extras.AFC_BridgeBox import afcBridgeBox
 from extras.AFC_functions import afcFunction
@@ -467,7 +467,7 @@ class _ClockTime:
 
 def patch_module_time(monkeypatch: pytest.MonkeyPatch,
                       reactor: FakeReactor) -> None:
-    """Point ``time`` in AFC_BambuAMS and AFC_BambuAMS_bridge at the reactor."""
+    """Point ``time`` in afc_lib.bambu.ams and afc_lib.bambu.protocol at the reactor."""
     clock = _ClockTime(reactor)
     monkeypatch.setattr(bridge_mod, "time", clock)
     monkeypatch.setattr(unit_mod, "time", clock)
@@ -1151,7 +1151,7 @@ def _require_isolated_bridges(what: str) -> None:
     """
     if bridges_isolated():
         return
-    error_str = (f"{what} would store real bridges in AFC_BambuAMS_bridge's "
+    error_str = (f"{what} would store real bridges in afc_lib.bambu.protocol's "
                  f"module-wide _BRIDGES, where they outlive the test: build "
                  f"the printer with make_printer(monkeypatch=monkeypatch) or "
                  f"call use_bridges(monkeypatch, {{...}}) first")

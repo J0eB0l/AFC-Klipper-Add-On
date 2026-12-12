@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tupl
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
 
-# Transport lives in AFC_BambuAMS_bridge so it can be tested without a printer.
+# Transport lives in afc_lib.bambu.protocol so it can be tested without a printer.
 UF2_BLOCK        = 512
 UF2_MAGIC0       = 0x0A324655        # "UF2\n"
 UF2_MAGIC1       = 0x9E5D5157
@@ -160,7 +160,7 @@ except:
     err_str = f"Error when trying to import from afc_lib.utils\n{trace}"
     raise error(err_str)
 
-try: from extras.AFC_BambuAMS_bridge import (
+try: from afc_lib.bambu.protocol import (
     BambuBridge,
     TRAY_NONE,
     TcpPort,
@@ -168,10 +168,10 @@ try: from extras.AFC_BambuAMS_bridge import (
     split_tcp_key,
     )
 except:
-    err_str = ERROR_STR.format(import_lib="AFC_BambuAMS_bridge", trace=traceback.format_exc())
+    err_str = ERROR_STR.format(import_lib="afc_lib.bambu.protocol", trace=traceback.format_exc())
     raise error(err_str)
 
-from extras import AFC_BambuAMS_bridge as _bridge_mod  # noqa: E402
+import afc_lib.bambu.protocol as _bridge_mod  # noqa: E402
 from afc_lib.bambu.firmware import (  # noqa: E402
     board_name,
     board_of_code,
