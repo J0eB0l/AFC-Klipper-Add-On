@@ -20,7 +20,8 @@ _bus_stub = types.ModuleType("extras.bus")
 _bus_stub.MCU_I2C_from_config = MagicMock()
 sys.modules.setdefault("extras.bus", _bus_stub)
 
-from extras.AFC_OpenAMS import afcAMS, OAMSStatus  # noqa: E402
+from extras.AFC_OpenAMS import afcAMS  # noqa: E402
+from afc_lib.openams.protocol import OAMSStatus
 from tests.conftest import MockAFC, MockConfig, MockGCodeCommand, MockPrinter  # noqa: E402
 
 # What the unit is sent for a feed that ran and was stopped while its load was still going.

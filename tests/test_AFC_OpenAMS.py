@@ -67,24 +67,16 @@ except ImportError:
     pass
 
 import extras.AFC_OpenAMS as AFC_OpenAMS_module  # noqa: E402
-from extras.AFC_OpenAMS import (  # noqa: E402
-    afcAMS,
-    OAMSStatus,
-    AMSEventBus,
-    LaneInfo,
-    LaneRegistry,
-    AMSHardwareService,
-    FollowerState,
-    FollowerController,
-    FPSLoadState,
-    FPSState,
-    OAMSMonitor,
-    _ams_box_logo,
-    _ams_box_logo_error,
-    load_config_prefix,
-)
+import afc_lib.openams.monitor as oams_monitor  # noqa: E402
+from extras.AFC_OpenAMS import afcAMS, _ams_box_logo, _ams_box_logo_error, load_config_prefix
+from afc_lib.openams.events import AMSEventBus
+from afc_lib.openams.follower import FollowerState, FollowerController
+from afc_lib.openams.hardware import AMSHardwareService
+from afc_lib.openams.lanes import LaneInfo, LaneRegistry
+from afc_lib.openams.monitor import FPSLoadState, FPSState, OAMSMonitor
+from afc_lib.openams.protocol import OAMSStatus
 from extras.AFC_lane import AFCLaneState  # noqa: E402
-from extras.AFC_OAMS import OAMSOpCode  # noqa: E402
+from afc_lib.openams.protocol import OAMSOpCode  # noqa: E402
 from extras.AFC_unit import afcUnit  # noqa: E402
 from tests.conftest import MockAFC, MockPrinter, MockReactor, MockLogger, MockConfig
 
@@ -1373,8 +1365,8 @@ class TestOAMSMonitorInit:
         # stuck_pressure_low/stuck_load_grace omitted (None) -> fall back to
         # the module-level constants, distinct from the overridden values
         # exercised in test_custom_thresholds_override_defaults above.
-        assert monitor.stuck_pressure_low == AFC_OpenAMS_module.STUCK_PRESSURE_LOW
-        assert monitor.stuck_load_grace == AFC_OpenAMS_module.STUCK_LOAD_GRACE
+        assert monitor.stuck_pressure_low == oams_monitor.STUCK_PRESSURE_LOW
+        assert monitor.stuck_load_grace == oams_monitor.STUCK_LOAD_GRACE
 
     def test_clog_dwell_scales_with_clog_multiplier(self):
         monitor, reactor, fps = _make_monitor(clog_sensitivity="high")
@@ -1474,7 +1466,7 @@ class TestOAMSMonitorTick:
         monitor._running = True
         monitor._oams = MagicMock()
         result = monitor._monitor_tick(100.0)
-        from extras.AFC_OpenAMS import MONITOR_INTERVAL_IDLE
+        from afc_lib.openams.monitor import MONITOR_INTERVAL_IDLE
         assert result == 100.0 + MONITOR_INTERVAL_IDLE
 
     def test_no_is_lane_loaded_fn_skips_toolhead_confirmation(self):
@@ -1499,7 +1491,7 @@ class TestOAMSMonitorTick:
         monitor._oams = MagicMock()
         monitor.state.state = FPSLoadState.LOADED
         monitor.state.toolhead_confirmed = False
-        from extras.AFC_OpenAMS import MONITOR_INTERVAL
+        from afc_lib.openams.monitor import MONITOR_INTERVAL
         result = monitor._monitor_tick(100.0)
         assert result == 100.0 + MONITOR_INTERVAL
 
@@ -1526,7 +1518,7 @@ class TestOAMSMonitorTick:
         monitor.state.state = FPSLoadState.LOADED
         monitor.state.toolhead_confirmed = True
         monitor.state.clog_start_time = 5.0
-        from extras.AFC_OpenAMS import MONITOR_INTERVAL_IDLE
+        from afc_lib.openams.monitor import MONITOR_INTERVAL_IDLE
         result = monitor._monitor_tick(100.0)
         assert result == 100.0 + MONITOR_INTERVAL_IDLE
         assert monitor.state.clog_start_time is None
@@ -1563,7 +1555,7 @@ class TestOAMSMonitorTick:
         monitor.state.toolhead_confirmed = True
         monitor.state.engagement_in_progress = True
         monitor._check_stuck_spool = MagicMock()
-        from extras.AFC_OpenAMS import MONITOR_INTERVAL
+        from afc_lib.openams.monitor import MONITOR_INTERVAL
         result = monitor._monitor_tick(100.0)
         assert result == 100.0 + MONITOR_INTERVAL
         monitor._check_stuck_spool.assert_not_called()
@@ -1645,7 +1637,7 @@ class TestOAMSMonitorTick:
         assert (
             "error", "Monitor error on FPS_buffer1: boom"
         ) in monitor.logger.messages
-        from extras.AFC_OpenAMS import MONITOR_INTERVAL
+        from afc_lib.openams.monitor import MONITOR_INTERVAL
         assert result == 100.0 + MONITOR_INTERVAL
 
 

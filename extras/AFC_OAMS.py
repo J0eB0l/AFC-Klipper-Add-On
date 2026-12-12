@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import mcu
 import struct
-from enum import IntEnum
 from math import pi
 from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
-from extras.AFC_OpenAMS import AMSHardwareService
+from afc_lib.openams.hardware import AMSHardwareService
+from afc_lib.openams.protocol import OAMSOpCode, OAMSStatus, _oams_enum_name
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
@@ -33,52 +33,6 @@ _U32_STRUCT = struct.Struct("I")
 #: Retract between unload attempts when neither config nor the loaded lane's
 #: tool_stn_unload gives a distance.
 _UNLOAD_STALL_RETRACT_FALLBACK_MM = 40.0
-
-class OAMSStatus(IntEnum):
-    """
-    Enumeration of firmware action/status codes reported by the OAMS MCU.
-
-    These values mirror the `action` field of `oams_action_status` MCU
-    messages and the local `action_status` used to track in-flight operations.
-    """
-    LOADING = 0
-    UNLOADING = 1
-    FORWARD_FOLLOWING = 2
-    REVERSE_FOLLOWING = 3
-    COASTING = 4
-    STOPPED = 5
-    CALIBRATING = 6
-    ERROR = 7
-
-class OAMSOpCode(IntEnum):
-    """
-    Enumeration of result/operation codes returned by OAMS firmware actions.
-
-    These values appear in the `code` field of `oams_action_status` messages
-    and are returned from load/unload helpers to describe success or the kind of
-    failure encountered.
-    """
-    SUCCESS = 0
-    ERROR_UNSPECIFIED = 1
-    ERROR_BUSY = 2
-    SPOOL_ALREADY_IN_BAY = 3
-    NO_SPOOL_IN_BAY = 4
-    ERROR_KLIPPER_CALL = 5
-    CANCEL = 6
-
-
-def _oams_enum_name(cls: type, value: int, kind: str) -> str:
-    """
-    Human-readable name for an OAMSStatus/OAMSOpCode value, derived from the
-    matching class attribute (e.g. STOPPED -> 'stopped', NO_SPOOL_IN_BAY ->
-    'no spool in bay'). Falls back to '<kind> <value>' for unknown values.
-    """
-    return next(
-        (k.replace('_', ' ').lower()
-         for k, v in vars(cls).items()
-         if isinstance(v, int) and v == value),
-        f"{kind} {value}")
-
 
 class RetryState:
     """

@@ -17,7 +17,7 @@ Style: typed fakes (no MagicMock), full state verification, branch-complete:
 
 from __future__ import annotations
 
-from extras.AFC_OpenAMS import (
+from afc_lib.openams.monitor import (
     OAMSMonitor,
     CLOG_PRESSURE_TARGET,
     CLOG_EXTRUSION_WINDOW,

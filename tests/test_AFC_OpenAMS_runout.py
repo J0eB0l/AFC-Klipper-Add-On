@@ -17,7 +17,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from extras.AFC_OpenAMS import afcAMS, FollowerController, FollowerState
+from extras.AFC_OpenAMS import afcAMS
+from afc_lib.openams.follower import FollowerController, FollowerState
 from extras.AFC_lane import AFCLaneState
 
 from tests.openams_helpers import (

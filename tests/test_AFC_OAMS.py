@@ -41,14 +41,8 @@ _mcu_stub = types.ModuleType("mcu")
 _mcu_stub.get_printer_mcu = MagicMock()
 sys.modules.setdefault("mcu", _mcu_stub)
 
-from extras.AFC_OAMS import (  # noqa: E402
-    AFC_OAMS,
-    OAMSStatus,
-    OAMSOpCode,
-    RetryState,
-    _oams_enum_name,
-    load_config_prefix,
-)
+from extras.AFC_OAMS import AFC_OAMS, RetryState, load_config_prefix
+from afc_lib.openams.protocol import OAMSStatus, OAMSOpCode, _oams_enum_name
 from tests.conftest import MockAFC, MockPrinter, MockReactor, MockLogger, MockConfig
 
 

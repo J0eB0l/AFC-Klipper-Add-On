@@ -12,7 +12,9 @@ Style: typed fakes (tests/openams_helpers.py), full state verification.
 
 from __future__ import annotations
 
-from extras.AFC_OpenAMS import afcAMS, OAMSStatus, FPSLoadState
+from extras.AFC_OpenAMS import afcAMS
+from afc_lib.openams.monitor import FPSLoadState
+from afc_lib.openams.protocol import OAMSStatus
 
 from tests.openams_helpers import FakeOams
 
