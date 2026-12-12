@@ -4073,8 +4073,7 @@ class TestAfcBridgeBoxInit:
         # The ticks claimed, recorded and saved CCCC and raised its popup.
         assert m.printer.afc.logger.messages == self.CCCC_CLAIMED + [
             ("info", f"chain1: NEW unit(s) on the chain: "
-                     f"boxed:{C} -- recorded. A restart adds its temperature "
-                     f"card."),
+                     f"boxed:{C} -- recorded."),
             ("info", f"chain1: saved {C} on Bambu_AMS_2 "
                      f"(lane28-lane31); it comes back there after a "
                      f"restart.")]
@@ -4086,6 +4085,23 @@ class TestAfcBridgeBoxInit:
         assert "unit_uid" not in _bbx_keys(m2, "AFC_BambuAMS Bambu_AMS_1")
         assert _bbx_keys(m2, "AFC_lane lane28")["unit"] == "Bambu_AMS_2:1"
         _bbx_quiet(m2.printer)
+
+    def test_a_claim_onto_a_spare_makes_its_temperature_sensor_live(
+            self, tmp_path, monkeypatch):
+        _bbx_record(tmp_path, f"boxed:{A}")
+        m = self._live(tmp_path, monkeypatch,
+                       FakeBridge(uids=[A, C], online=[False, True]))
+        settings: Dict[str, Any] = {}
+        m.printer._objects["configfile"] = types.SimpleNamespace(
+            validate=types.SimpleNamespace(status_settings=settings))
+        section = "temperature_sensor Bambu_AMS_2"
+        assert section not in [n for n, _c in m.printer.loaded]
+        self._tick(m, 100.0, 116.0)
+        [cfg] = [c for n, c in m.printer.loaded if n == section]
+        assert dict(cfg.fileconfig.items(section)) == {
+            "sensor_type": "aht2x", "bambu_unit": "Bambu_AMS_2",
+            "min_temp": "0", "max_temp": "90"}
+        assert settings[section.lower()]["sensor_type"] == "aht2x"
 
     def test_migration_moves_a_name_value_to_the_pinned_uid(self, tmp_path):
         self._seed(tmp_path, {
@@ -12951,8 +12967,7 @@ class TestAfcBridgeBoxScoutTick:
                                         "ht:HHHH, boxed:DDDD, boxed:EEEE")
         assert self._log(master) == [
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:DDDD -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:DDDD -- recorded."),
             ("info",
              "chain1: saved DDDD on Bambu_AMS_4 (lane36-lane39); it "
              "comes back there after a restart."),
@@ -13180,7 +13195,7 @@ class TestAfcBridgeBoxScoutTick:
             + self._claim_log(G_p5, "Bambu_AMS_HT_2", "ht", 1)
             + [("info",
                 "chain1: NEW unit(s) on the chain: boxed:EEEE, "
-                "ht:GGGG -- recorded. A restart adds its temperature card."),
+                "ht:GGGG -- recorded."),
                ("info",
                 "chain1: saved GGGG on Bambu_AMS_HT_2 (lane41); "
                 "it comes back there after a restart.")])
@@ -13629,7 +13644,7 @@ class TestAfcBridgeBoxScoutTick:
              "UID=<that unit's uid> frees that bay and this AMS claims it live."),
             ("info",
              "chain1: NEW unit(s) on the chain: boxed:EEEE, boxed:GGGG -- "
-             "recorded. A restart adds its temperature card."),
+             "recorded."),
             ("info",
              "chain1: saved EEEE on Bambu_AMS_4 (lane36-lane39); it "
              "comes back there after a restart."),
@@ -14194,8 +14209,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14236,7 +14250,7 @@ class TestAfcBridgeBoxScoutTick:
             *self._claim_log(E_p5, "Bambu_AMS_3"),
             ("info",
              "chain1: NEW unit(s) on the chain: boxed:CCCC, boxed:EEEE -- "
-             "recorded. A restart adds their temperature cards."),
+             "recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14271,14 +14285,12 @@ class TestAfcBridgeBoxScoutTick:
             *self._claim_log(C_p5, "Bambu_AMS_2"),
             *self._claim_log(E_p5, "Bambu_AMS_3"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:EEEE -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:EEEE -- recorded."),
             ("info",
              "chain1: saved EEEE on Bambu_AMS_3 (lane32-lane35); it "
              "comes back there after a restart."),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14320,8 +14332,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14348,8 +14359,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14358,8 +14368,7 @@ class TestAfcBridgeBoxScoutTick:
              "live, slot kept for re-plug"),
             *self._claim_log(E_p5, "Bambu_AMS_3"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:EEEE -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:EEEE -- recorded."),
             ("info",
              "chain1: saved EEEE on Bambu_AMS_3 (lane32-lane35); it "
              "comes back there after a restart."),
@@ -14440,8 +14449,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_HT_1", "ht", 1),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("warning",
              "chain1: CCCC is recorded as boxed but is on HT bay Bambu_AMS_HT_1; "
              "not saving it. AFC_BRIDGEBOX_UNASSIGN CHAIN=chain1 UID=CCCC FORCE=1 re-homes it."),
@@ -14523,8 +14531,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("warning",
              "chain1: Bambu_AMS_2 is saved for ZZZZ, so CCCC is not saved on it. "
              "AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=ZZZZ or AFC_BRIDGEBOX_UNASSIGN CHAIN=chain1 "
@@ -14571,8 +14578,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_3"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_3 (lane32-lane35); it "
              "comes back there after a restart."),
@@ -14593,8 +14599,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14645,8 +14650,7 @@ class TestAfcBridgeBoxScoutTick:
             *self._claim_log(E_p5, "Bambu_AMS_2"),
             *self._claim_log(C_p5, "Bambu_AMS_3"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:EEEE -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:EEEE -- recorded."),
             ("info",
              "chain1: saved EEEE on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14702,8 +14706,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(Z, "Bambu_AMS_3"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:ZZZZ -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:ZZZZ -- recorded."),
         ]
         again = self._restart(tmp_path, monkeypatch, pool_ams=3, pool_ht=1)
         assert self._uids(again)["Bambu_AMS_3"] == Z
@@ -14799,8 +14802,7 @@ class TestAfcBridgeBoxScoutTick:
              "live"),
             *self._claim_log("NEWW", "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:NEWW -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:NEWW -- recorded."),
             ("info",
              "chain1: saved NEWW on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14827,7 +14829,7 @@ class TestAfcBridgeBoxScoutTick:
             *self._claim_log(C_p5, "Bambu_AMS_3"),
             ("info",
              "chain1: NEW unit(s) on the chain: boxed:CCCC, boxed:ZZZZ -- "
-             "recorded. A restart adds their temperature cards."),
+             "recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_3 (lane32-lane35); it "
              "comes back there after a restart."),
@@ -14857,7 +14859,7 @@ class TestAfcBridgeBoxScoutTick:
             *self._claim_log(Z, "Bambu_AMS_2"),
             ("info",
              "chain1: NEW unit(s) on the chain: boxed:CCCC, boxed:ZZZZ -- "
-             "recorded. A restart adds their temperature cards."),
+             "recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_3 (lane32-lane35); it "
              "comes back there after a restart."),
@@ -14911,7 +14913,7 @@ class TestAfcBridgeBoxScoutTick:
             *self._claim_log(Z, "Bambu_AMS_2"),
             ("info",
              "chain1: NEW unit(s) on the chain: boxed:CCCC, boxed:ZZZZ -- "
-             "recorded. A restart adds their temperature cards."),
+             "recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_3 (lane32-lane35); it "
              "comes back there after a restart."),
@@ -14939,8 +14941,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(Z, "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:ZZZZ -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:ZZZZ -- recorded."),
             ("info",
              "chain1: saved ZZZZ on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -14960,8 +14961,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(H_p5, "Bambu_AMS_HT_1", "ht", 1),
             ("info",
-             "chain1: NEW unit(s) on the chain: ht:HHHH -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: ht:HHHH -- recorded."),
             ("info",
              "chain1: saved HHHH on Bambu_AMS_HT_1 (lane36); it comes back "
              "there after a restart."),
@@ -15214,8 +15214,7 @@ class TestAfcBridgeBoxScoutTick:
              "chain1: CLAIMED CCCC as boxed onto Bambu_AMS_2 (4 lanes) -- live, "
              "no restart."),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -15257,8 +15256,7 @@ class TestAfcBridgeBoxScoutTick:
         assert self._log(master) == [
             *self._claim_log(C_p5, "Bambu_AMS_2"),
             ("info",
-             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded. A restart "
-             "adds its temperature card."),
+             "chain1: NEW unit(s) on the chain: boxed:CCCC -- recorded."),
             ("info",
              "chain1: saved CCCC on Bambu_AMS_2 (lane28-lane31); it "
              "comes back there after a restart."),
@@ -16344,7 +16342,7 @@ class TestAfcBridgeBoxAnnounceEnrolled:
         assert _p6_log(m) == [(
             "info",
             "chain1: NEW unit(s) on the chain: boxed:CCCC -- "
-            "recorded. A restart adds its temperature card.")]
+            "recorded.")]
 
 
 class TestAfcBridgeBoxPinRecordedUnits:
