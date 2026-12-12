@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 READERS: Dict[str, str] = {
     "AFC_BambuAMS": "afc_lib.bambu.spoolman",
     "AFC_BoxTurtle": "afc_lib.rfid.boxturtle",
+    "AFC_BoxTurtleUSB": "afc_lib.rfid.boxturtle",
     "AFC_vivid": "afc_lib.rfid.vivid",
     "AFC_OpenAMS": "afc_lib.rfid.openams",
     "AFC_ACE2": "afc_lib.rfid.ace2",

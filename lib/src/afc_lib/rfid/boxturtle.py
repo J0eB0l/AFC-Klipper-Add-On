@@ -1412,6 +1412,13 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
             error_str = ("AFC_BT_RFID_STAGE: a sweep is already running. "
                          "Wait for it to finish or restart the firmware.")
             raise gcmd.error(error_str)
+        moving = getattr(self.unit, "moving", None)
+        if moving:
+            # A BoxTurtle on its USB firmware runs its moves on the board, which idle_timeout
+            # never sees.
+            error_str = (f"AFC_BT_RFID_STAGE: {', '.join(sorted(moving))} is moving on the "
+                         f"board. Try again once it is idle.")
+            raise gcmd.error(error_str)
         idle = self.printer.lookup_object("idle_timeout", None)
         if idle is None:
             return

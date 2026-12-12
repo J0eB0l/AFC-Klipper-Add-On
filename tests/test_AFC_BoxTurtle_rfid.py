@@ -9,6 +9,7 @@ import math
 import sys
 import threading
 import time
+import types
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
@@ -3557,6 +3558,16 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
         assert rig.unit._sweeping is False
         assert rig.console == []
         assert rig.logged() == []
+
+    def test_it_refuses_while_a_usb_turtle_moves_a_lane_on_its_board(self, monkeypatch):
+        rig, lane = self._rig(monkeypatch)
+        rig.unit.unit = types.SimpleNamespace(moving={"lane9"})
+        message, gcmd = self._refused(rig)
+        assert message == ("AFC_BT_RFID_STAGE: lane9 is moving on the board. "
+                           "Try again once it is idle.")
+        assert lane.moves == []
+        assert gcmd.messages == []
+        assert rig.unit._sweeping is False
 
     def test_it_runs_when_the_printer_is_idle(self, monkeypatch):
         rig, lane = self._rig(monkeypatch, tag_after=20.0,

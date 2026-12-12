@@ -5333,3 +5333,18 @@ class TestHandleSaveVars:
         data = {}
         unit._handle_save_vars(data)
         assert data == {}
+
+
+class TestRfid:
+    """rfid: True gives a BoxTurtle on its USB firmware the same lane readers as one on an MCU."""
+
+    def test_rfid_true_attaches_the_boxturtle_reader(self):
+        from afc_lib.rfid.boxturtle import AFC_BoxTurtle_rfid
+        unit = make_unit({"rfid": True, "rfid_serial": "/dev/serial/by-id/usb-pico-if00",
+                          "rfid_reader0_bus": 0, "rfid_reader0_lanes": "lane8, lane9",
+                          "rfid_reader1_bus": 1, "rfid_reader1_lanes": "lane10, lane11"})
+        assert isinstance(unit.rfid, AFC_BoxTurtle_rfid)
+        assert unit.rfid.unit is unit
+        assert unit.rfid.serial_port == "/dev/serial/by-id/usb-pico-if00"
+        assert [(rdr.bus, rdr.lanes) for rdr in unit.rfid._own_readers] == [
+            (0, ["lane8", "lane9"]), (1, ["lane10", "lane11"])]

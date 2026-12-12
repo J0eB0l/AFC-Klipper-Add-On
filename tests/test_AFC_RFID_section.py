@@ -139,3 +139,6 @@ class TestUnitDispatch:
         unit = object()
         assert rfid_units.attach(unit, RfidSectionConfig(name="AFC_Test T1")) == "reader"
         assert seen == [(unit, "AFC_Test T1")]
+
+    def test_a_usb_boxturtle_gets_the_boxturtle_reader(self):
+        assert rfid_units.READERS["AFC_BoxTurtleUSB"] == rfid_units.READERS["AFC_BoxTurtle"]
