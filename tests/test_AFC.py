@@ -136,6 +136,8 @@ def _make_afc():
     obj.message_queue = []
     obj.current_loading = None
     obj.next_lane_load = None
+    obj.file_retracts = {}
+    obj.file_unretract_due = None
     obj.current_state = State.IDLE
     obj.error_state = False
     obj.position_saved = False
@@ -1290,7 +1292,6 @@ def _make_afc_for_change_tool(lane_name="lane2", next_extruder_name="extruder1",
     obj._cooldown_last_extruder = MagicMock()
     obj._wait_for_temp_within_tolerance = MagicMock()
     obj.error = MagicMock()
-    obj.printer = Printer
 
     # Current (old) lane/extruder
     current_extruder = MagicMock()
@@ -2100,6 +2101,91 @@ class TestChangeTool_InfiniteRunout:
         obj.LANE_UNLOAD.assert_not_called()
 
 
+class TestChangeTool_ToolChangeUnloadEvent:
+    """CHANGE_TOOL sends `afc:tool_change_unload` before it unloads the loaded lane."""
+
+    def test_handler_gets_the_loaded_lane_and_the_next_lane_before_the_unload(self):
+        gcmd = MagicMock()
+        obj, cur_lane, current_lane = _make_afc_for_change_tool()
+        seen = []
+        obj.printer.register_event_handler(
+            "afc:tool_change_unload",
+            lambda held, lane: seen.append((held, lane, obj.TOOL_UNLOAD.call_count)))
+
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+
+        assert seen == [(current_lane, cur_lane, 0)]
+
+    def test_true_answer_unloads_the_lane_before_the_next_toolhead_is_picked(self):
+        gcmd = MagicMock()
+        obj, cur_lane, current_lane = _make_afc_for_change_tool()
+        obj.printer.register_event_handler("afc:tool_change_unload", lambda held, lane: True)
+
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+
+        obj.TOOL_UNLOAD.assert_called_once_with(current_lane, set_start_time=False,
+                                                force_unload=True, gcmd=gcmd)
+        # Only an infinite runout ejects the spool as well.
+        obj.LANE_UNLOAD.assert_not_called()
+        obj.TOOL_LOAD.assert_called_once()
+
+    def test_one_true_among_several_answers_unloads_the_lane_first(self):
+        gcmd = MagicMock()
+        obj, cur_lane, current_lane = _make_afc_for_change_tool()
+        obj.printer.register_event_handler("afc:tool_change_unload", lambda held, lane: False)
+        obj.printer.register_event_handler("afc:tool_change_unload", lambda held, lane: True)
+
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+
+        obj.TOOL_UNLOAD.assert_called_once_with(current_lane, set_start_time=False,
+                                                force_unload=True, gcmd=gcmd)
+
+    def test_false_answer_leaves_the_unload_to_decide(self):
+        gcmd = MagicMock()
+        obj, cur_lane, current_lane = _make_afc_for_change_tool()
+        obj.printer.register_event_handler("afc:tool_change_unload", lambda held, lane: False)
+
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+
+        obj.TOOL_UNLOAD.assert_called_once_with(current_lane, set_start_time=False,
+                                                force_unload=False, gcmd=gcmd)
+
+    def test_the_unload_decides_with_nothing_listening(self):
+        gcmd = MagicMock()
+        obj, cur_lane, current_lane = _make_afc_for_change_tool()
+
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+
+        obj.TOOL_UNLOAD.assert_called_once_with(current_lane, set_start_time=False,
+                                                force_unload=False, gcmd=gcmd)
+
+    def test_infinite_runout_unloads_first_whatever_the_answer(self):
+        gcmd = MagicMock()
+        obj, cur_lane, current_lane = _make_afc_for_change_tool()
+        cur_lane.status = AFCLaneState.INFINITE_RUNOUT
+        current_lane.extruder_obj.is_standalone.return_value = False
+        obj.printer.register_event_handler("afc:tool_change_unload", lambda held, lane: False)
+
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+
+        obj.TOOL_UNLOAD.assert_called_once_with(current_lane, set_start_time=False,
+                                                force_unload=True, gcmd=gcmd)
+        obj.LANE_UNLOAD.assert_called_once_with(current_lane, gcmd=gcmd)
+
+    def test_nothing_is_asked_with_no_lane_loaded(self):
+        gcmd = MagicMock()
+        obj, cur_lane, _ = _make_afc_for_change_tool()
+        obj.function.get_current_lane.return_value = None
+        seen = []
+        obj.printer.register_event_handler("afc:tool_change_unload",
+                                           lambda held, lane: seen.append(held))
+
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+
+        assert seen == []
+        obj.TOOL_UNLOAD.assert_not_called()
+
+
 class TestChangeTool_PrepNotDoneAdjustingTemperature:
     """Regression test for GH #781: current_lane_name/unload_lane must be
     defined even when cur_lane._afc_prep_done is False, since the sibling
@@ -2528,6 +2614,70 @@ class TestToolLoad_DestExtruderAlreadyLoaded:
         assert call_order.index("swap") < call_order.index("unload"), (
             f"tool_swap must precede TOOL_UNLOAD; order was {call_order}"
         )
+        obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False, gcmd=gcmd)
+
+
+class TestToolLoadPrepareEvent:
+    """TOOL_LOAD sends `afc:tool_load_prepare` before it touches a toolhead."""
+
+    def _swap_needed(self):
+        obj, target_lane, loaded_lane, _ = _make_afc_for_dest_extruder_loaded()
+        obj.function.get_current_extruder.return_value = "extruder"
+        target_lane.tool_swap = MagicMock()
+        return obj, target_lane, loaded_lane
+
+    def test_handler_gets_the_lane_and_gcmd_before_the_tool_swap(self):
+        gcmd = MagicMock()
+        obj, target_lane, loaded_lane = self._swap_needed()
+        seen = []
+        obj.printer.register_event_handler(
+            "afc:tool_load_prepare",
+            lambda lane, cmd: seen.append((lane, cmd, target_lane.tool_swap.call_count)))
+
+        obj.TOOL_LOAD(target_lane, gcmd=gcmd)
+
+        assert seen == [(target_lane, gcmd, 0)]
+        target_lane.tool_swap.assert_called_once_with(gcmd=gcmd)
+        obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False, gcmd=gcmd)
+
+    def test_false_answer_stops_the_load(self):
+        gcmd = MagicMock()
+        obj, target_lane, _ = self._swap_needed()
+        obj.printer.register_event_handler("afc:tool_load_prepare", lambda lane, cmd: False)
+
+        assert obj.TOOL_LOAD(target_lane, gcmd=gcmd) is False
+
+        target_lane.tool_swap.assert_not_called()
+        obj.TOOL_UNLOAD.assert_not_called()
+        obj.error.AFC_error.assert_not_called()
+
+    def test_one_false_among_several_answers_stops_the_load(self):
+        gcmd = MagicMock()
+        obj, target_lane, _ = self._swap_needed()
+        obj.printer.register_event_handler("afc:tool_load_prepare", lambda lane, cmd: True)
+        obj.printer.register_event_handler("afc:tool_load_prepare", lambda lane, cmd: False)
+
+        assert obj.TOOL_LOAD(target_lane, gcmd=gcmd) is False
+
+        target_lane.tool_swap.assert_not_called()
+
+    def test_true_answer_lets_the_load_go_on(self):
+        gcmd = MagicMock()
+        obj, target_lane, loaded_lane = self._swap_needed()
+        obj.printer.register_event_handler("afc:tool_load_prepare", lambda lane, cmd: True)
+
+        obj.TOOL_LOAD(target_lane, gcmd=gcmd)
+
+        target_lane.tool_swap.assert_called_once_with(gcmd=gcmd)
+        obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False, gcmd=gcmd)
+
+    def test_load_goes_on_with_nothing_listening(self):
+        gcmd = MagicMock()
+        obj, target_lane, loaded_lane = self._swap_needed()
+
+        obj.TOOL_LOAD(target_lane, gcmd=gcmd)
+
+        target_lane.tool_swap.assert_called_once_with(gcmd=gcmd)
         obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False, gcmd=gcmd)
 
 
@@ -6576,3 +6726,435 @@ class TestAFCLedColorValidation:
     def test_valid_color_stored_on_attribute(self, option):
         obj = self._build({option: "0.2,0.4,0.6,0.8"})
         assert getattr(obj, self.OPTIONS[option]) == "0.2,0.4,0.6,0.8"
+
+
+def _make_afc_for_file_retract():
+    """An afc built through its constructor, with a logger that records its messages."""
+    from tests.conftest import MockConfig, MockLogger, MockPrinter
+    obj = afc(MockConfig(printer=MockPrinter()))
+    obj.logger = MockLogger()
+    return obj
+
+
+def _lane_on(extruder="extruder1"):
+    lane = MagicMock()
+    lane.extruder_obj.th_extruder_name = extruder
+    return lane
+
+
+class TestAfcInitFileRetracts:
+    def test_no_toolhead_holds_a_file_retraction_at_start(self):
+        from tests.conftest import MockConfig, MockPrinter
+        obj = afc(MockConfig(printer=MockPrinter()))
+        assert obj.file_retracts == {}
+
+    def test_no_unretraction_is_due_at_start(self):
+        from tests.conftest import MockConfig, MockPrinter
+        obj = afc(MockConfig(printer=MockPrinter()))
+        assert obj.file_unretract_due is None
+
+
+class TestGetStatusToolchangeRetraction:
+    def test_status_says_a_t_line_may_carry_its_retraction(self):
+        obj = _make_afc_for_file_retract()
+        assert obj.get_status()["toolchange_retraction"] is True
+
+
+class TestResetFileCallbackFileRetracts:
+    def test_a_new_print_forgets_the_last_file_retractions(self):
+        obj = _make_afc()
+        obj.error = MagicMock()
+        obj.save_vars = MagicMock()
+        obj.print_data_metadata = None
+        obj.file_retracts = {"extruder": 5.0, "extruder1": 0.0}
+        obj._reset_file_callback()
+        assert obj.file_retracts == {}
+        assert obj.logger.messages == []
+
+    def test_a_new_print_forgets_the_unretraction_a_failed_change_left_due(self):
+        obj = _make_afc()
+        obj.error = MagicMock()
+        obj.save_vars = MagicMock()
+        obj.print_data_metadata = None
+        obj.file_unretract_due = 4.0
+        obj._reset_file_callback()
+        assert obj.file_unretract_due is None
+        assert obj.logger.messages == []
+
+
+class TestToolLoadForgetsFileRetract:
+    """A lane loaded into a toolhead sits at the nozzle tip, whatever the file left there."""
+
+    def _make(self):
+        obj, lane, _ = TestToolLoadDisplayStatusLifecycle()._make()
+        obj.load_sequence = MagicMock(return_value=True)
+        obj.snapmaker_printer = False
+        obj.function.is_paused.return_value = False
+        return obj, lane
+
+    def test_a_load_drops_the_record_of_its_toolhead_only(self):
+        obj, lane = self._make()
+        head = lane.extruder_obj.th_extruder_name
+        obj.file_retracts = {head: 5.0, "another": 3.0}
+        assert obj.TOOL_LOAD(lane, gcmd=MagicMock())
+        assert obj.file_retracts == {"another": 3.0}
+        assert obj.logger.messages == [("info", "Loading lane1")]
+
+    def test_a_load_into_a_toolhead_without_a_record_changes_nothing(self):
+        obj, lane = self._make()
+        obj.file_retracts = {"another": 3.0}
+        assert obj.TOOL_LOAD(lane, gcmd=MagicMock())
+        assert obj.file_retracts == {"another": 3.0}
+        assert obj.logger.messages == [("info", "Loading lane1")]
+
+    def test_a_failed_load_keeps_the_record(self):
+        obj, lane = self._make()
+        head = lane.extruder_obj.th_extruder_name
+        obj.load_sequence = MagicMock(return_value=False)
+        obj.file_retracts = {head: 5.0}
+        assert not obj.TOOL_LOAD(lane, gcmd=MagicMock())
+        assert obj.file_retracts == {head: 5.0}
+
+
+class TestFileRetractParams:
+    IGNORED = [("info", "Ignoring RETRACT and UNRETRACT, they must be lengths of 0 or more")]
+
+    def test_both_lengths_are_read(self):
+        obj = _make_afc_for_file_retract()
+        assert obj._file_retract_params("5.5", "0") == (5.5, 0.0)
+        assert obj.logger.messages == []
+
+    def test_a_single_letter_commands_equals_sign_is_dropped(self):
+        obj = _make_afc_for_file_retract()
+        assert obj._file_retract_params("=10", "=2.25") == (10.0, 2.25)
+        assert obj.logger.messages == []
+
+    def test_a_line_without_retract_has_none(self):
+        obj = _make_afc_for_file_retract()
+        assert obj._file_retract_params(None, "5") is None
+        assert obj.logger.messages == []
+
+    def test_a_line_without_unretract_has_none(self):
+        obj = _make_afc_for_file_retract()
+        assert obj._file_retract_params("5", None) is None
+        assert obj.logger.messages == []
+
+    @pytest.mark.parametrize("retract, unretract", [
+        ("ten", "0"),     # RETRACT is not a number
+        ("10", "none"),   # UNRETRACT is not a number
+        ("nan", "0"),     # RETRACT is not finite
+        ("10", "inf"),    # UNRETRACT is not finite
+        ("-1", "0"),      # RETRACT is below 0
+        ("10", "-0.5"),   # UNRETRACT is below 0
+    ])
+    def test_anything_but_two_lengths_is_ignored(self, retract, unretract):
+        obj = _make_afc_for_file_retract()
+        assert obj._file_retract_params(retract, unretract) is None
+        assert obj.logger.messages == self.IGNORED
+
+
+class TestFileRetractionLeft:
+    def test_a_fresh_load_the_file_will_unretract_is_retracted_first(self):
+        obj = _make_afc_for_file_retract()
+        obj.file_retracts = {"extruder1": 7.0}
+        obj.file_unretract_due = 4.0
+        assert obj._file_retraction_left(_lane_on(), (10.0, 4.0), True, False) == -4.0
+        assert obj.file_retracts == {"extruder1": 0.0}
+        assert obj.file_unretract_due is None
+
+    def test_a_lane_that_stayed_retracted_gets_what_the_file_will_not_unretract(self):
+        obj = _make_afc_for_file_retract()
+        obj.file_retracts = {"extruder1": 7.0}
+        assert obj._file_retraction_left(_lane_on(), (10.0, 4.0), False, False) == 3.0
+        assert obj.file_retracts == {"extruder1": 0.0}
+
+    def test_a_toolhead_with_no_record_is_taken_as_sliced(self):
+        obj = _make_afc_for_file_retract()
+        obj.file_retracts = {"extruder": 7.0}
+        assert obj._file_retraction_left(_lane_on(), (10.0, 4.0), False, False) == 0.0
+        assert obj.file_retracts == {"extruder": 7.0, "extruder1": 0.0}
+
+    def test_a_line_without_the_lengths_leaves_the_filament_and_the_record(self):
+        obj = _make_afc_for_file_retract()
+        obj.file_retracts = {"extruder1": 7.0}
+        obj.file_unretract_due = 4.0
+        assert obj._file_retraction_left(_lane_on(), None, False, False) == 0.0
+        assert obj.file_retracts == {"extruder1": 7.0}
+        assert obj.file_unretract_due == 4.0
+
+    def test_a_change_during_a_pause_leaves_the_filament_and_the_record(self):
+        obj = _make_afc_for_file_retract()
+        obj.file_retracts = {"extruder1": 7.0}
+        obj.file_unretract_due = 4.0
+        assert obj._file_retraction_left(_lane_on(), (10.0, 4.0), False, True) == 0.0
+        assert obj.file_retracts == {"extruder1": 7.0}
+        assert obj.file_unretract_due == 4.0
+
+
+def _make_afc_at_resume(due=4.0, lane="lane1", in_print=True, can_extrude=True):
+    """An afc at a resume, with lane1 in extruder1 as the lane in the active toolhead."""
+    obj = _make_afc_for_file_retract()
+    obj.function = MagicMock()
+    obj.function.get_current_lane.return_value = lane
+    obj.function.in_print.return_value = in_print
+    cur_lane = _lane_on()
+    cur_lane.extruder_obj.get_heater.return_value.can_extrude = can_extrude
+    obj.lanes = {"lane1": cur_lane}
+    obj.file_unretract_due = due
+    return obj
+
+
+class TestFileRetractionLeftAtResume:
+    COLD = [("info", "Not matching the print file's toolchange retraction, "
+                     "extruder1 is too cold to extrude")]
+
+    def test_a_lane_loaded_during_the_pause_is_retracted_what_the_file_will_unretract(self):
+        obj = _make_afc_at_resume()
+        obj.file_retracts = {"extruder": 7.0}
+        assert obj.file_retraction_left_at_resume() == -4.0
+        assert obj.file_retracts == {"extruder": 7.0, "extruder1": 0.0}
+        assert obj.file_unretract_due is None
+        assert obj.logger.messages == []
+
+    def test_a_lane_that_stayed_retracted_gets_what_the_file_will_not_unretract(self):
+        obj = _make_afc_at_resume()
+        obj.file_retracts = {"extruder1": 7.0}
+        assert obj.file_retraction_left_at_resume() == 3.0
+        assert obj.file_retracts == {"extruder1": 0.0}
+        assert obj.file_unretract_due is None
+        assert obj.logger.messages == []
+
+    def test_a_resume_with_nothing_due_leaves_the_filament_and_the_record(self):
+        obj = _make_afc_at_resume(due=None)
+        obj.file_retracts = {"extruder1": 7.0}
+        assert obj.file_retraction_left_at_resume() == 0.0
+        assert obj.file_retracts == {"extruder1": 7.0}
+        assert obj.file_unretract_due is None
+        assert obj.logger.messages == []
+
+    def test_no_lane_in_the_active_toolhead_drops_what_was_due(self):
+        obj = _make_afc_at_resume(lane=None)
+        obj.file_retracts = {"extruder1": 7.0}
+        assert obj.file_retraction_left_at_resume() == 0.0
+        assert obj.file_retracts == {"extruder1": 7.0}
+        assert obj.file_unretract_due is None
+        assert obj.logger.messages == []
+
+    def test_a_resume_outside_a_print_drops_what_was_due(self):
+        obj = _make_afc_at_resume(in_print=False)
+        obj.file_retracts = {"extruder1": 7.0}
+        assert obj.file_retraction_left_at_resume() == 0.0
+        assert obj.file_retracts == {"extruder1": 7.0}
+        assert obj.file_unretract_due is None
+        assert obj.logger.messages == []
+
+    def test_a_cold_toolhead_is_not_moved(self):
+        obj = _make_afc_at_resume(can_extrude=False)
+        assert obj.file_retraction_left_at_resume() == 0.0
+        assert obj.file_retracts == {"extruder1": 0.0}
+        assert obj.file_unretract_due is None
+        assert obj.logger.messages == self.COLD
+
+    def test_a_cold_toolhead_already_where_the_file_expects_it_says_nothing(self):
+        obj = _make_afc_at_resume(can_extrude=False)
+        obj.file_retracts = {"extruder1": 4.0}
+        assert obj.file_retraction_left_at_resume() == 0.0
+        assert obj.file_retracts == {"extruder1": 0.0}
+        assert obj.logger.messages == []
+
+
+class TestExtrudeOutsideFile:
+    def _make(self):
+        obj = _make_afc_for_file_retract()
+        obj.gcode_move = MagicMock()
+        obj.gcode_move.last_position = [1.0, 2.0, 3.0, 50.0]
+        obj.gcode_move.base_position = [0.0, 0.0, 0.0, 20.0]
+        return obj
+
+    def test_an_extrusion_moves_e_and_keeps_the_files_e_position(self):
+        obj = self._make()
+        obj.extrude_outside_file(2.5)
+        obj.gcode_move.move_with_transform.assert_called_once_with([1.0, 2.0, 3.0, 52.5], 30.0)
+        # The file's E position is the last position less the base: 50 - 20 before and after
+        assert obj.gcode_move.base_position == [0.0, 0.0, 0.0, 22.5]
+        assert obj.logger.messages == [
+            ("info", "Extruding 2.50 mm to match the print file's toolchange retraction")]
+
+    def test_a_retraction_moves_e_back_and_keeps_the_files_e_position(self):
+        obj = self._make()
+        obj.extrude_outside_file(-4.0)
+        obj.gcode_move.move_with_transform.assert_called_once_with([1.0, 2.0, 3.0, 46.0], 30.0)
+        assert obj.gcode_move.base_position == [0.0, 0.0, 0.0, 16.0]
+        assert obj.logger.messages == [
+            ("info", "Retracting 4.00 mm to match the print file's toolchange retraction")]
+
+
+class TestCmdChangeTool_FileRetract:
+    def _make(self):
+        obj = _make_afc()
+        obj.CHANGE_TOOL = MagicMock()
+        obj.error = MagicMock()
+        obj.function.check_homed.return_value = True
+        obj._check_bypass = MagicMock(return_value=False)
+        obj.lanes["lane1"] = MagicMock()
+        obj.tool_cmds["T0"] = "lane1"
+        return obj
+
+    def test_a_t_lines_lengths_reach_the_change(self):
+        obj = self._make()
+        obj.cmd_CHANGE_TOOL(_build_gcmd({"RETRACT": "=10", "UNRETRACT": "=0"}, commandline="T0"))
+        assert obj.CHANGE_TOOL.call_args.kwargs["file_retract"] == (10.0, 0.0)
+        assert obj.logger.messages == [("debug", "CHANGE_TOOL: cmd-T0")]
+
+    def test_a_t_line_without_them_changes_as_before(self):
+        obj = self._make()
+        obj.cmd_CHANGE_TOOL(_build_gcmd({}, commandline="T0"))
+        assert obj.CHANGE_TOOL.call_args.kwargs["file_retract"] is None
+        assert obj.logger.messages == [("debug", "CHANGE_TOOL: cmd-T0")]
+
+
+class TestChangeTool_FileRetract:
+    """CHANGE_TOOL keeps what the file left in the toolhead it leaves and evens out the lane it
+    changes to."""
+
+    def _make(self, moves=None):
+        obj, cur_lane, current_lane = _make_afc_for_change_tool()
+        # The order the head goes back and the filament is moved in
+        order = [] if moves is None else moves
+        obj.restore_pos = MagicMock(side_effect=lambda: order.append("restore"))
+        obj.extrude_outside_file = MagicMock(side_effect=lambda mm: order.append(mm))
+        return obj, cur_lane, current_lane
+
+    def test_the_toolhead_left_keeps_the_files_retraction(self):
+        obj, cur_lane, _ = self._make()
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 0.0), gcmd=MagicMock())
+        assert obj.file_retracts == {"extruder0": 6.0, "extruder1": 0.0}
+
+    def test_a_change_without_the_lengths_records_and_moves_nothing(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        obj.file_retracts = {"extruder1": 6.0}
+        obj.CHANGE_TOOL(cur_lane, gcmd=MagicMock())
+        assert obj.file_retracts == {"extruder1": 6.0}
+        assert moves == ["restore"]
+
+    def test_a_fresh_load_is_retracted_before_the_head_goes_back(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 6.0), gcmd=MagicMock())
+        assert moves == [-6.0, "restore"]
+
+    def test_a_lane_that_stayed_retracted_is_extruded_after_the_head_goes_back(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        cur_lane.extruder_obj.lane_loaded = cur_lane.name
+        obj.file_retracts = {"extruder1": 6.0}
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 0.0), gcmd=MagicMock())
+        assert moves == ["restore", 6.0]
+
+    def test_a_change_made_as_sliced_moves_no_filament(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 0.0), gcmd=MagicMock())
+        assert moves == ["restore"]
+
+    def test_a_failed_load_moves_no_filament(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        obj.TOOL_LOAD.return_value = False
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 6.0), gcmd=MagicMock())
+        assert moves == []
+
+    def test_a_failed_change_leaves_the_files_unretraction_due(self):
+        obj, cur_lane, _ = self._make()
+        obj.TOOL_LOAD.return_value = False
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 2.5), gcmd=MagicMock())
+        assert obj.file_unretract_due == 2.5
+        # Nothing is recorded for the toolhead a lane has yet to be loaded into
+        assert obj.file_retracts == {"extruder0": 6.0}
+
+    def test_a_finished_change_leaves_nothing_due(self):
+        obj, cur_lane, _ = self._make()
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 2.5), gcmd=MagicMock())
+        assert obj.file_unretract_due is None
+
+    def test_a_change_without_the_lengths_keeps_what_a_failed_change_left_due(self):
+        obj, cur_lane, _ = self._make()
+        obj.file_unretract_due = 2.5
+        obj.CHANGE_TOOL(cur_lane, gcmd=MagicMock())
+        assert obj.file_unretract_due == 2.5
+
+    def test_a_failed_change_to_a_lane_that_stayed_records_it_as_sliced(self):
+        obj, cur_lane, _ = self._make()
+        obj.TOOL_LOAD.return_value = False
+        cur_lane.extruder_obj.lane_loaded = cur_lane.name
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 2.5), gcmd=MagicMock())
+        assert obj.file_retracts == {"extruder0": 6.0, "extruder1": 2.5}
+
+    def test_a_failed_change_to_a_lane_that_stayed_keeps_what_the_file_left_there(self):
+        obj, cur_lane, _ = self._make()
+        obj.TOOL_LOAD.return_value = False
+        cur_lane.extruder_obj.lane_loaded = cur_lane.name
+        obj.file_retracts = {"extruder1": 4.0}
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 2.5), gcmd=MagicMock())
+        assert obj.file_retracts == {"extruder0": 6.0, "extruder1": 4.0}
+
+    def test_a_runout_in_a_print_with_records_expects_no_unretraction(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        cur_lane.status = AFCLaneState.INFINITE_RUNOUT
+        cur_lane.extruder_obj.lane_loaded = cur_lane.name
+        obj.file_retracts = {"extruder1": 6.0}
+        obj.CHANGE_TOOL(cur_lane, gcmd=MagicMock())
+        # The runout lane waited in its toolhead 6 mm back and the file will not unretract it
+        assert moves == ["restore", 6.0]
+        assert obj.file_retracts == {"extruder0": 0.0, "extruder1": 0.0}
+
+    def test_a_runout_in_a_print_without_records_changes_as_before(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        cur_lane.status = AFCLaneState.INFINITE_RUNOUT
+        obj.CHANGE_TOOL(cur_lane, gcmd=MagicMock())
+        assert moves == ["restore"]
+        assert obj.file_retracts == {}
+
+    def test_a_runouts_own_lengths_are_kept(self):
+        moves = []
+        obj, cur_lane, _ = self._make(moves)
+        cur_lane.status = AFCLaneState.INFINITE_RUNOUT
+        obj.file_retracts = {"extruder1": 6.0}
+        obj.CHANGE_TOOL(cur_lane, file_retract=(2.0, 2.0), gcmd=MagicMock())
+        assert moves == [-2.0, "restore"]
+        assert obj.file_retracts == {"extruder0": 2.0, "extruder1": 0.0}
+
+
+class TestChangeTool_FileRetractSameLane:
+    """A T line for the lane already in the active toolhead evens it out where it is."""
+
+    def _make(self):
+        obj, cur_lane, _ = _make_afc_for_change_tool()
+        obj.function.get_current_lane.return_value = cur_lane.name
+        obj.function.get_current_extruder.return_value = "extruder1"
+        obj.extrude_outside_file = MagicMock()
+        return obj, cur_lane
+
+    def test_the_lane_gets_what_the_file_will_not_unretract(self):
+        obj, cur_lane = self._make()
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 2.0), gcmd=MagicMock())
+        # The file left this toolhead 6 mm back and will unretract 2 mm
+        obj.extrude_outside_file.assert_called_once_with(4.0)
+        assert obj.file_retracts == {"extruder1": 0.0}
+        obj.restore_pos.assert_not_called()
+
+    def test_a_lane_where_the_file_expects_it_is_left(self):
+        obj, cur_lane = self._make()
+        obj.CHANGE_TOOL(cur_lane, file_retract=(6.0, 6.0), gcmd=MagicMock())
+        obj.extrude_outside_file.assert_not_called()
+        assert obj.file_retracts == {"extruder1": 0.0}
+
+    def test_a_line_without_the_lengths_moves_nothing(self):
+        obj, cur_lane = self._make()
+        obj.file_retracts = {"extruder1": 6.0}
+        obj.CHANGE_TOOL(cur_lane, gcmd=MagicMock())
+        obj.extrude_outside_file.assert_not_called()
+        assert obj.file_retracts == {"extruder1": 6.0}

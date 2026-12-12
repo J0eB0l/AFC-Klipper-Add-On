@@ -239,8 +239,9 @@ class TestUnitOptionLists:
             ("ViViD", [], ["ViViD Name"]),
             ("EMU", ["EMU Name", "EMU Lane Count", "EMU Board Type"],
              ["EMU Name", "EMU Lane Count", "EMU Board Type"]),
-            ("BridgeBox", ["Units on this chain", "Connection", "USB serial port"],
-             ["BridgeBox Chain Name", "Units on this chain", "Connection", "USB serial port"]),
+            ("BridgeBox", ["Units on this chain", "Connection", "USB serial port", "Filament switch"],
+             ["BridgeBox Chain Name", "Units on this chain", "Connection", "USB serial port",
+              "Filament switch"]),
         ],
     )
     def test_labels_in_order(

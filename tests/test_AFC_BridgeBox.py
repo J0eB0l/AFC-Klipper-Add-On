@@ -33,8 +33,11 @@ from extras.AFC_BridgeBox import (
     assign_pool_tcmd,
     BridgeBoxOverrideHolder,
     deactivate_to_pool,
+    held_tools,
     lane_in_toolhead,
     load_config_prefix,
+    next_free_tool,
+    place_chain,
     unset_tool_loaded,
 )
 from extras.AFC_lane import AFCLane, AFCLaneState
@@ -875,6 +878,16 @@ def _p6_other(master: afcBridgeBox, name: str, maps: Sequence[str],
     return lane
 
 
+class _OtherHotSwapUnit:
+    """Another hot swap unit type, keeping T#s for its unplugged unit."""
+
+    def __init__(self, held: Set[str]) -> None:
+        self.held = held
+
+    def hotswap_held_tools(self) -> Set[str]:
+        return set(self.held)
+
+
 def _p6_consistent(master: afcBridgeBox) -> None:
     """
     Each T# is on at most one live lane's map, AFC's tool table names that lane, and the command is
@@ -977,6 +990,65 @@ def _p6_stand_in(master: afcBridgeBox, pending: bool,
 def _p6_tools(taken: Iterable[str]) -> Set[str]:
     """:return set: the numbered T#s among command names"""
     return {cmd for cmd in taken if cmd[:1] == "T" and cmd[1:].isdigit()}
+
+
+class TestPlaceChain:
+    """Which inlet of a filament switch each bay of a chain enters."""
+
+    BAYS = ["Bay_1", "Bay_2", "Bay_3"]
+
+    def test_a_switch_that_names_nothing_of_the_chain_is_left_as_written(self):
+        inlets = {"A": ["Turtle_1"], "B": ["Ace2_1"]}
+        assert place_chain(inlets, "Chain_1", self.BAYS) == inlets
+
+    def test_the_chain_is_replaced_by_its_bays_where_it_stood(self):
+        inlets = {"A": ["Turtle_1", "Chain_1", "Ace2_1"], "B": []}
+        assert place_chain(inlets, "Chain_1", self.BAYS) == {
+            "A": ["Turtle_1", "Bay_1", "Bay_2", "Bay_3", "Ace2_1"], "B": []}
+        # What was written is not edited.
+        assert inlets == {"A": ["Turtle_1", "Chain_1", "Ace2_1"], "B": []}
+
+    def test_the_chain_keeps_off_the_bays_the_other_inlet_names(self):
+        inlets = {"A": ["Chain_1"], "B": ["Bay_2"]}
+        assert place_chain(inlets, "Chain_1", self.BAYS) == {
+            "A": ["Bay_1", "Bay_3"], "B": ["Bay_2"]}
+        inlets = {"A": ["Bay_1", "Bay_3"], "B": ["Chain_1"]}
+        assert place_chain(inlets, "Chain_1", self.BAYS) == {
+            "A": ["Bay_1", "Bay_3"], "B": ["Bay_2"]}
+
+    def test_a_chain_on_both_inlets_puts_every_bay_on_both(self):
+        inlets = {"A": ["Chain_1"], "B": ["Chain_1"]}
+        assert place_chain(inlets, "Chain_1", self.BAYS) == {
+            "A": self.BAYS, "B": self.BAYS}
+
+    def test_a_chain_name_that_is_a_unit_stays_the_unit(self):
+        inlets = {"A": ["Chain_1"], "B": ["Ace2_1"]}
+        assert place_chain(inlets, "Chain_1", self.BAYS, True) == inlets
+
+    def test_the_bays_no_inlet_names_join_the_inlet_that_names_one(self):
+        assert place_chain({"A": ["Turtle_1"], "B": ["Bay_2"]}, "Chain_1",
+                           self.BAYS) == {
+            "A": ["Turtle_1"], "B": ["Bay_2", "Bay_1", "Bay_3"]}
+        assert place_chain({"A": ["Bay_3", "Bay_1"], "B": ["Ace2_1"]},
+                           "Chain_1", self.BAYS) == {
+            "A": ["Bay_3", "Bay_1", "Bay_2"], "B": ["Ace2_1"]}
+
+    def test_bays_named_on_both_inlets_with_none_left_over_stay_as_named(self):
+        inlets = {"A": ["Bay_1", "Bay_3"], "B": ["Bay_2"]}
+        assert place_chain(inlets, "Chain_1", self.BAYS) == inlets
+
+    def test_bays_named_on_both_inlets_with_one_on_neither_are_refused(self):
+        inlets = {"A": ["Bay_1"], "B": ["Bay_2"]}
+        with pytest.raises(ValueError) as exc:
+            place_chain(inlets, "Chain_1", self.BAYS)
+        assert str(exc.value) == (
+            "has units of chain Chain_1 on both inlets. Put Chain_1 itself "
+            "on the inlet its other units enter.")
+        assert inlets == {"A": ["Bay_1"], "B": ["Bay_2"]}
+
+    def test_a_chain_without_bays_leaves_nothing_where_it_stood(self):
+        assert place_chain({"A": ["Chain_1"], "B": ["Ace2_1"]}, "Chain_1",
+                           []) == {"A": [], "B": ["Ace2_1"]}
 
 
 class TestNormModel:
@@ -2217,6 +2289,163 @@ class TestAfcBridgeBoxInit:
         assert handlers.index(unit._handle_ready) < len(handlers) - 1
         _bbx_quiet(m.printer)
 
+    def test_the_units_behind_a_second_buffer_get_their_own_chip(self,
+                                                                 tmp_path):
+        # A filament switch has the HT on the inlet the rest of the chain is not on.
+        printer = make_printer(fabricate=True)
+        printer.add_section("AFC_BridgeBox_switch Switch_1",
+                            {"inlet_a": "chain1", "inlet_b": "Bambu_AMS_HT_1"})
+        m = _bbx_boot(tmp_path, printer, roster=_SWITCH_ROSTER, buffer=None)
+        assert m._switch_inlets == [{"A": ["chain1"],
+                                     "B": ["Bambu_AMS_HT_1"]}]
+        chips = printer._bambu_buffer_chips
+        assert {name: [unit.name for unit in chip._units]
+                for name, chip in chips.items()} == {
+            "bambu_buffer": ["Bambu_AMS_1", "Bambu_AMS_2"],
+            "bambu_buffer_inlet_b": ["Bambu_AMS_HT_1"]}
+        assert {unit.name: unit.buffer_name
+                for chip in chips.values() for unit in chip._units} == {
+            "Bambu_AMS_1": "Bambu_AMS_Buffer",
+            "Bambu_AMS_2": "Bambu_AMS_Buffer",
+            "Bambu_AMS_HT_1": "Bambu_AMS_Buffer_B"}
+        assert [s for s in _bbx_loaded(m) if s.startswith("AFC_buffer ")] == [
+            "AFC_buffer Bambu_AMS_Buffer", "AFC_buffer Bambu_AMS_Buffer_B"]
+        assert m._second_inlet == "B"
+        _bbx_quiet(printer)
+
+    # the second buffer's pin chip
+
+    class _WatchingPins(_FakePins):
+        """Klipper's pins object, keeping what the printer had loaded at each registration."""
+
+        def __init__(self, printer: BambuPrinter) -> None:
+            """
+            :param printer: the printer whose loaded sections are read
+            """
+            super().__init__()
+            self._printer = printer
+            #: chip name -> the sections loaded before that chip was registered.
+            self.loaded_before: Dict[str, List[str]] = {}
+
+        def register_chip(self, name: str, chip: Any) -> None:
+            """
+            :param name: the chip name
+            :param chip: the chip
+            """
+            super().register_chip(name, chip)
+            self.loaded_before[name] = [section for section, _wrapper in self._printer.loaded]
+
+    @staticmethod
+    def _scout_chip_calls(monkeypatch: pytest.MonkeyPatch
+                          ) -> List[Tuple[str, Optional[str], List[str]]]:
+        """
+        :param monkeypatch: pytest's monkeypatch
+        :return list: filled, as a chain starts, with (the section of the config given, the chip
+            named, the sections loaded by then) per _register_scout_chip call, which still runs
+        """
+        calls: List[Tuple[str, Optional[str], List[str]]] = []
+        real = afcBridgeBox._register_scout_chip
+
+        def _spy(master: afcBridgeBox, config: Any, chip: Optional[str] = None) -> None:
+            calls.append((config.get_name(), chip, _bbx_loaded(master)))
+            real(master, config, chip)
+
+        monkeypatch.setattr(afcBridgeBox, "_register_scout_chip", _spy)
+        return calls
+
+    @pytest.mark.parametrize("inlet_a, inlet_b, letter, chip", [
+        # The chain on both inlets: no bay is behind inlet B's buffer yet.
+        ("chain1", "chain1", "B", "bambu_buffer_inlet_b"),
+        ("chain1", "Bambu_AMS_HT_1", "B", "bambu_buffer_inlet_b"),
+        ("Bambu_AMS_2", "chain1", "A", "bambu_buffer_inlet_a")])
+    def test_a_second_inlet_registers_both_chips_before_a_section_loads(
+            self, tmp_path, monkeypatch, inlet_a, inlet_b, letter, chip):
+        calls = self._scout_chip_calls(monkeypatch)
+        m = _bbx_switched(tmp_path, inlet_a, inlet_b)
+        assert m._second_inlet == letter
+        # The chain's own chip, which the call names with no chip, then the second one.
+        assert calls == [(SEC, None, []), (SEC, chip, [])]
+        assert list(m.printer._bambu_buffer_chips) == ["bambu_buffer", chip]
+        # The sections came after them.
+        assert _bbx_loaded(m)[0] == "AFC_BambuAMS Bambu_AMS_1"
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_on_one_inlet_registers_no_second_chip(self, tmp_path, monkeypatch):
+        calls = self._scout_chip_calls(monkeypatch)
+        m = _bbx_switched(tmp_path, "chain1", "Turtle_1")
+        assert m._second_inlet == ""
+        assert calls == []
+        assert not hasattr(m.printer, "_bambu_buffer_chips")
+        assert _bbx_loaded(m)[0] == "AFC_BambuAMS Bambu_AMS_1"
+        _bbx_quiet(m.printer)
+
+    def test_no_switch_registers_no_second_chip(self, tmp_path, monkeypatch):
+        calls = self._scout_chip_calls(monkeypatch)
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER)
+        assert m._switch_inlets == []
+        assert m._second_inlet == ""
+        assert calls == []
+        assert not hasattr(m.printer, "_bambu_buffer_chips")
+        _bbx_quiet(m.printer)
+
+    def test_a_scout_with_no_bay_starts_with_no_second_inlet(self, tmp_path, monkeypatch):
+        # Nothing is placed for a chain with no bay, so the chain on both inlets changes nothing.
+        calls = self._scout_chip_calls(monkeypatch)
+        m = _bbx_switched(tmp_path, "chain1", "chain1", roster="")
+        assert m._roster_source == "scout"
+        assert m._switch_inlets == [{"A": ["chain1"], "B": ["chain1"]}]
+        assert m._second_inlet == ""
+        # Its own chip alone, which the call names with no chip.
+        assert calls == [(SEC, None, [])]
+        assert list(m.printer._bambu_buffer_chips) == ["bambu_buffer"]
+        assert m.printer.loaded == []
+        _bbx_quiet(m.printer)
+
+    def test_the_second_chip_of_a_chain_on_both_inlets_has_no_unit_behind_it(self, tmp_path):
+        # Each unit's inlet is found by loading, so every unit starts behind the chain's own chip.
+        printer = make_printer(fabricate=True)
+        pins = self._WatchingPins(printer)
+        printer.add_object("pins", pins)
+        printer.add_section("AFC_BridgeBox_switch Switch_1",
+                            {"inlet_a": "chain1", "inlet_b": "chain1"})
+        m = _bbx_boot(tmp_path, printer, roster=_SWITCH_ROSTER, buffer=None)
+        assert m._second_inlet == "B"
+        # Both chips are there before any section.
+        assert pins.loaded_before == {"bambu_buffer": [], "bambu_buffer_inlet_b": []}
+        chips = printer._bambu_buffer_chips
+        assert chips == pins.chips
+        second = chips["bambu_buffer_inlet_b"]
+        assert (second._unit.scout_stub, second._unit.fps_buffer_value(), second._units) == (
+            True, None, [])
+        assert [unit.name for unit in chips["bambu_buffer"]._units] == [
+            "Bambu_AMS_1", "Bambu_AMS_2", "Bambu_AMS_HT_1"]
+        assert [s for s in _bbx_loaded(m) if s.startswith("AFC_buffer ")] == [
+            "AFC_buffer Bambu_AMS_Buffer", "AFC_buffer Bambu_AMS_Buffer_B"]
+        assert _bbx_keys(m, "AFC_buffer Bambu_AMS_Buffer_B")["adc_pin"] == (
+            "bambu_buffer_inlet_b:fps")
+        _bbx_quiet(printer)
+
+    def test_the_own_chip_of_a_chain_whose_bays_all_start_on_inlet_b_has_no_unit_behind_it(
+            self, tmp_path):
+        printer = make_printer(fabricate=True)
+        pins = self._WatchingPins(printer)
+        printer.add_object("pins", pins)
+        named = "chain1, Bambu_AMS_1, Bambu_AMS_2, Bambu_AMS_HT_1"
+        printer.add_section("AFC_BridgeBox_switch Switch_1",
+                            {"inlet_a": "chain1", "inlet_b": named})
+        m = _bbx_boot(tmp_path, printer, roster=_SWITCH_ROSTER, buffer=None)
+        assert m._second_inlet == "B"
+        assert pins.loaded_before == {"bambu_buffer": [], "bambu_buffer_inlet_b": []}
+        chips = printer._bambu_buffer_chips
+        # The chain's own buffer still has its chip to read, with a stub that has no reading.
+        own = chips["bambu_buffer"]
+        assert (own._unit.scout_stub, own._unit.fps_buffer_value(), own._units) == (
+            True, None, [])
+        assert [unit.name for unit in chips["bambu_buffer_inlet_b"]._units] == [
+            "Bambu_AMS_1", "Bambu_AMS_2", "Bambu_AMS_HT_1"]
+        assert _bbx_keys(m, "AFC_buffer Bambu_AMS_Buffer")["adc_pin"] == "bambu_buffer:fps"
+        _bbx_quiet(printer)
+
     # the automatic lane base
 
     class _BlindConfig(BambuConfig):
@@ -2616,6 +2845,12 @@ class TestAfcBridgeBoxInit:
             "Set or show the filament switch on a chain's bus: "
             "AFC_BRIDGEBOX_SWITCH [CHAIN=<chain>] [ROUTE=<0-3>]. ROUTE=0 "
             "releases it, 1 and 2 move one actuator each, 3 moves both."),
+        "AFC_BRIDGEBOX_SWITCH_ADD": (
+            "Give a chain the filament switch on its bus, which is set up after a restart: "
+            "AFC_BRIDGEBOX_SWITCH_ADD [CHAIN=<chain>]"),
+        "AFC_BRIDGEBOX_SWITCH_FORGET": (
+            "Take a chain's own filament switch away, with what was found for it: "
+            "AFC_BRIDGEBOX_SWITCH_FORGET [CHAIN=<chain>]"),
     }
 
     @staticmethod
@@ -2638,7 +2873,9 @@ class TestAfcBridgeBoxInit:
                         m.cmd_AFC_BRIDGEBOX_RESET_WIFI,
                     "AFC_BRIDGEBOX_FORGET_BOARD":
                         m.cmd_AFC_BRIDGEBOX_FORGET_BOARD,
-                    "AFC_BRIDGEBOX_SWITCH": m.cmd_AFC_BRIDGEBOX_SWITCH}
+                    "AFC_BRIDGEBOX_SWITCH": m.cmd_AFC_BRIDGEBOX_SWITCH,
+                    "AFC_BRIDGEBOX_SWITCH_ADD": m.cmd_AFC_BRIDGEBOX_SWITCH_ADD,
+                    "AFC_BRIDGEBOX_SWITCH_FORGET": m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET}
         assert self._bridgebox_mux(m.printer) == {
             cmd: ("CHAIN", {"chain1": fn, None: fn})
             for cmd, fn in handlers.items()}
@@ -2653,6 +2890,49 @@ class TestAfcBridgeBoxInit:
                       None: m1.cmd_AFC_BRIDGEBOX_REPLACE,
                       "chain2": m2.cmd_AFC_BRIDGEBOX_REPLACE})
         _bbx_quiet(printer)
+
+    def test_a_chain_with_no_filament_switch_of_its_own_makes_none(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER)
+        assert (m._switch_wanted, m._switch_keys, m._switch_seen) == (None, None, False)
+        assert "AFC_BridgeBox_switch chain1" not in _bbx_loaded(m)
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_with_a_filament_switch_of_its_own_makes_its_section_last(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER, filament_switch=True,
+                      switch_outlet_a="extruder")
+        assert (m._switch_wanted, m._switch_seen) == (True, False)
+        assert m._switch_keys == {"outlet_a": "extruder", "by_hand": "outlet_a"}
+        assert _bbx_loaded(m)[-1] == "AFC_BridgeBox_switch chain1"
+        assert _bbx_keys(m, "AFC_BridgeBox_switch chain1") == {
+            "chain": "chain1", "chain_made": "True", "outlet_a": "extruder",
+            "by_hand": "outlet_a"}
+        _bbx_quiet(m.printer)
+
+    def test_filament_switch_false_is_kept_as_no(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER, filament_switch=False)
+        assert (m._switch_wanted, m._switch_keys) == (False, None)
+        assert "AFC_BridgeBox_switch chain1" not in _bbx_loaded(m)
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_keeps_no_place_for_a_filament_switch_unless_told_to(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER)
+        assert m.pool_switch is False
+        _bbx_quiet(m.printer)
+
+    def test_pool_switch_keeps_a_place_for_a_filament_switch(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER, pool_switch=1)
+        assert m.pool_switch is True
+        assert (m._switch_wanted, m._switch_keys, m._switch_seen) == (None, {}, False)
+        assert _bbx_loaded(m)[-1] == "AFC_BridgeBox_switch chain1"
+        assert _bbx_keys(m, "AFC_BridgeBox_switch chain1") == {
+            "chain": "chain1", "chain_made": "True", "pool": "True"}
+        _bbx_quiet(m.printer)
+
+    def test_the_chain_is_asked_before_a_lane_loads(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m.printer._event_handlers["afc:tool_load_prepare"] == [
+            m._handle_tool_load_prepare]
+        _bbx_quiet(m.printer)
 
     def test_every_command_help_shows_chain(self, tmp_path):
         printer = make_printer()
@@ -4896,6 +5176,151 @@ class TestAfcBridgeBoxRosterSections:
             "AFC_BambuAMS Bambu_AMS_HT_1", "AFC_lane lane28",
             "AFC_hub Bambu_AMS_HT_1", "temperature_sensor Bambu_AMS_HT_1"]
 
+    # a second buffer for the bays on a filament switch's other inlet
+
+    def _buffers(self, master: afcBridgeBox) -> Dict[str, Tuple[str, str]]:
+        """
+        :param master: a built master
+        :return dict: unit name -> (the buffer it names, the chip that reads it)
+        """
+        return {s.split()[1]: (keys["buffer"], keys["buffer_chip_name"])
+                for s, keys in self._sections(master).items()
+                if s.startswith("AFC_BambuAMS ")}
+
+    def test_a_bay_on_the_other_inlet_names_the_second_buffer(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "Bambu_AMS_HT_1")
+        assert self._buffers(m) == {
+            "Bambu_AMS_1": ("Bamb_1", "bambu_buffer"),
+            "Bambu_AMS_2": ("Bamb_1", "bambu_buffer"),
+            "Bambu_AMS_HT_1": ("Bamb_1_B", "bambu_buffer_inlet_b")}
+        sections = self._sections(m)
+        # The chain's own buffer is the config's here, so only the second one is made.
+        assert [s for s in sections if s.startswith("AFC_buffer ")] == [
+            "AFC_buffer Bamb_1_B"]
+        assert list(sections)[-1] == "AFC_buffer Bamb_1_B"
+        assert sections["AFC_buffer Bamb_1_B"] == dict(
+            self.FPS, type="bambu", adc_pin="bambu_buffer_inlet_b:fps")
+        assert m._second_inlet == "B"
+
+    def test_the_second_buffer_is_named_for_the_inlet_it_feeds(self, tmp_path):
+        m = _bbx_switched(tmp_path, "Bambu_AMS_2", "chain1")
+        assert self._buffers(m) == {
+            "Bambu_AMS_1": ("Bamb_1", "bambu_buffer"),
+            "Bambu_AMS_2": ("Bamb_1_A", "bambu_buffer_inlet_a"),
+            "Bambu_AMS_HT_1": ("Bamb_1", "bambu_buffer")}
+        assert self._sections(m)["AFC_buffer Bamb_1_A"] == dict(
+            self.FPS, type="bambu", adc_pin="bambu_buffer_inlet_a:fps")
+        assert m._second_inlet == "A"
+
+    def test_a_chain_that_makes_its_buffer_makes_both(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "Bambu_AMS_HT_1", buffer=None)
+        assert self._buffers(m) == {
+            "Bambu_AMS_1": ("Bambu_AMS_Buffer", "bambu_buffer"),
+            "Bambu_AMS_2": ("Bambu_AMS_Buffer", "bambu_buffer"),
+            "Bambu_AMS_HT_1": ("Bambu_AMS_Buffer_B", "bambu_buffer_inlet_b")}
+        sections = self._sections(m)
+        assert list(sections)[-2:] == ["AFC_buffer Bambu_AMS_Buffer",
+                                       "AFC_buffer Bambu_AMS_Buffer_B"]
+        assert sections["AFC_buffer Bambu_AMS_Buffer"] == dict(
+            self.FPS, type="bambu", adc_pin="bambu_buffer:fps")
+        assert sections["AFC_buffer Bambu_AMS_Buffer_B"] == dict(
+            self.FPS, type="bambu", adc_pin="bambu_buffer_inlet_b:fps")
+
+    def test_a_chain_on_one_inlet_makes_no_second_buffer(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "Turtle_1", buffer=None)
+        assert set(self._buffers(m).values()) == {
+            ("Bambu_AMS_Buffer", "bambu_buffer")}
+        assert [s for s in self._sections(m)
+                if s.startswith("AFC_buffer ")] == [
+            "AFC_buffer Bambu_AMS_Buffer"]
+        assert m._second_inlet == ""
+
+    def test_the_second_buffer_is_loaded_after_its_units(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "Bambu_AMS_HT_1", buffer=None)
+        loaded = _bbx_loaded(m)
+        assert loaded[-2:] == ["AFC_buffer Bambu_AMS_Buffer",
+                               "AFC_buffer Bambu_AMS_Buffer_B"]
+        assert _bbx_keys(m, "AFC_BambuAMS Bambu_AMS_HT_1")["buffer"] == (
+            "Bambu_AMS_Buffer_B")
+        assert _bbx_keys(m, "AFC_buffer Bambu_AMS_Buffer_B")["adc_pin"] == (
+            "bambu_buffer_inlet_b:fps")
+        _bbx_quiet(m.printer)
+
+    @staticmethod
+    def _made_buffers(master: afcBridgeBox) -> List[str]:
+        """
+        :param master: a built master
+        :return list: each [AFC_buffer] section _roster_sections makes, in order and with a section
+            made twice named twice
+        """
+        made = [section for section, _keys in master._roster_sections(master.units)
+                if section.startswith("AFC_buffer ")]
+        _bbx_quiet(master.printer)
+        return made
+
+    def test_a_chain_on_both_inlets_makes_the_second_buffer_with_no_bay_behind_it(
+            self, tmp_path):
+        # Each unit's inlet is found by loading, so inlet B's buffer is made before a unit is on it.
+        m = _bbx_switched(tmp_path, "chain1", "chain1")
+        assert self._made_buffers(m) == ["AFC_buffer Bamb_1_B"]
+        assert m._second_inlet == "B"
+        assert self._buffers(m) == {
+            "Bambu_AMS_1": ("Bamb_1", "bambu_buffer"),
+            "Bambu_AMS_2": ("Bamb_1", "bambu_buffer"),
+            "Bambu_AMS_HT_1": ("Bamb_1", "bambu_buffer")}
+        sections = self._sections(m)
+        assert list(sections)[-1] == "AFC_buffer Bamb_1_B"
+        assert sections["AFC_buffer Bamb_1_B"] == dict(
+            self.FPS, type="bambu", adc_pin="bambu_buffer_inlet_b:fps")
+
+    def test_a_chain_on_both_inlets_that_makes_its_buffer_makes_both(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "chain1", buffer=None)
+        assert self._made_buffers(m) == ["AFC_buffer Bambu_AMS_Buffer",
+                                         "AFC_buffer Bambu_AMS_Buffer_B"]
+        assert m._second_inlet == "B"
+        assert set(self._buffers(m).values()) == {("Bambu_AMS_Buffer", "bambu_buffer")}
+        sections = self._sections(m)
+        assert list(sections)[-2:] == ["AFC_buffer Bambu_AMS_Buffer",
+                                       "AFC_buffer Bambu_AMS_Buffer_B"]
+        assert sections["AFC_buffer Bambu_AMS_Buffer"] == dict(
+            self.FPS, type="bambu", adc_pin="bambu_buffer:fps")
+        assert sections["AFC_buffer Bambu_AMS_Buffer_B"] == dict(
+            self.FPS, type="bambu", adc_pin="bambu_buffer_inlet_b:fps")
+
+    def test_a_bay_inlet_b_names_beside_the_chain_starts_behind_the_second_buffer(
+            self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "chain1, Bambu_AMS_HT_1")
+        assert self._made_buffers(m) == ["AFC_buffer Bamb_1_B"]
+        assert m._second_inlet == "B"
+        assert self._buffers(m) == {
+            "Bambu_AMS_1": ("Bamb_1", "bambu_buffer"),
+            "Bambu_AMS_2": ("Bamb_1", "bambu_buffer"),
+            "Bambu_AMS_HT_1": ("Bamb_1_B", "bambu_buffer_inlet_b")}
+
+    def test_no_switch_makes_no_second_buffer(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER, buffer=None)
+        assert m._switch_inlets == []
+        # The chain's own buffer once, and no other.
+        assert self._made_buffers(m) == ["AFC_buffer Bambu_AMS_Buffer"]
+        assert m._second_inlet == ""
+        assert set(self._buffers(m).values()) == {("Bambu_AMS_Buffer", "bambu_buffer")}
+
+    def test_no_switch_and_a_buffer_of_the_configs_makes_no_buffer(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER)
+        assert self._made_buffers(m) == []
+        assert m._second_inlet == ""
+        assert set(self._buffers(m).values()) == {("Bamb_1", "bambu_buffer")}
+
+    def test_each_call_stores_the_second_inlet_it_finds(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "Bambu_AMS_HT_1")
+        assert m._second_inlet == "B"
+        m._switch_inlets = [{"A": ["Bambu_AMS_2"], "B": ["chain1"]}]
+        assert self._made_buffers(m) == ["AFC_buffer Bamb_1_A"]
+        assert m._second_inlet == "A"
+        m._switch_inlets = []
+        assert self._made_buffers(m) == []
+        assert m._second_inlet == ""
+
     # fixed bands: AMS low, HT high, no collapse
 
     def test_two_ams_then_ht_pack_12_16_20(self, tmp_path):
@@ -5185,6 +5610,381 @@ class TestAfcBridgeBoxRosterSections:
             "ht": common | {"heater", "dry_max_temp"},
             "ams2": common | {"heater", "dry_max_temp"},
             "boxed": common}
+
+
+#: A pool's bays behind a two-AMS, one-HT roster, as _roster_sections names them.
+_SWITCH_ROSTER = f"boxed:{A}, boxed:{B}, ht:{C}"
+
+
+def _bbx_switched(tmp_path: pathlib.Path, inlet_a: str, inlet_b: str,
+                  name: str = "chain1", **opts: Any) -> afcBridgeBox:
+    """
+    :param tmp_path: where the chain keeps its files
+    :param inlet_a: what a filament switch section writes on inlet A
+    :param inlet_b: what it writes on inlet B
+    :param name: the chain's name
+    :return afcBridgeBox: a chain of two AMS and an HT on a printer whose config holds that switch
+    """
+    printer = make_printer()
+    printer.add_section("AFC_BridgeBox_switch Switch_1",
+                        {"inlet_a": inlet_a, "inlet_b": inlet_b,
+                         "outlet_a": "extruder", "outlet_b": "extruder1"})
+    opts.setdefault("roster", _SWITCH_ROSTER)
+    return _bbx_boot(tmp_path, printer, name, **opts)
+
+
+class TestAfcBridgeBoxBufferSection:
+    def test_the_section_names_the_buffer_and_reads_its_chip(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m._buffer_section("Bamb_1_B", "bambu_buffer_inlet_b") == (
+            "AFC_buffer Bamb_1_B",
+            {"type": "bambu", "adc_pin": "bambu_buffer_inlet_b:fps",
+             "deadband": 0.48, "filament_error_sensitivity": 0})
+        _bbx_quiet(m.printer)
+
+    def test_the_chains_buffer_type_is_used(self, tmp_path):
+        m = _bbx_boot(tmp_path, buffer_type="FPS")
+        assert m._buffer_section("Own", "chip") == (
+            "AFC_buffer Own",
+            {"type": "FPS", "adc_pin": "chip:fps", "deadband": 0.48,
+             "filament_error_sensitivity": 0})
+        _bbx_quiet(m.printer)
+
+
+class TestAfcBridgeBoxReadSwitchKeys:
+    def test_a_chain_with_nothing_set_or_saved_has_no_switch(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m._switch_keys is None
+        _bbx_quiet(m.printer)
+
+    def test_filament_switch_alone_gives_it_one_with_nothing_set(self, tmp_path):
+        m = _bbx_boot(tmp_path, filament_switch=True)
+        assert m._switch_keys == {}
+        _bbx_quiet(m.printer)
+
+    def test_a_place_kept_for_a_switch_alone_gives_it_one_with_nothing_set(self, tmp_path):
+        m = _bbx_boot(tmp_path, pool_switch=1)
+        assert m._switch_keys == {}
+        _bbx_quiet(m.printer)
+
+    def test_filament_switch_false_gives_it_none_with_a_place_kept_for_one(self, tmp_path):
+        m = _bbx_boot(tmp_path, filament_switch=False, pool_switch=1)
+        assert m._switch_keys is None
+        _bbx_quiet(m.printer)
+
+    def test_an_option_of_the_switch_alone_gives_it_one(self, tmp_path):
+        m = _bbx_boot(tmp_path, switch_outlet_a="extruder")
+        assert m._switch_keys == {"outlet_a": "extruder", "by_hand": "outlet_a"}
+        _bbx_quiet(m.printer)
+
+    def test_a_switch_that_was_added_alone_gives_it_one(self, tmp_path):
+        record_chain_state(tmp_path, switch="1")
+        m = _bbx_boot(tmp_path)
+        assert m._switch_keys == {}
+        _bbx_quiet(m.printer)
+
+    def test_what_was_saved_for_the_switch_is_given_to_it(self, tmp_path):
+        record_chain_state(tmp_path, switch="1", switch_outlet_a="extruder1",
+                           switch_outlet_b="extruder", switch_outlet_a_length="850.0",
+                           switch_outlet_b_length="1010.5")
+        m = _bbx_boot(tmp_path)
+        assert m._switch_keys == {"outlet_a": "extruder1", "outlet_b": "extruder",
+                                  "outlet_a_length": "850.0", "outlet_b_length": "1010.5"}
+        _bbx_quiet(m.printer)
+
+    def test_what_is_saved_as_not_known_is_left_out(self, tmp_path):
+        record_chain_state(tmp_path, switch="1", switch_outlet_a="extruder1",
+                           switch_outlet_a_length="", switch_outlet_b="")
+        m = _bbx_boot(tmp_path)
+        assert m._switch_keys == {"outlet_a": "extruder1"}
+        _bbx_quiet(m.printer)
+
+    def test_what_was_saved_for_a_switch_that_was_forgotten_gives_it_none(self, tmp_path):
+        record_chain_state(tmp_path, switch="", switch_outlet_a="extruder1")
+        m = _bbx_boot(tmp_path)
+        assert m._switch_keys is None
+        _bbx_quiet(m.printer)
+
+    def test_an_option_takes_the_place_of_what_was_saved(self, tmp_path):
+        record_chain_state(tmp_path, switch="1", switch_outlet_a="extruder1",
+                           switch_outlet_b="extruder")
+        m = _bbx_boot(tmp_path, switch_outlet_a="extruder2")
+        assert m._switch_keys == {"outlet_a": "extruder2", "outlet_b": "extruder",
+                                  "by_hand": "outlet_a"}
+        _bbx_quiet(m.printer)
+
+    def test_an_option_left_empty_stands_for_nothing_whatever_was_saved(self, tmp_path):
+        record_chain_state(tmp_path, switch="1", switch_outlet_a="extruder1",
+                           switch_outlet_b="extruder")
+        m = _bbx_boot(tmp_path, switch_outlet_a="")
+        assert m._switch_keys == {"outlet_b": "extruder", "by_hand": "outlet_a"}
+        _bbx_quiet(m.printer)
+
+    def test_every_option_is_read_without_the_blanks_around_it_and_named_in_order(
+            self, tmp_path):
+        m = _bbx_boot(tmp_path, switch_outlet_b_length="1010", switch_outlet_a_length=" 850 ",
+                      switch_outlet_b=" extruder", switch_outlet_a="extruder1 ",
+                      switch_inlet_b="Bambu_AMS_2 , chain1", switch_inlet_a=" Bambu_AMS_1 ")
+        assert m._switch_keys == {
+            "inlet_a": "Bambu_AMS_1", "inlet_b": "Bambu_AMS_2 , chain1",
+            "outlet_a": "extruder1", "outlet_b": "extruder", "outlet_a_length": "850",
+            "outlet_b_length": "1010",
+            "by_hand": "inlet_a, inlet_b, outlet_a, outlet_b, outlet_a_length, outlet_b_length"}
+        _bbx_quiet(m.printer)
+
+    def test_filament_switch_false_gives_it_none_whatever_is_set_or_saved(self, tmp_path):
+        record_chain_state(tmp_path, switch="1", switch_outlet_a="extruder1")
+        m = _bbx_boot(tmp_path, filament_switch=False, switch_outlet_b="extruder")
+        assert m._switch_keys is None
+        _bbx_quiet(m.printer)
+
+
+class TestAfcBridgeBoxSwitchSection:
+    def test_the_section_has_the_chains_name_and_says_the_chain_made_it(self, tmp_path):
+        m = _bbx_boot(tmp_path, filament_switch=True)
+        assert m._switch_section() == ("AFC_BridgeBox_switch chain1",
+                                       {"chain": "chain1", "chain_made": True})
+        _bbx_quiet(m.printer)
+
+    def test_it_carries_what_the_chain_gives_its_switch(self, tmp_path):
+        m = _bbx_boot(tmp_path, name="chain2", switch_outlet_b="extruder1")
+        assert m._switch_section() == (
+            "AFC_BridgeBox_switch chain2",
+            {"chain": "chain2", "chain_made": True, "outlet_b": "extruder1",
+             "by_hand": "outlet_b"})
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_that_keeps_a_place_for_a_switch_makes_one_taken_out_live(self, tmp_path):
+        m = _bbx_boot(tmp_path, pool_switch=1, switch_outlet_a="extruder")
+        assert m._switch_section() == (
+            "AFC_BridgeBox_switch chain1",
+            {"chain": "chain1", "chain_made": True, "pool": True, "outlet_a": "extruder",
+             "by_hand": "outlet_a"})
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_with_no_switch_of_its_own_still_has_the_name(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m._switch_keys is None
+        assert m._switch_section() == ("AFC_BridgeBox_switch chain1",
+                                       {"chain": "chain1", "chain_made": True})
+        _bbx_quiet(m.printer)
+
+
+class TestAfcBridgeBoxSplitInlets:
+    def test_the_names_on_each_inlet_without_the_blanks(self):
+        assert afcBridgeBox._split_inlets(
+            {"inlet_a": "chain1, Turtle_1 ,", "inlet_b": " Ace2_1", "outlet_a": "extruder"}) == {
+                "A": ["chain1", "Turtle_1"], "B": ["Ace2_1"]}
+
+    def test_an_inlet_that_is_not_set_has_none(self):
+        assert afcBridgeBox._split_inlets({"inlet_b": "Ace2_1"}) == {"A": [], "B": ["Ace2_1"]}
+        assert afcBridgeBox._split_inlets({}) == {"A": [], "B": []}
+
+
+class TestAfcBridgeBoxReadSwitchInlets:
+    def test_a_config_with_no_merged_file_has_none(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m._read_switch_inlets(object()) == []
+        _bbx_quiet(m.printer)
+
+    def test_the_chains_own_switch_has_the_chain_on_both_inlets(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER, filament_switch=True)
+        assert m._switch_inlets == [{"A": ["chain1"], "B": ["chain1"]}]
+        _bbx_quiet(m.printer)
+
+    def test_a_unit_its_options_name_stays_on_its_inlet_beside_the_chain(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER, switch_inlet_b="Bambu_AMS_HT_1")
+        assert m._switch_inlets == [{"A": ["chain1"], "B": ["Bambu_AMS_HT_1", "chain1"]}]
+        _bbx_quiet(m.printer)
+
+    @pytest.mark.parametrize("options, inlets", [
+        ({"switch_inlet_a": "chain1", "switch_inlet_b": "Bambu_AMS_HT_1"},
+         {"A": ["chain1"], "B": ["Bambu_AMS_HT_1"]}),
+        ({"switch_inlet_b": "chain1"}, {"A": [], "B": ["chain1"]})])
+    def test_a_chain_its_options_put_on_one_inlet_stays_on_that_one(self, tmp_path, options,
+                                                                    inlets):
+        m = _bbx_boot(tmp_path, roster=_SWITCH_ROSTER, **options)
+        assert m._switch_inlets == [inlets]
+        _bbx_quiet(m.printer)
+
+    def test_the_chains_own_switch_comes_before_the_switch_sections(self, tmp_path):
+        printer = make_printer()
+        printer.add_section("AFC_BridgeBox_switch Switch_2",
+                            {"inlet_a": "Ace2_1", "inlet_b": "Turtle_1"})
+        m = _bbx_boot(tmp_path, printer, roster=_SWITCH_ROSTER, filament_switch=True)
+        assert m._switch_inlets == [{"A": ["chain1"], "B": ["chain1"]},
+                                    {"A": ["Ace2_1"], "B": ["Turtle_1"]}]
+        _bbx_quiet(printer)
+
+    def test_a_config_with_no_switch_has_none(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m._switch_inlets == []
+        _bbx_quiet(m.printer)
+
+    def test_each_switch_sections_inlets_are_read_as_written(self, tmp_path):
+        printer = make_printer()
+        printer.add_section("AFC_BridgeBox_switch Switch_1",
+                            {"inlet_a": "chain1, Turtle_1 ,",
+                             "outlet_a": "extruder"})
+        printer.add_section("AFC_BridgeBox_switch Switch_2",
+                            {"inlet_a": "Ace2_1", "inlet_b": "Bambu_AMS_HT_1"})
+        # Neither a switch: an override section and a name that only starts like one.
+        printer.add_section("AFC_BridgeBox Bambu_AMS_1", {"inlet_a": "x"})
+        printer.add_section("AFC_BridgeBox_switches Switch_3",
+                            {"inlet_a": "y"})
+        m = _bbx_boot(tmp_path, printer)
+        assert m._switch_inlets == [
+            {"A": ["chain1", "Turtle_1"], "B": []},
+            {"A": ["Ace2_1"], "B": ["Bambu_AMS_HT_1"]}]
+        _bbx_quiet(printer)
+
+
+class TestAfcBridgeBoxSecondBuffer:
+    BAYS = ["Bambu_AMS_1", "Bambu_AMS_2", "Bambu_AMS_HT_1"]
+
+    def test_no_switch_keeps_every_bay_behind_one_buffer(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m._second_buffer(self.BAYS) == ("", [])
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_on_one_inlet_has_one_buffer(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "Turtle_1")
+        assert m._second_buffer(self.BAYS) == ("", [])
+        _bbx_quiet(m.printer)
+
+    def test_a_bay_on_the_other_inlet_is_behind_a_second_buffer(self,
+                                                                tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "Bambu_AMS_HT_1")
+        assert m._second_buffer(self.BAYS) == ("B", ["Bambu_AMS_HT_1"])
+        _bbx_quiet(m.printer)
+
+    def test_the_inlet_with_fewer_bays_has_the_second_buffer(self, tmp_path):
+        m = _bbx_switched(tmp_path, "Bambu_AMS_2", "chain1")
+        assert m._second_buffer(self.BAYS) == ("A", ["Bambu_AMS_2"])
+        _bbx_quiet(m.printer)
+
+    def test_with_as_many_bays_on_each_inlet_b_has_the_second_buffer(
+            self, tmp_path):
+        m = _bbx_switched(tmp_path, "Bambu_AMS_1", "Bambu_AMS_2")
+        assert m._second_buffer(["Bambu_AMS_1", "Bambu_AMS_2"]) == (
+            "B", ["Bambu_AMS_2"])
+        _bbx_quiet(m.printer)
+
+    def test_a_section_the_switch_will_refuse_is_passed_over(self, tmp_path):
+        # Units on both inlets and a bay on neither: the next section is still read.
+        m = _bbx_switched(tmp_path, "Bambu_AMS_1", "Bambu_AMS_2")
+        assert m._second_buffer(self.BAYS) == ("", [])
+        m._switch_inlets.append({"A": ["chain1"], "B": ["Bambu_AMS_2"]})
+        assert m._second_buffer(self.BAYS) == ("B", ["Bambu_AMS_2"])
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_named_like_one_of_its_bays_is_read_as_that_bay(
+            self, tmp_path):
+        # The name stands for the unit, so the other bays have no inlet and nothing is split.
+        m = _bbx_switched(tmp_path, "Bambu_AMS_1", "Bambu_AMS_HT_1",
+                          name="Bambu_AMS_1")
+        assert m._second_buffer(self.BAYS) == ("", [])
+        _bbx_quiet(m.printer)
+
+    # the chain itself on both inlets: each unit's inlet is found by loading
+
+    def test_a_chain_on_both_inlets_has_its_second_buffer_on_inlet_b(self, tmp_path):
+        # No bay is behind it yet. Placed by its bays, every bay would be behind it.
+        m = _bbx_switched(tmp_path, "chain1", "chain1")
+        assert m._second_buffer(self.BAYS) == ("B", [])
+        _bbx_quiet(m.printer)
+
+    def test_the_bays_inlet_b_names_beside_the_chain_are_behind_it(self, tmp_path):
+        # In bay order, and the chain's bays only: Turtle_1 is another unit.
+        m = _bbx_switched(tmp_path, "chain1",
+                          "Turtle_1, Bambu_AMS_HT_1, chain1, Bambu_AMS_1")
+        assert m._second_buffer(self.BAYS) == ("B", ["Bambu_AMS_1", "Bambu_AMS_HT_1"])
+        _bbx_quiet(m.printer)
+
+    def test_a_bay_inlet_a_names_beside_the_chain_is_not_behind_it(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1, Bambu_AMS_1", "chain1")
+        assert m._second_buffer(self.BAYS) == ("B", [])
+        _bbx_quiet(m.printer)
+
+    def test_a_later_switch_with_the_chain_on_both_inlets_is_read(self, tmp_path):
+        m = _bbx_switched(tmp_path, "Turtle_1", "Turtle_2")
+        assert m._second_buffer(self.BAYS) == ("", [])
+        m._switch_inlets.append({"A": ["chain1"], "B": ["chain1", "Bambu_AMS_2"]})
+        assert m._second_buffer(self.BAYS) == ("B", ["Bambu_AMS_2"])
+        _bbx_quiet(m.printer)
+
+    def test_the_chain_on_inlet_a_alone_is_placed_by_its_bays(self, tmp_path):
+        # Read as a chain on both inlets, inlet B would have the second buffer and both AMS.
+        m = _bbx_switched(tmp_path, "chain1", "Bambu_AMS_1, Bambu_AMS_2")
+        assert m._second_buffer(self.BAYS) == ("A", ["Bambu_AMS_HT_1"])
+        _bbx_quiet(m.printer)
+
+    def test_the_chain_on_inlet_b_alone_is_placed_by_its_bays(self, tmp_path):
+        # Read as a chain on both inlets, no bay would be behind the second buffer.
+        m = _bbx_switched(tmp_path, "Bambu_AMS_1, Bambu_AMS_2", "chain1")
+        assert m._second_buffer(self.BAYS) == ("B", ["Bambu_AMS_HT_1"])
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_named_like_one_of_its_bays_on_both_inlets_is_read_as_that_bay(
+            self, tmp_path):
+        # The name stands for the unit, and a unit on both inlets is a section the switch refuses.
+        m = _bbx_switched(tmp_path, "Bambu_AMS_1", "Bambu_AMS_1", name="Bambu_AMS_1")
+        assert m._second_buffer(self.BAYS) == ("", [])
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_named_like_one_of_its_bays_is_still_placed_by_its_bays(self, tmp_path):
+        # Read as a chain on both inlets, inlet B would have the second buffer and every bay.
+        m = _bbx_switched(tmp_path, "Bambu_AMS_1",
+                          "Bambu_AMS_1, Bambu_AMS_2, Bambu_AMS_HT_1", name="Bambu_AMS_1")
+        assert m._second_buffer(self.BAYS) == ("A", ["Bambu_AMS_1"])
+        _bbx_quiet(m.printer)
+
+
+class TestAfcBridgeBoxInletBuffer:
+    """The buffer, and the pin chip that reads it, behind each inlet of a filament switch."""
+
+    #: The buffer and chip of a chain started by _bbx_boot.
+    OWN = ("Bamb_1", "bambu_buffer")
+
+    def test_the_second_inlet_has_a_buffer_and_chip_named_for_it(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "chain1")
+        assert m._second_inlet == "B"
+        assert m.inlet_buffer("B") == ("Bamb_1_B", "bambu_buffer_inlet_b")
+        _bbx_quiet(m.printer)
+
+    def test_the_names_are_made_of_the_chains_buffer_and_chip(self, tmp_path):
+        m = _bbx_switched(tmp_path, "Bambu_AMS_2", "chain1", buffer=None,
+                          buffer_chip_name="pico_b")
+        assert m._second_inlet == "A"
+        assert m.inlet_buffer("A") == ("Bambu_AMS_Buffer_A", "pico_b_inlet_a")
+        assert m.inlet_buffer("B") == ("Bambu_AMS_Buffer", "pico_b")
+        _bbx_quiet(m.printer)
+
+    def test_the_other_inlet_has_the_chains_own(self, tmp_path):
+        # A letter alone is not enough: it has to be the second inlet's.
+        m = _bbx_switched(tmp_path, "chain1", "chain1")
+        assert m._second_inlet == "B"
+        assert m.inlet_buffer("A") == self.OWN
+        _bbx_quiet(m.printer)
+
+    def test_an_inlet_that_is_not_known_has_the_chains_own(self, tmp_path):
+        m = _bbx_switched(tmp_path, "chain1", "chain1")
+        assert m._second_inlet == "B"
+        assert m.inlet_buffer(None) == self.OWN
+        _bbx_quiet(m.printer)
+
+    def test_with_one_buffer_every_inlet_has_the_chains_own(self, tmp_path):
+        m = _bbx_boot(tmp_path)
+        assert m._second_inlet == ""
+        assert [m.inlet_buffer(inlet) for inlet in ("A", "B", None)] == [self.OWN] * 3
+        _bbx_quiet(m.printer)
+
+    def test_no_letter_is_not_the_second_inlet_of_a_chain_with_one_buffer(self, tmp_path):
+        # "" is what a chain with one buffer keeps as its second inlet, and it names no inlet.
+        m = _bbx_boot(tmp_path)
+        assert m._second_inlet == ""
+        assert m.inlet_buffer("") == self.OWN
+        _bbx_quiet(m.printer)
 
 
 class TestAfcBridgeBoxLoadedLaneNumbers:
@@ -9400,6 +10200,57 @@ class TestAfcBridgeBoxChainSnapshot:
         assert afcBridgeBox._chain_snapshot(self._OldBridge()) == {
             "seq": None, "uids": [A], "htmask": 0, "a2mask": 0,
             "a2asks": []}
+
+
+class TestAfcBridgeBoxRegisterScoutChip:
+    """A buffer's pin chip, registered with no unit behind it."""
+
+    @staticmethod
+    def _chain(tmp_path: pathlib.Path) -> Tuple[afcBridgeBox, Any]:
+        """
+        :param tmp_path: where the chain keeps its files
+        :return tuple: an enrolled chain whose chip is pico_b, which registers no chip as it
+            starts, and its printer's pin registry
+        """
+        printer = make_printer()
+        pins = TestAfcBridgeBoxInit._FakePins()
+        printer.add_object("pins", pins)
+        m = _bbx_boot(tmp_path, printer, buffer_chip_name="pico_b")
+        assert pins.chips == {}
+        assert not hasattr(printer, "_bambu_buffer_chips")
+        return m, pins
+
+    @staticmethod
+    def _registered(master: afcBridgeBox, pins: Any) -> Dict[str, Tuple[Any, ...]]:
+        """
+        :param master: the chain
+        :param pins: its printer's pin registry
+        :return dict: chip name -> (the name the chip has, the name its stand-in for a unit has,
+            whether that is marked a scout stub, its buffer reading, the units behind the chip),
+            for every chip registered, which the pin registry holds too
+        """
+        chips = master.printer._bambu_buffer_chips
+        assert pins.chips == chips
+        assert {type(chip) for chip in chips.values()} == {_BambuBufferChip}
+        assert {chip._unit.printer for chip in chips.values()} == {master.printer}
+        return {name: (chip._name, chip._unit.buffer_chip_name, chip._unit.scout_stub,
+                       chip._unit.fps_buffer_value(), chip._units)
+                for name, chip in chips.items()}
+
+    @pytest.mark.parametrize("chip", [(), (None,)])
+    def test_no_chip_name_registers_the_chains_own(self, tmp_path, chip):
+        m, pins = self._chain(tmp_path)
+        m._register_scout_chip(BambuConfig(SEC, m.printer), *chip)
+        assert self._registered(m, pins) == {"pico_b": ("pico_b", "pico_b", True, None, [])}
+        _bbx_quiet(m.printer)
+
+    def test_a_chip_name_registers_that_chip(self, tmp_path):
+        m, pins = self._chain(tmp_path)
+        m._register_scout_chip(BambuConfig(SEC, m.printer), "pico_b_inlet_b")
+        assert self._registered(m, pins) == {
+            "pico_b_inlet_b": ("pico_b_inlet_b", "pico_b_inlet_b", True, None, [])}
+        assert m.buffer_chip_name == "pico_b"
+        _bbx_quiet(m.printer)
 
 
 class TestAfcBridgeBoxScoutReady:
@@ -15251,6 +16102,42 @@ class TestAfcBridgeBoxPumpPopups:
         assert (m._popup_queue, m._popup_active_until) == ([], 131.0)
         assert _p6_log(m) == []
 
+    def test_another_modules_offer_shows_as_it_was_queued(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        m._queue_popup(("offer", "Switch_1", "Switch_1 new AMS",
+                        ["Switch_1 does not know which inlet Bravo, Hot feeds.",
+                         "Put a spool in the unit and pick it."],
+                        [("Bravo", "AFC_BRIDGEBOX_SWITCH_IDENTIFY UNIT=Bravo", "primary"),
+                         ("Hot", "AFC_BRIDGEBOX_SWITCH_IDENTIFY UNIT=Hot", "warning")]))
+        m._queue_popup(("removed", D, "Charlie"))
+        _p6_quiet(m)
+        reactor = m.printer.reactor
+        armed = len(reactor.callbacks)
+        m._pump_popups(50.0)
+        offer = _p6_popup(
+            "Switch_1 new AMS",
+            ["Switch_1 does not know which inlet Bravo, Hot feeds.",
+             "Put a spool in the unit and pick it."],
+            ["Bravo|AFC_BRIDGEBOX_SWITCH_IDENTIFY UNIT=Bravo|primary",
+             "Hot|AFC_BRIDGEBOX_SWITCH_IDENTIFY UNIT=Hot|warning"])
+        assert _p6_console(m) == offer
+        # The offer left the queue, and the removal behind it waits out the hold.
+        assert (m._popup_queue, m._popup_active_until) == ([("removed", D, "Charlie")], 70.0)
+        # It waits for an answer, so nothing is armed to close it.
+        assert reactor.callbacks[armed:] == []
+        m._pump_popups(69.0)
+        assert _p6_console(m) == offer
+        assert (m._popup_queue, m._popup_active_until) == ([("removed", D, "Charlie")], 70.0)
+        m._pump_popups(70.0)
+        assert _p6_console(m) == offer + _p6_popup(
+            "AMS removed: Charlie",
+            ["Charlie (UID DDDD) was unplugged; its bay went back to the pool.",
+             "A re-plug takes it back while it is free, else the lowest free "
+             "bay of its family. Or forget it if it is not coming back:"],
+            ["Forget Charlie|AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=DDDD|error"])
+        assert (m._popup_queue, m._popup_active_until) == ([], 90.0)
+        assert _p6_log(m) == []
+
     def test_nothing_shows_before_prep(self, tmp_path, monkeypatch):
         m = _p6_named(tmp_path, monkeypatch, ready=False)
         m._queue_popup(("removed", D, "Charlie"))
@@ -15268,6 +16155,21 @@ class TestAfcBridgeBoxPumpPopups:
         assert _p6_console(m)[0] == ("respond_raw",
                                      "// action:prompt_begin AMS removed: Charlie")
         assert m._popup_queue == []
+
+    def test_the_switch_offer_waits_for_the_other_popups(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        m._queue_popup(("switch", "chain1"))
+        m._queue_popup(("removed", D, "Charlie"))
+        _p6_quiet(m)
+        m._pump_popups(50.0)
+        # The switch offer stays until answered, so it would hide what comes after it.
+        assert _p6_console(m)[0] == ("respond_raw",
+                                     "// action:prompt_begin AMS removed: Charlie")
+        assert (m._popup_queue, m._popup_active_until) == ([("switch", "chain1")], 70.0)
+        _p6_quiet(m)
+        m._pump_popups(70.0)
+        assert _p6_console(m) == _FS_OFFER
+        assert (m._popup_queue, m._popup_active_until) == ([], 90.0)
 
     #: CCCC's queued offer of 01.02.03.05 to Bravo, which runs 01.02.03.04.
     BRAVO_OFFER = ("firmware", C, "Bravo", "01.02.03.04",
@@ -15328,6 +16230,39 @@ class TestAfcBridgeBoxPumpPopups:
              "bay of its family. Or forget it if it is not coming back:"],
             ["Forget Charlie|AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=DDDD|error"])
         assert (m._popup_queue, m._popup_active_until) == ([], 70.0)
+        assert _p6_log(m) == []
+
+    def test_a_filament_switch_offer_shows_on_an_idle_printer(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        m._queue_popup(("switch", "chain1"))
+        _p6_quiet(m)
+        m._pump_popups(50.0)
+        assert _p6_console(m) == _FS_OFFER
+        assert (m._popup_queue, m._popup_active_until) == ([], 70.0)
+        assert _p6_log(m) == []
+
+    def test_a_filament_switch_offer_waits_out_a_print_while_others_show(self, tmp_path,
+                                                                        monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        m._queue_popup(("switch", "chain1"))
+        m._queue_popup(("removed", D, "Charlie"))
+        _p6_quiet(m)
+        m.printer.set_print_state("printing")
+        m._pump_popups(50.0)
+        removed = _p6_popup(
+            "AMS removed: Charlie",
+            ["Charlie (UID DDDD) was unplugged; its bay went back to the pool.",
+             "A re-plug takes it back while it is free, else the lowest free "
+             "bay of its family. Or forget it if it is not coming back:"],
+            ["Forget Charlie|AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=DDDD|error"])
+        # The removal queued behind it shows; the offer keeps its place.
+        assert _p6_console(m) == removed
+        assert (m._popup_queue, m._popup_active_until) == ([("switch", "chain1")], 70.0)
+        # The print over, the offer shows.
+        m.printer.set_print_state("complete")
+        m._pump_popups(70.0)
+        assert _p6_console(m) == removed + _FS_OFFER
+        assert (m._popup_queue, m._popup_active_until) == ([], 90.0)
         assert _p6_log(m) == []
 
 
@@ -16106,6 +17041,20 @@ class TestAfcBridgeBoxClaimPoolUnit:
         assert m._reserved_tools() == set()
         assert m._claim_pool_unit(C, "boxed", "callback") is not None
         assert self._maps(m, "lane24") == {"lane24": ["T0"]}
+        _p6_consistent(m)
+
+    def test_a_claim_skips_the_tools_another_hot_swap_unit_keeps(self, tmp_path,
+                                                                 monkeypatch):
+        # A USB BoxTurtle slot whose board is unplugged keeps T0 and T2.
+        m = _p6_named(tmp_path, monkeypatch)
+        m.printer.add_object("AFC_BoxTurtleUSB Turtle_1",
+                             _OtherHotSwapUnit({"T0", "T2"}))
+        _p6_quiet(m)
+        assert m._reserved_tools() == {"T0", "T2"}
+        assert m._claim_pool_unit(A, "boxed", "callback") is not None
+        assert self._maps(m, *self.BAY) == {
+            "lane24": ["T1"], "lane25": ["T3"], "lane26": ["T4"],
+            "lane27": ["T5"]}
         _p6_consistent(m)
 
     def test_a_bay_mate_never_takes_a_saved_tool(self, tmp_path,
@@ -17729,28 +18678,22 @@ class TestAfcBridgeBoxHeldRecords:
         assert m._held_records() == {}
 
 
-class TestAfcBridgeBoxReservedTools:
-    """The T#s saved for known units that are not claimed now."""
+class TestAfcBridgeBoxHotswapHeldTools:
+    """The T#s a chain saves for its known units that are not claimed now."""
 
     def test_the_saved_tools_of_an_unplugged_known_unit(self, tmp_path, monkeypatch):
         m = _p6_packing(tmp_path, monkeypatch, maps=("T4", "T5, T9", "NONE", "T7"))
-        assert m._reserved_tools() == {"T4", "T5", "T9", "T7"}
+        assert m.hotswap_held_tools() == {"T4", "T5", "T9", "T7"}
 
     def test_a_saved_record_that_is_not_a_lane_keeps_no_tool(self, tmp_path, monkeypatch):
         m = _p6_packing(tmp_path, monkeypatch)
         m._held["Alpha"]["lanes"]["lane99"] = "T9"
-        assert m._reserved_tools() == {"T4", "T5", "T6", "T7"}
+        assert m.hotswap_held_tools() == {"T4", "T5", "T6", "T7"}
 
-    def test_a_claimed_unit_keeps_none(self, tmp_path, monkeypatch):
+    def test_a_claimed_unit_keeps_none_here(self, tmp_path, monkeypatch):
         m = _p6_packing(tmp_path, monkeypatch)
         _p6_bay(m, "Alpha")["bound"] = A
-        assert m._reserved_tools() == set()
-
-    def test_every_chains_saved_tools_count(self, tmp_path, monkeypatch):
-        var = {"Alpha": {"lane24": _p6_rec("T4")}, "Bambu_AMS_B_1": {"lane40": _p6_rec("T9")}}
-        m, m2 = _p6_two_chains(tmp_path, monkeypatch, var)
-        assert m._reserved_tools() == {"T4", "T9"}
-        assert m2._reserved_tools() == {"T4", "T9"}
+        assert m.hotswap_held_tools() == set()
 
 
 class TestAfcBridgeBoxOthersTools:
@@ -17803,9 +18746,14 @@ class TestAfcBridgeBoxOthersTools:
         _p6_stand_in(m, pending=False)
         assert self._tools(m, stand_ins=False) == {"T3"}
 
+    def test_another_hot_swap_types_saved_tools_stay(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch)
+        m.printer.add_object("AFC_BoxTurtleUSB Turtle_1", _OtherHotSwapUnit({"T2"}))
+        assert self._tools(m) == {"T2"}
+
     def test_a_chains_own_saved_tools_are_not_counted(self, tmp_path, monkeypatch):
         m = _p6_packing(tmp_path, monkeypatch)
-        assert m._reserved_tools() == {"T4", "T5", "T6", "T7"}
+        assert m.hotswap_held_tools() == {"T4", "T5", "T6", "T7"}
         assert self._tools(m) == {"T0"}
 
     def test_a_lane_with_no_map(self, tmp_path, monkeypatch):
@@ -18870,6 +19818,672 @@ class TestAfcBridgeBoxCmdAFCBridgeboxSwitch:
         assert m.get_status()["filament_switch"] is None
 
 
+class TestAfcBridgeBoxSwitchState:
+    FS = TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS
+
+    def test_no_bridge(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {})
+        assert m.switch_state() is None
+
+    @pytest.mark.parametrize("status", [None, {"units": []}, {"fs": "FS01"}])
+    def test_a_status_without_a_switch(self, tmp_path, monkeypatch, status):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status=status)})
+        assert m.switch_state() is None
+
+    def test_the_flag_gives_the_position_and_each_inlet(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        # Bit 2 is the first inlet sensor, bit 3 the second.
+        fs = dict(self.FS, route=1, flag=0x06)
+        use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status={"fs": fs})})
+        assert m.switch_state() == {"on": True, "route": 1, "position": 2,
+                                    "inlets": [True, False],
+                                    "values": [2142, 1878, 2384, 3281, 5395, 5285]}
+
+    def test_missing_fields_read_as_off_and_released(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status={"fs": {}})})
+        assert m.switch_state() == {"on": False, "route": 0, "position": 0,
+                                    "inlets": [False, False], "values": []}
+
+
+class TestAfcBridgeBoxUnitNames:
+    def test_the_units_made_for_the_bays_in_bay_order(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster="", pool_ams=2, pool_ht=1,
+                      ams_names="One, Two", ht_names="Hot")
+        assert m.unit_names() == ["One", "Two", "Hot"]
+        _bbx_quiet(m.printer)
+
+    def test_a_chain_with_no_bay_has_none(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        m._pool_units = []
+        assert m.unit_names() == []
+
+
+class TestAfcBridgeBoxBayUid:
+    """Which unit each bay belongs to now."""
+
+    @staticmethod
+    def _chain(tmp_path: pathlib.Path) -> afcBridgeBox:
+        """
+        :param tmp_path: where the chain keeps its files
+        :return afcBridgeBox: a chain that keeps bay One for AAAA, which no unit holds, and whose
+            bays Two and Hot are free
+        """
+        m = _bbx_boot(tmp_path, roster=f"boxed:{A}", pool_ams=2, pool_ht=1,
+                      ams_names="One, Two", ht_names="Hot")
+        assert [(pu["name"], pu["uid"], pu["bound"]) for pu in m._pool_units] == [
+            ("One", A, None), ("Two", None, None), ("Hot", None, None)]
+        return m
+
+    def test_a_bay_that_is_only_kept_gives_the_unit_it_is_kept_for(self, tmp_path):
+        m = self._chain(tmp_path)
+        assert m.bay_uid("One") == "AAAA"
+        _bbx_quiet(m.printer)
+
+    def test_a_bay_a_unit_holds_gives_that_unit(self, tmp_path):
+        m = self._chain(tmp_path)
+        m._pool_units[1]["bound"] = B
+        assert m.bay_uid("Two") == "BBBB"
+        _bbx_quiet(m.printer)
+
+    def test_the_unit_that_holds_a_bay_comes_before_the_one_it_is_kept_for(self, tmp_path):
+        m = self._chain(tmp_path)
+        m._pool_units[0]["bound"] = C
+        assert m._pool_units[0]["uid"] == A
+        assert m.bay_uid("One") == "CCCC"
+        _bbx_quiet(m.printer)
+
+    def test_the_uid_is_trimmed_and_upper_cased(self, tmp_path):
+        m = self._chain(tmp_path)
+        m._pool_units[0]["uid"] = " aaaa\n"
+        assert m.bay_uid("One") == "AAAA"
+        m._pool_units[0]["bound"] = "\tcccc "
+        assert m.bay_uid("One") == "CCCC"
+        _bbx_quiet(m.printer)
+
+    def test_a_blank_holder_is_no_holder(self, tmp_path):
+        m = self._chain(tmp_path)
+        m._pool_units[0]["bound"] = "  "
+        assert m.bay_uid("One") == "AAAA"
+        _bbx_quiet(m.printer)
+
+    def test_a_free_bay_gives_none(self, tmp_path):
+        m = self._chain(tmp_path)
+        assert m.bay_uid("Two") is None
+        # Blank is free too, and is not given back as it is.
+        m._pool_units[1].update(uid="", bound=" ")
+        assert m.bay_uid("Two") is None
+        _bbx_quiet(m.printer)
+
+    def test_a_name_that_is_no_bay_of_the_chain_gives_none(self, tmp_path):
+        m = self._chain(tmp_path)
+        assert m.bay_uid("Turtle_1") is None
+        _bbx_quiet(m.printer)
+
+    @staticmethod
+    def _named(master: afcBridgeBox) -> List[Optional[str]]:
+        """
+        :param master: the chain of _p6_named
+        :return list: the unit of Alpha, Bravo, Charlie and Hot, read with no log line or popup
+        """
+        _p6_quiet(master)
+        uids = [master.bay_uid(bay) for bay in ("Alpha", "Bravo", "Charlie", "Hot")]
+        assert _p6_log(master) == []
+        assert _p6_console(master) == []
+        return uids
+
+    def test_a_claim_and_a_release_are_followed(self, tmp_path, monkeypatch):
+        # AAAA is recorded on Alpha and away, and CCCC is new on the chain.
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        assert self._named(m) == ["AAAA", None, None, None]
+        assert m._claim_pool_unit(C, "boxed", "callback") is not None
+        assert self._named(m) == ["AAAA", "CCCC", None, None]
+        m._release_pool_unit(C, "callback")
+        assert self._named(m) == ["AAAA", None, None, None]
+
+
+class TestAfcBridgeBoxOffer:
+    """Another module's popup, queued behind the chain's own."""
+
+    #: A filament switch asking which inlet Bravo feeds.
+    LINES = ["Switch_1 does not know which inlet Bravo feeds, so its lanes do not load yet.",
+             "Put a spool in the unit and pick it."]
+    BUTTONS = [("Bravo", "AFC_BRIDGEBOX_SWITCH_IDENTIFY SWITCH=Switch_1 UNIT=Bravo", "primary")]
+
+    def test_the_popup_is_queued_as_an_offer_and_not_shown(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        _p6_quiet(m)
+        m.offer("Switch_1", "Switch_1 new AMS", self.LINES, self.BUTTONS)
+        assert m._popup_queue == [
+            ("offer", "Switch_1", "Switch_1 new AMS", self.LINES, self.BUTTONS)]
+        assert _p6_console(m) == []
+        assert _p6_log(m) == []
+
+    def test_a_newer_offer_with_the_same_key_takes_its_place(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        _p6_quiet(m)
+        m.offer("Switch_1", "Switch_1 new AMS", self.LINES, self.BUTTONS)
+        m.offer("Switch_1", "Switch_1 new AMS again", ["Charlie too."], [])
+        assert m._popup_queue == [
+            ("offer", "Switch_1", "Switch_1 new AMS again", ["Charlie too."], [])]
+        assert _p6_console(m) == []
+        assert _p6_log(m) == []
+
+    def test_an_offer_with_another_key_is_kept_beside_it(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        _p6_quiet(m)
+        m.offer("Switch_1", "Switch_1 new AMS", self.LINES, self.BUTTONS)
+        m.offer("Switch_2", "Switch_2 new AMS", ["Hot is new."], [])
+        assert m._popup_queue == [
+            ("offer", "Switch_1", "Switch_1 new AMS", self.LINES, self.BUTTONS),
+            ("offer", "Switch_2", "Switch_2 new AMS", ["Hot is new."], [])]
+        assert _p6_console(m) == []
+        assert _p6_log(m) == []
+
+    def test_an_offer_takes_the_place_of_no_popup_of_the_chains_own(self, tmp_path,
+                                                                    monkeypatch):
+        # Keyed like the uid of a queued popup, it is still another popup.
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        _p6_quiet(m)
+        m._queue_popup(("new", C))
+        m.offer(C, "Switch_1 new AMS", self.LINES, self.BUTTONS)
+        assert m._popup_queue == [
+            ("new", C), ("offer", C, "Switch_1 new AMS", self.LINES, self.BUTTONS)]
+        assert _p6_console(m) == []
+        assert _p6_log(m) == []
+
+
+class TestAfcBridgeBoxUnitsArriving:
+    UID = "AAAA00000000000000000001"
+
+    @staticmethod
+    def _chain(tmp_path, monkeypatch):
+        """:return afcBridgeBox: a chain with one bay that holds no unit"""
+        m = _wifi_master(tmp_path, monkeypatch)
+        m._pool_units = [{"name": "One", "bound": None}]
+        m._no_bay = {}
+        return m
+
+    def test_a_chain_that_has_not_looked_yet_has_none(self, tmp_path, monkeypatch):
+        m = self._chain(tmp_path, monkeypatch)
+        assert not hasattr(m, "_online_since")
+        assert m.units_arriving() is False
+
+    def test_no_unit_online_is_none_arriving(self, tmp_path, monkeypatch):
+        m = self._chain(tmp_path, monkeypatch)
+        m._online_since = {}
+        assert m.units_arriving() is False
+
+    def test_a_unit_online_with_no_bay_yet_is_arriving(self, tmp_path, monkeypatch):
+        m = self._chain(tmp_path, monkeypatch)
+        m._online_since = {self.UID: 5.0}
+        assert m.units_arriving() is True
+
+    def test_a_unit_a_bay_holds_is_in(self, tmp_path, monkeypatch):
+        m = self._chain(tmp_path, monkeypatch)
+        m._online_since = {self.UID: 5.0}
+        m._pool_units[0]["bound"] = self.UID
+        assert m.units_arriving() is False
+
+    def test_a_unit_that_was_refused_a_bay_is_not_waited_for(self, tmp_path, monkeypatch):
+        m = self._chain(tmp_path, monkeypatch)
+        m._online_since = {self.UID: 5.0}
+        m._no_bay = {self.UID: "ams1"}
+        assert m.units_arriving() is False
+
+    def test_one_unit_still_to_come_in_is_enough(self, tmp_path, monkeypatch):
+        m = self._chain(tmp_path, monkeypatch)
+        other = "BBBB00000000000000000002"
+        m._online_since = {self.UID: 5.0, other: 6.0}
+        m._pool_units[0]["bound"] = self.UID
+        assert m.units_arriving() is True
+
+
+class TestAfcBridgeBoxSwitchAnswers:
+    FS = TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS
+
+    def test_no_bridge_leaves_nothing_to_tell_by(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {})
+        assert m.switch_answers() is None
+
+    def test_a_bridge_that_is_not_connected_leaves_nothing_to_tell_by(self, tmp_path,
+                                                                     monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status={"fs": self.FS},
+                                                       connected=False)})
+        assert m.switch_answers() is None
+
+    def test_a_status_without_a_switch_is_one_that_does_not_answer(self, tmp_path,
+                                                                   monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status={"units": []})})
+        assert m.switch_answers() is False
+
+    def test_a_switch_the_bridge_reports_as_off_does_not_answer(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status={"fs": dict(self.FS, on=False)})})
+        assert m.switch_answers() is False
+
+    def test_a_switch_the_bridge_reports_as_on_answers(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status={"fs": self.FS})})
+        assert m.switch_answers() is True
+
+
+class TestAfcBridgeBoxSwitchSetRoute:
+    def test_the_route_goes_to_the_bridge(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        bridge = FakeBridge()
+        use_bridges(monkeypatch, {WIFI_USB: bridge})
+        assert m.switch_set_route(2) is True
+        assert bridge.sent == [{"cmd": "fswitch", "route": 2}]
+
+    def test_no_bridge(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {})
+        assert m.switch_set_route(2) is False
+
+    def test_a_bridge_that_is_not_connected(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        bridge = FakeBridge(connected=False)
+        use_bridges(monkeypatch, {WIFI_USB: bridge})
+        assert m.switch_set_route(2) is False
+        assert bridge.sent == []
+
+
+def _fs_chain(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+              fs: Optional[dict] = TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS,
+              **options: Any) -> afcBridgeBox:
+    """
+    :param fs: what the filament switch on the chain's bus last reported, None for no switch
+    :return afcBridgeBox: a chain that only scouts, whose one bay is named One
+    """
+    m = _wifi_master(tmp_path, monkeypatch, **options)
+    status: dict = {"units": []}
+    if fs is not None:
+        status["fs"] = fs
+    use_bridges(monkeypatch, {WIFI_USB: FakeBridge(status=status)})
+    m._pool_units = [{"name": "One", "bound": None}]
+    return m
+
+
+#: The prompt that offers to set up a filament switch nothing is configured for.
+_FS_OFFER = _p6_popup(
+    "chain1 filament switch",
+    ["chain1: a filament switch answers on this chain's bus, and it is not set up. The "
+     "chain's lanes do not load until it is.",
+     "Set it up to give the chain the switch. Klipper then has to restart, and after that a "
+     "prompt offers to find its inlets and outlets."],
+    ["Set up the switch|AFC_BRIDGEBOX_SWITCH_ADD CHAIN=chain1|primary"])
+
+
+def _fs_restart(text: str) -> List[LogLine]:
+    """:return list: the console lines of a prompt that says ``text`` and offers a restart"""
+    return _p6_popup("chain1 filament switch", [text], ["Restart Klipper|RESTART|primary"])
+
+
+class TestAfcBridgeBoxHasSwitch:
+    def test_a_chain_with_no_switch_has_none(self, tmp_path, monkeypatch):
+        assert _fs_chain(tmp_path, monkeypatch)._has_switch() is False
+
+    def test_a_switch_of_the_chains_own(self, tmp_path, monkeypatch):
+        assert _fs_chain(tmp_path, monkeypatch, filament_switch=True)._has_switch() is True
+
+    def test_a_switch_section_on_this_chain(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m.printer.add_object("AFC_BridgeBox_switch Switch_1", types.SimpleNamespace(chain=m))
+        assert m._has_switch() is True
+
+    @pytest.mark.parametrize("chain", [None, object()])
+    def test_a_switch_section_on_another_chain_or_on_none_yet_is_not_its(self, tmp_path,
+                                                                         monkeypatch, chain):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m.printer.add_object("AFC_BridgeBox_switch Switch_1",
+                             types.SimpleNamespace(chain=chain))
+        assert m._has_switch() is False
+
+    def test_a_switch_that_has_no_chain_to_show_is_not_its(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m.printer.add_object("AFC_BridgeBox_switch Switch_1", types.SimpleNamespace())
+        assert m._has_switch() is False
+
+
+class TestAfcBridgeBoxSwitchUnset:
+    FS = TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS
+
+    def test_a_switch_that_answers_with_none_configured(self, tmp_path, monkeypatch):
+        assert _fs_chain(tmp_path, monkeypatch)._switch_unset() is True
+
+    def test_no_switch_has_answered(self, tmp_path, monkeypatch):
+        assert _fs_chain(tmp_path, monkeypatch, fs=None)._switch_unset() is False
+
+    def test_a_switch_that_stopped_answering(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch, fs=dict(self.FS, on=False))
+        assert m._switch_unset() is False
+
+    def test_a_chain_that_is_to_have_no_switch(self, tmp_path, monkeypatch):
+        assert _fs_chain(tmp_path, monkeypatch, filament_switch=False)._switch_unset() is False
+
+    def test_a_chain_that_has_its_switch(self, tmp_path, monkeypatch):
+        assert _fs_chain(tmp_path, monkeypatch, filament_switch=True)._switch_unset() is False
+
+    def test_a_chain_with_no_bays(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        # A chain that only scouts makes no units, so it has none to send through a switch.
+        del m._pool_units
+        assert m._switch_unset() is False
+
+
+class TestAfcBridgeBoxOfferSwitch:
+    FS = TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS
+
+    def test_a_switch_nothing_is_configured_for_is_offered_once(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m._offer_switch()
+        assert m._popup_queue == [("switch", "chain1")]
+        assert m._switch_seen is True
+        m._popup_queue.clear()
+        m._offer_switch()
+        assert m._popup_queue == []
+        assert _p6_console(m) == []
+        assert _p6_log(m) == []
+
+    @pytest.mark.parametrize("fs", [None, dict(FS, on=False)])
+    def test_until_a_switch_answers_nothing_is_looked_at(self, tmp_path, monkeypatch, fs):
+        m = _fs_chain(tmp_path, monkeypatch, fs=fs)
+        m._offer_switch()
+        assert not hasattr(m, "_popup_queue")
+        # One that answers later is still offered.
+        assert m._switch_seen is False
+
+    def test_a_switch_that_is_configured_is_not_offered(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch, filament_switch=True)
+        m._offer_switch()
+        assert not hasattr(m, "_popup_queue")
+        assert m._switch_seen is True
+
+    def test_the_watch_offers_it(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch)
+        live_bridges()[m.serial_port].status["fs"] = self.FS
+        _p6_quiet(m)
+        _p6_tick(m, 100, 100)
+        assert m._switch_seen is True
+        assert _p6_console(m) == _FS_OFFER
+        assert m._popup_queue == []
+        assert _p6_log(m) == []
+
+
+class TestAfcBridgeBoxPromptSwitch:
+    def test_it_offers_to_set_the_switch_up_and_stays_until_answered(self, tmp_path,
+                                                                     monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        armed = len(m.printer.reactor.callbacks)
+        m._prompt_switch()
+        assert _p6_console(m) == _FS_OFFER
+        assert m.printer.reactor.callbacks[armed:] == []
+        assert _p6_log(m) == []
+
+
+class TestAfcBridgeBoxHandleToolLoadPrepare:
+    SAID = ("chain1: lane24 is not loaded, the filament switch on this chain's bus is not set "
+            "up. Run AFC_BRIDGEBOX_SWITCH_ADD CHAIN=chain1 first.")
+
+    @staticmethod
+    def _lane(unit: str = "One") -> Any:
+        """:return Any: a lane of ``unit`` that is about to be loaded"""
+        return types.SimpleNamespace(name="lane24", unit=unit)
+
+    @pytest.mark.parametrize("state, pause", [("standby", False), ("printing", True)])
+    def test_a_lane_of_the_chain_does_not_load_through_a_switch_that_is_not_set_up(
+            self, tmp_path, monkeypatch, state, pause):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m.printer.set_print_state(state)
+        assert m._handle_tool_load_prepare(self._lane(), _p3_cmd()) is False
+        # A print is paused over it.
+        assert m.printer.afc.error.calls == [("AFC_error", (self.SAID, pause), {})]
+        assert _p6_log(m) == []
+
+    def test_afc_asks_it_before_a_lane_loads(self, tmp_path, monkeypatch):
+        m = _bbx_boot(tmp_path)
+        status = {"units": [], "fs": TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS}
+        use_bridges(monkeypatch, {m.serial_port: FakeBridge(status=status)})
+        lane = self._lane(m.unit_names()[0])
+        assert m.printer.send_event("afc:tool_load_prepare", lane, _p3_cmd()) == [False]
+        assert m.printer.afc.error.messages == [("AFC_error", self.SAID)]
+
+    def test_a_lane_of_another_unit_loads(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        assert m._handle_tool_load_prepare(self._lane("Turtle_1"), _p3_cmd()) is True
+        assert m.printer.afc.error.calls == []
+
+    @pytest.mark.parametrize("fs, options", [
+        (None, {}), (TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS, {"filament_switch": True})])
+    def test_with_no_switch_or_one_that_is_configured_the_lane_loads(self, tmp_path,
+                                                                     monkeypatch, fs, options):
+        m = _fs_chain(tmp_path, monkeypatch, fs=fs, **options)
+        assert m._handle_tool_load_prepare(self._lane(), _p3_cmd()) is True
+        assert m.printer.afc.error.calls == []
+
+
+class TestAfcBridgeBoxSaveSwitch:
+    def test_each_value_is_saved_with_the_chain_under_its_switch_name(self, tmp_path,
+                                                                      monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m.save_switch({"outlet_a": "extruder1", "outlet_a_length": 851.9, "outlet_b": ""})
+        cp = m._read_state()
+        assert dict(cp.items(SEC)) == {"switch_outlet_a": "extruder1",
+                                       "switch_outlet_a_length": "851.9",
+                                       "switch_outlet_b": ""}
+
+    def test_what_else_is_saved_for_the_chain_is_kept(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m._state_set({SEC: {"switch": "1", "switch_outlet_b": "extruder"}})
+        m.save_switch({"outlet_b": "extruder1"})
+        assert dict(m._read_state().items(SEC)) == {"switch": "1",
+                                                    "switch_outlet_b": "extruder1"}
+
+    def test_the_next_start_gives_the_switch_what_was_saved(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch, filament_switch=True)
+        m.save_switch({"outlet_a": "extruder1", "outlet_a_length": "", "outlet_b": "extruder"})
+        again = _wifi_master(tmp_path, monkeypatch, filament_switch=True)
+        assert again._switch_keys == {"outlet_a": "extruder1", "outlet_b": "extruder"}
+
+
+class TestAfcBridgeBoxCmdAFCBridgeboxSwitchAdd:
+    SAVED = ("chain1: its filament switch is saved. Klipper has to restart to make it, and "
+             "after that a prompt offers to find its inlets and outlets.")
+
+    def test_the_chain_remembers_its_switch_and_offers_a_restart(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        armed = len(m.printer.reactor.callbacks)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_SWITCH_ADD(cmd)
+        assert m._state_get(SEC, "switch") == "1"
+        assert m._switch_seen is True
+        assert cmd.messages == [
+            ("respond_info", "chain1: its filament switch is saved. RESTART, and a prompt "
+                             "offers to find its inlets and outlets.")]
+        assert _p6_console(m) == _fs_restart(self.SAVED)
+        # The prompt stays until it is answered.
+        assert m.printer.reactor.callbacks[armed:] == []
+        assert _p6_log(m) == []
+
+    def test_the_next_start_makes_the_switch(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m.cmd_AFC_BRIDGEBOX_SWITCH_ADD(_p3_cmd())
+        again = _bbx_boot(tmp_path)
+        assert again._switch_keys == {}
+        assert _bbx_loaded(again)[-1] == "AFC_BridgeBox_switch chain1"
+
+    def _refused(self, m: afcBridgeBox, said: str) -> None:
+        """Check the chain is given no switch, with ``said``."""
+        cmd = _p3_cmd()
+        with pytest.raises(Exception) as err:
+            m.cmd_AFC_BRIDGEBOX_SWITCH_ADD(cmd)
+        assert str(err.value) == f"AFC_BRIDGEBOX_SWITCH_ADD: {said}"
+        cmd.error.assert_called_once_with(f"AFC_BRIDGEBOX_SWITCH_ADD: {said}")
+        assert m._state_get(SEC, "switch") is None
+        assert m._switch_seen is False
+        assert cmd.messages == []
+        assert _p6_console(m) == []
+
+    def test_it_is_refused_in_a_print(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        m.printer.set_print_state("printing")
+        self._refused(m, "not during a print, chain1 takes its filament switch at a restart")
+
+    def test_a_chain_that_has_a_switch_is_refused(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch, filament_switch=True)
+        self._refused(m, "chain1 already has a filament switch")
+
+    def test_a_chain_that_is_to_have_none_is_refused(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch, filament_switch=False)
+        self._refused(m, "[AFC_BridgeBox chain1] has filament_switch: False. Take that line "
+                         "out first.")
+
+    def test_a_chain_with_no_bays_is_refused(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        del m._pool_units
+        self._refused(m, "chain1 has no bays, so it has no unit to send through a filament "
+                         "switch")
+
+
+class TestAfcBridgeBoxCmdAFCBridgeboxSwitchForget:
+    GONE = ("chain1: its filament switch is forgotten, with what was found for it. Klipper has "
+            "to restart to go on without it.")
+    #: What a set up switch of the chain's own leaves saved.
+    KEPT = {"switch": "1", "switch_outlet_a": "extruder1", "switch_outlet_b": "extruder",
+            "switch_outlet_a_length": "850.0", "switch_outlet_b_length": "1010.5"}
+
+    @staticmethod
+    def _blank() -> Dict[str, str]:
+        """:return dict: everything a chain saves for its switch, each as not known"""
+        names = ("inlet_a", "inlet_b", "outlet_a", "outlet_b", "outlet_a_length",
+                 "outlet_b_length")
+        return dict({"switch": ""}, **{f"switch_{name}": "" for name in names})
+
+    def _set_up(self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> afcBridgeBox:
+        """:return afcBridgeBox: a chain that started with a set up switch of its own"""
+        record_chain_state(tmp_path, roster="", **self.KEPT)
+        return _fs_chain(tmp_path, monkeypatch)
+
+    def test_everything_saved_for_the_switch_is_blanked_and_a_restart_offered(
+            self, tmp_path, monkeypatch):
+        m = self._set_up(tmp_path, monkeypatch)
+        armed = len(m.printer.reactor.callbacks)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET(cmd)
+        saved = dict(m._read_state().items(SEC))
+        assert {key: saved[key] for key in self._blank()} == self._blank()
+        assert cmd.messages == [
+            ("respond_info", "chain1: its filament switch is forgotten. RESTART to go on "
+                             "without it.")]
+        assert _p6_console(m) == _fs_restart(self.GONE)
+        assert m.printer.reactor.callbacks[armed:] == []
+        assert _p6_log(m) == []
+
+    def test_the_switch_forgets_what_was_found_by_loading(self, tmp_path, monkeypatch):
+        m = self._set_up(tmp_path, monkeypatch)
+        forgot = []
+        m.printer.add_object("AFC_BridgeBox_switch chain1",
+                             types.SimpleNamespace(chain=m, forget=lambda: forgot.append(1)))
+        m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET(_p3_cmd())
+        assert forgot == [1]
+
+    def test_the_next_start_has_no_switch(self, tmp_path, monkeypatch):
+        m = self._set_up(tmp_path, monkeypatch)
+        m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET(_p3_cmd())
+        again = _wifi_master(tmp_path, monkeypatch)
+        assert again._switch_keys is None
+        assert "AFC_BridgeBox_switch chain1" not in _bbx_loaded(again)
+
+    @staticmethod
+    def _switch(m: afcBridgeBox, forgot: List[int], *loaded: bool) -> None:
+        """
+        Give ``m`` a switch of its own that notes each forget() in ``forgot``, with one lane
+        for each of ``loaded``, named lane1 on.
+        """
+        lanes = [types.SimpleNamespace(name=f"lane{n}", tool_loaded=flag)
+                 for n, flag in enumerate(loaded, 1)]
+        m.printer.add_object("AFC_BridgeBox_switch chain1", types.SimpleNamespace(
+            chain=m, lanes=lanes, forget=lambda: forgot.append(1)))
+
+    def test_a_chain_that_keeps_a_place_for_a_switch_forgets_it_without_a_restart(
+            self, tmp_path, monkeypatch):
+        record_chain_state(tmp_path, roster="", **self.KEPT)
+        m = _fs_chain(tmp_path, monkeypatch, pool_switch=1)
+        forgot: List[int] = []
+        self._switch(m, forgot, False, False)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET(cmd)
+        saved = dict(m._read_state().items(SEC))
+        assert {key: saved[key] for key in self._blank()} == self._blank()
+        assert forgot == [1]
+        assert cmd.messages == [
+            ("respond_info", "chain1: its filament switch is forgotten, with what was found "
+                             "for it. One that answers on its bus is set up again.")]
+        assert _p6_console(m) == []
+        assert _p6_log(m) == []
+
+    def test_a_place_kept_for_a_switch_that_was_never_made_is_forgotten_too(
+            self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch, pool_switch=1)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET(cmd)
+        assert cmd.messages == [
+            ("respond_info", "chain1: its filament switch is forgotten, with what was found "
+                             "for it. One that answers on its bus is set up again.")]
+        assert _p6_console(m) == []
+
+    def test_a_lane_loaded_through_the_switch_of_a_chain_that_restarts_is_not_in_the_way(
+            self, tmp_path, monkeypatch):
+        m = self._set_up(tmp_path, monkeypatch)
+        forgot: List[int] = []
+        self._switch(m, forgot, True)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET(cmd)
+        assert forgot == [1]
+        assert cmd.messages == [
+            ("respond_info", "chain1: its filament switch is forgotten. RESTART to go on "
+                             "without it.")]
+        assert _p6_console(m) == _fs_restart(self.GONE)
+
+    def _refused(self, m: afcBridgeBox, said: str) -> None:
+        """Check nothing is forgotten, with ``said``."""
+        was = dict(m._read_state().items(SEC)) if m._read_state().has_section(SEC) else {}
+        cmd = _p3_cmd()
+        with pytest.raises(Exception) as err:
+            m.cmd_AFC_BRIDGEBOX_SWITCH_FORGET(cmd)
+        assert str(err.value) == f"AFC_BRIDGEBOX_SWITCH_FORGET: {said}"
+        cmd.error.assert_called_once_with(f"AFC_BRIDGEBOX_SWITCH_FORGET: {said}")
+        now = dict(m._read_state().items(SEC)) if m._read_state().has_section(SEC) else {}
+        assert now == was
+        assert cmd.messages == []
+        assert _p6_console(m) == []
+
+    def test_it_is_refused_in_a_print(self, tmp_path, monkeypatch):
+        m = self._set_up(tmp_path, monkeypatch)
+        m.printer.set_print_state("printing")
+        self._refused(m, "not during a print, chain1 gives its filament switch up at a restart")
+
+    def test_a_chain_with_no_switch_of_its_own_is_refused(self, tmp_path, monkeypatch):
+        m = _fs_chain(tmp_path, monkeypatch)
+        self._refused(m, "chain1 has no filament switch of its own")
+
+    def test_a_lane_loaded_through_a_switch_that_is_forgotten_live_is_refused(
+            self, tmp_path, monkeypatch):
+        record_chain_state(tmp_path, roster="", **self.KEPT)
+        m = _fs_chain(tmp_path, monkeypatch, pool_switch=1)
+        forgot: List[int] = []
+        self._switch(m, forgot, False, True, True)
+        self._refused(m, "lane2 is loaded through the filament switch of chain1. Unload it "
+                         "first.")
+        assert forgot == []
+
+
 class TestAfcBridgeBoxCmdAFCBridgeboxResetWifi:
     WIPE = [{"cmd": "wifi", "clear": 1}, {"cmd": "reset"}]
     SAID = ("chain1: the BridgeBox's WiFi and link key are "
@@ -19397,3 +21011,61 @@ class TestAfcBridgeBoxCmdAFCBridgeboxForgetBoard:
             "respond_info", "chain1: forgot its BridgeBox. "
                             "RESTART, and the chain takes the next free "
                             "BridgeBox it finds on USB.")]
+
+
+class TestHeldTools:
+    class _Printer:
+        def __init__(self, objs: List[Tuple[str, Any]]) -> None:
+            self.objs = objs
+
+        def lookup_objects(self) -> List[Tuple[str, Any]]:
+            return self.objs
+
+    class _Broken:
+        def hotswap_held_tools(self) -> Set[str]:
+            raise RuntimeError("gone")
+
+    def test_every_hot_swap_unit_counts(self):
+        printer = self._Printer([("a", _OtherHotSwapUnit({"T1"})),
+                                 ("b", _OtherHotSwapUnit({"T2", "T3"})),
+                                 ("c", types.SimpleNamespace(hotswap_held_tools={"T9"})),
+                                 ("d", object())])
+        assert held_tools(printer) == {"T1", "T2", "T3"}
+
+    def test_skip_leaves_out_a_class(self):
+        printer = self._Printer([("a", _OtherHotSwapUnit({"T1"}))])
+        assert held_tools(printer, skip=_OtherHotSwapUnit) == set()
+        assert held_tools(printer, skip=afcBridgeBox) == {"T1"}
+
+    def test_a_unit_that_fails_is_left_out(self):
+        printer = self._Printer([("a", self._Broken()), ("b", _OtherHotSwapUnit({"T4"}))])
+        assert held_tools(printer) == {"T4"}
+
+    def test_a_printer_that_cannot_list_its_objects(self):
+        printer = types.SimpleNamespace(lookup_objects=None)
+        assert held_tools(printer) == set()
+
+
+class TestNextFreeTool:
+    @staticmethod
+    def _afc(lanes: Optional[Dict[str, Any]] = None,
+             handlers: Optional[Dict[str, Any]] = None) -> Any:
+        def change_tool(gcmd: Any) -> None:
+            pass
+        return types.SimpleNamespace(
+            lanes=lanes or {}, tool_cmds={}, cmd_CHANGE_TOOL=change_tool,
+            gcode=types.SimpleNamespace(ready_gcode_handlers=handlers or {}))
+
+    def test_the_lowest_tool_nothing_has(self):
+        lane = types.SimpleNamespace(map=["T1"], _map=["T2"])
+        afc = self._afc(lanes={"lane1": lane}, handlers={"T3": lambda gcmd: None})
+        assert next_free_tool(afc, {"T0"}) == "T4"
+
+    def test_afcs_own_tool_command_is_free(self):
+        afc = self._afc()
+        afc.gcode.ready_gcode_handlers = {"T0": afc.cmd_CHANGE_TOOL}
+        assert next_free_tool(afc, set()) == "T0"
+
+    def test_none_free(self):
+        assert next_free_tool(self._afc(), {f"T{n}" for n in range(99)}) is None
+

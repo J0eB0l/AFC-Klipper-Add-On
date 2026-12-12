@@ -1642,6 +1642,9 @@ class afcFunction:
             buttons.append((button_label, button_command, button_style))
             visible_count += 1
 
+        # Modules that are not units add their own calibration here.
+        self.printer.send_event("afc:calibration_buttons", buttons)
+        visible_count = len(buttons)
         buttons.append(("Toolhead Calibration", "AFC_TOOLHEAD_CALIBRATION",
                        "primary" if visible_count % 2 == 0 else "secondary"))
         visible_count += 1

@@ -12,7 +12,7 @@ import socket
 import tempfile
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 from unittest.mock import patch
 
 import pytest
@@ -1249,20 +1249,21 @@ class BambuPrinter(MockPrinter):
         """
         self.send_event("klippy:connect")
 
-    def send_event(self, event: str, *args: Any) -> None:
+    def send_event(self, event: str, *args: Any) -> list:
         """
         :param event: the event; klippy:connect runs each handler once, and
           klippy:ready needs an isolated bridge table for a Bambu handler
         :param args: the event's arguments
+        :return list: what each handler returned, none for klippy:connect
         """
         handlers = list(self._event_handlers.get(event, []))
         if event == "klippy:connect":
             for handler in handlers:
                 self.run_connect_handler(handler)
-            return
+            return []
         if event == "klippy:ready" and _bambu_ready_owners(handlers):
             _require_isolated_bridges("klippy:ready")
-        super().send_event(event, *args)
+        return super().send_event(event, *args)
 
     def set_print_state(self, state: str) -> None:
         """
@@ -1729,9 +1730,15 @@ class FakeBridge:
         #: buff_refill_seq() and last_buff_refill().
         self.refill_seq = 0
         self.refill: Optional[tuple] = None
+        #: motion_unit().
+        self.mot_unit: Optional[int] = None
         self.fault = fault
         self.fault_by_unit: Dict[int, Tuple[int, str, float]] = {}
         self.tray_release: Dict[Optional[int], Tuple[int, Optional[int]]] = {}
+        #: Chain indexes whose units narrate their selected tray (narrates_tray).
+        self.tray_narrators: Set[int] = set()
+        #: said_since(): (reactor time, chain index or None, line, times heard in a row).
+        self.said: List[Tuple[float, Optional[int], str, int]] = []
         self.dw: Dict[Optional[int], tuple] = {}
         self.tube: Dict[Optional[int], float] = {}
         #: Stamps by device address (None = bridge-wide), as the real _rfid_*_by_addr tables.
@@ -1981,11 +1988,27 @@ class FakeBridge:
         """:return Optional[tuple]: the last buffer refill"""
         return self.refill
 
+    def motion_unit(self) -> Optional[int]:
+        """:return Optional[int]: the unit the last motion report was for"""
+        return self.mot_unit
+
     def last_tray_release(self, unit: Optional[int] = None
                           ) -> Tuple[int, Optional[int]]:
         """:return tuple: (sequence, released tray)"""
         return self.tray_release.get(unit, self.tray_release.get(None,
                                                                  (0, None)))
+
+    def narrates_tray(self, unit: Optional[int]) -> bool:
+        """:return bool: whether ``unit`` is one of ``tray_narrators``"""
+        self._check("narrates_tray")
+        return unit in self.tray_narrators
+
+    def said_since(self, since: float, unit: Optional[int] = None
+                   ) -> List[Tuple[str, int]]:
+        """:return list: (line, count) of ``said`` from ``since`` on for ``unit``"""
+        self._check("said_since")
+        return [(text, count) for when, who, text, count in self.said
+                if when >= since and who in (None, unit)]
 
     def last_fault(self, unit: Optional[int] = None
                    ) -> Tuple[int, str, float]:

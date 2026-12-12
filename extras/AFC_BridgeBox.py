@@ -30,13 +30,20 @@ from extras.AFC_BambuAMS_bridge import routine_info
 _MASTER_OPTIONS = frozenset({
     "serial_port", "tcp_key", "extruder", "unit_prefix", "removal_grace",
     "buffer_chip_name", "buffer", "buffer_type", "lane_base", "pool_ams",
-    "pool_ht",
+    "pool_ht", "pool_switch",
     "ams_names", "ht_names", "auto_drop", "release_grace", "release_settle",
     "enroll_grace", "claim_grace", "flap_claim_grace", "flap_window",
     "afc_bowden_length", "td1_bowden_length", "dry_max_temp", "auto_vars_file",
     "state_file", "roster", "hotplug_poll", "connection", "wifi_ssid",
-    "wifi_password",
+    "wifi_password", "filament_switch", "switch_inlet_a", "switch_inlet_b",
+    "switch_outlet_a", "switch_outlet_b", "switch_outlet_a_length",
+    "switch_outlet_b_length",
 })
+
+#: What a filament switch of the chain's own is given: each is written switch_<key> in the
+#: chain's section, and what a calibration finds is saved under that name in the chain's state.
+_SWITCH_KEYS = ("inlet_a", "inlet_b", "outlet_a", "outlet_b", "outlet_a_length",
+                "outlet_b_length")
 
 _STRUCTURAL_KEYS = frozenset(
     {"serial_port", "tcp_key", "unit_uid", "unit", "hub", "extruder", "buffer",
@@ -341,6 +348,58 @@ def _plan_lane_map(afc: Any, lname: str, rec: Dict[str, Any], warn: Callable[[st
     return kept, (current if current in kept else kept[0])
 
 
+def held_tools(printer: Any, skip: Optional[type] = None) -> Set[str]:
+    """
+    The T#s every hot swap unit keeps for a unit that is unplugged now (BridgeBox bays, USB
+    BoxTurtle slots), so no other unit is given one: the first unit to take a T# keeps it.
+
+    :param printer: the printer
+    :param skip: leave out objects of this class (they count their own)
+    :return set: the T# names
+    """
+    out: Set[str] = set()
+    try:
+        objs = printer.lookup_objects()
+    except Exception:
+        objs = []
+    for _name, obj in objs:
+        if (skip is not None
+            and isinstance(obj, skip)):
+            continue
+        held = getattr(obj, "hotswap_held_tools", None)
+        if callable(held):
+            try: out.update(held())
+            except Exception: pass
+    return out
+
+
+def next_free_tool(afc: Any, held: Set[str]) -> Optional[str]:
+    """
+    The lowest T# no lane, hot swap unit or other macro has, for a lane a hot swap claim brings in
+    with no saved map.
+
+    :param afc: the AFC object
+    :param held: the T#s kept for unplugged units (see held_tools)
+    :return str: the T# name, or None when none of T0-T98 is free
+    """
+    handlers = _tcmd_handlers(afc)
+    taken = set(held)
+    for ln in (getattr(afc, "lanes", None) or {}).values():
+        taken.update(getattr(ln, "map", None) or [])
+        taken.update(getattr(ln, "_map", None) or [])
+    for n in range(99):
+        cmd = f"T{n}"
+        if (cmd in taken
+            or _tcmd_holder(afc, cmd) is not None):
+            continue
+        handler = handlers.get(cmd)
+        if (handler is not None
+            and not _tcmd_is_ours(afc, handler)):
+            continue
+        return cmd
+    return None
+
+
 def assign_pool_tcmd(lane: Any, afc: Any = None) -> None:
     """
     Give a claimed pool lane its T# command without registering it twice.
@@ -535,6 +594,44 @@ class _SweptSection:
 _AUTO_LOCK = threading.Lock()
 
 
+def place_chain(inlets: Dict[str, List[str]], chain: str, bays: List[str],
+                is_unit: bool = False) -> Dict[str, List[str]]:
+    """
+    A filament switch's inlets with one chain's bays put on them. A bay an inlet names enters that
+    inlet. The chain's name on an inlet stands for every bay the other inlet does not name. The
+    bays no inlet names join the inlet that names one, so a unit that takes a bay later has an
+    inlet.
+
+    :param inlets: inlet letter -> the unit and chain names written on it
+    :param chain: the chain's name
+    :param bays: the units the chain makes for its bays
+    :param is_unit: an AFC unit has the chain's name, which then stands for that unit
+    :return dict: inlet letter -> names, the chain's name replaced with its bays
+    :raises ValueError: the chain's units are on both inlets and some of its bays on neither
+    """
+    placed: Dict[str, List[str]] = {}
+    for letter, names in inlets.items():
+        across = [name for there, others in inlets.items() if there != letter for name in others]
+        units: List[str] = []
+        for name in names:
+            if (name == chain
+                and not is_unit):
+                units += [bay for bay in bays if bay not in across]
+            else:
+                units.append(name)
+        placed[letter] = units
+    named = [letter for letter, units in placed.items() if any(bay in units for bay in bays)]
+    rest = [bay for bay in bays if not any(bay in units for units in placed.values())]
+    if (rest
+        and len(named) > 1):
+        error_str = (f"has units of chain {chain} on both inlets. Put {chain} itself on the "
+                     f"inlet its other units enter.")
+        raise ValueError(error_str)
+    if named:
+        placed[named[0]] += rest
+    return placed
+
+
 class afcBridgeBox:
     """
     The chain master: parses the roster and fabricates unit sections.
@@ -623,6 +720,18 @@ class afcBridgeBox:
                 self._fabricate_buffer = False
             else:
                 self.buffer = f"{self.unit_prefix}_Buffer"
+        # False keeps the chain from making a filament switch of its own, and from offering one.
+        self._switch_wanted: Optional[bool] = config.getboolean("filament_switch", None)
+        # A place kept for a filament switch that is plugged in and taken out while Klipper runs.
+        self.pool_switch = bool(config.getint("pool_switch", 0, minval=0, maxval=1))
+        # What the chain gives a filament switch of its own, None with none.
+        self._switch_keys = self._read_switch_keys(config)
+        # Whether a switch that answers on the bus was looked at since this start.
+        self._switch_seen = False
+        # What each filament switch names on its inlets (see _second_buffer).
+        self._switch_inlets = self._read_switch_inlets(config)
+        # The inlet a second buffer feeds, "" with every bay behind one buffer.
+        self._second_inlet = ""
         # 0 = the next lane number after every declared lane, computed once and remembered.
         self.lane_base = config.getint("lane_base", 0)
         self._lane_base_set = bool(self.lane_base)
@@ -752,6 +861,8 @@ class afcBridgeBox:
         self._flush_maps()
         self._migrate_name_learned(names_before)
         sections = self._fold_and_sweep(config, sections)
+        if self._switch_keys is not None:
+            sections.append(self._switch_section())
 
         # A bay name clashing with another AFC unit is refused before a duplicate-lane crash.
         foreign = self._foreign_unit_names(config)
@@ -770,6 +881,10 @@ class afcBridgeBox:
                 error_str = self._collision_error(section)
                 raise config.error(error_str)
 
+        if self._second_inlet:
+            # A buffer's adc_pin needs its chip, and either buffer may have no unit yet.
+            self._register_scout_chip(config)
+            self._register_scout_chip(config, self.inlet_buffer(self._second_inlet)[1])
         fileconfig = configparser.RawConfigParser()
         for section, keys in sections:
             fileconfig.add_section(section)
@@ -785,6 +900,8 @@ class afcBridgeBox:
         # After the fabrication loop, so the first unit owns the bridge.
         self.printer.register_event_handler("klippy:ready", self._scout_ready)
         self.printer.register_event_handler("afc:save_vars", self._handle_save_vars)
+        self.printer.register_event_handler("afc:tool_load_prepare",
+                                            self._handle_tool_load_prepare)
 
     @staticmethod
     def _parse_roster(raw: str) -> List[Dict[str, Any]]:
@@ -1028,6 +1145,8 @@ class afcBridgeBox:
                     break
                 error_str = self._overlap_error(a, b)
                 raise ValueError(error_str)
+        self._second_inlet, second = self._second_buffer([b["name"] for b in bays])
+        second_buffer, second_chip = self.inlet_buffer(self._second_inlet)
         for b in sorted(bays, key=lambda x: x["lane"]):
             name, lane_no, slots = b["name"], b["lane"], b["slots"]
             unit_keys: Dict[str, Any] = {
@@ -1037,8 +1156,8 @@ class afcBridgeBox:
                 "hub": name,
                 "auto_error_recovery": True,
                 "measure_on_insert": True,
-                "buffer": self.buffer,
-                "buffer_chip_name": self.buffer_chip_name,
+                "buffer": second_buffer if name in second else self.buffer,
+                "buffer_chip_name": second_chip if name in second else self.buffer_chip_name,
                 "pool": True,
             }
             if not b["spare"]:
@@ -1076,15 +1195,157 @@ class afcBridgeBox:
                 "bound": None,
                 "spare": b["spare"],
             })
+        # Last: a buffer's adc_pin needs a unit's chip.
         if self._fabricate_buffer:
-            # Last: the buffer's adc_pin needs a unit's chip.
-            sections.append((f"AFC_buffer {self.buffer}", {
-                "type": self.buffer_type,
-                "adc_pin": f"{self.buffer_chip_name}:fps",
-                "deadband": 0.48,
-                "filament_error_sensitivity": 0,
-            }))
+            sections.append(self._buffer_section(self.buffer, self.buffer_chip_name))
+        if self._second_inlet:
+            sections.append(self._buffer_section(second_buffer, second_chip))
         return sections
+
+    def _buffer_section(self, name: str, chip: str) -> Tuple[str, Dict[str, Any]]:
+        """
+        The [AFC_buffer] section this chain makes for a buffer.
+
+        :param name: the buffer's name
+        :param chip: the pin chip that reads it
+        :return tuple: (section name, {key: value})
+        """
+        return (f"AFC_buffer {name}", {
+            "type": self.buffer_type,
+            "adc_pin": f"{chip}:fps",
+            "deadband": 0.48,
+            "filament_error_sensitivity": 0,
+        })
+
+    def _read_switch_keys(self, config: Any) -> Optional[Dict[str, str]]:
+        """
+        What this chain gives a filament switch of its own: the switch_ options of its section,
+        and what was saved for the ones the section leaves out. The chain has a switch when
+        `filament_switch` is on, `pool_switch` keeps a place for one, a switch_ option is set,
+        or one was added with AFC_BRIDGEBOX_SWITCH_ADD, and it has none with
+        `filament_switch: False`.
+
+        :param config: this section's wrapper
+        :return dict: the switch's options, with `by_hand` naming the ones the section sets, or
+        None when the chain has no switch of its own
+        """
+        hand: Dict[str, str] = {}
+        for key in _SWITCH_KEYS:
+            value = config.get(f"switch_{key}", None)
+            if value is not None:
+                hand[key] = value.strip()
+        if self._switch_wanted is False:
+            return None
+        cp = self._read_state()
+        sec = f"{self._BASE_SECTION} {self.name}"
+        saved = dict(cp.items(sec)) if cp.has_section(sec) else {}
+        if not (self._switch_wanted
+                or self.pool_switch
+                or hand
+                or saved.get("switch")):
+            return None
+        keys = {key: saved[f"switch_{key}"] for key in _SWITCH_KEYS
+                if saved.get(f"switch_{key}")}
+        for key, value in hand.items():
+            # An option that is left empty stands for nothing, and is not looked for.
+            keys.pop(key, None)
+            if value:
+                keys[key] = value
+        if hand:
+            keys["by_hand"] = ", ".join(hand)
+        return keys
+
+    def _switch_section(self) -> Tuple[str, Dict[str, Any]]:
+        """
+        The section of the chain's own filament switch, which has the chain's name. A chain
+        that keeps a place for a switch makes one that is plugged in and taken out live.
+
+        :return tuple: (section name, its options)
+        """
+        keys: Dict[str, Any] = {"chain": self.name, "chain_made": True}
+        if self.pool_switch:
+            keys["pool"] = True
+        keys.update(self._switch_keys or {})
+        return f"AFC_BridgeBox_switch {self.name}", keys
+
+    @staticmethod
+    def _split_inlets(opts: Dict[str, Any]) -> Dict[str, List[str]]:
+        """
+        The names a filament switch's options put on each inlet.
+
+        :param opts: a switch's options
+        :return dict: inlet letter -> the names on it
+        """
+        return {letter: [name.strip()
+                         for name in str(opts.get(f"inlet_{letter.lower()}", "")).split(",")
+                         if name.strip()]
+                for letter in ("A", "B")}
+
+    def _read_switch_inlets(self, config: Any) -> List[Dict[str, List[str]]]:
+        """
+        What each filament switch names on its inlets: the chain's own switch, then every
+        [AFC_BridgeBox_switch] section in the config. The chain's own switch has the chain on
+        both inlets unless its options put the chain on one, so the inlet of each unit they do
+        not name is found by loading.
+
+        :param config: this section's wrapper (for the merged fileconfig)
+        :return list: one {inlet letter: names} per filament switch
+        """
+        found: List[Dict[str, List[str]]] = []
+        if self._switch_keys is not None:
+            own = self._split_inlets(self._switch_keys)
+            if (self.name not in own["A"]
+                and self.name not in own["B"]):
+                own = {letter: names + [self.name] for letter, names in own.items()}
+            found.append(own)
+        fc = getattr(config, "fileconfig", None)
+        for sec in (fc.sections() if fc else []):
+            if sec.split()[0] != "AFC_BridgeBox_switch":
+                continue
+            found.append(self._split_inlets(dict(fc.items(sec))))
+        return found
+
+    def inlet_buffer(self, inlet: Optional[str]) -> Tuple[str, str]:
+        """
+        The buffer a filament switch inlet is fed through. The second buffer and its chip are
+        named for the inlet it feeds.
+
+        :param inlet: the inlet's letter, None for a unit whose inlet is not known
+        :return tuple: (buffer name, the pin chip that reads it)
+        """
+        if (inlet
+            and inlet == self._second_inlet):
+            return f"{self.buffer}_{inlet}", f"{self.buffer_chip_name}_inlet_{inlet.lower()}"
+        return self.buffer, self.buffer_chip_name
+
+    def _second_buffer(self, bays: List[str]) -> Tuple[str, List[str]]:
+        """
+        The bays that are behind a second buffer. A buffer feeds one inlet of a filament switch,
+        so when a switch has this chain's bays on both inlets, the inlet with fewer of them has a
+        buffer of its own. A switch that has the chain's name on both inlets finds each unit's
+        inlet by loading: inlet B has the second buffer, and only the bays inlet B names are
+        behind it from the start.
+
+        :param bays: the units this chain makes for its bays
+        :return tuple: (that inlet's letter, its bays), or ("", []) with every bay behind one
+        buffer
+        """
+        for inlets in self._switch_inlets:
+            if (self.name in inlets["A"]
+                and self.name in inlets["B"]
+                and self.name not in bays):
+                return "B", [bay for bay in bays if bay in inlets["B"]]
+            try:
+                placed = place_chain(inlets, self.name, bays, self.name in bays)
+            except ValueError:
+                # The switch refuses its own section when it connects.
+                continue
+            on = {letter: [bay for bay in bays if bay in placed[letter]] for letter in placed}
+            if (on["A"]
+                and on["B"]):
+                letter = "A" if len(on["A"]) < len(on["B"]) else "B"
+                return letter, on[letter]
+        return "", []
 
     _BASE_SECTION = "AFC_BridgeBox"
     #: Prefix of the unit sections this module fabricates (not _BASE_SECTION).
@@ -2225,6 +2486,12 @@ class afcBridgeBox:
                            "Set or show the filament switch on a chain's bus: "
                            "AFC_BRIDGEBOX_SWITCH [CHAIN=<chain>] [ROUTE=<0-3>]. ROUTE=0 "
                            "releases it, 1 and 2 move one actuator each, 3 moves both.")
+        self._register_mux("AFC_BRIDGEBOX_SWITCH_ADD", self.cmd_AFC_BRIDGEBOX_SWITCH_ADD,
+                           "Give a chain the filament switch on its bus, which is set up "
+                           "after a restart: AFC_BRIDGEBOX_SWITCH_ADD [CHAIN=<chain>]")
+        self._register_mux("AFC_BRIDGEBOX_SWITCH_FORGET", self.cmd_AFC_BRIDGEBOX_SWITCH_FORGET,
+                           "Take a chain's own filament switch away, with what was found for "
+                           "it: AFC_BRIDGEBOX_SWITCH_FORGET [CHAIN=<chain>]")
         self._register_mux("AFC_BRIDGEBOX_REPLACE", self.cmd_AFC_BRIDGEBOX_REPLACE,
                            "Forget an offline unit and put a new unit on its bay, live: "
                            "AFC_BRIDGEBOX_REPLACE [CHAIN=<chain>] UID=<new uid> "
@@ -2292,9 +2559,55 @@ class afcBridgeBox:
             lines.append("  no pool bays (pool_ams / pool_ht)")
         return lines
 
+    def unit_names(self) -> List[str]:
+        """
+        The AFC units this chain makes for its bays.
+
+        :return list: unit names, in bay order
+        """
+        return [str(pu["name"]) for pu in self._pool_units]
+
+    def bay_uid(self, bay: str) -> Optional[str]:
+        """
+        Which unit a bay belongs to now.
+
+        :param bay: the name of the unit this chain makes for the bay
+        :return str: the uid of the unit that holds the bay, else of the one it is kept for, None
+        for a bay that is free
+        """
+        pu = next((p for p in self._pool_units if p["name"] == bay), {})
+        return (_norm_uid(pu.get("bound"))
+                or _norm_uid(pu.get("uid"))
+                or None)
+
+    def offer(self, key: str, title: str, lines: List[str],
+              buttons: List[Tuple[str, str, str]]) -> None:
+        """
+        Queue another module's popup behind this chain's own, so neither overwrites the other.
+
+        :param key: what the popup is about. A newer popup with the same key takes its place
+        :param title: dialog title
+        :param lines: body text lines
+        :param buttons: (label, gcode command, style) each
+        """
+        self._queue_popup(("offer", key, title, lines, buttons))
+
+    def units_arriving(self) -> bool:
+        """
+        Whether a unit that answers on the bus is still to be given its bay.
+
+        :return bool: True while a unit is online that no bay holds and none was refused
+        """
+        held = {_norm_uid(pu.get("bound")) for pu in self._pool_units}
+        online = getattr(self, "_online_since", None) or {}
+        waiting = [uid for uid in online
+                   if (uid not in held
+                       and uid not in self._no_bay)]
+        return bool(waiting)
+
     _SWITCH_AT = ("released", "actuator 1", "actuator 2", "both actuators")
 
-    def _switch_state(self) -> Optional[Dict[str, Any]]:
+    def switch_state(self) -> Optional[Dict[str, Any]]:
         """
         The filament switch as the bridge last reported it.
 
@@ -2311,6 +2624,113 @@ class afcBridgeBox:
                 "position": flag & 3,
                 "inlets": [bool(flag & 4), bool(flag & 8)],
                 "values": list(fs.get("val") or [])}
+
+    def switch_answers(self) -> Optional[bool]:
+        """
+        Whether a filament switch answers on this chain's bus now.
+
+        :return bool: None while there is no link to the bridge to tell by
+        """
+        bridge = self._chain_bridge()
+        if (bridge is None
+            or not bridge.is_connected()):
+            return None
+        st = self.switch_state()
+        return (st is not None
+                and st["on"])
+
+    def switch_set_route(self, route: int) -> bool:
+        """
+        Send the filament switch a route. The bridge repeats it with every poll.
+
+        :param route: 0 releases, 1 and 2 move one actuator each, 3 moves both
+        :return bool: False when there is no link to the bridge to send it over
+        """
+        bridge = self._chain_bridge()
+        if (bridge is None
+            or not bridge.is_connected()):
+            return False
+        bridge.send({"cmd": "fswitch", "route": route})
+        return True
+
+    def _has_switch(self) -> bool:
+        """
+        Whether a filament switch is configured on this chain.
+
+        :return bool: True with a switch of the chain's own or a switch section on this chain
+        """
+        if self._switch_keys is not None:
+            return True
+        return any(getattr(switch, "chain", None) is self
+                   for _name, switch in self.printer.lookup_objects("AFC_BridgeBox_switch"))
+
+    def _switch_unset(self) -> bool:
+        """
+        Whether a filament switch answers on this chain's bus that nothing is configured for.
+
+        :return bool: True while the chain's lanes go through a switch nothing points
+        """
+        st = self.switch_state()
+        return (st is not None
+                and st["on"]
+                and self._switch_wanted is not False
+                and bool(getattr(self, "_pool_units", None))
+                and not self._has_switch())
+
+    def _offer_switch(self) -> None:
+        """
+        Queue the prompt that offers to set up a filament switch, once for each start, when one
+        answers on this chain's bus and none is configured on the chain.
+        """
+        if self._switch_seen:
+            return
+        st = self.switch_state()
+        if (st is None
+            or not st["on"]):
+            return
+        self._switch_seen = True
+        if self._switch_unset():
+            self._queue_popup(("switch", self.name))
+
+    def _prompt_switch(self) -> None:
+        """
+        Open the prompt that offers to set up the filament switch on this chain's bus. It stays
+        until it is answered.
+        """
+        lines = [f"{self.name}: a filament switch answers on this chain's bus, and it is not "
+                 "set up. The chain's lanes do not load until it is.",
+                 "Set it up to give the chain the switch. Klipper then has to restart, and "
+                 "after that a prompt offers to find its inlets and outlets."]
+        buttons = [("Set up the switch", f"AFC_BRIDGEBOX_SWITCH_ADD CHAIN={self.name}",
+                    "primary")]
+        self._prompt(f"{self.name} filament switch", lines, buttons, timeout=0.0)
+
+    def _handle_tool_load_prepare(self, lane: Any, gcmd: AFCGcmd) -> bool:
+        """
+        Keep a lane of this chain from loading through a filament switch that is not set up.
+
+        :param lane: the lane about to be loaded
+        :param gcmd: command context the load runs through
+        :return bool: False stops the load
+        """
+        if (lane.unit not in self.unit_names()
+            or not self._switch_unset()):
+            return True
+        afc = self.printer.lookup_object("AFC")
+        afc.error.AFC_error(f"{self.name}: {lane.name} is not loaded, the filament switch on "
+                            f"this chain's bus is not set up. Run AFC_BRIDGEBOX_SWITCH_ADD "
+                            f"CHAIN={self.name} first.",
+                            pause=afc.function.in_print(), gcmd=gcmd)
+        return False
+
+    def save_switch(self, keys: Dict[str, Any]) -> None:
+        """
+        Save what was found for the chain's own filament switch, for the next start.
+
+        :param keys: one of _SWITCH_KEYS -> its value, "" for one that is not known any more
+        """
+        self._state_set({f"{self._BASE_SECTION} {self.name}":
+                         {f"switch_{key}": value for key, value in keys.items()}})
 
     def cmd_AFC_BRIDGEBOX_SWITCH(self, gcmd: Any) -> None:
         """
@@ -2341,7 +2761,7 @@ class afcBridgeBox:
             gcmd.respond_info(f"{self.name}: filament switch route {route} "
                               f"({self._SWITCH_AT[route]})")
             return
-        st = self._switch_state()
+        st = self.switch_state()
         if st is None:
             gcmd.respond_info(f"{self.name}: no filament switch has answered on this bus")
             return
@@ -2354,6 +2774,105 @@ class afcBridgeBox:
         gcmd.respond_info(f"{self.name}: filament switch route {st['route']}, at "
                           f"{self._SWITCH_AT[st['position']]}, {inlets} "
                           f"(readings {', '.join(str(v) for v in st['values'])})")
+
+    def cmd_AFC_BRIDGEBOX_SWITCH_ADD(self, gcmd: Any) -> None:
+        """
+        Give this chain the filament switch on its bus.
+
+        The chain remembers that it has a switch. After a Klipper restart it makes the switch,
+        with no section of its own, and a prompt offers to find its inlets and outlets. What is
+        found is kept with the chain, and `switch_inlet_a`, `switch_inlet_b`, `switch_outlet_a`,
+        `switch_outlet_b`, `switch_outlet_a_length` and `switch_outlet_b_length` in the chain's
+        section set one by hand. Refused in a print, on a chain that already has a filament
+        switch, on one whose section has `filament_switch: False`, and on one with no bays.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_SWITCH_ADD [CHAIN=<chain>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_SWITCH_ADD CHAIN=chain1
+        ```
+        """
+        error_str = ""
+        if self._is_printing():
+            error_str = (f"AFC_BRIDGEBOX_SWITCH_ADD: not during a print, {self.name} takes "
+                         f"its filament switch at a restart")
+        elif self._has_switch():
+            error_str = f"AFC_BRIDGEBOX_SWITCH_ADD: {self.name} already has a filament switch"
+        elif self._switch_wanted is False:
+            error_str = (f"AFC_BRIDGEBOX_SWITCH_ADD: [{self._BASE_SECTION} {self.name}] has "
+                         f"filament_switch: False. Take that line out first.")
+        elif not getattr(self, "_pool_units", None):
+            error_str = (f"AFC_BRIDGEBOX_SWITCH_ADD: {self.name} has no bays, so it has no "
+                         f"unit to send through a filament switch")
+        if error_str:
+            raise gcmd.error(error_str)
+        self._state_set({f"{self._BASE_SECTION} {self.name}": {"switch": "1"}})
+        self._switch_seen = True
+        gcmd.respond_info(f"{self.name}: its filament switch is saved. RESTART, and a prompt "
+                          f"offers to find its inlets and outlets.")
+        self._prompt(f"{self.name} filament switch",
+                     [f"{self.name}: its filament switch is saved. Klipper has to restart to "
+                      "make it, and after that a prompt offers to find its inlets and outlets."],
+                     [("Restart Klipper", "RESTART", "primary")], timeout=0.0)
+
+    def cmd_AFC_BRIDGEBOX_SWITCH_FORGET(self, gcmd: Any) -> None:
+        """
+        Take this chain's own filament switch away, with the outlets and tube lengths that were
+        found for it and the inlet found for each of its units.
+
+        After a Klipper restart the chain has no switch, and one that still answers on its bus
+        is offered again. The switch_ options in the chain's section are left as they are, and
+        they give the chain its switch back. Refused in a print, and on a chain that has no
+        switch of its own.
+
+        A chain with `pool_switch` keeps its place for a switch and needs no restart: a switch
+        that answers on its bus is set up again. There it is also refused while a lane is loaded
+        through the switch.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_SWITCH_FORGET [CHAIN=<chain>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_SWITCH_FORGET CHAIN=chain1
+        ```
+        """
+        switch = self.printer.lookup_object(self._switch_section()[0], None)
+        held = [lane.name for lane in getattr(switch, "lanes", []) if lane.tool_loaded]
+        error_str = ""
+        if self._is_printing():
+            error_str = (f"AFC_BRIDGEBOX_SWITCH_FORGET: not during a print, {self.name} "
+                         f"gives its filament switch up at a restart")
+        elif self._switch_keys is None:
+            error_str = (f"AFC_BRIDGEBOX_SWITCH_FORGET: {self.name} has no filament switch of "
+                         f"its own")
+        elif (self.pool_switch
+              and held):
+            error_str = (f"AFC_BRIDGEBOX_SWITCH_FORGET: {held[0]} is loaded through the "
+                         f"filament switch of {self.name}. Unload it first.")
+        if error_str:
+            raise gcmd.error(error_str)
+        keys = {"switch": ""}
+        keys.update({f"switch_{key}": "" for key in _SWITCH_KEYS})
+        self._state_set({f"{self._BASE_SECTION} {self.name}": keys})
+        if switch is not None:
+            switch.forget()
+        if self.pool_switch:
+            gcmd.respond_info(f"{self.name}: its filament switch is forgotten, with what was "
+                              f"found for it. One that answers on its bus is set up again.")
+            return
+        gcmd.respond_info(f"{self.name}: its filament switch is forgotten. RESTART to go on "
+                          f"without it.")
+        self._prompt(f"{self.name} filament switch",
+                     [f"{self.name}: its filament switch is forgotten, with what was found for "
+                      "it. Klipper has to restart to go on without it."],
+                     [("Restart Klipper", "RESTART", "primary")], timeout=0.0)
 
     def cmd_AFC_BRIDGEBOX_RESET_WIFI(self, gcmd: Any) -> None:
         """
@@ -3484,15 +4003,17 @@ class afcBridgeBox:
         except Exception:
             pass
 
-    def _register_scout_chip(self, config: Any) -> None:
+    def _register_scout_chip(self, config: Any, chip: Optional[str] = None) -> None:
         """
-        Register the bambu_buffer pin chip with no unit behind it.
+        Register a buffer's pin chip with no unit behind it.
 
         :param config: this section's wrapper (unused beyond symmetry)
+        :param chip: the chip's name, None for this chain's own
         """
         import types as _types
         from extras.AFC_BambuAMS import _register_bambu_buffer_chip
-        shim = _types.SimpleNamespace(printer=self.printer, buffer_chip_name=self.buffer_chip_name,
+        shim = _types.SimpleNamespace(printer=self.printer,
+                                      buffer_chip_name=chip or self.buffer_chip_name,
                                       fps_buffer_value=lambda: None, scout_stub=True)
         _register_bambu_buffer_chip(shim)
 
@@ -4709,6 +5230,7 @@ class afcBridgeBox:
                             self._queue_popup(("removed", b, gone))
                 self._track_absence(eventtime, bridge, online_uids, online_idx, online_since)
                 self._offer_replace(eventtime, online_uids, online_since)
+                self._offer_switch()
                 # One dialog per _POPUP_HOLD, so a burst of plug/unplugs is shown in turn.
                 self._pump_popups(eventtime)
             # The "chain" command only reads cached state and never touches the bus.
@@ -5257,8 +5779,9 @@ class afcBridgeBox:
         Enqueue a popup event so simultaneous plug/unplugs serialize instead of overwriting each
         other (Mainsail shows only the newest prompt).
 
-        :param ev: ("new", uid), ("removed", uid, name), ("replace", uid) or
-        ("firmware", uid, name, version it runs, the image offered)
+        :param ev: ("new", uid), ("removed", uid, name), ("replace", uid),
+        ("firmware", uid, name, version it runs, the image offered),
+        ("offer", key, title, lines, buttons) or ("switch", chain name)
         """
         q = getattr(self, "_popup_queue", None)
         if q is None:
@@ -5280,13 +5803,19 @@ class afcBridgeBox:
             or not self._prep_settled()):
             return
         for ev in list(q):
-            # An update offer waits for an idle printer.
-            if (ev[0] == "firmware"
+            # An update offer and a filament switch offer wait for an idle printer.
+            if (ev[0] in ("firmware", "switch")
                 and self._is_printing()):
+                continue
+            # The switch offer stays until it is answered, so it goes after the others.
+            if (ev[0] == "switch"
+                and any(e[0] != "switch" for e in q)):
                 continue
             q.remove(ev)
             if ev[0] == "firmware":
                 self._prompt_firmware(*ev[1:])
+            elif ev[0] == "switch":
+                self._prompt_switch()
             elif ev[0] == "new":
                 if self._bay_of_uid(ev[1]) is None:
                     continue
@@ -5299,6 +5828,9 @@ class afcBridgeBox:
                         auto=True)):
                     self._replace_offered.discard(ev[1])
                     continue
+            elif ev[0] == "offer":
+                # It waits for an answer, so it stays until it is closed or the next popup shows.
+                self._prompt(ev[2], ev[3], ev[4], timeout=0.0)
             else:
                 self._prompt_removed_unit(ev[1], ev[2], timeout=self._POPUP_HOLD)
             self._popup_active_until = eventtime + self._POPUP_HOLD
@@ -6227,15 +6759,23 @@ class afcBridgeBox:
                     out[lname] = rec
         return out
 
-    def _reserved_tools(self) -> Set[str]:
+    def hotswap_held_tools(self) -> Set[str]:
         """
-        The T#s saved for known units that are not claimed now.
+        The T#s this chain saves for its known units that are not claimed now (see held_tools).
 
         :return set: the T# names
         """
-        return {cmd for chain in self._all_chains()
-                for rec in chain._held_records().values()
+        return {cmd for rec in self._held_records().values()
                 for cmd in _parse_map(rec.get("map"))}
+
+    def _reserved_tools(self) -> Set[str]:
+        """
+        The T#s saved for known units of any hot swap type that are not claimed now.
+
+        :return set: the T# names
+        """
+        # A chain Klipper does not list still counts its own.
+        return held_tools(self.printer) | self.hotswap_held_tools()
 
     def _all_chains(self) -> List["afcBridgeBox"]:
         """
@@ -6248,8 +6788,8 @@ class afcBridgeBox:
 
     def _others_tools(self, afc: Any, ours: Set[str], stand_ins: bool) -> Set[str]:
         """
-        The T#s a pack leaves where they are: a macro's and those of a lane that is not being
-        packed.
+        The T#s a pack leaves where they are: a macro's, those of a lane that is not being packed
+        and the ones another hot swap type keeps for its unplugged units.
 
         :param afc: the AFC object
         :param ours: the names of the claimed lanes being packed
@@ -6266,6 +6806,7 @@ class afcBridgeBox:
                 continue
             taken.update(getattr(lane, "map", None) or [])
             taken.update(getattr(lane, "_map", None) or [])
+        taken.update(held_tools(self.printer, skip=afcBridgeBox))
         return taken
 
     @staticmethod
@@ -6417,22 +6958,7 @@ class afcBridgeBox:
         :param afc: the AFC object
         :return str: the T# name, or None when none of T0-T98 is free
         """
-        handlers = _tcmd_handlers(afc)
-        taken = self._reserved_tools()
-        for ln in (getattr(afc, "lanes", None) or {}).values():
-            taken.update(getattr(ln, "map", None) or [])
-            taken.update(getattr(ln, "_map", None) or [])
-        for n in range(99):
-            cmd = f"T{n}"
-            if (cmd in taken
-                or _tcmd_holder(afc, cmd) is not None):
-                continue
-            handler = handlers.get(cmd)
-            if (handler is not None
-                and not _tcmd_is_ours(afc, handler)):
-                continue
-            return cmd
-        return None
+        return next_free_tool(afc, self._reserved_tools())
 
     def _clear_standalone(self, lanes: list) -> None:
         """
@@ -7017,7 +7543,7 @@ class afcBridgeBox:
         :return dict: on, route, position and inlets, or None when no switch has answered
         """
         try:
-            st = self._switch_state()
+            st = self.switch_state()
         except Exception:
             return None
         if st is None:

@@ -554,6 +554,8 @@ class MockAFC:
         self.position_saved = False
         self.in_toolchange = False
         self.resume_toolchange = None
+        self.file_retraction_left_at_resume = MagicMock(return_value=0.0)
+        self.extrude_outside_file = MagicMock()
         self.error_timeout = 600
         self.td1_defined = False
         self.td1_present = False
@@ -712,8 +714,7 @@ class MockPrinter:
         self._event_handlers.setdefault(event, []).append(callback)
 
     def send_event(self, event, *args):
-        for handler in self._event_handlers.get(event, []):
-            handler(*args)
+        return [handler(*args) for handler in self._event_handlers.get(event, [])]
 
     def get_start_args(self):
         return self.start_args

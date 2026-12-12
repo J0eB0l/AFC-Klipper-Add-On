@@ -365,7 +365,14 @@ class AFCSpool:
                 unresolved.append(map_cmd)
             return None
 
-        if target_extruder.is_standalone():
+        if (cur_lane is not None
+            and not index_already_matches
+            and True in self.printer.send_event("afc:lane_reaches_extruder",
+                                                cur_lane, target_extruder)):
+            # A filament switch puts the lane on that extruder: the print file's switch
+            # line does, which may not have run yet, so the T(n) keeps its lane.
+            new_lane = cur_lane
+        elif target_extruder.is_standalone():
             # Exactly one lane is hardwired to it, so an index match suffices.
             if (index_already_matches
                 and cur_lane is not None):
@@ -377,15 +384,12 @@ class AFCSpool:
                     unresolved.append(map_cmd)
                     return None
         else:
-            # Multiple lanes can feed it, so always resolve via whichever
-            # lane is currently loaded instead of trusting the index match.
+            # Multiple lanes can feed it. The table names an extruder, not a lane, so a
+            # T(n) it left on its lane's extruder was not remapped and keeps its lane,
+            # loaded or not; a T(n) moved to this extruder takes the lane loaded there.
+            if index_already_matches and cur_lane is not None:
+                return cur_lane, target_extruder
             if target_extruder.lane_loaded is None:
-                if index_already_matches and cur_lane is not None:
-                    # Nothing is currently loaded to disambiguate with, but cur_lane
-                    # already sits on the right extruder: keep it as the resolved
-                    # lane so it's still counted in used_commands below, without
-                    # treating this as a change needing a pick of its own.
-                    return cur_lane, target_extruder
                 unresolved.append(map_cmd)
                 return None
             new_lane = self.afc.lanes.get(target_extruder.lane_loaded)
@@ -445,6 +449,7 @@ class AFCSpool:
             # Walking every index the screen's table covers, rather than only the T(n)
             # commands AFC already has a mapping for, so a T(n) the slicer used for the
             # first time this print still gets resolved and checked for collisions too.
+            used_cmds: list[tuple[str, int, Optional[AFCLane]]] = []
             for logical_index in range(len(extruder_map_table)):
                 map_cmd = f"T{logical_index}"
 
@@ -461,7 +466,9 @@ class AFCSpool:
                     cur_lane = self.afc.lanes.get(lane_name)
                     if cur_lane is None:
                         continue
+                used_cmds.append((map_cmd, logical_index, cur_lane))
 
+            for map_cmd, logical_index, cur_lane in used_cmds:
                 screen_extruder_index = extruder_map_table[logical_index]
                 resolved = self._resolve_new_lane_for_remap(
                     cur_lane, screen_extruder_index, map_cmd, unresolved)

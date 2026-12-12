@@ -127,6 +127,8 @@ def _chain_edits(sel: UnitSelection) -> List[_LineEdit]:
             address = f"{address}:{_TCP_PORT}"
         edits.append((re.compile(r"serial_port: auto"), f"serial_port: tcp://{address}"))
     edits.append((re.compile(r"serial_port: auto"), f"serial_port: {sel.bridgebox_serial}"))
+    if sel.bridgebox_switch:
+        edits.append((re.compile(r"#pool_switch: 1"), "pool_switch: 1"))
     return edits
 
 
@@ -300,6 +302,53 @@ class SerialOption(UnitOption):
         return f"USB serial port: {sel.bridgebox_serial}"
 
 
+class SwitchOption(UnitOption):
+    """
+    Whether the chain keeps a place for a filament switch (``pool_switch``), so one is set up
+    and plugged in or taken out with no restart.
+    """
+
+    label = "Filament switch"
+
+    def value(self, sel: UnitSelection) -> str:
+        """
+        Yes or No.
+
+        :param sel: the user's unit choices
+        :return str: the value
+        """
+        return "Yes" if sel.bridgebox_switch else "No"
+
+    def activate(self, ctx: Context, console: Console, prompter: Prompter,
+                 sel: UnitSelection) -> str:
+        """
+        Ask whether a filament switch is, or will be, on this chain's bus.
+
+        :param ctx: installer context
+        :param console: where the note prints
+        :param prompter: where answers come from
+        :param sel: the user's unit choices, updated in place
+        :return str: the status message
+        """
+        console.print_msg(
+            "OTHER",
+            "A filament switch on this chain's bus is set up from a prompt as soon as it "
+            "answers, and can be plugged in or taken out later, with no restart.",
+        )
+        choice = _answer(
+            prompter,
+            "Will this chain have a filament switch? "
+            f"(y/n, Enter keeps {self.value(sel)}): ",
+        ).lower()
+        if choice in ("y", "yes"):
+            sel.bridgebox_switch = True
+        elif choice in ("n", "no"):
+            sel.bridgebox_switch = False
+        elif choice:
+            return f"{RED}Enter y or n.{NC}"
+        return f"Filament switch: {self.value(sel)}"
+
+
 def chain_file(name: str) -> str:
     """
     The file a chain is written to: ``AFC_BridgeBox_<N>.cfg`` for ``Chain_<N>``, else
@@ -431,11 +480,11 @@ class BridgeBox(UnitType):
 
     def install_options(self) -> List[UnitOption]:
         """
-        The chain's counts, connection and USB port.
+        The chain's counts, connection, USB port and filament switch.
 
         :return List[UnitOption]: the options
         """
-        return [PoolOption(), ConnectionOption(), SerialOption()]
+        return [PoolOption(), ConnectionOption(), SerialOption(), SwitchOption()]
 
     def additional_options(self) -> List[UnitOption]:
         """
