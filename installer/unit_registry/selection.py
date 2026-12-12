@@ -36,3 +36,4 @@ class UnitSelection:
     bridgebox_address: str = ""
     bridgebox_serial: str = "auto"
     bridgebox_switch: bool = False
+    turtle_serial: str = "auto"

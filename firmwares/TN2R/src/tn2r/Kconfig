@@ -1,0 +1,10 @@
+# TN2R standalone firmware (AFC serial buffer board, not a Klipper MCU)
+
+config TN2R_STANDALONE
+    bool "TN2R standalone firmware (AFC serial buffer board)"
+    depends on MACH_STM32F072 && USBSERIAL
+    default n
+    help
+        Replace Klipper's host protocol with the tn2r-1 JSON line
+        protocol, so the TurtleNeck 2 board streams its compensator
+        readings to AFC and the host can unplug it at any time.
