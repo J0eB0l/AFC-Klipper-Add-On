@@ -4806,6 +4806,24 @@ class TestClaim:
         assert "T9" not in unit.afc.tool_cmds
         register.assert_any_call("T9", None)
 
+    def test_a_saved_tool_a_waiting_stand_in_took_comes_back(self, tmp_path):
+        unit, (a, b, c) = self._unit(tmp_path, {"lane8": {"map": "T4"}})
+        stand_in = MagicMock(map=["T4"], current_map="T4")
+        stand_in.name = "extruder4"
+        ext = MagicMock(no_lanes=True, tc_lane=stand_in, _lanes_pending=lambda: True)
+        stand_in.extruder_obj = ext
+        unit.afc.lanes["extruder4"] = stand_in
+        unit.afc.tool_cmds["T4"] = "extruder4"
+        unit.afc.current = None
+        with patch.object(afcBoxTurtleUSB, "system_Test", return_value=True):
+            unit._claim(gcmd=GCMD)
+        assert a.map == ["T4"]
+        assert unit.afc.tool_cmds["T4"] == "lane8"
+        # The stand-in takes the next T# after the unit's lanes.
+        assert stand_in.map == ["T2"]
+        warnings = [m for lvl, m in unit.logger.messages if lvl == "warning"]
+        assert not any("not restored" in m for m in warnings)
+
     def test_an_extruder_still_holding_its_stand_in_stays_standalone(self, tmp_path):
         unit, lanes = self._unit(tmp_path, {})
         stand_in = MagicMock(map=[])

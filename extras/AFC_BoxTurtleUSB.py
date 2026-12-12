@@ -757,10 +757,14 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :param held: Lane name -> saved record
         """
         from extras.AFC_BridgeBox import (_parse_map, _tcmd_free, _tcmd_holder, held_tools,
-                                          next_free_tool)
+                                          next_free_tool, take_back_from_stand_ins)
         afc = self.afc
         others = held_tools(self.printer)
         take_macros = not afc.function.is_printing()
+        # A T# an extruder's stand-in lane took at ready, while its own lanes were still out,
+        # goes back to the lane that saved it.
+        stand_ins = take_back_from_stand_ins(afc, list(self.lanes.values()), held,
+                                             self.logger, self.name)
         fresh = []
         for lane in self.lanes.values():
             rec = held.get(lane.name) or {}
@@ -787,6 +791,11 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                 self.logger.warning(f"{lane.name} has no T# -- T0-T98 are all held; use SET_MAP")
             elif dropped:
                 self.logger.warning(f"{lane.name} is on {cmd} now")
+        # A stand-in left with no T# takes the next unused one, after these lanes.
+        for stand_in in stand_ins:
+            if not [m for m in stand_in.map if m != "NONE"]:
+                cmd = next_free_tool(afc, others)
+                self._set_map(stand_in, [cmd] if cmd else ["NONE"], cmd or "")
 
     def _set_map(self, lane: AFCLane, maps: List[str], current: str) -> None:
         """

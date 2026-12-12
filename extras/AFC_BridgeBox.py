@@ -401,6 +401,38 @@ def next_free_tool(afc: Any, held: Set[str]) -> Optional[str]:
     return None
 
 
+def take_back_from_stand_ins(afc: Any, lanes: List[Any], held: Dict[str, Dict[str, Any]],
+                             logger: Any, name: str) -> List[Any]:
+    """
+    Free the saved T#s that a waiting extruder's stand-in lane took at ready, for the hot swap
+    lanes that come back with them: any unit type that keeps its lanes' T#s while it is out.
+
+    :param afc: the AFC object
+    :param lanes: the lanes that are coming back
+    :param held: lane name -> their saved records
+    :param logger: where the take back is noted
+    :param name: the unit or chain whose lanes they are, for the note
+    :return list: the stand-in lanes that gave up a T#
+    """
+    out: List[Any] = []
+    for lane in lanes:
+        rec = held.get(lane.name) or {}
+        for cmd in _parse_map(rec.get("map")):
+            holder = (getattr(afc, "lanes", None) or {}).get(_tcmd_holder(afc, cmd) or "")
+            if (holder is None
+                or not afcBridgeBox._stand_in_waits(afc, holder)):
+                continue
+            holder.map = [m for m in holder.map if m != cmd]
+            if holder.current_map == cmd:
+                holder.current_map = holder.map[0] if holder.map else ""
+            afc.tool_cmds.pop(cmd, None)
+            logger.debug(f"{name}: {lane.name} takes back its saved {cmd} from {holder.name}, "
+                         "which waits for its own pool lanes")
+            if holder not in out:
+                out.append(holder)
+    return out
+
+
 def assign_pool_tcmd(lane: Any, afc: Any = None) -> None:
     """
     Give a claimed pool lane its T# command without registering it twice.
@@ -6695,23 +6727,7 @@ class afcBridgeBox:
         :param held: lane name -> record handed to this claim
         :return list: the stand-in lanes that gave up a T#
         """
-        out: List[Any] = []
-        for lane in lanes:
-            rec = held.get(lane.name) or {}
-            for cmd in _parse_map(rec.get("map")):
-                holder = (getattr(afc, "lanes", None) or {}).get(_tcmd_holder(afc, cmd) or "")
-                if (holder is None
-                    or not self._stand_in_waits(afc, holder)):
-                    continue
-                holder.map = [m for m in holder.map if m != cmd]
-                if holder.current_map == cmd:
-                    holder.current_map = holder.map[0] if holder.map else ""
-                afc.tool_cmds.pop(cmd, None)
-                self.logger.debug(f"{self.name}: {lane.name} takes back its saved "
-                                  f"{cmd} from {holder.name}, which waits for its own pool lanes")
-                if holder not in out:
-                    out.append(holder)
-        return out
+        return take_back_from_stand_ins(afc, lanes, held, self.logger, self.name)
 
     @staticmethod
     def _stand_in_pending(lane: Any) -> bool:
