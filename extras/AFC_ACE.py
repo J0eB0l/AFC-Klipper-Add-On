@@ -64,7 +64,7 @@ except:
     error_str = ERROR_STR.format(import_lib="AFC_respond", trace=traceback.format_exc())
     raise error(error_str)
 try:
-    from extras.AFC_RFID import (
+    from afc_lib.rfid.core import (
         rgb_array_to_hex, apply_filament_defaults,
         sync_rfid_to_spoolman, get_auto_spoolman_create,
         log_new_filament, log_new_spool,

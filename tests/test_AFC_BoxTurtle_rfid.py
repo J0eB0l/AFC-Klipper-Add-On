@@ -13,10 +13,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
-from extras import AFC_BoxTurtle_rfid as bt_rfid_mod, AFC_RFID as afc_rfid_mod
+from extras import AFC_BoxTurtle_rfid as bt_rfid_mod
+import afc_lib.rfid.core as afc_rfid_mod
 from extras.AFC_BoxTurtle_rfid import _SerialRegLink, AFC_BoxTurtle_rfid, AFC_BoxTurtle_rfid_reader
 from extras.AFC_lane import AssistActive, SpeedMode
-from extras.AFC_rfid_write import StageError
+from afc_lib.rfid.write import StageError
 from tests.bambu_helpers import (
     BambuConfig,
     BambuLogger,

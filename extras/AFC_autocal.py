@@ -14,7 +14,7 @@ import threading
 import chelper
 from typing import Any, Callable, Dict, Optional, Set, Tuple, TYPE_CHECKING
 
-from extras.AFC_RFID import SpoolmanClient
+from afc_lib.rfid.core import SpoolmanClient
 
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd

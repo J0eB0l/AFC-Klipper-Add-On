@@ -46,9 +46,9 @@ except:
     error_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
     raise error(error_str)
 
-from extras.AFC_rfid_readers import read_tag
-from extras.AFC_rfid_write import StageError, register_reader
-from extras.AFC_RFID import (AFCUnitRFID, map_tag_to_slot_info, resolve_rfid_keys)
+from afc_lib.rfid.readers import read_tag
+from afc_lib.rfid.write import StageError, register_reader
+from afc_lib.rfid.core import (AFCUnitRFID, map_tag_to_slot_info, resolve_rfid_keys)
 
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd

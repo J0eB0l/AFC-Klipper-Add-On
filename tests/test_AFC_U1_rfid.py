@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
 
-from extras.AFC_RFID import sync_rfid_to_spoolman
+from afc_lib.rfid.core import sync_rfid_to_spoolman
 from extras.AFC_U1_rfid import AFC_U1_RFID, load_config
 import extras.AFC_U1_rfid as u1_mod
 from tests.conftest import MockGCodeCommand

@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_rfid_readers.py."""
+"""Unit tests for lib/src/afc_lib/rfid/readers.py."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import pytest
 
-from extras.AFC_rfid_readers import (
+from afc_lib.rfid.readers import (
     _aes_cbc_decrypt,
     _aes_decrypt_block,
     _aes_encrypt_block,

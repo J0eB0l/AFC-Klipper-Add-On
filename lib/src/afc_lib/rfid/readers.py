@@ -1299,7 +1299,7 @@ def decode_qidi(d: bytes) -> Optional[dict]:
     :return Optional[dict]: decoded fields, None unless sector 1 holds three known codes and nothing
     else
     """
-    from extras.AFC_rfid_tables import QIDI_COLORS, QIDI_MATERIALS
+    from afc_lib.rfid.tables import QIDI_COLORS, QIDI_MATERIALS
     if len(d) < 112:
         return None
     sector = d[64:112]
@@ -1341,7 +1341,7 @@ def decode_tigertag(d: bytes) -> Optional[dict]:
     :param d: tag image from page 0, at least 52 bytes
     :return Optional[dict]: decoded fields, None without a TigerTag id
     """
-    from extras.AFC_rfid_tables import (TIGERTAG_ASPECTS, TIGERTAG_BRANDS, TIGERTAG_DIAMETERS,
+    from afc_lib.rfid.tables import (TIGERTAG_ASPECTS, TIGERTAG_BRANDS, TIGERTAG_DIAMETERS,
                                         TIGERTAG_MATERIALS)
     u = d[16:]
     if (len(u) < 36

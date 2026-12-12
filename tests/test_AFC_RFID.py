@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_RFID.py."""
+"""Unit tests for lib/src/afc_lib/rfid/core.py."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from urllib.request import Request
 import pytest
 
 from extras.AFC_ACE2_rfid import AFC_ACE2_RFID
-import extras.AFC_RFID as AFC_RFID
-from extras.AFC_RFID import (
+import afc_lib.rfid.core as AFC_RFID
+from afc_lib.rfid.core import (
     _cached_spoolman_client,
     _card_uids,
     _decode_extra,

@@ -25,7 +25,7 @@ except:
     error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
     raise error(error_str)
 
-try: from extras.AFC_RFID import (sync_rfid_to_spoolman,
+try: from afc_lib.rfid.core import (sync_rfid_to_spoolman,
                                   get_auto_spoolman_create,
                                   match_spool_for_tag, merge_duplicate_spool,
                                   density_for_material,

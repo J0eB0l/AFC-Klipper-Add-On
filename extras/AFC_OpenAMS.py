@@ -2977,7 +2977,7 @@ class afcAMS(afcUnit):
         except Exception:
             reads = {}
         try:
-            from extras.AFC_RFID import _cached_spoolman_client, _spool_uids
+            from afc_lib.rfid.core import _cached_spoolman_client, _spool_uids
             client = _cached_spoolman_client(self.afc)
         except Exception:
             client = None

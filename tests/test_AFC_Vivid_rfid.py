@@ -10,7 +10,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
-from extras import AFC_RFID as afc_rfid_mod, AFC_Vivid_rfid as vivid_mod
+from extras import AFC_Vivid_rfid as vivid_mod
+import afc_lib.rfid.core as afc_rfid_mod
 import extras
 from extras.AFC_Vivid_rfid import (
     _VividSpiRegLink,
@@ -21,7 +22,7 @@ from extras.AFC_Vivid_rfid import (
 )
 from extras.AFC_lane import AssistActive, SpeedMode
 from extras.AFC_rfid_keys import AFC_rfid_keys
-from extras.AFC_rfid_readers import Mfrc522
+from afc_lib.rfid.readers import Mfrc522
 from tests.bambu_helpers import BambuConfig, BambuLogger, BambuPrinter, FakeGcmd, LogLine, Recorder
 
 
@@ -2336,7 +2337,7 @@ class TestVividRfidModuleImportGuards:
 
     def test_afc_rfid_import_failure_raises_config_error(self, monkeypatch):
         with pytest.raises(configparser.Error) as exc_info:
-            _exec_vivid_with_blocked_import(monkeypatch, "extras.AFC_RFID")
+            _exec_vivid_with_blocked_import(monkeypatch, "afc_lib.rfid.core")
         assert str(exc_info.value).startswith(
             "Error trying to import AFC_RFID, please rerun install-afc.sh")
 

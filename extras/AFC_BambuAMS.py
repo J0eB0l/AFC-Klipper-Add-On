@@ -197,7 +197,7 @@ except:
     err_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
     raise error(err_str)
 
-try: from extras.AFC_RFID import (
+try: from afc_lib.rfid.core import (
     apply_filament_defaults,
     bambu_multi_color,
     bed_temp_for_material,

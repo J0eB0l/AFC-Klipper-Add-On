@@ -19,8 +19,8 @@ import pytest
 
 import extras
 import extras.AFC_OpenAMS_rfid as oams_rfid
-import extras.AFC_RFID as afc_rfid_mod
-from extras.AFC_rfid_write import StageError
+import afc_lib.rfid.core as afc_rfid_mod
+from afc_lib.rfid.write import StageError
 from tests.conftest import CommandError, MockConfig, MockGCodeCommand, MockPrinter
 
 BAMBU_HEX = "00112233445566778899aabbccddeeff"
@@ -231,7 +231,7 @@ class TestModuleImportGuards:
 
     def test_afc_rfid_import_failure_raises_config_error(self, monkeypatch):
         with pytest.raises(configparser.Error) as exc_info:
-            self._load_with_blocked(monkeypatch, "extras.AFC_RFID")
+            self._load_with_blocked(monkeypatch, "afc_lib.rfid.core")
         assert str(exc_info.value).startswith(
             "Error trying to import AFC_RFID, please rerun install-afc.sh")
 

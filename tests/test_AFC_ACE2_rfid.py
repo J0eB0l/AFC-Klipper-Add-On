@@ -13,8 +13,8 @@ from extras.AFC_ACE import ACETimeoutError
 from extras.AFC_ACE2 import afcACE2
 from extras.AFC_ACE2_rfid import AFC_ACE2_RFID, load_config
 import extras.AFC_ACE2_rfid as ace2_rfid_module
-from extras.AFC_rfid_readers import decode_btt
-from extras.AFC_rfid_write import StageError
+from afc_lib.rfid.readers import decode_btt
+from afc_lib.rfid.write import StageError
 from tests.ace_helpers import (
     ace_status,
     AceConfig,
@@ -2964,6 +2964,6 @@ class TestAFCACE2RFIDModuleImportGuards:
 
     def test_afc_rfid_import_failure_raises_config_error(self, monkeypatch):
         with pytest.raises(configparser.Error) as exc_info:
-            _exec_ace2_rfid_with_blocked_import(monkeypatch, "extras.AFC_RFID")
+            _exec_ace2_rfid_with_blocked_import(monkeypatch, "afc_lib.rfid.core")
         assert str(exc_info.value).startswith(
             "Error trying to import AFC_RFID, please rerun install-afc.sh")

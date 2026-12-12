@@ -17,8 +17,8 @@ import threading
 import chelper
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from extras.AFC_RFID import _cached_spoolman_client
-from extras.AFC_rfid_readers import (ANYCUBIC_IMAGE_START, CLASSIC_DEFAULT_KEY, classic_write_block,
+from afc_lib.rfid.core import _cached_spoolman_client
+from afc_lib.rfid.readers import (ANYCUBIC_IMAGE_START, CLASSIC_DEFAULT_KEY, classic_write_block,
                                      decode_afc_block, decode_anycubic, encode_tag_payload,
                                      read_tag, write_tag)
 

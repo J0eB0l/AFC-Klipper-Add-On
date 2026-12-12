@@ -1,6 +1,6 @@
 """
 The QIDI, TigerTag, OpenSpool, OpenTag3D and SpoolEase decoders in
-extras/AFC_rfid_readers.py, run on tags recorded by OpenRFID.
+lib/src/afc_lib/rfid/readers.py, run on tags recorded by OpenRFID.
 
 Expected values are OpenRFID's for the same dumps (its test/tags/*.yml), so
 a tag reads the same through AFC as on a Snapmaker U1. Where AFC differs on
@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from extras.AFC_RFID import map_tag_to_slot_info
-from extras.AFC_rfid_readers import (
+from afc_lib.rfid.core import map_tag_to_slot_info
+from afc_lib.rfid.readers import (
     NTAG_MAX_BYTES,
     decode_ndef,
     decode_openspool,

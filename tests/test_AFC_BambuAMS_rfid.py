@@ -12,8 +12,10 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pytest
 
-from extras import AFC_BambuAMS_rfid as rfid_mod, AFC_RFID as afc_rfid_mod
+from extras import AFC_BambuAMS_rfid as rfid_mod
+import afc_lib.rfid.core as afc_rfid_mod
 import extras
+import afc_lib.rfid.core
 from extras.AFC_BambuAMS import afcBambuAMS
 from extras.AFC_BambuAMS_rfid import _QuietInfo, AFC_BambuAMS_RFID, BambuSpoolman
 from tests.bambu_helpers import (
@@ -2579,7 +2581,7 @@ class TestBambuSpoolmanGramsFor:
             self, record_material, sub_type, grams, monkeypatch):
         # The table's matte entry is made heavier than plain PLA, so only a lookup that saw "PLA
         # Matte" gives 1.32 x 663 x 87% = 761.4.
-        monkeypatch.setitem(extras.AFC_RFID.MATERIAL_DENSITY, "plamatte",
+        monkeypatch.setitem(afc_lib.rfid.core.MATERIAL_DENSITY, "plamatte",
                             1.32)
         sp, lane = self._grams_unit(monkeypatch, "PLA", sub_type=sub_type,
                                     record_material=record_material)
@@ -3316,7 +3318,7 @@ class TestAFCBambuAMSRFIDForUnit:
             raise RuntimeError("not configured yet")
 
     class _NoAfcRfid:
-        """An import hook that makes extras.AFC_RFID unimportable."""
+        """An import hook that makes afc_lib.rfid.core unimportable."""
 
         def find_spec(self, fullname: str, path: Any = None,
                       target: Any = None) -> None:
@@ -3324,19 +3326,19 @@ class TestAFCBambuAMSRFIDForUnit:
             :param fullname: the module being imported
             :param path: the package path (unused)
             :param target: the module being reloaded (unused)
-            :raises ImportError: for extras.AFC_RFID
+            :raises ImportError: for afc_lib.rfid.core
             """
-            if fullname == "extras.AFC_RFID":
+            if fullname == "afc_lib.rfid.core":
                 raise ImportError("AFC_RFID is not deployed")
 
     @staticmethod
     @contextlib.contextmanager
     def _without_afc_rfid() -> Iterator[Any]:
         """
-        Re-import this module with extras.AFC_RFID absent, as on a printer that never deployed it,
+        Re-import this module with afc_lib.rfid.core absent, as on a printer that never deployed it,
         and put everything back on exit.
         """
-        names = ("extras.AFC_RFID", "extras.AFC_BambuAMS_rfid")
+        names = ("afc_lib.rfid.core", "extras.AFC_BambuAMS_rfid")
         saved = {n: sys.modules[n] for n in names if n in sys.modules}
         # The import rebinds the package attributes too.
         saved_attrs = {n: getattr(extras, n.rsplit(".", 1)[1])

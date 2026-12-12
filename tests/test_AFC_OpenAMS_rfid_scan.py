@@ -364,7 +364,7 @@ def _sister_rig(monkeypatch, fields, reads=None, spoolman=None, prep=True,
     :param rfid_slot: the reader slot lane2 maps to
     :return tuple: (ams, coord)
     """
-    import extras.AFC_RFID as afc_rfid
+    import afc_lib.rfid.core as afc_rfid
     monkeypatch.setattr(afc_rfid, "_cached_spoolman_client", lambda afc: spoolman)
     coord = FakeCoordinator(fields=fields, full_reads=[TAG])
     coord.slot_map["lane2"] = rfid_slot
@@ -476,7 +476,7 @@ class TestRfidSisterUids:
         assert ams._rfid_sister_uids(coord, ams.lanes["lane1"], 0) == {"DEAD"}
 
     def test_failing_lookups_hold_nothing(self, monkeypatch):
-        import extras.AFC_RFID as afc_rfid
+        import afc_lib.rfid.core as afc_rfid
 
         def no_client(afc):
             raise RuntimeError("no moonraker")
@@ -905,14 +905,14 @@ class TestWriteStagedByTheScan:
         assert ams.oams.unload_calls == 1
 
     def test_the_other_readers_lane_is_refused(self):
-        from extras.AFC_rfid_write import StageError
+        from afc_lib.rfid.write import StageError
         rfid, ams, lane, _, rdr_b = self._setup()
         with pytest.raises(StageError, match="READER=oams:RFID_A"):
             rfid._stage_write_around("lane1", rdr_b, lambda ex: None, gcmd="callback")
         assert ams.oams.oams_load_spool_cmd.sent == []
 
     def test_a_lane_in_the_toolhead_is_refused(self):
-        from extras.AFC_rfid_write import StageError
+        from afc_lib.rfid.write import StageError
         rfid, ams, lane, rdr_a, _ = self._setup()
         lane.tool_loaded = True
         with pytest.raises(StageError, match="blocked"):
@@ -920,7 +920,7 @@ class TestWriteStagedByTheScan:
         assert ams.oams.oams_load_spool_cmd.sent == []
 
     def test_no_tag_is_reported(self):
-        from extras.AFC_rfid_write import StageError
+        from afc_lib.rfid.write import StageError
         rfid, ams, lane, rdr_a, _ = self._setup(fields=[[]], reads=())
         with pytest.raises(StageError, match="came to rest"):
             rfid._stage_write_around(

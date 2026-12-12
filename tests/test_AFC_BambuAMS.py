@@ -32306,7 +32306,7 @@ class TestModuleImport:
          "Error trying to import AFC_lane, please rerun "
          "install-afc.sh script in your AFC-Klipper-Add-On directory then "
          "restart klipper\n\nTraceback (most recent call last):\n"),
-        ("extras.AFC_RFID",
+        ("afc_lib.rfid.core",
          "Error trying to import AFC_RFID, please rerun "
          "install-afc.sh script in your AFC-Klipper-Add-On directory then "
          "restart klipper\n\nTraceback (most recent call last):\n"),

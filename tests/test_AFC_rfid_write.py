@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_rfid_write.py."""
+"""Unit tests for lib/src/afc_lib/rfid/write.py."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ from unittest.mock import call
 
 import pytest
 
-from extras.AFC_rfid_readers import decode_afc_block, decode_anycubic
-from extras.AFC_rfid_write import RfidWriteTarget, StageError
-import extras.AFC_RFID as AFC_RFID
-import extras.AFC_rfid_write as rfid_write_mod
+from afc_lib.rfid.readers import decode_afc_block, decode_anycubic
+from afc_lib.rfid.write import RfidWriteTarget, StageError
+import afc_lib.rfid.core as AFC_RFID
+import afc_lib.rfid.write as rfid_write_mod
 from tests.conftest import CommandError, MockGcode, MockGCodeCommand, MockLogger, MockPrinter
 
 

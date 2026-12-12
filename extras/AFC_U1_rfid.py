@@ -20,12 +20,12 @@ if TYPE_CHECKING:
     from extras.AFC import afc
     from extras.AFC_lane import AFCLane
 
-from extras.AFC_RFID import (
+from afc_lib.rfid.core import (
     build_filament_name,
     get_auto_spoolman_create, apply_filament_defaults,
     sync_rfid_to_spoolman, make_tag_record,
 )
-from extras.AFC_rfid_write import register_reader
+from afc_lib.rfid.write import register_reader
 
 POLL_INTERVAL = 2.0
 #: NTAG page the tag record starts at. encode_tag_payload() lays the Anycubic

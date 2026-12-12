@@ -18,9 +18,9 @@ except:
     error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
     raise error(error_str)
 
-from extras.AFC_rfid_readers import read_tag, Mfrc522, MifareClassic
-from extras.AFC_rfid_write import StageError, register_reader
-try: from extras.AFC_RFID import (AFCUnitRFID,
+from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
+from afc_lib.rfid.write import StageError, register_reader
+try: from afc_lib.rfid.core import (AFCUnitRFID,
                                   map_tag_to_slot_info,
                                   resolve_rfid_keys)
 except:
