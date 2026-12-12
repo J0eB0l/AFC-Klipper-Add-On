@@ -3598,7 +3598,7 @@ class afcACE(afcUnit):
         """
         Read a lane's spool tag again and apply it to the lane.
 
-        ACE 2: the host drives the MFRC522 reader, so [AFC_ACE2_rfid] winds the
+        ACE 2: the host drives the MFRC522 reader, so the unit's reader winds the
         filament back, feeds it past the reader, winds back to where the tag
         went past, reads it at rest and feeds the lane back where it was.
         Needs the lane staged and not in the toolhead, and no print running.
@@ -3624,11 +3624,11 @@ class afcACE(afcUnit):
             error_str = f"{lane_name} is not a lane of {self.name}"
             raise gcmd.error(error_str)
         if not self._uses_firmware_rfid:
-            rfid: Any = self.printer.lookup_object("AFC_ACE2_rfid", None)
+            rfid: Any = getattr(self, "rfid", None)
             if (rfid is None
                 or getattr(rfid, "ace2", None) is not self):
                 error_str = (f"AFC_ACE_RFID_RESCAN on {self.name} needs "
-                             f"[AFC_ACE2_rfid] bound to this unit")
+                             f"rfid: True in its section")
                 raise gcmd.error(error_str)
             rfid.rescan_lane(lane_name, gcmd)
             return

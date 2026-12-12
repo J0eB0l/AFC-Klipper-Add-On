@@ -142,7 +142,7 @@ class Ace(UnitType):
                 "\n- Ensure you check the serial_port and ace_index settings in the "
                 f"{ctx.afc_config_dir}/AFC_ACE2_1.cfg file (leaving serial_port as auto is "
                 "fine).\n\n"
-                "- Review the [AFC_ACE2_rfid] section if your unit has an RFID reader.\n  "
+                "- Set rfid: True in the unit section to read spool tags.\n  "
             )
         return (
             "\n- Ensure you check the serial_port and ace_index settings in the "

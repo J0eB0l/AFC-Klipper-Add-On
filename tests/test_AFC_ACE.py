@@ -8003,7 +8003,7 @@ class TestAfcACECmdAFCACERFIDRescan:
     def test_ace2_hands_the_rescan_to_its_rfid_module(self):
         unit = make_ace2_unit(lanes=[LaneSpec("lane1", slot=0, prep=True, load=True)])
         rfid = self._Rfid(unit)
-        unit.printer.objects["AFC_ACE2_rfid"] = rfid
+        unit.rfid = rfid
         gcmd = make_gcmd(LANE="lane1")
 
         unit.cmd_AFC_ACE_RFID_RESCAN(gcmd)
@@ -8022,7 +8022,7 @@ class TestAfcACECmdAFCACERFIDRescan:
             unit.cmd_AFC_ACE_RFID_RESCAN(gcmd)
 
         assert str(refused.value) == (
-            "AFC_ACE_RFID_RESCAN on Ace2_1 needs [AFC_ACE2_rfid] bound to this unit")
+            "AFC_ACE_RFID_RESCAN on Ace2_1 needs rfid: True in its section")
         assert unit._ace.commands == []
         assert gcmd.responses == []
         assert unit.logger.messages == []
@@ -8030,14 +8030,14 @@ class TestAfcACECmdAFCACERFIDRescan:
     def test_ace2_with_a_module_bound_elsewhere_is_refused(self):
         unit = make_ace2_unit(lanes=[LaneSpec("lane1", slot=0, prep=True, load=True)])
         rfid = self._Rfid(object())
-        unit.printer.objects["AFC_ACE2_rfid"] = rfid
+        unit.rfid = rfid
         gcmd = make_gcmd(LANE="lane1")
 
         with pytest.raises(gcmd.error) as refused:
             unit.cmd_AFC_ACE_RFID_RESCAN(gcmd)
 
         assert str(refused.value) == (
-            "AFC_ACE_RFID_RESCAN on Ace2_1 needs [AFC_ACE2_rfid] bound to this unit")
+            "AFC_ACE_RFID_RESCAN on Ace2_1 needs rfid: True in its section")
         assert rfid.rescan_lane.calls == []
         assert unit._ace.commands == []
         assert gcmd.responses == []

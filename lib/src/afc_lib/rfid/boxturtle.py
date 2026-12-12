@@ -9,9 +9,13 @@
 # Two RC522-family readers share one Pico running the rfid_bridge firmware, one
 # reader per pair of lanes:
 #
-#   [AFC_BoxTurtle_rfid]           coordinator: serial port, keys, knobs
-#   [AFC_BoxTurtle_rfid reader0]   bus: 0   lanes: lane8, lane9
-#   [AFC_BoxTurtle_rfid reader1]   bus: 1   lanes: lane10, lane11
+#   [AFC_BoxTurtle Turtle_1]
+#   rfid: True
+#   rfid_serial: /dev/serial/by-id/...      # the reader Pico; other knobs as rfid_<option>
+#   rfid_reader0_bus: 0
+#   rfid_reader0_lanes: lane8, lane9
+#   rfid_reader1_bus: 1
+#   rfid_reader1_lanes: lane10, lane11
 #
 # The Pico is a plain USB-CDC device, not a Klipper [mcu], so an absent reader only
 # reports offline. Its firmware is a register wire ("r<bus> <reg>" / "w<bus> <reg> <val>",
@@ -49,6 +53,8 @@ except:
 from afc_lib.rfid.readers import read_tag
 from afc_lib.rfid.write import StageError, register_reader
 from afc_lib.rfid.core import (AFCUnitRFID, map_tag_to_slot_info, resolve_rfid_keys)
+from afc_lib.rfid.config import PrefixedConfig, reader_indexes, unit_reader_config
+from afc_lib.rfid.hub import hub_for
 
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
@@ -205,7 +211,7 @@ class _SerialRegLink:
 
 class AFC_BoxTurtle_rfid_reader:
     """One RC522 reader section: which bridge bus it lives on and the lanes
-    its antenna covers. Configured as ``[AFC_BoxTurtle_rfid <name>]``."""
+    its antenna covers. Configured as the unit's ``rfid_reader<n>_`` options."""
 
     def __init__(self, config: "ConfigWrapper") -> None:
         """
@@ -244,14 +250,16 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
     hunting for the lane's own tag.
     """
 
-    def __init__(self, config: "ConfigWrapper") -> None:
+    def __init__(self, config: "ConfigWrapper", commands: Any = None) -> None:
         """
         Parse the coordinator config and register the g-code commands.
 
         The serial bridge is opened by a background timer after ready, so a
         missing reader Pico can never fail startup.
 
-        :param config: Klipper config wrapper for ``[AFC_BoxTurtle_rfid]``
+        :param config: the BoxTurtle unit's ``rfid_`` options, read as one section
+        :param commands: where the g-code commands register: Klipper's gcode when None, or
+            the type's RfidHub when each unit has a coordinator of its own
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -300,15 +308,19 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         self._baseline_uid: Optional[str] = None
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
-        self.gcode.register_command(
+        # The unit this coordinator reads for, and its own readers, when attach made it.
+        self.unit: Any = None
+        self._own_readers: Optional[List[Any]] = None
+        cmds = commands if commands is not None else self.gcode
+        cmds.register_command(
             "AFC_BT_RFID_READ", self.cmd_AFC_BT_RFID_READ,
             desc="Read the tag on a BoxTurtle lane's reader and apply it. "
                  "AFC_BT_RFID_READ LANE=<lane>")
-        self.gcode.register_command(
+        cmds.register_command(
             "AFC_BT_RFID_STATUS", self.cmd_AFC_BT_RFID_STATUS,
             desc="Report the BoxTurtle RFID readers: bridge link, chip "
                  "versions, lane map, last reads. AFC_BT_RFID_STATUS")
-        self.gcode.register_command(
+        cmds.register_command(
             "AFC_BT_RFID_STAGE", self.cmd_AFC_BT_RFID_STAGE,
             desc="Experiment feed: advance the lane so the spool spins the "
                  "tag past the antenna, poll for a read while it moves, then "
@@ -529,9 +541,12 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
          self.creality_encryption_key) = resolve_rfid_keys(
             self.printer, self.bambu_master_key, self.creality_key,
             self.creality_encryption_key)
-        self._readers = [
-            obj for name, obj in self.printer.lookup_objects("AFC_BoxTurtle_rfid")
-            if isinstance(obj, AFC_BoxTurtle_rfid_reader)]
+        if self._own_readers is not None:
+            self._readers = list(self._own_readers)
+        else:
+            self._readers = [
+                obj for name, obj in self.printer.lookup_objects("AFC_BoxTurtle_rfid")
+                if isinstance(obj, AFC_BoxTurtle_rfid_reader)]
         self._reader_by_lane = {}
         for rdr in self._readers:
             rdr.link = _SerialRegLink(self.bridge, rdr.bus)
@@ -866,8 +881,8 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         ```
         """
         if not self._readers:
-            gcmd.respond_info("AFC_BT_RFID: no reader sections configured "
-                              "([AFC_BoxTurtle_rfid <name>] with bus + lanes).")
+            gcmd.respond_info("AFC_BT_RFID: no readers configured "
+                              "(rfid_reader<n>_bus and rfid_reader<n>_lanes in the unit section).")
             return
         lines = [f"bridge: {'connected' if self.bridge.connected() else 'OFFLINE'} "
                  f"({self.serial_port})"]
@@ -1650,21 +1665,23 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         gcmd.respond_info(f"AFC_BT_RFID_STAGE: tag answered after {fed:.0f}mm of feed{restored}.")
 
 
-def load_config(config: "ConfigWrapper") -> AFC_BoxTurtle_rfid:
-    """
-    Klipper entry point for the bare ``[AFC_BoxTurtle_rfid]`` coordinator.
 
-    :param config: Klipper config wrapper
-    :return AFC_BoxTurtle_rfid: the coordinator
+def attach(unit: Any, config: "ConfigWrapper") -> AFC_BoxTurtle_rfid:
     """
-    return AFC_BoxTurtle_rfid(config)
+    Turn RFID on for a BoxTurtle whose section says ``rfid: True``: its ``rfid_`` options build
+    the unit's own coordinator, and each ``rfid_reader<n>_`` group one of its readers. Every
+    BoxTurtle's coordinator joins the ``AFC_BoxTurtle_rfid`` hub, which carries the commands and the status.
 
-
-def load_config_prefix(config: "ConfigWrapper") -> AFC_BoxTurtle_rfid_reader:
+    :param unit: the BoxTurtle being configured
+    :param config: the unit's section
+    :return AFC_BoxTurtle_rfid: the unit's coordinator
     """
-    Klipper entry point for ``[AFC_BoxTurtle_rfid <name>]`` reader sections.
-
-    :param config: Klipper config wrapper
-    :return AFC_BoxTurtle_rfid_reader: the reader
-    """
-    return AFC_BoxTurtle_rfid_reader(config)
+    hub = hub_for(config.get_printer(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+    coordinator = AFC_BoxTurtle_rfid(unit_reader_config(config, "AFC_BoxTurtle_rfid"), commands=hub)
+    coordinator.unit = unit
+    coordinator._own_readers = [
+        AFC_BoxTurtle_rfid_reader(PrefixedConfig(config, f"rfid_reader{idx}_",
+                                     f"AFC_BoxTurtle_rfid {unit.name}_reader{idx}"))
+        for idx in reader_indexes(config)]
+    hub.add(coordinator, unit)
+    return coordinator

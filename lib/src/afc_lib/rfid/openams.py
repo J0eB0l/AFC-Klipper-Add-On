@@ -8,6 +8,12 @@
 # register-compatible with the MFRC522, so each reader section gets its own `spi_bus:`
 # and `cs_pin`. The stock OpenAMS firmware is built without SPI, so a reader section
 # fails at config time until the firmware is rebuilt with SPI on the RFID pins.
+#
+#   [AFC_OpenAMS AMS_1]
+#   rfid: True                              # other knobs as rfid_<option>
+#   rfid_reader0_spi_bus: spi1              # each reader: spi_bus, cs_pin, reset_pin and
+#   rfid_reader0_cs_pin: ...                # the slots it serves
+#   rfid_reader0_slots: 0, 1
 from __future__ import annotations
 import traceback
 from configparser import Error as error
@@ -20,6 +26,8 @@ except:
 
 from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
 from afc_lib.rfid.write import StageError, register_reader
+from afc_lib.rfid.config import PrefixedConfig, reader_indexes, unit_reader_config
+from afc_lib.rfid.hub import hub_for
 try: from afc_lib.rfid.core import (AFCUnitRFID,
                                   map_tag_to_slot_info,
                                   resolve_rfid_keys)
@@ -94,25 +102,25 @@ class AFC_OpenAMS_rfid_reader:
     One FM17580 reader on the OpenAMS (RFID A or RFID B), wrapping a Klipper
     ``MCU_SPI``.
 
-    Configured as ``[AFC_OpenAMS_rfid <name>]`` with ``cs_pin`` (+ ``spi_bus`` or
+    Configured as the unit's ``rfid_reader<n>_`` options: ``cs_pin`` (+ ``spi_bus`` or
     software-SPI pins), an optional ``reset_pin``, and the ``slots`` it serves.
     Both readers share one SPI bus and differ only by their CS pin.
 
-    :param config: Klipper config wrapper for the named reader section.
+    :param config: one reader's ``rfid_reader<n>_`` options, read as one section.
     """
 
     def __init__(self, config: ConfigWrapper) -> None:
         """
         Set up one OpenAMS RFID reader section.
 
-        :param config: the [AFC_OpenAMS_rfid <name>] section
+        :param config: one reader's ``rfid_reader<n>_`` options
         """
         self.printer = config.get_printer()
         self.name = config.get_name().split()[-1]
         self.logger = self.printer.load_object(config, "AFC").logger
         # `bus` is imported here so the module still loads without it in unit tests.
         try:
-            from . import bus
+            from extras import bus
         except (ImportError, ValueError):
             import bus
         # Only "spi" exists; still read so sections that spell it out keep loading.
@@ -146,22 +154,24 @@ class AFC_OpenAMS_rfid_reader:
 
 class AFC_OpenAMS_rfid(AFCUnitRFID):
     """
-    Coordinator for the OpenAMS RFID readers. Configured as
-    ``[AFC_OpenAMS_rfid]``.
+    Coordinator for the OpenAMS RFID readers. Turned on with ``rfid: True``
+    in the OpenAMS unit section.
 
-    Ties the per-reader ``[AFC_OpenAMS_rfid <name>]`` sections to lanes via a
+    Ties the unit's ``rfid_reader<n>_`` readers to lanes via a
     ``lane_slot_map`` and drives a read: pick the lane's slot, read that slot's
     reader, decode and apply to the lane through the shared AFC_RFID path.
 
-    :param config: Klipper config wrapper for the bare ``[AFC_OpenAMS_rfid]``
+    :param config: the OpenAMS unit's ``rfid_`` options, read as one
         section.
     """
 
-    def __init__(self, config: ConfigWrapper) -> None:
+    def __init__(self, config: ConfigWrapper, commands: Any = None) -> None:
         """
         Set up the OpenAMS RFID coordinator: readers, keys and commands.
 
-        :param config: the [AFC_OpenAMS_rfid] section
+        :param config: the OpenAMS unit's ``rfid_`` options
+        :param commands: where the g-code commands register: Klipper's gcode when None, or
+            the type's RfidHub when each unit has a coordinator of its own
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -185,7 +195,7 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         # like an antenna/positioning problem.
         if self.bambu_master_key is None:
             self.logger.warning("AFC_OpenAMS_rfid: no bambu_master_key resolved (section "
-                                "option or [AFC_rfid_keys]). Bambu tags will not decode")
+                                "option or [AFC_RFID]). Bambu tags will not decode")
 
         # lane -> physical slot (e.g. "lane4:0, lane5:1, ...").
         self._lane_slot: Dict[str, int] = {}
@@ -205,7 +215,11 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         self._last: Dict[int, dict] = {}
         self._no_reader_warned: set[int] = set()
 
-        self.gcode.register_command(
+        # The unit this coordinator reads for, and its own readers, when attach made it.
+        self.unit: Any = None
+        self._own_readers: Optional[List[Any]] = None
+        cmds = commands if commands is not None else self.gcode
+        cmds.register_command(
             "OAMS_RFID_READ", self.cmd_OAMS_RFID_READ,
             desc="Read an OpenAMS RFID tag: OAMS_RFID_READ LANE=<name> | SLOT=<n>")
         self.printer.register_event_handler("klippy:connect", self._on_connect)
@@ -217,9 +231,11 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         Indexing by physical slot lets a lane's slot map straight to its reader.
         """
         self.afc = self.printer.lookup_object("AFC", None)
-        for name, obj in self.printer.lookup_objects():
-            if (name.startswith("AFC_OpenAMS_rfid ")
-                and isinstance(obj, AFC_OpenAMS_rfid_reader)):
+        found = (self._own_readers if self._own_readers is not None else
+                 [obj for name, obj in self.printer.lookup_objects()
+                  if name.startswith("AFC_OpenAMS_rfid ")])
+        for obj in found:
+            if isinstance(obj, AFC_OpenAMS_rfid_reader):
                 for slot in obj.slots:
                     if slot in self._slot_reader:
                         self.logger.warning(f"AFC_OpenAMS_rfid: slot {slot} served by "
@@ -237,8 +253,8 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
                     ln, r, body, gcmd=gcmd),
                 serves=lambda ln, r=rdr: self._lane_slot.get(ln) in r.slots)
         if not self._slot_reader:
-            self.logger.warning("AFC_OpenAMS_rfid: no [AFC_OpenAMS_rfid <name>] reader sections "
-                                "found. RFID reads will no-op")
+            self.logger.warning("AFC_OpenAMS_rfid: no rfid_reader<n>_ options in the unit section, "
+                                "RFID reads will no-op")
 
     def _stage_write_around(self, lane_name: str, rdr: Any, body: Callable[..., Any], *,
                             gcmd: AFCGcmd) -> None:
@@ -488,21 +504,23 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         gcmd.respond_info("OpenAMS RFID: slot %d -> %s" % (slot, self._map(tag) if tag else None))
 
 
-def load_config(config: ConfigWrapper) -> AFC_OpenAMS_rfid:
-    """
-    Klipper entry point for the bare ``[AFC_OpenAMS_rfid]`` coordinator.
 
-    :param config: Klipper config wrapper for the section.
-    :return AFC_OpenAMS_rfid: The coordinator object.
+def attach(unit: Any, config: ConfigWrapper) -> AFC_OpenAMS_rfid:
     """
-    return AFC_OpenAMS_rfid(config)
+    Turn RFID on for a OpenAMS whose section says ``rfid: True``: its ``rfid_`` options build
+    the unit's own coordinator, and each ``rfid_reader<n>_`` group one of its readers. Every
+    OpenAMS's coordinator joins the ``AFC_OpenAMS_rfid`` hub, which carries the commands and the status.
 
-
-def load_config_prefix(config: ConfigWrapper) -> AFC_OpenAMS_rfid_reader:
+    :param unit: the OpenAMS being configured
+    :param config: the unit's section
+    :return AFC_OpenAMS_rfid: the unit's coordinator
     """
-    Klipper entry point for a named ``[AFC_OpenAMS_rfid <name>]`` reader.
-
-    :param config: Klipper config wrapper for the named reader section.
-    :return AFC_OpenAMS_rfid_reader: The reader object.
-    """
-    return AFC_OpenAMS_rfid_reader(config)
+    hub = hub_for(config.get_printer(), "AFC_OpenAMS_rfid", "OpenAMS")
+    coordinator = AFC_OpenAMS_rfid(unit_reader_config(config, "AFC_OpenAMS_rfid"), commands=hub)
+    coordinator.unit = unit
+    coordinator._own_readers = [
+        AFC_OpenAMS_rfid_reader(PrefixedConfig(config, f"rfid_reader{idx}_",
+                                     f"AFC_OpenAMS_rfid {unit.name}_reader{idx}"))
+        for idx in reader_indexes(config)]
+    hub.add(coordinator, unit)
+    return coordinator

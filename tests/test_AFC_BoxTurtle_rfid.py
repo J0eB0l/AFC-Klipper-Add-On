@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_BoxTurtle_rfid.py."""
+"""Unit tests for lib/src/afc_lib/rfid/boxturtle.py."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
-from extras import AFC_BoxTurtle_rfid as bt_rfid_mod
+import afc_lib.rfid.boxturtle as bt_rfid_mod
 import afc_lib.rfid.core as afc_rfid_mod
-from extras.AFC_BoxTurtle_rfid import _SerialRegLink, AFC_BoxTurtle_rfid, AFC_BoxTurtle_rfid_reader
+from afc_lib.rfid.boxturtle import _SerialRegLink, AFC_BoxTurtle_rfid, AFC_BoxTurtle_rfid_reader
 from extras.AFC_lane import AssistActive, SpeedMode
 from afc_lib.rfid.write import StageError
 from tests.bambu_helpers import (
@@ -1456,7 +1456,7 @@ class TestAFCBoxTurtlerfidHandleReady:
         """An AFC object with no logger."""
 
     class _SharedKeys:
-        """``[AFC_rfid_keys]``: the brand keys every reader shares."""
+        """``[AFC_RFID]``: the brand keys every reader shares."""
 
         def __init__(self, bambu: bytes, creality: bytes, enc: bytes) -> None:
             self.bambu_master_key = bambu
@@ -1556,7 +1556,7 @@ class TestAFCBoxTurtlerfidHandleReady:
     def test_shared_keys_fill_only_the_unset_ones(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch, ready=False,
                             options={"creality_key": "0a0b"})
-        rig.printer.add_object("AFC_rfid_keys",
+        rig.printer.add_object("AFC_RFID",
                                self._SharedKeys(b"bambu", b"shared", b"enc"))
         rig.unit._handle_ready()
         assert rig.unit.bambu_master_key == b"bambu"
@@ -2083,8 +2083,8 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStatus:
         rig.unit.cmd_AFC_BT_RFID_STATUS(gcmd)
         assert gcmd.messages == [(
             "respond_info",
-            "AFC_BT_RFID: no reader sections configured "
-            "([AFC_BoxTurtle_rfid <name>] with bus + lanes).")]
+            "AFC_BT_RFID: no readers configured "
+            "(rfid_reader<n>_bus and rfid_reader<n>_lanes in the unit section).")]
         assert rig.logged() == []
 
 
@@ -3843,3 +3843,56 @@ class TestBoxTurtleRfidModuleImportGuards:
             _exec_bt_rfid_with_blocked_import(monkeypatch, "extras.AFC_lane")
         assert str(exc_info.value).startswith(
             "Error trying to import AFC_lane, please rerun install-afc.sh")
+
+
+class TestAttach:
+    """rfid: True on a BoxTurtle builds the coordinator and its readers from rfid_ options."""
+
+    def test_attach_builds_the_coordinator_and_each_reader(self):
+        printer = BambuPrinter()
+        config = BambuConfig("AFC_BoxTurtle Turtle_1", printer, {
+            "rfid": True, "rfid_serial": BT_RFID_SERIAL, "rfid_tag_sweep_speed": 40.0,
+            "rfid_reader0_bus": 0, "rfid_reader0_lanes": "lane1, lane2",
+            "rfid_reader1_bus": 1, "rfid_reader1_lanes": "lane3, lane4"})
+        unit = BtRfidUnitName("Turtle_1")
+        coordinator = bt_rfid_mod.attach(unit, config)
+        assert isinstance(coordinator, AFC_BoxTurtle_rfid)
+        assert coordinator.serial_port == BT_RFID_SERIAL
+        assert coordinator.tag_sweep_speed == 40.0
+        assert coordinator.unit is unit
+        assert printer.lookup_object("AFC_BoxTurtle_rfid").members == [(coordinator, unit)]
+        readers = [(obj.name, obj.bus, obj.lanes) for obj in coordinator._own_readers]
+        assert readers == [("Turtle_1_reader0", 0, ["lane1", "lane2"]),
+                           ("Turtle_1_reader1", 1, ["lane3", "lane4"])]
+
+    def test_two_boxturtles_each_read_their_own_lanes(self):
+        printer = BambuPrinter()
+        coordinators = []
+        for name, lanes in (("Turtle_1", "lane1, lane2"), ("Turtle_2", "lane5, lane6")):
+            coordinators.append(bt_rfid_mod.attach(BtRfidUnitName(name), BambuConfig(
+                f"AFC_BoxTurtle {name}", printer, {
+                    "rfid": True, "rfid_serial": f"/dev/{name}",
+                    "rfid_reader0_bus": 0, "rfid_reader0_lanes": lanes})))
+        for coordinator in coordinators:
+            coordinator._handle_ready()
+        assert sorted(coordinators[0]._reader_by_lane) == ["lane1", "lane2"]
+        assert sorted(coordinators[1]._reader_by_lane) == ["lane5", "lane6"]
+        assert coordinators[1].serial_port == "/dev/Turtle_2"
+
+    def test_the_shared_section_fills_what_the_unit_leaves_out(self):
+        printer = BambuPrinter()
+        printer.fileconfig.add_section("AFC_RFID")
+        printer.fileconfig.set("AFC_RFID", "auto_spoolman_create", "True")
+        config = BambuConfig("AFC_BoxTurtle Turtle_1", printer, {
+            "rfid": True, "rfid_serial": BT_RFID_SERIAL})
+        coordinator = bt_rfid_mod.attach(BtRfidUnitName("Turtle_1"), config)
+        assert coordinator.auto_create is True
+
+
+class BtRfidUnitName:
+    """The unit attach is called for; its name and lanes are read."""
+
+    def __init__(self, name: str) -> None:
+        """:param name: the unit's name"""
+        self.name = name
+        self.lanes: Dict[str, Any] = {}

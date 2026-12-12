@@ -212,8 +212,7 @@ def _build_unit(values=None, coord=None):
     ams.lanes = {"lane1": FakeLane()}
     ams._spool_map = {"lane1": 0}
     coord = coord if coord is not None else FakeCoordinator()
-    ams._rfid_coord = coord
-    printer._objects["AFC_OpenAMS_rfid"] = coord
+    ams.rfid = coord
     return ams, coord
 
 
@@ -881,7 +880,7 @@ class TestWriteStagedByTheScan:
     scan above, with the same refusals as AFC_OAMS_RFID_SCAN."""
 
     def _setup(self, fields=([], [], ["aabb"]), reads=(BLANK,)):
-        from extras.AFC_OpenAMS_rfid import AFC_OpenAMS_rfid
+        from afc_lib.rfid.openams import AFC_OpenAMS_rfid
         ams, scan_coord = _build_unit(coord=FakeCoordinator(
             fields=[list(f) for f in fields], full_reads=list(reads)))
         lane = ams.lanes["lane1"]

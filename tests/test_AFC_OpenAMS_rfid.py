@@ -1,5 +1,5 @@
 """
-Unit tests for extras/AFC_OpenAMS_rfid.py.
+Unit tests for lib/src/afc_lib/rfid/openams.py.
 
 Covers the SPI register link, the per-reader section, the coordinator methods
 and the module entry points, complementing tests/test_AFC_OpenAMS_rfid_scan.py
@@ -16,9 +16,10 @@ import sys
 import types
 
 import pytest
+from types import SimpleNamespace
 
 import extras
-import extras.AFC_OpenAMS_rfid as oams_rfid
+import afc_lib.rfid.openams as oams_rfid
 import afc_lib.rfid.core as afc_rfid_mod
 from afc_lib.rfid.write import StageError
 from tests.conftest import CommandError, MockConfig, MockGCodeCommand, MockPrinter
@@ -37,9 +38,9 @@ CREALITY_BYTES = bytes([1, 2, 3, 4, 5, 6, 7, 8])
 CREALITY_ENC_BYTES = bytes(range(0xA0, 0xB0))
 
 NO_BAMBU_WARNING = ("AFC_OpenAMS_rfid: no bambu_master_key resolved (section "
-                    "option or [AFC_rfid_keys]). Bambu tags will not decode")
-NO_READERS_WARNING = ("AFC_OpenAMS_rfid: no [AFC_OpenAMS_rfid <name>] reader "
-                      "sections found. RFID reads will no-op")
+                    "option or [AFC_RFID]). Bambu tags will not decode")
+NO_READERS_WARNING = ("AFC_OpenAMS_rfid: no rfid_reader<n>_ options in the unit "
+                      "section, RFID reads will no-op")
 
 # A decodable Bambu-style read and its hand-derived slot_info.
 TAG_PLA = {
@@ -425,7 +426,7 @@ class TestAFCOpenAMSRfidReaderInit:
 # ── AFC_OpenAMS_rfid.__init__ ─────────────────────────────────────────────────
 
 class _SharedKeys:
-    """[AFC_rfid_keys] stand-in."""
+    """[AFC_RFID] stand-in."""
 
     def __init__(self):
         self.bambu_master_key = b"shared-bambu"
@@ -471,7 +472,7 @@ class TestAFCOpenAMSRfidInit:
 
     def test_shared_keys_fill_unset_section_keys(self):
         printer = MockPrinter()
-        printer._objects["AFC_rfid_keys"] = _SharedKeys()
+        printer._objects["AFC_RFID"] = _SharedKeys()
         coord, _ = _make_coord(printer, {"creality_key": CREALITY_HEX})
         assert coord.bambu_master_key == b"shared-bambu"
         # The section's own key wins over the shared one.
@@ -1161,26 +1162,25 @@ class TestAFCOpenAMSRfidCmdOamsRfidRead:
         gcmd.respond_info.assert_called_once_with("OpenAMS RFID: slot 0 -> None")
 
 
-# ── load_config / load_config_prefix ──────────────────────────────────────────
+# ── attach ────────────────────────────────────────────────────────────────────
 
-class TestLoadConfig:
-    def test_builds_the_coordinator(self):
+class TestAttach:
+    def test_rfid_true_builds_the_coordinator_and_its_readers(self, monkeypatch):
+        built = _install_bus(monkeypatch)
         printer = MockPrinter()
-        config = MockConfig(name="AFC_OpenAMS_rfid", printer=printer,
-                            values={**KEYS, "lane_slot_map": "lane4:0"})
-        coord = oams_rfid.load_config(config)
+        # Klipper's add_object, which this MockPrinter leaves out.
+        printer.add_object = printer._objects.__setitem__
+        config = MockConfig(name="AFC_OpenAMS AMS_1", printer=printer, values={
+            "rfid": True, "rfid_lane_slot_map": "lane4:0",
+            "rfid_reader0_slots": "0, 1", "rfid_reader1_slots": "2, 3"})
+        unit = SimpleNamespace(name="AMS_1", lanes={})
+        coord = oams_rfid.attach(unit, config)
         assert isinstance(coord, oams_rfid.AFC_OpenAMS_rfid)
         assert coord._lane_slot == {"lane4": 0}
-        assert printer._event_handlers == {"klippy:connect": [coord._on_connect]}
-
-
-class TestLoadConfigPrefix:
-    def test_builds_a_reader(self, monkeypatch):
-        built = _install_bus(monkeypatch)
-        config = MockConfig(name="AFC_OpenAMS_rfid RFID_B", printer=MockPrinter(),
-                            values={"slots": "2, 3"})
-        reader = oams_rfid.load_config_prefix(config)
+        assert coord.unit is unit
+        assert printer.lookup_object("AFC_OpenAMS_rfid").members == [(coord, unit)]
+        reader = coord._own_readers[1]
         assert isinstance(reader, oams_rfid.AFC_OpenAMS_rfid_reader)
-        assert reader.name == "RFID_B"
+        assert reader.name == "AMS_1_reader1"
         assert reader.slots == [2, 3]
-        assert reader.spi is built[0]["spi"]
+        assert reader.spi is built[1]["spi"]

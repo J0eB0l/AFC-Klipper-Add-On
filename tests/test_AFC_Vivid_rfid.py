@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_Vivid_rfid.py."""
+"""Unit tests for lib/src/afc_lib/rfid/vivid.py."""
 
 from __future__ import annotations
 
@@ -9,19 +9,19 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
+from types import SimpleNamespace
 
-from extras import AFC_Vivid_rfid as vivid_mod
+import afc_lib.rfid.vivid as vivid_mod
 import afc_lib.rfid.core as afc_rfid_mod
 import extras
-from extras.AFC_Vivid_rfid import (
+from afc_lib.rfid.vivid import (
     _VividSpiRegLink,
     AFC_Vivid_rfid,
     AFC_Vivid_rfid_reader,
-    load_config,
-    load_config_prefix,
+    attach,
 )
 from extras.AFC_lane import AssistActive, SpeedMode
-from extras.AFC_rfid_keys import AFC_rfid_keys
+from extras.AFC_RFID import AFC_RFID
 from afc_lib.rfid.readers import Mfrc522
 from tests.bambu_helpers import BambuConfig, BambuLogger, BambuPrinter, FakeGcmd, LogLine, Recorder
 
@@ -732,13 +732,13 @@ class TestAFCVividrfidOnReady:
     @staticmethod
     def _add_keys(rig: VividRig, values: Dict[str, Any]) -> None:
         """
-        Register a real [AFC_rfid_keys] section.
+        Register a real [AFC_RFID] section.
 
         :param rig: the rig whose printer gets it
         :param values: its options
         """
-        rig.printer.add_object("AFC_rfid_keys", AFC_rfid_keys(
-            BambuConfig("AFC_rfid_keys", rig.printer, values)))
+        rig.printer.add_object("AFC_RFID", AFC_RFID(
+            BambuConfig("AFC_RFID", rig.printer, values)))
 
     def test_on_ready_indexes_slots_to_readers(self, monkeypatch):
         rig = build_vivid(monkeypatch, ready=False,
@@ -768,8 +768,8 @@ class TestAFCVividrfidOnReady:
         rig.printer.send_event("klippy:ready")
         assert rig.unit._slot_reader == {}
         assert rig.logger.messages == [
-            ("warning", "AFC_Vivid_rfid: no [AFC_Vivid_rfid <name>] reader sections "
-                        "found, RFID reads disabled")]
+            ("warning", "AFC_Vivid_rfid: no rfid_reader<n>_ options in the unit section, "
+                        "RFID reads disabled")]
 
     def test_only_reader_sections_are_indexed(self, monkeypatch):
         rig = build_vivid(monkeypatch, ready=False, readers=(("reader0", "0, 1"),))
@@ -2290,29 +2290,54 @@ class TestAFCVividrfidGetStatus:
         assert rig.logger.messages == []
 
 
-class TestLoadConfig:
-    def test_load_config_builds_coordinator(self):
-        printer = BambuPrinter()
-        unit = load_config(BambuConfig("AFC_Vivid_rfid", printer,
-                                       {"lane_slot_map": "lane0:0"}))
-        assert isinstance(unit, AFC_Vivid_rfid)
-        assert unit.printer is printer
-        assert unit._lane_slot == {"lane0": 0}
-        assert printer.afc.logger.messages == []
+class TestAttach:
+    """rfid: True on a ViViD builds its own coordinator and readers from rfid_ options."""
 
+    @staticmethod
+    def _config(printer: BambuPrinter, name: str, cs: str) -> BambuConfig:
+        """:return BambuConfig: a ViViD section with RFID on and one reader"""
+        return BambuConfig(f"AFC_vivid {name}", printer, {
+            "rfid": True, "rfid_lane_slot_map": "lane0:0",
+            "rfid_reader0_cs_pin": cs, "rfid_reader0_slots": "0, 1"})
 
-class TestLoadConfigPrefix:
-    def test_load_config_prefix_builds_reader(self, monkeypatch):
+    def test_attach_builds_the_coordinator_and_its_readers(self, monkeypatch):
         bus = VividBus()
         install_vivid_bus(monkeypatch, bus)
         printer = BambuPrinter()
-        reader = load_config_prefix(BambuConfig(
-            "AFC_Vivid_rfid reader0", printer, {"cs_pin": "PA4", "slots": "0, 1"}))
-        assert isinstance(reader, AFC_Vivid_rfid_reader)
-        assert reader.name == "reader0"
-        assert reader.slots == [0, 1]
-        assert reader.spi is bus.spis[0]
+        config = self._config(printer, "ViViD_1", "PA4")
+        config._values.update({"rfid_reader1_cs_pin": "PA5", "rfid_reader1_slots": "2, 3"})
+        unit = SimpleNamespace(name="ViViD_1", lanes={})
+        coordinator = attach(unit, config)
+        assert isinstance(coordinator, AFC_Vivid_rfid)
+        assert coordinator.unit is unit
+        assert coordinator._lane_slot == {"lane0": 0}
+        first, second = coordinator._own_readers
+        assert (first.name, first.slots, first.spi) == ("ViViD_1_reader0", [0, 1], bus.spis[0])
+        assert (second.name, second.slots) == ("ViViD_1_reader1", [2, 3])
+        hub = printer.lookup_object("AFC_Vivid_rfid")
+        assert hub.members == [(coordinator, unit)]
         assert printer.afc.logger.messages == []
+
+    def test_two_vivids_each_get_a_coordinator(self, monkeypatch):
+        install_vivid_bus(monkeypatch, VividBus())
+        printer = BambuPrinter()
+        one = attach(SimpleNamespace(name="ViViD_1", lanes={}),
+                     self._config(printer, "ViViD_1", "PA4"))
+        two = attach(SimpleNamespace(name="ViViD_2", lanes={}),
+                     self._config(printer, "ViViD_2", "PB4"))
+        assert one is not two
+        assert [c for c, _u in printer.lookup_object("AFC_Vivid_rfid").members] == [one, two]
+        assert two._own_readers[0].name == "ViViD_2_reader0"
+
+    def test_a_lane_of_another_vivid_is_left_alone(self, monkeypatch):
+        install_vivid_bus(monkeypatch, VividBus())
+        printer = BambuPrinter()
+        coordinator = attach(SimpleNamespace(name="ViViD_1", lanes={"lane0": None}),
+                             self._config(printer, "ViViD_1", "PA4"))
+        coordinator._probe = {"lane": "lane0"}
+        coordinator._stage_read_begin(SimpleNamespace(name="lane9"), gcmd=None)
+        coordinator._stage_read_end(SimpleNamespace(name="lane9"), gcmd=None)
+        assert coordinator._probe == {"lane": "lane0"}
 
 
 def _exec_vivid_with_blocked_import(monkeypatch: pytest.MonkeyPatch, blocked: str) -> None:

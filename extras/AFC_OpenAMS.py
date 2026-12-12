@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from extras.AFC_extruder import AFCExtruder
     from extras.AFC_hub import afc_hub
     from extras.AFC_OAMS import AFC_OAMS
-    from extras.AFC_OpenAMS_rfid import AFC_OpenAMS_rfid
+    from afc_lib.rfid.openams import AFC_OpenAMS_rfid
     from extras.AFC_buffer import AFCFPSBuffer
     from kinematics.extruder import PrinterExtruder
 
@@ -785,7 +785,6 @@ class afcAMS(afcUnit):
         # the current insert (cleared on removal).
         self._rfid_scan_timers: Dict[str, Any] = {}
         self._rfid_scanned: set[str] = set()
-        self._rfid_coord: Optional[AFC_OpenAMS_rfid] = None
 
         try:
             from extras.temperature_oams import TemperatureOAMS
@@ -2923,14 +2922,11 @@ class afcAMS(afcUnit):
 
     def _rfid_coordinator(self) -> Optional[AFC_OpenAMS_rfid]:
         """
-        Resolve and cache the [AFC_OpenAMS_rfid] coordinator.
+        This unit's RFID coordinator, set up when its section says rfid: True.
 
-        :return AFC_OpenAMS_rfid: the coordinator, or None if not configured
+        :return AFC_OpenAMS_rfid: the coordinator, or None when RFID is off
         """
-        if self._rfid_coord is None:
-            self._rfid_coord = self.printer.lookup_object(
-                "AFC_OpenAMS_rfid", None)
-        return self._rfid_coord
+        return self.rfid
 
     def _rfid_scan_slot(self, coord: AFC_OpenAMS_rfid,
                         lane: AFCLane) -> Optional[int]:
@@ -3478,7 +3474,7 @@ class afcAMS(afcUnit):
                 f"OAMS: RFID tag {undecoded.get('uid', '?')} answers at this "
                 f"position but won't decode "
                 f"({undecoded.get('tag_type') or 'unknown type'}); check "
-                f"decode keys ([AFC_rfid_keys]) / tag format")
+                f"decode keys ([AFC_RFID]) / tag format")
         return None
 
     def _rfid_reposition_and_read(self, coord: Any, lane: AFCLane, slot: int,

@@ -19,12 +19,12 @@ import pytest
 
 import afc_lib.bambu.ams as unit_mod
 from extras import AFC_BambuAMS_bridge as bridge_mod
-from extras import AFC_BambuAMS_rfid as rfid_mod
-from extras import AFC_BoxTurtle_rfid as bt_rfid_mod
+import afc_lib.bambu.spoolman as rfid_mod
+import afc_lib.rfid.boxturtle as bt_rfid_mod
 from extras.AFC import State
 from afc_lib.bambu.ams import afcBambuAMS, bridge_slot_to_info, build_slot_map
 from extras.AFC_BambuAMS_bridge import BambuBridge, TcpPort
-from extras.AFC_BambuAMS_rfid import AFC_BambuAMS_RFID, BambuSpoolman
+from afc_lib.bambu.spoolman import AFC_BambuAMS_RFID, BambuSpoolman
 from extras.AFC_BridgeBox import afcBridgeBox
 from extras.AFC_functions import afcFunction
 from extras.AFC_lane import AFCLane, AFCLaneState
@@ -2312,6 +2312,9 @@ def make_bambu_unit(name: str = "Bambu_AMS_1", *,
                                     FakeHub(hub_name, virtual=virtual_hub))
     unit = afcBambuAMS(cfg)
     printer.add_object(cfg.get_name(), unit)
+    if unit.rfid is None and "rfid" not in opts:
+        # A test that made the Spoolman object first means every unit has rfid: True.
+        unit.rfid = printer.lookup_object("AFC_BambuAMS_rfid", None)
     specs = [LaneSpec(s, i) if isinstance(s, str) else s
              for i, s in enumerate(lanes)]
     built = []
@@ -2384,12 +2387,16 @@ def attach_bridge(unit: afcBambuAMS, bridge: Any) -> Any:
 
 # ── Spoolman ─────────────────────────────────────────────────────────────────
 
-def make_spoolman_section(printer: BambuPrinter,
-                          enabled: bool = True) -> AFC_BambuAMS_RFID:
-    """The [AFC_BambuAMS_rfid] object through its real ``__init__``, registered where units look it up."""
-    cfg = BambuConfig("AFC_BambuAMS_rfid", printer, {"enabled": enabled})
-    section = AFC_BambuAMS_RFID(cfg)
+def make_spoolman_section(printer: BambuPrinter) -> AFC_BambuAMS_RFID:
+    """
+    The AFC_BambuAMS_rfid object through its real ``__init__``, given to every Bambu unit as if
+    each had ``rfid: True``.
+    """
+    section = AFC_BambuAMS_RFID(printer)
     printer.add_object("AFC_BambuAMS_rfid", section)
+    for obj in list(printer._objects.values()):
+        if isinstance(obj, afcBambuAMS) and getattr(obj, "rfid", None) is None:
+            obj.rfid = section
     return section
 
 

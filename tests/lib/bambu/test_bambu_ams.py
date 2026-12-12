@@ -16,12 +16,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import pytest
 
 import afc_lib.bambu.ams as bambu_mod
-from extras import (
-    AFC_BambuAMS_bridge as bambu_bridge_mod,
-    AFC_BambuAMS_rfid,
-    AFC_BambuAMS_rfid as bambu_rfid,
-    AFC_BambuAMS_rfid as bambu_rfid_mod,
-)
+from extras import AFC_BambuAMS_bridge as bambu_bridge_mod
+import afc_lib.bambu.spoolman as AFC_BambuAMS_rfid
+import afc_lib.bambu.spoolman as bambu_rfid
+import afc_lib.bambu.spoolman as bambu_rfid_mod
 from afc_lib.bambu.ams import (
     _ams_box_logo,
     _ams_box_logo_error,
@@ -46,8 +44,8 @@ from afc_lib.bambu.ams import (
     unit_env,
 )
 from afc_lib.bambu.firmware import AmsFirmware, crc8, crc16
-from extras.AFC_BambuAMS_rfid import BambuSpoolman
-import extras.AFC_BambuAMS_rfid as rfid_mod
+from afc_lib.bambu.spoolman import BambuSpoolman
+import afc_lib.bambu.spoolman as rfid_mod
 from extras.AFC_lane import AFCLaneState
 from tests.bambu_helpers import (
     add_extruder,
@@ -1078,8 +1076,6 @@ def _p6_measuring_unit(monkeypatch: pytest.MonkeyPatch, *,
         unit.afc.spoolman = spoolman_url
     if section:
         make_bambu_spoolman(unit)
-    elif section is not None:
-        make_spoolman_section(printer, enabled=False)
     return unit
 
 
@@ -3465,8 +3461,7 @@ class TestAfcBambuAMSStartCapscan:
                       "nominal=1000 grams_written=460 grams_modelled=460"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. "
                      "Measured about 56% left -- roughly 460 g of a 1000 g "
-                     "spool; kept on the lane -- the Spoolman module "
-                     "([AFC_BambuAMS_rfid]) is off."),
+                     "spool; kept on the lane -- RFID is off (no rfid: True on its chain)."),
             ("info", "Bambu_AMS_1: applied tag to lane8: "
                      "Bambu PLA Basic"),
             ("debug", "Bambu_AMS_1: lane8 tag -- PLA Basic | color "
@@ -3533,7 +3528,7 @@ class TestAfcBambuAMSCmdAFCBambuCapscan:
              "Bambu_AMS_1 -- the AMS pulls the spool, re-reads the tag and "
              "measures remain%; check the slot's remain_pct in about a minute")
     WARNED = ("Bambu_AMS_1: lane8 is bound to Spoolman spool 164, "
-              "and with the Spoolman module ([AFC_BambuAMS_rfid]) off this "
+              "and with RFID off (no rfid: True on its chain) this "
               "measurement stays on the lane and is not written to that "
               "spool. AFC reloads a bound lane's weight from Spoolman at "
               "restart, so lane8 and spool 164 can disagree.")
@@ -3543,8 +3538,8 @@ class TestAfcBambuAMSCmdAFCBambuCapscan:
                  afc_spoolman: Optional[str]) -> List[LogLine]:
         """AFC_BAMBU_CAPSCAN LANE=lane8 on a real unit, the measurement sent."""
         printer = make_printer()
-        if section is not None:
-            make_spoolman_section(printer, enabled=section)
+        if section:
+            make_spoolman_section(printer)
         slots = [slot_info(0, present=False),
                  slot_info(1, material="PLA Basic", uid="d13fdb0e",
                            weight=1000)]
@@ -3574,10 +3569,6 @@ class TestAfcBambuAMSCmdAFCBambuCapscan:
     def test_no_capscan_warning_otherwise(self, section, spool_id,
                                           afc_spoolman):
         assert self._capscan(section, spool_id, afc_spoolman) == []
-
-    def test_enabled_false_counts_as_the_module_off(self):
-        assert self._capscan(False, 164, "http://spoolman:7912") == [
-            ("warning", self.WARNED)]
 
 
 class TestAfcBambuAMSCmdAFCBambuHeaterStart:
@@ -11677,8 +11668,7 @@ class TestAfcBambuAMSSyncLanes:
                       f"grams_modelled={grams}"),
             ("info", f"BambuAMS_2 lane19: tag read: PLA Matte [tag ECB61CD0]. "
                      f"Measured about {kept}% left -- roughly {grams} g of a "
-                     f"1000 g spool{why}; kept on the lane -- the Spoolman "
-                     f"module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool "
+                     f"1000 g spool{why}; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool "
                      f"109 was not updated.")]
         return lines
 
@@ -12052,8 +12042,7 @@ class TestAfcBambuAMSSyncLanes:
                          "(physical AMS measurement)")]
         return held + [
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
-                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- the Spoolman "
-                     "module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool 164 was not "
+                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 was not "
                      "updated.")]
 
     @SECTIONS
@@ -12130,8 +12119,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=732 grams_modelled=732"),
                 ("info", "Bambu_AMS_1 lane10: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "89% left -- roughly 732 g of a 1000 g spool; kept on the lane -- the "
-                         "Spoolman module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool 164 "
+                         "89% left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         writes = list(self._writes(unit))
         unit.logger.messages.clear()
@@ -12220,8 +12208,7 @@ class TestAfcBambuAMSSyncLanes:
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=732 grams_modelled=732"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
-                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- the Spoolman "
-                     "module ([AFC_BambuAMS_rfid]) is off.")]
+                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
         unit.logger.messages.clear()
         lane.spool_id, lane.weight = 163, 1000   # bound some other way
         self._frames(unit, 3)
@@ -12328,8 +12315,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=674 grams_modelled=674"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "82% left -- roughly 674 g of a 1000 g spool; kept on the lane -- the "
-                         "Spoolman module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool 164 "
+                         "82% left -- roughly 674 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         assert unit.get_status()["slots"][1]["remain_pct"] == 82
 
@@ -12389,8 +12375,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=617 grams_modelled=617"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag 7392020A]. Measured about "
-                         "75% left -- roughly 617 g of a 1000 g spool; kept on the lane -- the "
-                         "Spoolman module ([AFC_BambuAMS_rfid]) is off.")]
+                         "75% left -- roughly 617 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_a_removal_and_insert_survive_an_afc_core_that_cannot_answer(
             self, monkeypatch):
@@ -12478,8 +12463,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=658 grams_modelled=658"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "80% left -- roughly 658 g of a 1000 g spool; kept on the lane -- the "
-                         "Spoolman module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool 164 "
+                         "80% left -- roughly 658 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
 
     def test_a_capscan_answered_across_a_reconnect_still_adopts(
@@ -12506,8 +12490,7 @@ class TestAfcBambuAMSSyncLanes:
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=732 grams_modelled=732"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
-                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- the Spoolman "
-                     "module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool 164 was not updated.")]
+                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 was not updated.")]
 
     def test_a_record_that_gains_its_stamp_late_is_still_a_first_look(
             self, monkeypatch):
@@ -12750,8 +12733,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=518 grams_modelled=518"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- the "
-                         "Spoolman module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool 164 "
+                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         writes = list(self._writes(unit))
         unit.logger.messages.clear()
@@ -12836,8 +12818,7 @@ class TestAfcBambuAMSSyncLanes:
                 ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=None "
                           "res=None | record: mat=PLA Basic uid=d13fdb0e present=True)"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- the "
-                         "Spoolman module ([AFC_BambuAMS_rfid]) is off.")]
+                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     # A scan of bay 1 that ended with no new read and an unchanged record.
 
@@ -13071,7 +13052,7 @@ class TestAfcBambuAMSSyncLanes:
                 ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured full -- "
                          "roughly 952 g of a 1000 g spool (the AMS read 138%, meaning it "
                          "measures a little larger than a reference full spool); kept on the "
-                         "lane -- the Spoolman module ([AFC_BambuAMS_rfid]) is off, so Spoolman "
+                         "lane -- RFID is off (no rfid: True on its chain), so Spoolman "
                          "spool 163 was not updated.")]
         unit.logger.messages.clear()
         # ...and the capscan is not reported as unanswered when it ends.
@@ -13149,8 +13130,7 @@ class TestAfcBambuAMSSyncLanes:
                       "grams_written=952 grams_modelled=952"),
             ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured full -- roughly "
                      "952 g of a 1000 g spool (the AMS read 138%, meaning it measures a little "
-                     "larger than a reference full spool); kept on the lane -- the Spoolman "
-                     "module ([AFC_BambuAMS_rfid]) is off, so Spoolman spool 163 was not "
+                     "larger than a reference full spool); kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 163 was not "
                      "updated.")]
         lane.weight = 700
         unit.logger.messages.clear()
@@ -13300,8 +13280,7 @@ class TestAfcBambuAMSSyncLanes:
                 ("debug", "Bambu_AMS_1: lane14 -- 84% weighed at its material now it "
                           "is known: 691 g, not the 840 g written before the tag landed"),
                 ("info", "Bambu_AMS_1 lane14: tag read: PLA Matte [tag D13FDB0E]. Measured about "
-                         "84% left -- roughly 691 g of a 1000 g spool; kept on the lane -- the "
-                         "Spoolman module ([AFC_BambuAMS_rfid]) is off."),
+                         "84% left -- roughly 691 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain)."),
                 ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=5 res=1 | "
                           "record: mat=PLA Matte uid=d13fdb0e present=True)")]
         unit.logger.messages.clear()
@@ -13336,8 +13315,7 @@ class TestAfcBambuAMSSyncLanes:
                       "(material)"),
             ("info", "Bambu_AMS_1: applied tag to lane14: Bambu PLA Matte"),
             ("info", "Bambu_AMS_1 lane14: tag read: PLA Matte [tag D13FDB0E]. Measured about 84% "
-                     "left -- roughly 840 g of a 1000 g spool; kept on the lane -- the Spoolman "
-                     "module ([AFC_BambuAMS_rfid]) is off."),
+                     "left -- roughly 840 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain)."),
             ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=5 res=1 | "
                       "record: mat=PLA Matte uid=d13fdb0e present=True)")]
 
@@ -15438,7 +15416,7 @@ class TestAfcBambuAMSOpenScan:
             told = ("no Spoolman lookup has been made for D13FDB0E, so the measurement stays "
                     "on the lane only -- run AFC_BAMBU_SCAN LANE=lane8 to link it.")
         else:
-            told = "kept on the lane -- the Spoolman module ([AFC_BambuAMS_rfid]) is off."
+            told = "kept on the lane -- RFID is off (no rfid: True on its chain)."
         assert unit.logger.messages == [
             ("debug", "capsample unit=Bambu_AMS_1 slot=1 lane=lane8 spool=None material='PLA "
                       "Basic' density=1.24 pct_raw=63 radius_m=None circ_m=None save_r_m=None "
@@ -19118,19 +19096,13 @@ class TestAfcBambuAMSLogTagReadout:
             self, monkeypatch):
         # The measurement delegate is built without it.
         unit = self._unit(monkeypatch)
-        lookup = unit.printer.lookup_object
+        make_spoolman_section(unit.printer)
 
-        def _lookup(name: str, default: Any = None) -> Any:
-            """
-            :param name: the object asked for
-            :param default: returned when it is not there
-            :return Any: the object; the Spoolman section cannot be had
-            """
-            if name == "AFC_BambuAMS_rfid":
-                raise RuntimeError("section broken")
-            return lookup(name, default)
+        def _for_unit(_unit: Any) -> Any:
+            """:raises RuntimeError: the Spoolman object cannot serve the unit"""
+            raise RuntimeError("section broken")
 
-        monkeypatch.setattr(unit.printer, "lookup_object", _lookup)
+        monkeypatch.setattr(unit.rfid, "for_unit", _for_unit)
         unit._log_tag_readout(unit.lanes["lane12"], self._tag(meas_pct=90),
                               force=True)
         failed = ("Bambu_AMS_1: could not attach the Spoolman "
@@ -19144,17 +19116,12 @@ class TestAfcBambuAMSLogTagReadout:
             self, monkeypatch):
         # Looking the delegate up never raises into the readout.
         unit = self._unit(monkeypatch)
-        lookup, debug = unit.printer.lookup_object, unit.logger.debug
+        make_spoolman_section(unit.printer)
+        debug = unit.logger.debug
 
-        def _lookup(name: str, default: Any = None) -> Any:
-            """
-            :param name: the object asked for
-            :param default: returned when it is not there
-            :return Any: the object; the Spoolman section cannot be had
-            """
-            if name == "AFC_BambuAMS_rfid":
-                raise RuntimeError("section broken")
-            return lookup(name, default)
+        def _for_unit(_unit: Any) -> Any:
+            """:raises RuntimeError: the Spoolman object cannot serve the unit"""
+            raise RuntimeError("section broken")
 
         def _debug(message: str, **kwargs: Any) -> None:
             """
@@ -19165,7 +19132,7 @@ class TestAfcBambuAMSLogTagReadout:
                 raise OSError("log file gone")
             debug(message, **kwargs)
 
-        monkeypatch.setattr(unit.printer, "lookup_object", _lookup)
+        monkeypatch.setattr(unit.rfid, "for_unit", _for_unit)
         monkeypatch.setattr(unit.logger, "debug", _debug)
         unit._log_tag_readout(unit.lanes["lane12"], self._tag(meas_pct=90),
                               force=True)
@@ -21034,8 +21001,7 @@ class TestAfcBambuAMSGetStatus:
                 "spool is linked to the lane from it, so the measurement stays "
                 "on the lane only -- run AFC_BAMBU_SCAN LANE=lane8 to look it "
                 "up again." if section else
-                "kept on the lane -- the Spoolman module ([AFC_BambuAMS_rfid]) "
-                "is off.")
+                "kept on the lane -- RFID is off (no rfid: True on its chain).")
         assert unit.logger.messages == [
             self._carried(60, 4),
             self._verdict("mat=ABS uid=d13fdb0e"),
@@ -21221,7 +21187,7 @@ class TestAfcBambuAMSGetStatus:
                       "nominal=1000 grams_written=789 grams_modelled=789"),
             ("info", "HT lane23: tag read: PLA Basic. Measured about 96% left "
                      "-- roughly 789 g of a 1000 g spool; kept on the lane -- "
-                     "the Spoolman module ([AFC_BambuAMS_rfid]) is off.")]
+                     "RFID is off (no rfid: True on its chain).")]
 
     def test_the_latch_stops_a_retry_chaining(self, monkeypatch):
         # A retry that itself one-edges arrives back here with the latch set.
@@ -21388,7 +21354,7 @@ class TestAfcBambuAMSGetStatus:
                       "nominal=1000 grams_written=789 grams_modelled=789"),
             ("info", "HT lane23: tag read: PLA Basic. Measured about 96% left "
                      "-- roughly 789 g of a 1000 g spool; kept on the lane -- "
-                     "the Spoolman module ([AFC_BambuAMS_rfid]) is off.")]
+                     "RFID is off (no rfid: True on its chain).")]
         assert [(m, tb.strip().splitlines()[-1])
                 for m, tb in unit.logger.tracebacks] == [
             ("HT: could not attach the Spoolman module",
@@ -21588,8 +21554,7 @@ class TestAfcBambuAMSStatusApplyMeasurements:
                       "grams_written=460 grams_modelled=460"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. "
                      "Measured about 56% left -- roughly 460 g of a 1000 g "
-                     "spool; kept on the lane -- the Spoolman module "
-                     "([AFC_BambuAMS_rfid]) is off.")]
+                     "spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_a_verdict_read_that_raises_is_contained(self, monkeypatch):
         # A status pass never fails.
@@ -21808,8 +21773,7 @@ class TestAfcBambuAMSStatusApplyMeasurements:
             ("info", f"Bambu_AMS_1 {lane}: tag read: PLA Basic. Measured full "
                      f"-- roughly 1000 g of a 1000 g spool (the AMS read 142%, "
                      f"meaning it measures a little larger than a reference "
-                     f"full spool); kept on the lane -- the Spoolman module "
-                     f"([AFC_BambuAMS_rfid]) is off.")]
+                     f"full spool); kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_the_named_tray_gets_it_not_the_last_claimer(self, monkeypatch):
         # Slot 3 asked last and the unit measured tray 1: lane15 is not touched.
@@ -21991,8 +21955,7 @@ class TestAfcBambuAMSStatusApplyMeasurements:
                       "grams_modelled=460"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. "
                      "Measured about 56% left -- roughly 459 g of a 1000 g "
-                     "spool; kept on the lane -- the Spoolman module "
-                     "([AFC_BambuAMS_rfid]) is off.")]
+                     "spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_a_reading_nobody_waited_for_is_reported_once(self, monkeypatch):
         unit = self._capscan_unit(monkeypatch)
@@ -22148,8 +22111,7 @@ class TestAfcBambuAMSStatusApplyMeasurements:
                       "nominal=1000 grams_written=460 grams_modelled=460"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. "
                      "Measured about 56% left -- roughly 460 g of a 1000 g "
-                     "spool; kept on the lane -- the Spoolman module "
-                     "([AFC_BambuAMS_rfid]) is off.")]
+                     "spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
         return ([cls._no_scan_verdict(1, "PLA Basic", "d13fdb0e")]
                 + (adopted if stamped else [])
                 + [cls._no_scan_verdict(2, "-", "-")])
@@ -28686,51 +28648,36 @@ class TestAfcBambuAMSUnbindSpool:
 
 
 class TestAfcBambuAMSSpool:
-    """The Spoolman delegate: looked up once, on first use."""
+    """The Spoolman delegate: built on first use, for a unit with rfid: True."""
 
     def _rig(self, monkeypatch: pytest.MonkeyPatch, *,
-             section: Optional[bool] = None
-             ) -> Tuple[afcBambuAMS, List[str]]:
+             section: bool = False) -> afcBambuAMS:
         """
         :param monkeypatch: pytest's monkeypatch fixture
-        :param section: None for no [AFC_BambuAMS_rfid], else its ``enabled``
-        :return tuple: (the unit, the names the printer is asked for)
+        :param section: whether the unit has rfid: True
+        :return afcBambuAMS: the unit
         """
         unit = _p6_unit(monkeypatch, lanes=[LaneSpec("lane4", 0,
                                                      spool_id=7)])
-        if section is not None:
-            make_spoolman_section(unit.printer, enabled=section)
-        asked: List[str] = []
-        real = unit.printer.lookup_object
-
-        def lookup(name: str, default: Any = None) -> Any:
-            asked.append(name)
-            return real(name, default)
-        monkeypatch.setattr(unit.printer, "lookup_object", lookup)
-        return unit, asked
+        if section:
+            make_spoolman_section(unit.printer)
+        return unit
 
     def test_a_unit_that_skipped_init_reads_as_no_spoolman(self, monkeypatch):
         # The lazy state lives on the class, so it reads "not looked up, no delegate" before
         # anything has set it on the unit.
-        unit, _asked = self._rig(monkeypatch)
+        unit = self._rig(monkeypatch)
         assert "_spool_looked_up" not in vars(unit)
         assert unit._spool is None
         assert vars(unit)["_spool_looked_up"] is True
         assert unit.logger.messages == []
 
-    def test_the_lookup_happens_once_even_when_it_finds_nothing(
-            self, monkeypatch):
-        unit, asked = self._rig(monkeypatch)
-        assert unit._spool is None
-        assert unit._spool is None
-        assert asked == ["AFC_BambuAMS_rfid"]
-        assert unit.logger.messages == []
+    def test_a_delegate_that_cannot_be_built_is_survived(self, monkeypatch):
+        unit = self._rig(monkeypatch, section=True)
 
-    def test_a_broken_lookup_is_survived(self, monkeypatch):
-        def broken(_name: str, _default: Any = None) -> Any:
+        def broken(_unit: Any) -> Any:
             raise RuntimeError("printer objects not ready")
-        unit, _asked = self._rig(monkeypatch)
-        monkeypatch.setattr(unit.printer, "lookup_object", broken)
+        monkeypatch.setattr(unit.rfid, "for_unit", broken)
         assert unit._spool is None
         assert unit._spool_looked_up is True         # not retried every pass
         assert unit.logger.messages == [
@@ -28740,7 +28687,7 @@ class TestAfcBambuAMSSpool:
             "Bambu_AMS_1: could not attach the Spoolman module"]
 
     def test_the_delegate_is_built_and_bound_to_its_unit(self, monkeypatch):
-        unit, _asked = self._rig(monkeypatch, section=True)
+        unit = self._rig(monkeypatch, section=True)
         sp = unit._spool
         assert isinstance(sp, BambuSpoolman)
         assert sp._u is unit
@@ -28748,15 +28695,14 @@ class TestAfcBambuAMSSpool:
         assert unit.logger.messages == []
 
     def test_the_delegate_is_built_once_per_unit(self, monkeypatch):
-        unit, asked = self._rig(monkeypatch, section=True)
+        unit = self._rig(monkeypatch, section=True)
         assert unit._spool is unit._spool
-        assert asked == ["AFC_BambuAMS_rfid"]
         section = unit.printer.lookup_object("AFC_BambuAMS_rfid")
         assert section.get_status()["units"] == ["Bambu_AMS_1"]
         assert unit.logger.messages == []
 
     def test_two_units_get_their_own_memos(self, monkeypatch):
-        unit, _asked = self._rig(monkeypatch, section=True)
+        unit = self._rig(monkeypatch, section=True)
         other = make_bambu_unit("Bambu_AMS_2", printer=unit.printer,
                                 ams_index=1)
         assert unit._spool is not other._spool
@@ -28766,9 +28712,8 @@ class TestAfcBambuAMSSpool:
         assert unit.logger.messages == []
         assert other.logger.messages == []
 
-    def test_a_disabled_section_leaves_the_unit_with_no_delegate(
-            self, monkeypatch):
-        unit, _asked = self._rig(monkeypatch, section=False)
+    def test_a_unit_without_rfid_has_no_delegate(self, monkeypatch):
+        unit = self._rig(monkeypatch)
         assert unit._spool is None
         lane = unit.lanes["lane4"]
         unit._spoolman_sync(lane, {"index": 0}, gcmd="callback")
@@ -28788,8 +28733,7 @@ class TestAfcBambuAMSMeasure:
         assert unit._adopt_measured_remain(1, 63, "capscan", seq=1.0) is True
         assert unit._measure is not None
         assert unit._measure.spoolman_on is False
-        section = unit.printer.lookup_object("AFC_BambuAMS_rfid")
-        assert section.get_status()["units"] == []
+        assert unit.printer.lookup_object("AFC_BambuAMS_rfid", None) is None
         assert unit.logger.messages == [
             ("debug", "capsample unit=Bambu_AMS_1 slot=1 lane=lane8 spool=None "
                       "material='PLA Basic' density=1.24 pct_raw=63 "
@@ -28798,8 +28742,7 @@ class TestAfcBambuAMSMeasure:
                       "grams_modelled=518"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. "
                      "Measured about 63% left -- roughly 518 g of a 1000 g "
-                     "spool; kept on the lane -- the Spoolman module "
-                     "([AFC_BambuAMS_rfid]) is off.")]
+                     "spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_measure_is_the_spoolman_delegate_when_there_is_one(
             self, monkeypatch):
@@ -28810,16 +28753,10 @@ class TestAfcBambuAMSMeasure:
 
     def test_the_measure_object_is_built_once(self, monkeypatch):
         unit = _p6_measuring_unit(monkeypatch)
-        asked: List[str] = []
-        real = unit.printer.lookup_object
-        monkeypatch.setattr(unit.printer, "lookup_object",
-                            lambda name, default=None: (
-                                asked.append(name) or real(name, default)))
         first = unit._measure
         assert first is unit._measure is unit._measure
         assert first._u is unit
         assert first.spoolman_on is False
-        assert asked == ["AFC_BambuAMS_rfid"]
         assert unit.logger.messages == []
 
     def test_a_delegate_that_cannot_be_built_is_survived(self, monkeypatch):
@@ -29100,7 +29037,7 @@ class TestAfcBambuAMSAdoptMeasuredRemain:
                         f"{grams} g of a 1000 g spool; {tail}.")
 
     #: The tail of a summary with the Spoolman module off.
-    OFF = "kept on the lane -- the Spoolman module ([AFC_BambuAMS_rfid]) is off"
+    OFF = "kept on the lane -- RFID is off (no rfid: True on its chain)"
 
     @NO_SPOOLMAN
     def test_the_measurement_lands_without_spoolman(self, monkeypatch,

@@ -1257,8 +1257,8 @@ class BambuSpoolman:
         sid = getattr(lane, "spool_id", None)
         if not getattr(self, "spoolman_on", True):
             # No claim about Spoolman: nothing here talked to it.
-            went = ("kept on the lane -- the Spoolman module "
-                    "([AFC_BambuAMS_rfid]) is off"
+            went = ("kept on the lane -- RFID is off "
+                    "(no rfid: True on its chain)"
                     + (f", so Spoolman spool {sid} was not updated"
                        if sid not in (None, "", 0) else ""))
         elif not getattr(self._u, "sync_measured_to_spoolman", True):
@@ -1646,48 +1646,43 @@ class BambuSpoolman:
 
 class AFC_BambuAMS_RFID:
     """
-    The [AFC_BambuAMS_rfid] Klipper object.
+    The ``AFC_BambuAMS_rfid`` printer object: the Spoolman half of every Bambu unit with
+    ``rfid: True`` (written on its [AFC_BridgeBox] chain), made by the first such unit.
 
-    :param config: the Klipper config wrapper for the section
+    :param printer: the Klipper printer
     """
 
-    #: Class defaults so an object that skipped __init__ still works.
-    enabled: bool = True
+    #: Class default so an object that skipped __init__ still works.
     _units: set = frozenset()
 
-    def __init__(self, config: "ConfigWrapper") -> None:
+    def __init__(self, printer: Any) -> None:
         """
-        Read the section; per-unit helpers attach lazily.
+        Per-unit helpers attach lazily.
 
-        :param config: the [AFC_BambuAMS_rfid] section
+        :param printer: the Klipper printer
         """
-        self.printer = config.get_printer()
-        self.name = config.get_name().split()[-1]
-        # Read at least one option, or Klipper rejects a mixed-case section that reads nothing as
-        # "not a valid config section".
-        self.enabled = config.getboolean("enabled", True)
+        self.printer = printer
+        self.name = "AFC_BambuAMS_rfid"
         #: Names of the units that have asked for a delegate, so the status shows what is actually
         #: wired rather than just "configured".
         self._units: set = set()
+
     def get_status(self, eventtime: Optional[float] = None) -> dict:
         """
         Status for the API, and the only way to SEE this object.
 
         :param eventtime: reactor time (unused)
-        :return dict: enabled flag and the units currently delegating to us
+        :return dict: the units currently delegating to us
         """
-        return {"enabled": bool(self.enabled), "units": sorted(self._units)}
+        return {"units": sorted(self._units)}
 
     def for_unit(self, unit: Any) -> Optional[BambuSpoolman]:
         """
         Build the Spoolman delegate for one AMS unit.
 
         :param unit: the afcBambuAMS asking for its delegate
-        :return Optional[BambuSpoolman]: the delegate the unit's shims call through, or None when
-        the section is present but disabled
+        :return Optional[BambuSpoolman]: the delegate the unit's shims call through
         """
-        if not self.enabled:
-            return None
         try:
             self._units.add(str(getattr(unit, "name", unit)))
         except Exception:
@@ -1705,11 +1700,18 @@ def measurement_only(unit: Any) -> BambuSpoolman:
     return BambuSpoolman(unit, spoolman=False)
 
 
-def load_config(config: "ConfigWrapper") -> AFC_BambuAMS_RFID:
+def attach(unit: Any, config: "ConfigWrapper") -> AFC_BambuAMS_RFID:
     """
-    Klipper entry point for [AFC_BambuAMS_rfid].
+    Turn RFID on for a Bambu unit whose section says ``rfid: True``: the first such unit makes
+    the shared ``AFC_BambuAMS_rfid`` object, and every unit's Spoolman shims find it there.
 
-    :param config: the Klipper config wrapper
-    :return AFC_BambuAMS_RFID: the configured object
+    :param unit: the afcBambuAMS being configured
+    :param config: the unit's section (the Bambu half reads no rfid_ options)
+    :return AFC_BambuAMS_RFID: the shared object
     """
-    return AFC_BambuAMS_RFID(config)
+    printer = config.get_printer()
+    shared = printer.lookup_object("AFC_BambuAMS_rfid", None)
+    if shared is None:
+        shared = AFC_BambuAMS_RFID(printer)
+        printer.add_object("AFC_BambuAMS_rfid", shared)
+    return shared

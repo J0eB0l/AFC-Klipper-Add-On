@@ -79,6 +79,11 @@ class afcUnit:
         self.buffer_name                 = config.get('buffer', None)                                        # Buffer name(AFC_buffer) that belongs to this unit, can be overridden in AFC_stepper section
         self.environment_sensor          = config.get('environment_sensor', None)                            # Name of a temperature/humidity sensor section beside this unit, when it is not named after the unit
 
+        # RFID reader for this unit, set up from its rfid_ options when 'rfid: True' (see [AFC_RFID])
+        self.rfid: Any = None
+        if config.getboolean('rfid', False):
+            from afc_lib.rfid.units import attach as attach_rfid
+            self.rfid = attach_rfid(self, config)
         self.remember_spool              = config.getboolean('remember_spool', False)                        # Turns on/off ability to remember last ejected spool values for all lanes in this unit, can be overridden in AFC_stepper section
         # LED SETTINGS
         # All variables use: (R,G,B,W) 0 = off, 1 = full brightness. Setting value here overrides values set in AFC.cfg file

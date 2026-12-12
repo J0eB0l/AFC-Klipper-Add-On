@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, List, Mapping, Optional
 
-from extras.AFC_ACE2_rfid import AFC_ACE2_RFID, Ace2Link, _Ace2RegLink
+from afc_lib.rfid.ace2 import AFC_ACE2_RFID, Ace2Link, _Ace2RegLink
 from tests.ace_helpers import AceConfig, AcePrinter, DEFAULT, make_ace2_unit
 
 

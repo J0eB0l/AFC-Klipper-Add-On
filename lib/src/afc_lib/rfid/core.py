@@ -1967,15 +1967,15 @@ def resolve_rfid_keys(printer: Printer, bambu_master_key: Optional[bytes] = None
                       creality_key: Optional[bytes] = None,
                       creality_encryption_key: Optional[bytes] = None) -> Tuple:
     """
-    Fill any decode key a reader did not set from the shared ``[AFC_rfid_keys]``.
+    Fill any decode key a reader did not set from the shared ``[AFC_RFID]``.
 
-    :param printer: the Klipper printer object (for looking up AFC_rfid_keys)
+    :param printer: the Klipper printer object (for looking up AFC_RFID)
     :param bambu_master_key: reader's own Bambu key (bytes) or None
     :param creality_key: reader's own Creality key (bytes) or None
     :param creality_encryption_key: reader's own Creality enc key (bytes) or None
     :return tuple: (bambu, creality, creality_enc) as bytes/None after fallback
     """
-    shared = printer.lookup_object("AFC_rfid_keys", None)
+    shared = printer.lookup_object("AFC_RFID", None)
     if shared is None:
         return bambu_master_key, creality_key, creality_encryption_key
     return (bambu_master_key or getattr(shared, "bambu_master_key", None),

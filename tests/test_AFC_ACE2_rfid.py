@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_ACE2_rfid.py."""
+"""Unit tests for lib/src/afc_lib/rfid/ace2.py."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ import pytest
 
 from extras.AFC_ACE import ACETimeoutError
 from extras.AFC_ACE2 import afcACE2
-from extras.AFC_ACE2_rfid import AFC_ACE2_RFID, load_config
-import extras.AFC_ACE2_rfid as ace2_rfid_module
+from afc_lib.rfid.ace2 import AFC_ACE2_RFID, attach
+import afc_lib.rfid.ace2 as ace2_rfid_module
 from afc_lib.rfid.readers import decode_btt
 from afc_lib.rfid.write import StageError
 from tests.ace_helpers import (
@@ -197,7 +197,7 @@ class Ace2RfidMotion:
 
 class Ace2RfidTagScript:
     """
-    Stands in for read_tag in extras.AFC_ACE2_rfid: each call answers with the
+    Stands in for read_tag in afc_lib.rfid.ace2: each call answers with the
     next result (the last repeats). An exception instance is raised; a
     callable is called with the call's keywords and its result used. Records
     each link's reg index in .slots and each call's keywords in .calls.
@@ -629,11 +629,6 @@ class TestAFCACE2RFIDFollowsTheUnit:
         reader = make_ace2_rfid({}, ace2=None)
         assert reader.skip_factory_autostage is True
         assert reader.probe_restore_identify is False
-
-    def test_old_identify_retry_options_still_load(self):
-        reader = make_ace2_rfid({"identify_disable_retry": 0.5,
-                                 "identify_disable_max_tries": 60}, ace2=None)
-        assert reader.printer.reactor.pending == []
 
 
 class TestAFCACE2RFIDSlotForLane:
@@ -2892,14 +2887,25 @@ class TestAFCACE2RFIDCmdACERFIDScan:
                         "(spool #42)")])
 
 
-class TestLoadConfig:
-    def test_returns_instance(self):
+class TestAttach:
+    def test_rfid_true_builds_the_coordinator_bound_to_the_unit(self):
         printer = AcePrinter()
-        config = AceConfig("AFC_ACE2_rfid", printer, {"scan_seconds": 45})
-        reader = load_config(config)
+        config = AceConfig("AFC_ACE2 Ace2_1", printer, {"rfid": True, "rfid_scan_seconds": 45})
+        unit = object()
+        reader = attach(unit, config)
         assert type(reader) is AFC_ACE2_RFID
         assert reader.printer is printer
-        assert reader.scan_seconds == 45.0               # built from this section
+        assert reader.scan_seconds == 45.0               # built from the rfid_ options
+        assert reader.ace2_name == "AFC_ACE2 Ace2_1"
+        assert reader.unit is unit
+        assert printer.lookup_object("AFC_ACE2_rfid").members == [(reader, unit)]
+
+    def test_two_ace2s_each_get_a_coordinator_and_share_the_commands(self):
+        printer = AcePrinter()
+        one = attach(object(), AceConfig("AFC_ACE2 Ace2_1", printer, {"rfid": True}))
+        two = attach(object(), AceConfig("AFC_ACE2 Ace2_2", printer, {"rfid": True}))
+        assert one is not two
+        assert (one.ace2_name, two.ace2_name) == ("AFC_ACE2 Ace2_1", "AFC_ACE2 Ace2_2")
 
 
 class TestAFCACE2RFIDUntaggedDefaults:

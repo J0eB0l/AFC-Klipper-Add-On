@@ -5,7 +5,8 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
 # U1 RFID integration: reads spool data from Snapmaker U1's filament_detect
-# Klipper module and syncs to AFC lanes / Spoolman.
+# Klipper module and syncs to AFC lanes / Spoolman. Turned on by u1_reader: True
+# in [AFC_RFID], with its options written there as u1_<option>.
 
 from __future__ import annotations
 import json
@@ -49,13 +50,13 @@ class AFC_U1_RFID:
 
     def __init__(self, config: "ConfigWrapper") -> None:
         """
-        Configure the reader from its ``[AFC_U1_rfid]`` section.
+        Configure the reader from the ``u1_`` options of ``[AFC_RFID]``.
 
         Parses lane->channel maps, standalone scanner channels, auto-create
         options and the OpenRFID webhook grace, registers the
         ``afc/u1_rfid`` webhook endpoint, and defers wiring to ``klippy:ready``.
 
-        :param config: Klipper ConfigWrapper for the ``[AFC_U1_rfid]`` section.
+        :param config: the ``u1_`` options of ``[AFC_RFID]``, read as one section
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -74,27 +75,25 @@ class AFC_U1_RFID:
         self._backed_off: bool = False
         self._backoff_cycles: int = 0
         self._fd_cb_registered: bool = False
-        # [AFC_U1_rfid]
-        #   lane_channels: lane4:1, lane5:2, lane6:3   # tag -> assign to lane (alias 'channels')
-        #   scanner_channels: 0                         # tag -> stage next spool
-        #   scanner_auto_create: True   # create scanned spools in Spoolman (default False)
+        # [AFC_RFID]
+        #   u1_lane_channels: lane4:1, lane5:2, lane6:3   # tag -> assign to lane
+        #   u1_scanner_channels: 0                         # tag -> stage next spool
+        #   u1_scanner_auto_create: True   # create scanned spools in Spoolman (default False)
         self._cfg_channels: Dict[str, int] = {}
-        lane_chan_str = config.get('lane_channels', None)
-        if lane_chan_str is None:
-            lane_chan_str = config.get('channels', '')
+        lane_chan_str = config.get('lane_channels', '')
         for pair in lane_chan_str.split(','):
             pair = pair.strip()
             if not pair:
                 continue
             name, sep, ch = pair.partition(':')
             if not sep:
-                error_str = ("AFC_U1_rfid: 'lane_channels' entries must be "
+                error_str = ("AFC_RFID: 'u1_lane_channels' entries must be "
                              f"'lane:channel', got '{pair}'")
                 raise config.error(error_str)
             try:
                 self._cfg_channels[name.strip()] = int(ch.strip())
             except ValueError:
-                error_str = f"AFC_U1_rfid: bad channel number in '{pair}'"
+                error_str = f"AFC_RFID: bad channel number in u1_lane_channels entry '{pair}'"
                 raise config.error(error_str)
         # scanner_channels: standalone spool-scanner channels with no lane. A
         # scan stages the spool as next_spool_id for whichever lane loads next.
@@ -106,7 +105,7 @@ class AFC_U1_RFID:
             try:
                 self._cfg_scanner_channels.add(int(ch))
             except ValueError:
-                error_str = f"AFC_U1_rfid: bad scanner channel '{ch}'"
+                error_str = f"AFC_RFID: bad u1_scanner_channels channel '{ch}'"
                 raise config.error(error_str)
         # Scanner channels have no lane, so the lane-based auto-create lookup does not apply.
         self._scanner_auto_create = config.getboolean('scanner_auto_create', False)
@@ -1223,13 +1222,3 @@ class AFC_U1_RFID:
             "scanner_channels": sorted(self._scanner_channels),
             "last_reads": dict(getattr(self, "_tag_reads", {}) or {}),
         }
-
-
-def load_config(config: "ConfigWrapper") -> AFC_U1_RFID:
-    """
-    Klipper config hook: instantiate the U1 RFID reader.
-
-    :param config: Klipper config wrapper for the [AFC_U1_rfid] section.
-    :return AFC_U1_RFID: the instantiated reader.
-    """
-    return AFC_U1_RFID(config)

@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_U1_rfid.py."""
+"""Unit tests for afc_lib/rfid/u1.py, the U1 reader of [AFC_RFID]."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pytest
 
 from afc_lib.rfid.core import sync_rfid_to_spoolman
-from extras.AFC_U1_rfid import AFC_U1_RFID, load_config
-import extras.AFC_U1_rfid as u1_mod
+from afc_lib.rfid.u1 import AFC_U1_RFID
+import afc_lib.rfid.u1 as u1_mod
+from extras.AFC_RFID import AFC_RFID
 from tests.conftest import MockGCodeCommand
 from tests.bambu_helpers import (
     BambuConfig,
@@ -277,23 +278,13 @@ class TestAFCU1RFIDInit:
         assert reader._cfg_channels == {"lane4": 1, "lane5": 2}
         assert reader.logger.messages == []
 
-    def test_channels_alias_used_when_lane_channels_absent(self):
-        reader = make_u1_reader({"channels": "lane6:3"})
-        assert reader._cfg_channels == {"lane6": 3}
-        assert reader.logger.messages == []
-
-    def test_lane_channels_win_over_the_channels_alias(self):
-        reader = make_u1_reader({"lane_channels": "lane4:1", "channels": "lane6:3"})
-        assert reader._cfg_channels == {"lane4": 1}
-        assert reader.logger.messages == []
-
     def test_lane_channels_missing_separator_raises(self):
         printer = U1Printer()
         webhooks = U1Webhooks()
         with pytest.raises(configparser.Error) as err:
             make_u1_reader({"lane_channels": "lane4"}, printer=printer,
                            webhooks=webhooks)
-        assert str(err.value) == ("AFC_U1_rfid: 'lane_channels' entries must be "
+        assert str(err.value) == ("AFC_RFID: 'u1_lane_channels' entries must be "
                                   "'lane:channel', got 'lane4'")
         assert webhooks.endpoints == []
         assert printer._event_handlers == {}
@@ -303,7 +294,7 @@ class TestAFCU1RFIDInit:
         printer = U1Printer()
         with pytest.raises(configparser.Error) as err:
             make_u1_reader({"lane_channels": "lane4:x"}, printer=printer)
-        assert str(err.value) == "AFC_U1_rfid: bad channel number in 'lane4:x'"
+        assert str(err.value) == "AFC_RFID: bad channel number in u1_lane_channels entry 'lane4:x'"
         assert printer.afc.logger.messages == []
 
     def test_scanner_channels_parsed_with_blank_skipped(self):
@@ -315,7 +306,7 @@ class TestAFCU1RFIDInit:
         printer = U1Printer()
         with pytest.raises(configparser.Error) as err:
             make_u1_reader({"scanner_channels": "0, x"}, printer=printer)
-        assert str(err.value) == "AFC_U1_rfid: bad scanner channel 'x'"
+        assert str(err.value) == "AFC_RFID: bad u1_scanner_channels channel 'x'"
         assert printer.afc.logger.messages == []
 
     def test_scanner_lanes_and_flags(self):
@@ -2932,15 +2923,23 @@ class TestAFCU1RFIDGetStatus:
         assert reader.logger.messages == []
 
 
-class TestLoadConfig:
-    def test_returns_reader_instance(self):
+class TestBuiltByAFCRFID:
+    def test_u1_reader_reads_its_u1_options(self):
         printer = U1Printer()
         webhooks = U1Webhooks()
         printer.add_object("webhooks", webhooks)
-        reader = load_config(U1Config("AFC_U1_rfid", printer,
-                                      {"lane_channels": "lane4:1"}))
+        section = AFC_RFID(U1Config("AFC_RFID", printer,
+                                    {"u1_reader": True, "u1_lane_channels": "lane4:1"}))
+        reader = section.u1
         assert isinstance(reader, AFC_U1_RFID)
+        assert printer.lookup_object("AFC_U1_rfid") is reader
         assert reader.printer is printer
         assert reader._cfg_channels == {"lane4": 1}
         assert webhooks.endpoints == [("afc/u1_rfid", reader._handle_webhook_scan)]
         assert reader.logger.messages == []
+
+    def test_no_u1_reader_unless_asked(self):
+        printer = U1Printer()
+        section = AFC_RFID(U1Config("AFC_RFID", printer, {"u1_lane_channels": "lane4:1"}))
+        assert section.u1 is None
+        assert printer.lookup_object("AFC_U1_rfid", None) is None

@@ -6,7 +6,7 @@
 
 - Ensure you check the serial_port and ace_index settings in the <WORKDIR>/AFC/AFC_ACE2_1.cfg file (leaving serial_port as auto is fine).
 
-- Review the [AFC_ACE2_rfid] section if your unit has an RFID reader.
+- Set rfid: True in the unit section to read spool tags.
   
 - Ensure you add the correct serial information to the <WORKDIR>/AFC/mcu/TN2.cfg file
   

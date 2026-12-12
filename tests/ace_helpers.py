@@ -38,7 +38,7 @@ from extras.AFC_ACE import (MAX_PAYLOAD_SIZE, REQUEST_TIMEOUT, ACEConnection, AC
                             ACETimeoutError, afcACE)
 from extras.AFC_ACE2 import ACE2Connection, afcACE2
 # Uncomment below once RFID and spoolman creation support is added
-# from extras.AFC_ACE2_rfid import AFC_ACE2_RFID, Ace2Link, _Ace2RegLink
+# from afc_lib.rfid.ace2 import AFC_ACE2_RFID, Ace2Link, _Ace2RegLink
 from extras.AFC_lane import AFCLane, AFCLaneState
 from extras.temperature_ace import TemperatureACE
 

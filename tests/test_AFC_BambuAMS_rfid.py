@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_BambuAMS_rfid.py."""
+"""Unit tests for lib/src/afc_lib/bambu/spoolman.py."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pytest
 
-from extras import AFC_BambuAMS_rfid as rfid_mod
+import afc_lib.bambu.spoolman as rfid_mod
 import afc_lib.rfid.core as afc_rfid_mod
 import extras
 import afc_lib.rfid.core
 from afc_lib.bambu.ams import afcBambuAMS
-from extras.AFC_BambuAMS_rfid import _QuietInfo, AFC_BambuAMS_RFID, BambuSpoolman
+from afc_lib.bambu.spoolman import _QuietInfo, AFC_BambuAMS_RFID, BambuSpoolman
 from tests.bambu_helpers import (
     BambuConfig,
     BambuLogger,
@@ -67,8 +67,6 @@ def brfid_unit(monkeypatch: pytest.MonkeyPatch, name: str = "Bambu_AMS_1", *,
                         else FakeSpoolmanClient())
     unit = make_bambu_unit(name, printer=printer, lanes=lanes, slots=slots,
                            **kwargs)
-    if section is False:
-        make_spoolman_section(printer, enabled=False)
     make_bambu_spoolman(unit, section=bool(section), spoolman_url=spoolman,
                         inline=inline)
     unit.afc.spoolman = spoolman
@@ -2271,8 +2269,8 @@ class TestBambuSpoolmanSaySpoolSummary:
                      "on the lane only.")]
 
     @pytest.mark.parametrize("section, advised", [
-        (None, False), (False, False), (True, True),
-    ], ids=["no-section", "enabled-false", "section"])
+        (None, False), (True, True),
+    ], ids=["rfid-off", "rfid-on"])
     def test_the_bind_advice_needs_the_module(self, section, advised,
                                                monkeypatch):
         # With the module off nothing matches a UID, and the same line goes on to say the module is
@@ -2291,8 +2289,7 @@ class TestBambuSpoolmanSaySpoolSummary:
                     "AABBCCDD to a spool in Spoolman to track this reel.")
         else:
             line = (read + ". Measured about 63% left -- roughly 518 g of a "
-                    "1000 g spool; kept on the lane -- the Spoolman module "
-                    "([AFC_BambuAMS_rfid]) is off.")
+                    "1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")
         assert unit.logger.messages == [("info", line)]
 
     def test_a_module_that_is_off_names_the_spool_it_did_not_update(
@@ -2304,8 +2301,7 @@ class TestBambuSpoolmanSaySpoolSummary:
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic. Measured about "
                      "63% left -- roughly 518 g of a 1000 g spool; kept on "
-                     "the lane -- the Spoolman module ([AFC_BambuAMS_rfid]) is "
-                     "off, so Spoolman spool 164 was not updated.")]
+                     "the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 was not updated.")]
 
     # ── one reel's figure only ever comes down ──
 
@@ -3188,8 +3184,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
                             "1.24", pct, source, 1000, grams, f"{grams}"),
             ("info", f"Bambu_AMS_1 bay 0: tag read: PLA Basic. Measured about "
                      f"{pct}% left -- roughly {grams} g of a 1000 g spool; "
-                     f"kept on the lane -- the Spoolman module "
-                     f"([AFC_BambuAMS_rfid]) is off.")]
+                     f"kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_capscan_then_meas_seq_announces_once(self, monkeypatch):
         # The order that produced the duplicate on lane14.
@@ -3242,42 +3237,14 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
 
 
 class TestAFCBambuAMSRFIDInit:
-    """The section reads its one option, so Klipper accepts it."""
+    """The shared object starts serving no unit."""
 
-    class _TrackingConfig(BambuConfig):
-        """The section's config, recording which options were read."""
-
-        def __init__(self, printer: Any, values: Dict[str, Any]) -> None:
-            """
-            :param printer: the printer
-            :param values: the section's options
-            """
-            super().__init__("AFC_BambuAMS_rfid", printer, values)
-            self.reads: List[str] = []
-
-        def getboolean(self, option: str, *args: Any, **kwargs: Any) -> Any:
-            """:return Any: the option, recording the read"""
-            self.reads.append(option)
-            return super().getboolean(option, *args, **kwargs)
-
-    def test_the_section_reads_at_least_one_option(self, monkeypatch):
-        # Klipper's check_unused only finds a mixed-case section through access_tracking, which
-        # get_printer()/get_name() do not feed.
+    def test_a_new_object_serves_no_unit(self, monkeypatch):
         printer = make_printer(monkeypatch=monkeypatch)
-        cfg = self._TrackingConfig(printer, {})
-        section = AFC_BambuAMS_RFID(cfg)
-        assert cfg.reads == ["enabled"]
+        section = AFC_BambuAMS_RFID(printer)
         assert section.printer is printer
         assert section.name == "AFC_BambuAMS_rfid"
-        assert section.enabled is True
         assert section._units == set()
-
-    def test_enabled_is_read_from_the_section(self, monkeypatch):
-        printer = make_printer(monkeypatch=monkeypatch)
-        cfg = self._TrackingConfig(printer, {"enabled": False})
-        section = AFC_BambuAMS_RFID(cfg)
-        assert cfg.reads == ["enabled"]
-        assert section.enabled is False
 
 
 class TestAFCBambuAMSRFIDGetStatus:
@@ -3286,7 +3253,7 @@ class TestAFCBambuAMSRFIDGetStatus:
     def test_get_status_makes_the_object_visible(self, monkeypatch):
         # objects/list only lists objects with get_status.
         section = make_spoolman_section(make_printer(monkeypatch=monkeypatch))
-        assert section.get_status(0.0) == {"enabled": True, "units": []}
+        assert section.get_status(0.0) == {"units": []}
 
     def test_get_status_names_the_units_that_wired_up(self, monkeypatch):
         printer = make_printer(monkeypatch=monkeypatch)
@@ -3295,15 +3262,7 @@ class TestAFCBambuAMSRFIDGetStatus:
         ams = make_bambu_unit("Bambu_AMS_1", printer=printer)
         section.for_unit(ht)
         section.for_unit(ams)
-        assert section.get_status() == {
-            "enabled": True, "units": ["Bambu_AMS_1", "Bambu_AMS_HT_1"]}
-
-    def test_get_status_reports_a_disabled_section(self, monkeypatch):
-        # A disabled section claims no unit it never served.
-        printer = make_printer(monkeypatch=monkeypatch)
-        section = make_spoolman_section(printer, enabled=False)
-        section.for_unit(make_bambu_unit("Bambu_AMS_1", printer=printer))
-        assert section.get_status() == {"enabled": False, "units": []}
+        assert section.get_status() == {"units": ["Bambu_AMS_1", "Bambu_AMS_HT_1"]}
 
 
 class TestAFCBambuAMSRFIDForUnit:
@@ -3338,7 +3297,7 @@ class TestAFCBambuAMSRFIDForUnit:
         Re-import this module with afc_lib.rfid.core absent, as on a printer that never deployed it,
         and put everything back on exit.
         """
-        names = ("afc_lib.rfid.core", "extras.AFC_BambuAMS_rfid")
+        names = ("afc_lib.rfid.core", "afc_lib.bambu.spoolman")
         saved = {n: sys.modules[n] for n in names if n in sys.modules}
         # The import rebinds the package attributes too.
         saved_attrs = {n: getattr(extras, n.rsplit(".", 1)[1])
@@ -3349,7 +3308,7 @@ class TestAFCBambuAMSRFIDForUnit:
         blocker = TestAFCBambuAMSRFIDForUnit._NoAfcRfid()
         sys.meta_path.insert(0, blocker)
         try:
-            yield importlib.import_module("extras.AFC_BambuAMS_rfid")
+            yield importlib.import_module("afc_lib.bambu.spoolman")
         finally:
             sys.meta_path.remove(blocker)
             for n in names:
@@ -3371,17 +3330,6 @@ class TestAFCBambuAMSRFIDForUnit:
         again = section.for_unit(unit)
         assert again is not sp and again._u is unit
         assert section._units == {"Bambu_AMS_1"}
-        assert unit.logger.messages == []
-
-    def test_enabled_false_keeps_the_section_but_switches_spoolman_off(
-            self, monkeypatch):
-        printer = make_printer(monkeypatch=monkeypatch)
-        section = make_spoolman_section(printer, enabled=False)
-        unit = make_bambu_unit("Bambu_AMS_1", printer=printer)
-        unit.logger.messages.clear()
-        assert section.enabled is False
-        assert section.for_unit(unit) is None
-        assert section._units == set()
         assert unit.logger.messages == []
 
     def test_a_unit_that_cannot_be_named_is_still_served(self, monkeypatch):
@@ -3412,17 +3360,30 @@ class TestAFCBambuAMSRFIDForUnit:
             "Error when trying to import afc_lib.utils.ERROR_STR")
 
 
-class TestLoadConfig:
-    """Klipper's entry point builds the section object."""
+class TestAttach:
+    """A unit with rfid: True makes the shared object once, and every such unit gets it."""
 
-    def test_load_config_builds_the_object(self, monkeypatch):
+    def test_the_first_unit_makes_the_object_and_the_next_shares_it(self, monkeypatch):
         printer = make_printer(monkeypatch=monkeypatch)
-        section = rfid_mod.load_config(
-            BambuConfig("AFC_BambuAMS_rfid", printer, {}))
-        assert isinstance(section, AFC_BambuAMS_RFID)
-        assert section.printer is printer
-        assert section.enabled is True
-        assert section.get_status() == {"enabled": True, "units": []}
+        first = rfid_mod.attach(object(), BambuConfig("AFC_BambuAMS AMS_1", printer, {}))
+        assert isinstance(first, AFC_BambuAMS_RFID)
+        assert printer.lookup_object("AFC_BambuAMS_rfid") is first
+        assert rfid_mod.attach(object(), BambuConfig("AFC_BambuAMS AMS_2", printer, {})) is first
+        assert first.get_status() == {"units": []}
+
+    def test_a_unit_with_rfid_true_gets_the_object(self, monkeypatch):
+        printer = make_printer(monkeypatch=monkeypatch)
+        unit = make_bambu_unit("Bambu_AMS_1", printer=printer, values={"rfid": True})
+        assert unit.rfid is printer.lookup_object("AFC_BambuAMS_rfid")
+
+    def test_a_unit_without_rfid_gets_no_spoolman(self, monkeypatch):
+        printer = make_printer(monkeypatch=monkeypatch)
+        make_bambu_unit("Bambu_AMS_1", printer=printer, values={"rfid": True})
+        # Another unit's rfid: True does not reach this one.
+        other = make_bambu_unit("Bambu_AMS_2", printer=printer, ams_index=1,
+                                values={"rfid": False})
+        assert other.rfid is None
+        assert other._spool is None
 
 
 class TestBambuSpoolmanClass:

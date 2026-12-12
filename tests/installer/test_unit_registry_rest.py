@@ -369,8 +369,8 @@ class TestAce:
         assert additional_rows(unit, ctx, v2) == [
             "ACE Name : Ace2_1", "ACE Unit Type : V2_Pro"
         ]
-        assert "AFC_ACE2_rfid" in unit.message(ctx, v2)
-        assert "AFC_ACE2_rfid" not in unit.message(ctx, v1)
+        assert "rfid: True" in unit.message(ctx, v2)
+        assert "rfid: True" not in unit.message(ctx, v1)
 
     def test_on_select_forces_sensor_and_internal_buffer_and_fixes_the_name(self) -> None:
         unit = unit_for(ACE)

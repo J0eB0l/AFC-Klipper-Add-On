@@ -31,9 +31,8 @@ class AFC_autocal:
 
     def __init__(self, config: ConfigWrapper) -> None:
         """
-        Sets up the autocal module: wires up the two toggles (apply_stored_k and auto_calibrate, or
-        the ``enabled`` back-compat master that turns both on), registers the AFC/homing event
-        handlers, and adds the two manual gcode commands.
+        Sets up the autocal module: wires up the two toggles (apply_stored_k and auto_calibrate),
+        registers the AFC/homing event handlers, and adds the two manual gcode commands.
 
         :param config: The Klipper config object for the [AFC_autocal] section
         """
@@ -52,11 +51,8 @@ class AFC_autocal:
         self._managed_extruders: Set[str] = set()
         self._wrapped_extruders: Set[str] = set()
 
-        # 'enabled' is a back-compat master that defaults both on.
-        master = config.getboolean('enabled', None)
-        dflt = master if master is not None else False
-        self.apply_stored_k = config.getboolean('apply_stored_k', dflt)
-        self.auto_calibrate = config.getboolean('auto_calibrate', dflt)
+        self.apply_stored_k = config.getboolean('apply_stored_k', False)
+        self.auto_calibrate = config.getboolean('auto_calibrate', False)
         self.calibrate_gcode = config.get('calibrate_gcode', 'FLOW_CALIBRATE')
         # Suppress auto-calibration for this many seconds after klippy:ready so the startup prep
         # reconcile (which fires once prep_done flips) doesn't kick off a calibration.

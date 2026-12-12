@@ -162,7 +162,7 @@ max_temp: 70                # Klipper shuts down above this. Keep it above
 # color and temperatures on a tag go onto the lane with no extra setup.
 # The V1 reports no unique id per tag, so it does not create or match
 # Spoolman spools: set one by hand with SET_SPOOL_ID LANE=lane0 SPOOL_ID=n.
-# [AFC_ACE2_rfid] is for the ACE 2 Pro only; do not add it for a V1.
+# rfid: True is for the ACE 2 Pro only; do not set it for a V1.
 # AFC_ACE_RFID_DUMP UNIT=Ace_1 LANE=lane0 prints what the ACE read from a tag.--- end AFC_ACE_1.cfg ---
 --- AFC_Turtle_1.cfg ---
 placeholder

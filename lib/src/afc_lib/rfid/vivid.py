@@ -7,6 +7,12 @@
 # BigTreeTech MMS / ViViD RFID. Two MFRC522 readers share a Klipper SPI bus, told apart
 # by their CS pin, and each serves a pair of slots. There is no coil-enable GPIO: the
 # shared Mfrc522 class toggles the RF field per read through TxControlReg.
+#
+#   [AFC_vivid ViViD_1]
+#   rfid: True                              # other knobs as rfid_<option>
+#   rfid_reader0_cs_pin: ...                # each reader: cs_pin, spi_bus (or software SPI
+#   rfid_reader0_spi_bus: ...               # pins) and the slots it serves
+#   rfid_reader0_slots: 0, 1
 from __future__ import annotations
 import traceback
 from configparser import Error as error
@@ -20,6 +26,8 @@ except:
 
 from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
 from afc_lib.rfid.write import register_reader
+from afc_lib.rfid.config import PrefixedConfig, reader_indexes, unit_reader_config
+from afc_lib.rfid.hub import hub_for
 try: from afc_lib.rfid.core import (format_tag_summary, AFCUnitRFID,
                                   map_tag_to_slot_info, resolve_rfid_keys)
 except:
@@ -93,7 +101,7 @@ class _VividSpiRegLink:
 class AFC_Vivid_rfid_reader:
     """One MFRC522 reader on the ViViD, wrapping a Klipper ``MCU_SPI``.
 
-    Configured as ``[AFC_Vivid_rfid <name>]`` with ``cs_pin`` (+ ``spi_bus`` or
+    Configured as the unit's ``rfid_reader<n>_`` options: ``cs_pin`` (+ ``spi_bus`` or
     software-SPI pins) and the ``slots`` it serves. Two readers share one SPI bus
     and are told apart only by their CS pin.
     """
@@ -102,14 +110,14 @@ class AFC_Vivid_rfid_reader:
         """
         Build the MFRC522 SPI transport and parse the slots this reader serves.
 
-        :param config: Klipper config wrapper for the named reader section.
+        :param config: one reader's ``rfid_reader<n>_`` options, read as one section.
         """
         self.printer = config.get_printer()
         self.name = config.get_name().split()[-1]
         self.logger = self.printer.load_object(config, "AFC").logger
         # `bus` is imported here so the module loads without it in tests.
         try:
-            from . import bus
+            from extras import bus
         except (ImportError, ValueError):
             import bus
         self.spi = bus.MCU_SPI_from_config(config, _MFRC522_SPI_MODE, pin_option="cs_pin",
@@ -128,7 +136,7 @@ class AFC_Vivid_rfid_reader:
 
 
 class AFC_Vivid_rfid(AFCUnitRFID):
-    """Coordinator for the ViViD RFID readers. Configured as ``[AFC_Vivid_rfid]``.
+    """Coordinator for the ViViD RFID readers. Turned on with ``rfid: True`` in the ViViD unit section.
 
     Maps AFC lanes to physical slots, resolves each slot to its reader, and reads
     a lane's tag through the shared multi-manufacturer ``read_tag`` stack, syncing
@@ -141,12 +149,14 @@ class AFC_Vivid_rfid(AFCUnitRFID):
     ``VIVID_RFID_READ`` also does an on-demand read.
     """
 
-    def __init__(self, config: "ConfigWrapper") -> None:
+    def __init__(self, config: "ConfigWrapper", commands: Any = None) -> None:
         """
         Parse the coordinator config, build the lane/slot maps and register the
         stage-read event handlers and the ``VIVID_RFID_READ`` command.
 
-        :param config: Klipper config wrapper for the ``[AFC_Vivid_rfid]`` section.
+        :param config: the ViViD unit's ``rfid_`` options, read as one section.
+        :param commands: where the g-code commands register: Klipper's gcode when None, or
+            the type's RfidHub when each unit has a coordinator of its own
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -205,7 +215,11 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         self.printer.register_event_handler("klippy:ready", self._on_ready)
         self.printer.register_event_handler("afc_vivid:stage_read_begin", self._stage_read_begin)
         self.printer.register_event_handler("afc_vivid:stage_read_end", self._stage_read_end)
-        self.gcode.register_command(
+        # The unit this coordinator reads for, and its own readers, when attach made it.
+        self.unit: Any = None
+        self._own_readers: Optional[List[Any]] = None
+        cmds = commands if commands is not None else self.gcode
+        cmds.register_command(
             "VIVID_RFID_READ", self.cmd_VIVID_RFID_READ,
             desc="Read the ViViD RFID tag for a lane (LANE=) or slot (SLOT=) and "
                  "apply it to the lane / Spoolman")
@@ -221,9 +235,11 @@ class AFC_Vivid_rfid(AFCUnitRFID):
             self.printer, self.bambu_master_key, self.creality_key,
             self.creality_encryption_key)
         self._slot_reader = {}
-        for name, obj in self.printer.lookup_objects():
-            if (name.startswith("AFC_Vivid_rfid ")
-                and isinstance(obj, AFC_Vivid_rfid_reader)):
+        found = (self._own_readers if self._own_readers is not None else
+                 [obj for name, obj in self.printer.lookup_objects()
+                  if name.startswith("AFC_Vivid_rfid ")])
+        for obj in found:
+            if isinstance(obj, AFC_Vivid_rfid_reader):
                 for slot in obj.slots:
                     if slot in self._slot_reader:
                         self.logger.warning(
@@ -238,12 +254,20 @@ class AFC_Vivid_rfid(AFCUnitRFID):
                             serves=lambda ln, r=rdr: self._get_slot(ln) in r.slots)
         self._slot_lane = {slot: name for name, slot in self._lane_slot.items()}
         if not self._slot_reader:
-            self.logger.warning("AFC_Vivid_rfid: no [AFC_Vivid_rfid <name>] reader sections "
-                                "found, RFID reads disabled")
+            self.logger.warning("AFC_Vivid_rfid: no rfid_reader<n>_ options in the unit section, "
+                                "RFID reads disabled")
         else:
             readers = len({id(r) for r in self._slot_reader.values()})
             self.logger.info(f"AFC_Vivid_rfid: {len(self._slot_reader)} slot(s) mapped "
                              f"across {readers} reader(s)")
+
+    def _foreign(self, lane_name: Optional[str]) -> bool:
+        """
+        :param lane_name: a lane name from an event every ViViD's coordinator hears
+        :return bool: True when the lane is another unit's
+        """
+        return (self.unit is not None
+                and lane_name not in (getattr(self.unit, "lanes", None) or {}))
 
     def _get_slot(self, lane_name: str) -> Optional[int]:
         """
@@ -432,6 +456,8 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         :param lane: The AFC lane whose load feed is starting.
         :param gcmd: Command context the load feed runs through.
         """
+        if self._foreign(getattr(lane, "name", None)):
+            return
         self._cancel_poll(gcmd=gcmd)
         if not self.stage_read:
             return
@@ -809,6 +835,8 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         :param lane: The AFC lane whose load feed finished.
         :param gcmd: Command context the load feed ran through.
         """
+        if self._foreign(getattr(lane, "name", None)):
+            return
         p = self._probe
         if (p is not None
             and not p.get("read_ok")):
@@ -902,23 +930,23 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         }
 
 
-def load_config(config: "ConfigWrapper") -> AFC_Vivid_rfid:
-    """
-    Klipper entry point for the bare ``[AFC_Vivid_rfid]`` section, the one
-    coordinator that ties the per-reader sections to lanes.
 
-    :param config: Klipper config wrapper for the section.
-    :return AFC_Vivid_rfid: The coordinator object.
+def attach(unit: Any, config: "ConfigWrapper") -> AFC_Vivid_rfid:
     """
-    return AFC_Vivid_rfid(config)
+    Turn RFID on for a ViViD whose section says ``rfid: True``: its ``rfid_`` options build
+    the unit's own coordinator, and each ``rfid_reader<n>_`` group one of its readers. Every
+    ViViD's coordinator joins the ``AFC_Vivid_rfid`` hub, which carries the commands and the status.
 
-
-def load_config_prefix(config: "ConfigWrapper") -> AFC_Vivid_rfid_reader:
+    :param unit: the ViViD being configured
+    :param config: the unit's section
+    :return AFC_Vivid_rfid: the unit's coordinator
     """
-    Klipper entry point for a named ``[AFC_Vivid_rfid <name>]`` section: one
-    physical MFRC522 reader serving a pair of slots.
-
-    :param config: Klipper config wrapper for the named reader section.
-    :return AFC_Vivid_rfid_reader: The reader object.
-    """
-    return AFC_Vivid_rfid_reader(config)
+    hub = hub_for(config.get_printer(), "AFC_Vivid_rfid", "ViViD")
+    coordinator = AFC_Vivid_rfid(unit_reader_config(config, "AFC_Vivid_rfid"), commands=hub)
+    coordinator.unit = unit
+    coordinator._own_readers = [
+        AFC_Vivid_rfid_reader(PrefixedConfig(config, f"rfid_reader{idx}_",
+                                     f"AFC_Vivid_rfid {unit.name}_reader{idx}"))
+        for idx in reader_indexes(config)]
+    hub.add(coordinator, unit)
+    return coordinator

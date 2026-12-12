@@ -29,6 +29,8 @@ except:
 from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
 from extras.AFC_ACE import ACETimeoutError
 from afc_lib.rfid.write import StageError, register_reader
+from afc_lib.rfid.config import unit_reader_config
+from afc_lib.rfid.hub import hub_for
 try: from afc_lib.rfid.core import (sync_rfid_to_spoolman, apply_filament_defaults,
                                   build_filament_name, prompt_hold_spool,
                                   dismiss_prompt, AFCUnitRFID,
@@ -331,13 +333,15 @@ class _StageCmd:
 
 class AFC_ACE2_RFID(AFCUnitRFID):
     """Reads ACE 2 Pro spool tags via the firmware passthrough and applies them
-    to AFC lanes. Configure with ``[AFC_ACE2_rfid]``."""
+    to AFC lanes. Turned on with ``rfid: True`` in the ACE 2 unit section."""
 
-    def __init__(self, config: "ConfigWrapper") -> None:
+    def __init__(self, config: "ConfigWrapper", commands: Any = None) -> None:
         """
         Set up the ACE2 RFID section: keys, options, lane map and commands.
 
-        :param config: the [AFC_ACE2_rfid] section
+        :param config: the ACE 2 unit's ``rfid_`` options, read as one section
+        :param commands: where the g-code commands register: Klipper's gcode when None, or
+            the type's RfidHub when each unit has a coordinator of its own
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -373,8 +377,6 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         # If the parked read misses, retract in small steps up to this total; 0 disables it.
         self.stage_recenter_max = config.getfloat("stage_recenter_max", 42.0, minval=0.0)
         self.stage_recenter_step = config.getfloat("stage_recenter_step", 3.0, minval=0.5)
-        # Deprecated, still read so existing configs don't fail on an unused option.
-        self.stage_read_chunk = config.getfloat("stage_read_chunk", 25.0, minval=2.0)
         # Only an idle, hub-staged sibling is moved, never during a print; when off, the
         # console asks the user to turn the sibling spool by hand.
         self.auto_tag_adjust = config.getboolean("auto_tag_adjust", True)
@@ -384,9 +386,6 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         # Two slots share one reader, so a UID matching the loaded sibling's tag is rejected.
         self.shared_reader_dedup = config.getboolean("shared_reader_dedup", True)
         self._slot_uid: Dict[int, str] = {}
-        # Deprecated, still read so existing configs don't fail on an unused option.
-        config.getfloat("identify_disable_retry", 0.5, minval=0.05)
-        config.getint("identify_disable_max_tries", 60, minval=1)
         # Restore factory identify after each read; unset, only when the unit
         # leaves the factory autostage on (see probe_restore_identify).
         self._restore_identify = config.getboolean("restore_identify", None)
@@ -429,14 +428,18 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         self.printer.register_event_handler("afc_ace:stage_probe_end", self._stage_probe_end)
         # No digit in the command names: Klipper parses a token like "ACE2" as a
         # G/M-style command ("Unknown command ACE2").
-        self.gcode.register_command(
+        # The unit this coordinator reads for, and its own readers, when attach made it.
+        self.unit: Any = None
+        self._own_readers: Optional[List[Any]] = None
+        cmds = commands if commands is not None else self.gcode
+        cmds.register_command(
             "ACE_RFID_READ", self.cmd_ACE_RFID_READ,
             desc="Read the ACE 2 Pro RFID tag for a lane (LANE=) or slot (SLOT=)")
-        self.gcode.register_command(
+        cmds.register_command(
             "ACE_RFID_SCAN", self.cmd_ACE_RFID_SCAN,
             desc="Scan a scanner lane's RFID for a presented tag and stage it as "
                  "the next spool id (LANE=, optional SECONDS=)")
-        self.gcode.register_command(
+        cmds.register_command(
             "ACE_RFID_BLOCKS", self.cmd_ACE_RFID_BLOCKS,
             desc="Dump raw MIFARE blocks of a Bambu tag (LANE=/SLOT=, optional "
                  "BLOCKS=5,16), shows color count + second color for dual-color")
@@ -502,9 +505,12 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                     self.logger.error("ACE2 RFID: re-enable identify failed",
                                       traceback=traceback.format_exc())
 
+        # A unit's name keeps each ACE 2's slots apart when more than one has RFID.
+        unit = getattr(self.unit, "name", None)
+        key, label = (f"ace2:{unit}:", f"ACE2 Pro {unit} ") if unit else ("ace2:", "ACE2 Pro ")
         for slot in range(n):
             register_reader(
-                self.printer, f"ace2:slot{slot}", f"ACE2 Pro slot {slot}",
+                self.printer, f"{key}slot{slot}", f"{label}slot {slot}",
                 self, lambda s=slot: _open(s),
                 prepare=lambda link, s=slot: _prepare(link, s),
                 release=lambda link, s=slot: _release(link, s),
@@ -718,8 +724,6 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         r = getattr(self, "reactor", None)
         if r is not None:
             r.pause(r.monotonic() + seconds)
-
-    # The unit's auto_spoolman_create wins; [AFC_ACE2_rfid]'s is the fallback.
 
     def read_lane(self, lane_name: str, gcmd: AFCGcmd) -> Optional[dict]:
         """
@@ -1581,12 +1585,22 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         Ensures the reader is down and puts a retracted sister back, then
         restores feed assist, which stays off through the remaining feed.
 
-        :param lane: the lane that was staged (unused)
+        :param lane: the lane that was staged
         :param ctx: shared staging context (unused)
         """
+        if self._foreign(getattr(lane, "name", None)):
+            return
         self._safe_probe_teardown()
         self._restore_sister()
         self._restore_assist()
+
+    def _foreign(self, lane_name: Optional[str]) -> bool:
+        """
+        :param lane_name: a lane name from an event every ACE 2's coordinator hears
+        :return bool: True when the lane is another unit's
+        """
+        return (self.unit is not None
+                and lane_name not in (getattr(self.unit, "lanes", None) or {}))
 
     def _is_printing(self) -> bool:
         """
@@ -2381,12 +2395,20 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             f'{f.get("type", "")}{((f" (spool #{nid})") if nid else "")}')
 
 
-def load_config(config: "ConfigWrapper") -> AFC_ACE2_RFID:
-    """
-    Klipper entry point that builds the ACE2 RFID coordinator when this
-    module's config section is loaded from the printer config.
 
-    :param config: Klipper config section for this module
-    :return AFC_ACE2_RFID: The configured RFID coordinator object
+def attach(unit: Any, config: "ConfigWrapper") -> AFC_ACE2_RFID:
     """
-    return AFC_ACE2_RFID(config)
+    Turn RFID on for an ACE 2 whose section says ``rfid: True``: its ``rfid_`` options build the
+    unit's own coordinator, bound to this unit. Every ACE 2's coordinator joins the
+    ``AFC_ACE2_rfid`` hub, which carries the commands and the status.
+
+    :param unit: the ACE 2 being configured
+    :param config: the unit's section
+    :return AFC_ACE2_RFID: the unit's coordinator
+    """
+    hub = hub_for(config.get_printer(), "AFC_ACE2_rfid", "ACE 2")
+    coordinator = AFC_ACE2_RFID(unit_reader_config(config, "AFC_ACE2_rfid"), commands=hub)
+    coordinator.unit = unit
+    coordinator.ace2_name = config.get_name()
+    hub.add(coordinator, unit)
+    return coordinator

@@ -24,7 +24,7 @@
 #      run it once for every lane.
 #
 # Firmware: the stock ACE 2 firmware runs everything in this file except
-# the RFID section below and feed speeds above 100 mm/s. Both need the AFC
+# RFID (rfid: True below) and feed speeds above 100 mm/s. Both need the AFC
 # build of the firmware in Firmwares/ACE2. Flash it over USB with
 # Firmwares/ACE2/ace2-ota-update.py, following
 # 'Firmwares/ACE2/installation instructions.md'. Stop Klipper while you
@@ -83,8 +83,8 @@ extruder: extruder          # the [AFC_extruder] fed; a lane can override
 # skip_factory_autostage turns the unit's factory identify off on every
 # slot, which skips its slow factory insert cycle; AFC then stages an
 # insert itself, feeding stage_initial_dist mm into the unit plus dist_hub.
-# With [AFC_ACE2_rfid] the tag is read on the way; without it, or with its
-# disable_rfid, the insert is one plain feed. False leaves staging to the
+# With rfid: True the tag is read on the way; without it, or with
+# rfid_disable_rfid, the insert is one plain feed. False leaves staging to the
 # unit's firmware.
 #skip_factory_autostage: True
 #stage_initial_dist: 500
@@ -112,8 +112,64 @@ extruder: extruder          # the [AFC_extruder] fed; a lane can override
 
 # ---- Spoolman ----
 # Create a Spoolman spool when an RFID tag matches none. Needs Spoolman
-# and the [AFC_ACE2_rfid] section below.
+# and rfid: True below. Unset, [AFC_RFID]'s auto_spoolman_create is used.
 #auto_spoolman_create: False
+
+# ---- RFID (optional) ----
+# Reads spool tags with the ACE 2's own readers, puts the material, color
+# and temperatures on the lane, and finds its Spoolman spool by the tag's
+# id (or creates one, with auto_spoolman_create). Decodes Bambu, Anycubic,
+# Creality, Snapmaker, Elegoo, BTT, QIDI, TigerTag, OpenSpool, OpenTag3D and
+# SpoolEase tags. Needs the AFC firmware (see the top of this file).
+# Without rfid: True the unit runs its own slower insert cycle and its
+# lanes get no tag data. Set it on each ACE 2 that should read tags. With
+# more than one, name the lane (LANE=) or unit (UNIT=) in the RFID commands.
+#rfid: True
+#
+# Bambu and Creality CFS tags need decode keys, set once for every reader
+# in an [AFC_RFID] section (bambu_master_key, creality_key,
+# creality_encryption_key). AFC does not ship them. Every other tag reads
+# without one, and any tag still reads its id.
+#
+#rfid_disable_rfid: False        # True stops all automatic reads;
+                                 # ACE_RFID_READ still works
+#
+# Two slots share each reader (unit: slots 1+2 and 3+4), so a read can
+# catch the neighbor's tag. rfid_shared_reader_dedup rejects a tag already
+# read on the neighbor. rfid_auto_tag_adjust backs a parked neighbor (never
+# one loaded in a tool, never while printing) off by
+# rfid_auto_tag_adjust_dist mm to move its tag away, then feeds it back.
+#rfid_shared_reader_dedup: True
+#rfid_auto_tag_adjust: True
+#rfid_auto_tag_adjust_dist: 75
+#
+# Staging read. While the unit stages an insert (skip_factory_autostage
+# above), AFC reads the tag on the way: it feeds at rfid_stage_scan_speed
+# mm/s (90 at most) for the first rfid_stage_scan_dist mm while polling
+# the reader, and stops to read when a tag answers.
+#rfid_stage_read: True           # False reads the tag once staged instead
+#rfid_stage_scan_dist: 600
+#rfid_stage_scan_speed: 25
+#
+# Scanning: hold a spool's tag to a lane's reader and run
+# ACE_RFID_SCAN LANE=lane0 SECONDS=30. With Spoolman, the tag's spool
+# becomes the spool for the next lane you load. rfid_scanner_lanes marks
+# the lanes you scan with; with only one listed, LANE= can be left out.
+#rfid_scanner_lanes: lane0
+#rfid_scan_seconds: 30
+#rfid_scan_interval: 0.3         # seconds between reads
+#rfid_scanner_confirm_reads: 2   # same tag this many reads in a row
+#
+# Leave rfid_lane_slot_map unset: the unit supplies each lane's slot. Set,
+# only the lanes listed are read, as lane:slot with slot 0-3 (one less
+# than in unit:).
+#rfid_lane_slot_map: lane0:0, lane1:1, lane2:2, lane3:3
+#
+# Read retries, reader timing and more staging options are described
+# where afc_lib/rfid/ace2.py reads them; write each as rfid_<option>.
+# Leave them unless debugging.
+#
+# Read a tag by hand: ACE_RFID_READ LANE=lane0
 
 # One lane per ACE 2 slot. unit: is <unit name>:<slot 1-4>. map: is the
 # T# that selects the lane. Lane names and T#s must not repeat across your
@@ -181,73 +237,7 @@ ace_unit: CustomName2            # the [AFC_ACE2] section name
 min_temp: 0
 max_temp: 85                # Klipper shuts down above this, so keep it
                             # well above max_dryer_temperature
-
-
-# ---- RFID (optional) ----
-# Reads spool tags with the ACE 2's own readers, puts the material, color
-# and temperatures on the lane, and finds its Spoolman spool by the tag's
-# id (or creates one, with auto_spoolman_create). Decodes Bambu, Anycubic,
-# Creality, Snapmaker, Elegoo, BTT, QIDI, TigerTag, OpenSpool, OpenTag3D and
-# SpoolEase tags. Needs the AFC firmware (see the top
-# of this file). Without this section the unit runs its own slower insert
-# cycle and its lanes get no tag data.
-# Klipper takes only one [AFC_ACE2_rfid], and it serves one ACE 2: the one
-# named in ace2_object, or the first [AFC_ACE2] it finds.
-#[AFC_ACE2_rfid]
-#ace2_object: AFC_ACE2 CustomName2
-#
-# Decode keys, 32 hex characters each. AFC does not ship them. Bambu tags
-# need bambu_master_key, the Bambu RFID master key published by the
-# Bambu-Research-Group RFID-Tag-Guide project. Creality CFS tags need both
-# creality keys, the two AES keys from the published CFS tag research
-# (DnG-Crafts cfs-programmer).
-# Anycubic, Snapmaker, Elegoo, QIDI, TigerTag, OpenSpool (what most phone
-# apps write), OpenTag3D and SpoolEase tags need no key, and any tag still
-# reads its id without one. A key left out here is taken from a shared
-# [AFC_rfid_keys] section, if you have one.
-#bambu_master_key: <32 hex characters>
-#creality_key: <32 hex characters>
-#creality_encryption_key: <32 hex characters>
-#
-#auto_spoolman_create: False     # True here or on the unit turns it on
-#disable_rfid: False             # True stops all automatic reads;
-                                 # ACE_RFID_READ still works
-#
-# Two slots share each reader (unit: slots 1+2 and 3+4), so a read can
-# catch the neighbor's tag. shared_reader_dedup rejects a tag already read
-# on the neighbor. auto_tag_adjust backs a parked neighbor (never one
-# loaded in a tool, never while printing) off by auto_tag_adjust_dist mm
-# to move its tag away, then feeds it back.
-#shared_reader_dedup: True
-#auto_tag_adjust: True
-#auto_tag_adjust_dist: 75
-#
-# Staging read. While the unit stages an insert (its
-# skip_factory_autostage above), AFC reads the tag on the way: it feeds at
-# stage_scan_speed mm/s (90 at most) for the first stage_scan_dist mm
-# while polling the reader, and stops to read when a tag answers.
-#stage_read: True                # False reads the tag once staged instead
-#stage_scan_dist: 600
-#stage_scan_speed: 25
-#
-# Scanning: hold a spool's tag to a lane's reader and run
-# ACE_RFID_SCAN LANE=lane0 SECONDS=30. With Spoolman, the tag's spool
-# becomes the spool for the next lane you load. scanner_lanes marks the
-# lanes you scan with; with only one listed, LANE= can be left out.
-#scanner_lanes: lane0
-#scan_seconds: 30
-#scan_interval: 0.3              # seconds between reads
-#scanner_confirm_reads: 2        # same tag this many reads in a row
-#
-# Leave lane_slot_map unset: the unit supplies each lane's slot. Set, only
-# the lanes listed are read, as lane:slot with slot 0-3 (one less than in
-# unit:).
-#lane_slot_map: lane0:0, lane1:1, lane2:2, lane3:3
-#
-# Read retries, reader timing and more staging options are described
-# where extras/AFC_ACE2_rfid.py reads them. Leave them unless debugging.
-#
-# Read a tag by hand: ACE_RFID_READ LANE=lane0--- end AFC_CustomName2.cfg ---
+--- end AFC_CustomName2.cfg ---
 --- AFC_Turtle_1.cfg ---
 placeholder
 --- end AFC_Turtle_1.cfg ---

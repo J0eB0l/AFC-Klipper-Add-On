@@ -1296,8 +1296,12 @@ class afcBambuAMS(afcUnit):
         self.auto_scan = config.getboolean("auto_scan", True)
         # While another lane on the unit is loaded.
         self.insert_pullin = config.getboolean("insert_pullin", True)
-        # Binding to an existing spool always happens.
-        self.auto_spoolman_create = config.getboolean("auto_spoolman_create", False)
+        # Binding to an existing spool always happens. Unset, [AFC_RFID]'s setting is used.
+        from afc_lib.rfid.config import shared_section
+        shared = shared_section(config)
+        self.auto_spoolman_create = config.getboolean(
+            "auto_spoolman_create",
+            shared.getboolean("auto_spoolman_create", False) if shared is not None else False)
         self.sync_measured_to_spoolman = config.getboolean("sync_measured_to_spoolman", True)
         # The dense statu-0F poll, as the printer does.
         self.ht_0f_hold = config.getboolean("ht_0f_hold", True)
@@ -2840,8 +2844,8 @@ class afcBambuAMS(afcUnit):
                 return
             name = getattr(lane, "name", "?")
             self.logger.warning(f"{self.name}: {name} is bound to Spoolman spool "
-                                f"{sid}, and with the Spoolman module ([AFC_BambuAMS_rfid]) "
-                                f"off this measurement stays on the lane and is not written "
+                                f"{sid}, and with RFID off (no rfid: True on its chain) "
+                                f"this measurement stays on the lane and is not written "
                                 f"to that spool. AFC reloads a bound lane's weight from "
                                 f"Spoolman at restart, so {name} and spool {sid} can disagree.")
         except Exception:
@@ -3916,9 +3920,9 @@ class afcBambuAMS(afcUnit):
 
         :param tray_uid: a tag's tray UID as the bay's record carries it
         :return str: lowercase hex, "" for none or an unread all-zero one, and "" without
-        [AFC_BambuAMS_rfid]'s Spoolman half
+        the Bambu Spoolman module
         """
-        from extras import AFC_BambuAMS_rfid as rfid
+        import afc_lib.bambu.spoolman as rfid
         norm = getattr(rfid, "_norm_tray_uid", None)
         return norm(tray_uid) if callable(norm) and tray_uid else ""
 
@@ -3927,10 +3931,10 @@ class afcBambuAMS(afcUnit):
         Spoolman's record of a spool.
 
         :param spool_id: the Spoolman spool id
-        :return tuple: (the [AFC_BambuAMS_rfid] module, the Spoolman client, the spool); the client
+        :return tuple: (the Bambu Spoolman module, the Spoolman client, the spool); the client
         and spool are None when Spoolman cannot be asked or does not answer
         """
-        from extras import AFC_BambuAMS_rfid as rfid
+        import afc_lib.bambu.spoolman as rfid
         client_of = getattr(rfid, "_bambu_spoolman_client", None)
         client = (client_of(getattr(self, "afc", None))
                   if callable(client_of) else None)
@@ -11500,7 +11504,7 @@ class afcBambuAMS(afcUnit):
             lane.empty_spool_weight = cfg.getfloat("empty_spool_weight", 190, minval=1)
         except Exception:
             pass
-    # Spoolman shims, forwarded to AFC_BambuAMS_rfid when its section exists
+    # Spoolman shims, forwarded to AFC_BambuAMS_rfid when the unit has rfid: True
 
     #: Class attributes, so an object that skipped __init__ still reads as "no Spoolman".
     _spool_obj: Any = None
@@ -11516,7 +11520,8 @@ class afcBambuAMS(afcUnit):
         if not self._spool_looked_up:
             self._spool_looked_up = True
             try:
-                rfid = self.printer.lookup_object('AFC_BambuAMS_rfid', None)
+                # Set by the unit base when this unit's section (or its chain) says rfid: True.
+                rfid = getattr(self, 'rfid', None)
                 if rfid is not None:
                     self._spool_obj = rfid.for_unit(self)
             except Exception:
@@ -11544,7 +11549,7 @@ class afcBambuAMS(afcUnit):
         if not self._meas_looked_up:
             self._meas_looked_up = True
             try:
-                from extras.AFC_BambuAMS_rfid import measurement_only
+                from afc_lib.bambu.spoolman import measurement_only
                 self._meas_obj = measurement_only(self)
             except Exception:
                 self.logger.debug(f"{self.name}: could not build the measurement "
@@ -11664,7 +11669,7 @@ class afcBambuAMS(afcUnit):
 
     def _forget_spoolman_miss(self, slot: int) -> None:
         """
-        Delegate to the Spoolman helper when [AFC_BambuAMS_rfid] is enabled.
+        Delegate to the Spoolman helper when the unit has rfid: True.
 
         :param slot: slot index
         """
@@ -11673,7 +11678,7 @@ class afcBambuAMS(afcUnit):
 
     def _bind_by_uid_bg(self, *args: Any, **kwargs: Any) -> None:
         """
-        Delegate to the Spoolman helper when [AFC_BambuAMS_rfid] is enabled.
+        Delegate to the Spoolman helper when the unit has rfid: True.
 
         :param args: forwarded to the helper
         :param kwargs: forwarded to the helper
@@ -11683,7 +11688,7 @@ class afcBambuAMS(afcUnit):
 
     def _spoolman_sync(self, *args: Any, **kwargs: Any) -> None:
         """
-        Delegate to the Spoolman helper when [AFC_BambuAMS_rfid] is enabled, with the reel's answer
+        Delegate to the Spoolman helper when the unit has rfid: True, with the reel's answer
         to its check of a bound lane (_answer_binding_check).
 
         :param args: forwarded to the helper: the lane, the bay's record

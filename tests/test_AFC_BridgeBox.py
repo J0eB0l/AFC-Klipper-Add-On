@@ -126,6 +126,23 @@ SEC = "AFC_BridgeBox chain1"
 A, B, C, D, E, G, H = ("AAAA", "BBBB", "CCCC", "DDDD", "EEEE", "GGGG",
                        "HHHH")
 
+def _record_roster(tmp_path: pathlib.Path, recorded: str) -> None:
+    """
+    Set chain1's recorded roster in its state file, as an earlier start left it, and change
+    nothing else there.
+
+    :param recorded: the roster, comma separated
+    """
+    stub = types.SimpleNamespace(state_file=str(tmp_path / "AFC_BridgeBox.cfg"),
+                                 _STATE_MARK=afcBridgeBox._STATE_MARK,
+                                 _STATE_PREFIX=afcBridgeBox._STATE_PREFIX)
+    state = afcBridgeBox._read_state(stub)
+    if not state.has_section(SEC):
+        state.add_section(SEC)
+    state.set(SEC, "roster", ", ".join(entry.strip() for entry in recorded.split(",")))
+    afcBridgeBox._write_state(stub, state)
+
+
 
 HT_UID = "0123456789ABCDEF00003331"
 
@@ -2255,20 +2272,16 @@ class TestAfcBridgeBoxInit:
              "uid": None, "bound": None, "spare": True}]
         _bbx_quiet(m.printer)
 
-    def test_a_roster_file_from_a_previous_scout_enrolls(self, tmp_path):
-        legacy = tmp_path / "AFC_BridgeBox_chain1.roster"
-        legacy.write_text("# chain detected by [AFC_BridgeBox chain1]\n"
-                          f"ht:{HT_UID}\n")
+    def test_a_roster_a_previous_scout_recorded_enrolls(self, tmp_path):
+        _record_roster(tmp_path, f"ht:{HT_UID}")
         m = _bbx_boot(tmp_path, roster="")
         assert _bbx_loaded(m)[0] == "AFC_BambuAMS Bambu_AMS_HT_1"
         assert m.get_status()["roster_source"] == "file"
         assert m._state_get(SEC, "roster") == f"ht:{HT_UID}"
-        assert not legacy.exists()
         _bbx_quiet(m.printer)
 
     def test_the_option_overrides_the_file(self, tmp_path):
-        (tmp_path / "AFC_BridgeBox_chain1.roster").write_text(
-            "ht:AAAABBBBCCCCDDDD\n")
+        _record_roster(tmp_path, "ht:AAAABBBBCCCCDDDD")
         m = _bbx_boot(tmp_path, roster="boxed:1111222233334444")
         units = [s for s in _bbx_loaded(m) if s.startswith("AFC_BambuAMS")]
         assert units == ["AFC_BambuAMS Bambu_AMS_1"]
@@ -2947,7 +2960,7 @@ class TestAfcBridgeBoxInit:
     # pool bays and names
 
     def test_a_spare_bay_wears_its_configured_name(self, tmp_path):
-        (tmp_path / "AFC_BridgeBox_chain1.roster").write_text(f"boxed:{A}\n")
+        _record_roster(tmp_path, f"boxed:{A}")
         m = _bbx_boot(tmp_path, roster="", pool_ams=2, pool_ht=1,
                       ams_names="Alpha, Bravo", ht_names="Hot")
         assert m._pool_units == [
@@ -10265,12 +10278,8 @@ class TestAfcBridgeBoxScoutReady:
 
     @staticmethod
     def _legacy(tmp_path: pathlib.Path, recorded: str) -> None:
-        """
-        Leave a recorded roster in the .roster file a build before the state file kept, which the
-        next start takes in.
-        """
-        (tmp_path / "AFC_BridgeBox_chain1.roster").write_text(
-            "".join(f"{entry.strip()}\n" for entry in recorded.split(",")))
+        """Set the chain's recorded roster in its state file, leaving the rest as it is."""
+        _record_roster(tmp_path, recorded)
 
     def test_a_bays_records_are_held_for_its_owner_and_nothing_is_written(
             self, tmp_path, monkeypatch):
@@ -10410,7 +10419,6 @@ class TestAfcBridgeBoxScoutReady:
         _p3_quiet(m)
         m._scout_ready()
         assert m._state_get(SEC, "roster") == "boxed:AAAA, boxed:CCCC"
-        assert (tmp_path / "AFC_BridgeBox_chain1.roster").exists() is False
         assert _p3_bay(m, "Bravo")["uid"] is None
         assert {bay: e["uid"] for bay, e in m._held.items()} == {
             "Alpha": A, "Bravo": C}
@@ -10650,7 +10658,7 @@ class TestAfcBridgeBoxFillHeldBays:
         One start of chain1: three AMS bays named Alpha, Bravo and Charlie and an HT bay named Hot,
         AAAA recorded (so Alpha is reserved for it) and offline.
         """
-        (tmp_path / "AFC_BridgeBox_chain1.roster").write_text("boxed:AAAA\n")
+        _record_roster(tmp_path, "boxed:AAAA")
         printer = make_printer(monkeypatch=monkeypatch, fabricate=True,
                                print_state=print_state)
         options = dict(roster="", pool_ams=3, pool_ht=1, buffer="Bamb_1",
@@ -15503,40 +15511,6 @@ class TestAfcBridgeBoxScoutTick:
         if bridge is not None:
             live_bridges()[master.serial_port] = bridge
         return master
-
-    @pytest.mark.parametrize("legacy", ["entry", "comments only"])
-    def test_a_roster_file_an_older_version_left_is_watched(
-            self, tmp_path, monkeypatch, legacy):
-        # The chain's buffer is a hand-written [AFC_buffer Bamb_1], so it fabricates none.
-        old = tmp_path / "AFC_BridgeBox_chain1.roster"
-        old.write_text("# chain detected by [AFC_BridgeBox chain1]\n"
-                       + (f"boxed:{A}\n" if legacy == "entry" else ""))
-        printer = make_printer(monkeypatch=monkeypatch, fabricate=True)
-        master = self._klippy_chain(
-            tmp_path, printer, bridge=FakeBridge(uids=[A_p5], online=[True]),
-            roster="", pool_ams=1, pool_ht=0, buffer="Bamb_1")
-        printer.connect()
-        self._tick(master, 100.0, 116.0)
-        assert self._bay(master, "Bambu_AMS_1")["bound"] == A_p5
-        lane = printer.lookup_object("AFC_lane lane24")
-        assert (lane.unassigned, lane.buffer_obj) == (False, None)
-        if legacy == "entry":
-            # Migrated, so AAAA is already recorded and back on its bay.
-            assert self._log(master) == self._claim_log(A_p5, "Bambu_AMS_1")
-            assert self._console(master) == []
-            return
-        # Nothing to migrate: the watch records AAAA and saves its bay.
-        assert self._roster(master) == f"boxed:{A}"
-        assert self._log(master) == [
-            *self._claim_log(A_p5, "Bambu_AMS_1"),
-            ("info",
-             "chain1: NEW unit(s) on the chain: boxed:AAAA -- recorded. A restart "
-             "adds its temperature card."),
-            ("info",
-             "chain1: saved AAAA on Bambu_AMS_1 (lane24-lane27); it "
-             "comes back there after a restart."),
-        ]
-        assert self._console(master) == self._new_popup(A_p5, "Bambu_AMS_1")
 
     def test_a_printer_without_afc_claims_nothing(
             self, tmp_path, monkeypatch):

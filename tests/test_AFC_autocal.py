@@ -533,22 +533,6 @@ class TestAFCautocalInit:
         assert cal._wrapped_extruders == set()
         assert cal.logger.messages == []
 
-    def test_enabled_master_turns_both_on(self):
-        cal = make_autocal({"enabled": True})
-        assert cal.apply_stored_k is True
-        assert cal.auto_calibrate is True
-        assert cal.logger.messages == []
-
-    def test_explicit_toggles_override_master(self):
-        no_cal = make_autocal({"enabled": True, "auto_calibrate": False})
-        assert no_cal.apply_stored_k is True
-        assert no_cal.auto_calibrate is False
-        assert no_cal.logger.messages == []
-        no_apply = make_autocal({"enabled": True, "apply_stored_k": False})
-        assert no_apply.apply_stored_k is False
-        assert no_apply.auto_calibrate is True
-        assert no_apply.logger.messages == []
-
     def test_calibrate_gcode_default_and_override(self):
         default = make_autocal()
         assert default.calibrate_gcode == "FLOW_CALIBRATE"

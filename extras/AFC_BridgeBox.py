@@ -774,9 +774,8 @@ class afcBridgeBox:
             if raw_dry < 0 else "")
         self.auto_vars_file = os.path.expanduser(config.get(
             "auto_vars_file", "~/printer_data/config/AFC/AFC_auto_vars.cfg"))
-        # No roster option and no roster file means scout mode.
+        # No roster option and no recorded roster means scout mode.
         self._register_commands()
-        self._migrate_legacy_state()
         # Any master option not consumed is a chain-wide unit default (master < model < unit).
         self._chain_defaults: Dict[str, str] = {}
         try:
@@ -4348,37 +4347,6 @@ class afcBridgeBox:
                 + (f"; {dropped}" if dropped else ""))
         if changed:
             self._write_state(cp)
-
-    def _migrate_legacy_state(self) -> None:
-        """
-        One-time absorb of the split .roster/.vars files this replaced.
-        """
-        base = os.path.dirname(self.auto_vars_file)
-        legacy_roster = os.path.join(base, f"AFC_BridgeBox_{self.name}.roster")
-        legacy_vars = os.path.join(base, f"AFC_BridgeBox_{self.name}.vars")
-        updates: Dict[str, Dict[str, Any]] = {}
-        try:
-            with open(legacy_roster) as fp:
-                roster = ", ".join(
-                    ln.strip() for ln in fp
-                    if ln.strip() and not ln.lstrip().startswith("#"))
-            if roster:
-                updates.setdefault(self._BASE_SECTION + " " + self.name, {})["roster"] = roster
-        except Exception:
-            pass
-        old = self._read_ini(legacy_vars)
-        if old is not None:
-            for sec in old.sections():
-                tgt = (self._BASE_SECTION + " " + self.name
-                       if sec == self._BASE_SECTION else sec)
-                updates.setdefault(tgt, {}).update(dict(old.items(sec)))
-        if updates:
-            self._state_set(updates)
-            for f in (legacy_roster, legacy_vars):
-                try:
-                    os.remove(f)
-                except Exception:
-                    pass
 
     @staticmethod
     def _chain_to_roster(uids: List[str], htmask: int) -> str:

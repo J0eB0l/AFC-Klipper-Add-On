@@ -11,7 +11,7 @@ from urllib.request import Request
 
 import pytest
 
-from extras.AFC_ACE2_rfid import AFC_ACE2_RFID
+from afc_lib.rfid.ace2 import AFC_ACE2_RFID
 import afc_lib.rfid.core as AFC_RFID
 from afc_lib.rfid.core import (
     _cached_spoolman_client,
@@ -53,7 +53,7 @@ from afc_lib.rfid.core import (
     sync_rfid_to_spoolman,
 )
 from extras.AFC_lane import AFCLane
-from extras.AFC_rfid_keys import AFC_rfid_keys
+from extras.AFC_RFID import AFC_RFID as AFC_RFID_section
 from tests.conftest import MockGCodeCommand
 from tests.ace_helpers import (
     AceConfig,
@@ -2391,13 +2391,13 @@ class TestResolveRfidKeys:
     @staticmethod
     def _printer(values: Optional[Dict[str, str]]) -> AcePrinter:
         """
-        :param values: [AFC_rfid_keys] options, None for no section
+        :param values: [AFC_RFID] options, None for no section
         :return AcePrinter: a printer with that section registered
         """
         printer = AcePrinter()
         if values is not None:
-            keys = AFC_rfid_keys(AceConfig("AFC_rfid_keys", printer, values))
-            printer.add_section("AFC_rfid_keys", keys, values)
+            keys = AFC_RFID_section(AceConfig("AFC_RFID", printer, values))
+            printer.add_section("AFC_RFID", keys, values)
         return printer
 
     def test_resolve_rfid_keys_no_shared_section_is_passthrough(self):
