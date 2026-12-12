@@ -10248,3 +10248,37 @@ class TestAfcBridgeBoxSwitchOtherUnits:
         assert ("raw", "// action:prompt_begin Chain_1 Other units") in switch.logger.messages
         assert ("raw", "// action:prompt_button Turtle_1|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
                        "SWITCH=Chain_1 UNIT=Turtle_1|primary") in switch.logger.messages
+
+
+class TestAfcBridgeBoxSwitchReelBack:
+    """A lane a homing move fed comes back by homing onto its load switch, not by the count."""
+
+    @staticmethod
+    def _switch(staged: bool = False) -> Tuple[afcBridgeBoxSwitch, FakeLane, FakeStepper]:
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        add_hub(lane, length=900.0)
+        lane.only_lane = False
+        lane.loaded_to_hub = staged
+        lane.unit_obj.prep_load = MagicMock()
+        lane.unit_obj.prep_post_load = MagicMock()
+        lane.move_to = MagicMock(side_effect=[(True, 1288.0, AFCMoveWarning.NONE),
+                                              (True, 1200.0, AFCMoveWarning.NONE)])
+        return switch, lane, homed(lane)
+
+    def test_it_homes_back_to_the_load_switch_then_forward_onto_it(self):
+        switch, lane, stepper = self._switch()
+        gcmd = MockGCodeCommand()
+        assert switch._home_to(lane, stepper, gcmd) == 1288.0
+        assert lane.move_to.call_args_list[1] == call(
+            -(1288.0 + 60.0), SpeedMode.LONG, endstop=lane.load_es, assist_active=AssistActive.YES,
+            use_homing=True, gcmd=gcmd)
+        lane.move_advanced.assert_not_called()
+        lane.unit_obj.prep_load.assert_called_once_with(lane, gcmd=gcmd)
+        lane.unit_obj.prep_post_load.assert_not_called()
+
+    def test_a_lane_staged_at_its_hub_is_staged_again(self):
+        switch, lane, stepper = self._switch(staged=True)
+        gcmd = MockGCodeCommand()
+        switch._home_to(lane, stepper, gcmd)
+        lane.unit_obj.prep_post_load.assert_called_once_with(lane, gcmd=gcmd)
