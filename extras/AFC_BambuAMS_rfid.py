@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
 
 # That module imports this one back lazily, so there is no import cycle.
-from extras.AFC_BambuAMS import BAMBU_BRAND, _split_bambu_material
+from afc_lib.bambu.ams import BAMBU_BRAND, _split_bambu_material
 
 try: from afc_lib.utils import ERROR_STR
 except:

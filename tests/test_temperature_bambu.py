@@ -1,15 +1,14 @@
-"""Unit tests for extras/temperature_bambu.py."""
+"""Unit tests for lib/src/afc_lib/bambu/temperature.py."""
 
 from __future__ import annotations
 
 import configparser
 import logging
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pytest
 
-from extras.temperature_bambu import load_config, TemperatureBambu
-from extras.temperature_afc import TemperatureAFC
+from afc_lib.bambu.temperature import TemperatureBambu
 from tests.bambu_helpers import BambuConfig, BambuPrinter, FakeMcu, FakeReactor, FakeTimer, Recorder
 
 
@@ -635,38 +634,4 @@ class TestTemperatureBambuGetStatus:
         sensor._temp_capable = False
         sensor.humidity, sensor.temp = 45.26, 41.06
         assert sensor.get_status(0.0) == {"humidity": 45.3}
-        assert bambu_temp_log.record_tuples == []
-
-
-class TestLoadConfig:
-    class _Heaters:
-        """Klipper's heaters object, recording add_sensor_factory calls."""
-
-        def __init__(self) -> None:
-            """Start with no factory registered."""
-            self.factories: List[Tuple[str, Callable[..., Any]]] = []
-
-        def add_sensor_factory(self, sensor_type: str,
-                               sensor_factory: Callable[..., Any]) -> None:
-            """Record the factory registration."""
-            self.factories.append((sensor_type, sensor_factory))
-
-    def test_registers_the_sensor_factory(self, bambu_temp_log):
-        printer = BambuTempPrinter()
-        heaters = self._Heaters()
-        printer.objects["heaters"] = heaters
-        config = BambuTempConfig("temperature_bambu", printer)
-        assert load_config(config) is None
-        assert heaters.factories == [("temperature_bambu", TemperatureBambu),
-                                     ("aht2x", TemperatureAFC)]
-        assert printer.lookups == ["heaters"]
-        assert bambu_temp_log.record_tuples == []
-
-    def test_missing_heaters_is_a_config_error(self, bambu_temp_log):
-        printer = BambuTempPrinter()
-        config = BambuTempConfig("temperature_bambu", printer)
-        with pytest.raises(configparser.Error) as raised:
-            load_config(config)
-        # Looked up as required, so klippy names what is missing.
-        assert str(raised.value) == "Unknown config object 'heaters'"
         assert bambu_temp_log.record_tuples == []

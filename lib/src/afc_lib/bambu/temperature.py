@@ -168,16 +168,3 @@ class TemperatureBambu:
         if self._temp_capable is not False:
             out["temperature"] = round(self.temp, 1)
         return out
-
-
-def load_config(config: "ConfigWrapper") -> None:
-    """
-    Register ``temperature_bambu`` as a heaters sensor factory.
-
-    :param config: ConfigWrapper used to look up the heaters object
-    """
-    pheaters = config.get_printer().lookup_object("heaters")
-    pheaters.add_sensor_factory("temperature_bambu", TemperatureBambu)
-    # Also the shared aht2x type, which sends a bambu_unit section here.
-    from extras.temperature_afc import register_on_heaters
-    register_on_heaters(pheaters)

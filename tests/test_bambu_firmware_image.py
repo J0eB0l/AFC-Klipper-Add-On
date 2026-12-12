@@ -13,7 +13,7 @@ import struct
 
 import pytest
 
-from extras.AFC_BambuAMS import firmware_image
+from afc_lib.bambu.ams import firmware_image
 
 
 def _esp_header(chip_id: int) -> bytes:

@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_BambuAMS_buffer.py."""
+"""Unit tests for lib/src/afc_lib/bambu/buffer.py."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
-from extras.AFC_BambuAMS_buffer import AFCBambuBuffer
+from afc_lib.bambu.buffer import AFCBambuBuffer
 from extras.AFC_buffer import AFCFPSBuffer
 from extras.AFC_lane import AFCLaneState
 from tests.conftest import MockAFC, MockConfig, MockPrinter

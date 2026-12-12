@@ -25,7 +25,7 @@ AFC_TYPE_FACTORIES = {
     "ACE2": ("extras.temperature_ace", "TemperatureACE"),
     "OpenAMS": ("extras.temperature_oams", "TemperatureOAMS"),
     "CFS": ("extras.temperature_cfs", "TemperatureCFS"),
-    "Bambu": ("extras.temperature_bambu", "TemperatureBambu"),
+    "Bambu": ("afc_lib.bambu.temperature", "TemperatureBambu"),
 }
 
 # Config options used to auto-detect afc_type when it's omitted.

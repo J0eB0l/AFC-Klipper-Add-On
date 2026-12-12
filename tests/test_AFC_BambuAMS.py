@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_BambuAMS.py."""
+"""Unit tests for lib/src/afc_lib/bambu/ams.py."""
 
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 import pytest
 
+import afc_lib.bambu.ams as bambu_mod
 from extras import (
-    AFC_BambuAMS as bambu_mod,
     AFC_BambuAMS_bridge as bambu_bridge_mod,
     AFC_BambuAMS_rfid,
     AFC_BambuAMS_rfid as bambu_rfid,
     AFC_BambuAMS_rfid as bambu_rfid_mod,
 )
-from extras.AFC_BambuAMS import (
+from afc_lib.bambu.ams import (
     _ams_box_logo,
     _ams_box_logo_error,
     _BambuBufferADC,
@@ -45,7 +45,7 @@ from extras.AFC_BambuAMS import (
     prep_lane_state,
     unit_env,
 )
-from extras.AFC_BambuAMS_firmware import AmsFirmware, crc8, crc16
+from afc_lib.bambu.firmware import AmsFirmware, crc8, crc16
 from extras.AFC_BambuAMS_rfid import BambuSpoolman
 import extras.AFC_BambuAMS_rfid as rfid_mod
 from extras.AFC_lane import AFCLaneState
@@ -2226,7 +2226,7 @@ class TestAfcBambuAMSInit:
 
     def test_the_unit_registers_its_sensor_types(self):
         from extras.temperature_afc import TemperatureAFC
-        from extras.temperature_bambu import TemperatureBambu
+        from afc_lib.bambu.temperature import TemperatureBambu
 
         class _Heaters:
             def __init__(self) -> None:
@@ -32284,9 +32284,9 @@ class TestModuleImport:
 
     @staticmethod
     def _import_error(blocked: str) -> Exception:
-        """Import extras.AFC_BambuAMS from source with ``blocked`` refused."""
+        """Import afc_lib.bambu.ams from source with ``blocked`` refused."""
         with pytest.raises(Exception) as caught:
-            with _p6_fresh_import("extras.AFC_BambuAMS", blocked):
+            with _p6_fresh_import("afc_lib.bambu.ams", blocked):
                 pass
         return caught.value
 
@@ -32334,7 +32334,7 @@ class TestModuleImport:
     def test_the_guards_do_not_fire_on_a_healthy_install(self):
         # Re-executed from source with nothing it needs refused.
         import extras.AFC_BambuAMS_bridge as bridge_mod
-        with _p6_fresh_import("extras.AFC_BambuAMS",
+        with _p6_fresh_import("afc_lib.bambu.ams",
                               "extras.AFC_no_such_module") as (fresh,):
             assert fresh.BambuBridge is bridge_mod.BambuBridge
             assert fresh.TcpPort is bridge_mod.TcpPort

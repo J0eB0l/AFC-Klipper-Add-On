@@ -25,7 +25,7 @@ except ImportError:
     pass
 
 import extras.temperature_ace as temperature_ace_module  # noqa: E402
-import extras.temperature_bambu as temperature_bambu_module  # noqa: E402
+import afc_lib.bambu.temperature as temperature_bambu_module  # noqa: E402
 import extras.temperature_cfs as temperature_cfs_module  # noqa: E402
 import extras.temperature_oams as temperature_oams_module  # noqa: E402
 from extras.temperature_afc import (  # noqa: E402

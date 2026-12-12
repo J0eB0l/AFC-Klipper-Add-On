@@ -172,7 +172,7 @@ except:
     raise error(err_str)
 
 from extras import AFC_BambuAMS_bridge as _bridge_mod  # noqa: E402
-from extras.AFC_BambuAMS_firmware import (  # noqa: E402
+from afc_lib.bambu.firmware import (  # noqa: E402
     board_name,
     board_of_code,
     crc8,
@@ -1533,15 +1533,14 @@ class afcBambuAMS(afcUnit):
 
         # Humidity and chamber temperature on the Mainsail/Fluidd card.
         try:
-            from extras.temperature_bambu import TemperatureBambu
+            from afc_lib.bambu.temperature import TemperatureBambu
             from extras.temperature_afc import register_on_heaters
             pheaters = self.printer.load_object(config, "heaters")
             pheaters.add_sensor_factory("temperature_bambu", TemperatureBambu)
             # Fluidd shows humidity only for sensor types it knows.
             register_on_heaters(pheaters)
         except Exception as e:
-            self.logger.warning(f"AFC_BambuAMS: temperature_bambu factory not registered ({e}); "
-                                "use a [temperature_bambu <name>] section instead")
+            self.logger.warning(f"AFC_BambuAMS: temperature_bambu factory not registered ({e})")
     # Lifecycle
 
     def _register_gcode_commands(self) -> None:

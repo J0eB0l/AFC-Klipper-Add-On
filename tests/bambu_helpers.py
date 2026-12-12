@@ -17,12 +17,12 @@ from unittest.mock import patch
 
 import pytest
 
-from extras import AFC_BambuAMS as unit_mod
+import afc_lib.bambu.ams as unit_mod
 from extras import AFC_BambuAMS_bridge as bridge_mod
 from extras import AFC_BambuAMS_rfid as rfid_mod
 from extras import AFC_BoxTurtle_rfid as bt_rfid_mod
 from extras.AFC import State
-from extras.AFC_BambuAMS import afcBambuAMS, bridge_slot_to_info, build_slot_map
+from afc_lib.bambu.ams import afcBambuAMS, bridge_slot_to_info, build_slot_map
 from extras.AFC_BambuAMS_bridge import BambuBridge, TcpPort
 from extras.AFC_BambuAMS_rfid import AFC_BambuAMS_RFID, BambuSpoolman
 from extras.AFC_BridgeBox import afcBridgeBox
@@ -1296,6 +1296,18 @@ class BambuPrinter(MockPrinter):
             return obj
         return super().load_object(config, name, default)
 
+    def load_unit_section(self, config: Any) -> Any:
+        """
+        Build an [AFC_BambuAMS <name>] section a master fabricates, the way load_object builds
+        any other fabricated section: recorded in ``loaded``, built for real only when fabricating.
+
+        :param config: the fabricated section's config
+        :return Any: the unit, or its stand-in
+        """
+        name = config.get_name()
+        self.loaded.append((name, config))
+        return self._build_section(config.fileconfig, name)
+
     def _build_section(self, fc: Any, section: str) -> Any:
         """
         :param fc: the fileconfig holding the section
@@ -1326,6 +1338,26 @@ class BambuPrinter(MockPrinter):
             self.fileconfig.add_section(section)
         for k, v in values.items():
             self.fileconfig.set(section, k, str(v))
+
+
+_real_load_unit = unit_mod.load_config_prefix
+
+
+def _load_unit(config: Any) -> Any:
+    """
+    The master builds its units with afc_lib.bambu.ams.load_config_prefix; on a BambuPrinter
+    that goes through the fake's section builder, as every other fabricated section does.
+
+    :param config: the unit's config
+    :return Any: the unit, or its stand-in
+    """
+    printer = config.get_printer()
+    if isinstance(printer, BambuPrinter) and not isinstance(config, BambuConfig):
+        return printer.load_unit_section(config)
+    return _real_load_unit(config)
+
+
+unit_mod.load_config_prefix = _load_unit
 
 
 def set_var_file(printer: BambuPrinter, path: str) -> None:

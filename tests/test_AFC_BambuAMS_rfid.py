@@ -16,7 +16,7 @@ from extras import AFC_BambuAMS_rfid as rfid_mod
 import afc_lib.rfid.core as afc_rfid_mod
 import extras
 import afc_lib.rfid.core
-from extras.AFC_BambuAMS import afcBambuAMS
+from afc_lib.bambu.ams import afcBambuAMS
 from extras.AFC_BambuAMS_rfid import _QuietInfo, AFC_BambuAMS_RFID, BambuSpoolman
 from tests.bambu_helpers import (
     BambuConfig,

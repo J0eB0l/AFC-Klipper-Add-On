@@ -1580,7 +1580,7 @@ def load_config_prefix(config):
         # Bambu AMS buffer (AFC_BambuAMS_buffer.py): an FPS buffer that also
         # gates on the AMS odometer. Imported here because it subclasses
         # AFCFPSBuffer from this module.
-        from extras.AFC_BambuAMS_buffer import AFCBambuBuffer
+        from afc_lib.bambu.buffer import AFCBambuBuffer
         return AFCBambuBuffer(config)
 
     if buffer_type == "ace":

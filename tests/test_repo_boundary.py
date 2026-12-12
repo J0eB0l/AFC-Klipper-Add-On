@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import ast
-import importlib
 import pathlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
-from extras import AFC_BambuAMS as unit_mod, AFC_BambuAMS_bridge as bridge_mod
-from extras.AFC_BambuAMS import _BambuBufferChip, afcBambuAMS
+from extras import AFC_BambuAMS_bridge as bridge_mod
+import afc_lib.bambu.ams as unit_mod
+from afc_lib.bambu.ams import _BambuBufferChip, afcBambuAMS
 from tests.bambu_helpers import (
     BambuConfig,
     FakeBridge,
@@ -176,7 +176,8 @@ class TestRepoLayout:
         assert flagged == ["from_import.py", "imports.py", "literal.py"]
 
         offenders = sorted(p.relative_to(self.ROOT).as_posix()
-                           for p in (self.ROOT / "extras").glob("*.py")
+                           for p in [*(self.ROOT / "extras").glob("*.py"),
+                                     *(self.ROOT / "lib" / "src").rglob("*.py")]
                            if self._depends_on_private(p))
         assert offenders == []
 
@@ -205,10 +206,9 @@ class TestRepoLayout:
 
     # ── seams AFC_BridgeBox reaches by name ──────────────────────────────────
 
-    def test_the_fabricated_section_prefix_resolves_to_the_module_checked(
+    def test_the_fabricated_unit_section_is_built_from_afc_lib(
             self, tmp_path: pathlib.Path) -> None:
-        # klippy maps [<prefix> name] to extras/<prefix>.py by filename, so
-        # the prefix BridgeBox writes decides which module reads its keys.
+        # The master builds each [AFC_BambuAMS <name>] it writes from afc_lib.bambu.ams.
         master = make_bridgebox(tmp_path, buffer="Bamb_1")
         loaded = dict(master.printer.loaded)
         assert list(loaded) == [f"AFC_BambuAMS {self.HT_UNIT}",
@@ -216,11 +216,12 @@ class TestRepoLayout:
                                 f"AFC_hub {self.HT_UNIT}",
                                 f"temperature_sensor {self.HT_UNIT}"]
         section = f"AFC_BambuAMS {self.HT_UNIT}"
-        prefix = section.split()[0]
-        module = importlib.import_module(f"extras.{prefix}")
-        assert module is unit_mod
+        # The unit class is in afc_lib, so the master builds the section itself and no
+        # extras/AFC_BambuAMS.py is left for klippy to find by the prefix.
+        module = unit_mod
         assert (pathlib.Path(module.__file__)
-                == self.ROOT / "extras" / "AFC_BambuAMS.py")
+                == self.ROOT / "lib" / "src" / "afc_lib" / "bambu" / "ams.py")
+        assert not (self.ROOT / "extras" / "AFC_BambuAMS.py").exists()
 
         # The wrapper klippy received; built on BambuConfig for its getters.
         fileconfig = loaded[section].fileconfig

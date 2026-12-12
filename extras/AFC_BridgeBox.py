@@ -23,7 +23,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tupl
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
 
-from extras.AFC_BambuAMS import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
+from afc_lib.bambu.ams import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
+import afc_lib.bambu.ams as bambu_ams
 from extras.AFC_BambuAMS_bridge import routine_info
 
 #: Every option the chain master consumes.
@@ -896,7 +897,11 @@ class afcBridgeBox:
         tracking = self._live_access_tracking(config)
         for section, _keys in sections:
             wrapper = configfile.ConfigWrapper(self.printer, fileconfig, tracking, section)
-            self.printer.load_object(wrapper, section)
+            if section.startswith("AFC_BambuAMS "):
+                # The unit class lives in afc_lib, not klippy/extras, so it is built here.
+                self.printer.add_object(section, bambu_ams.load_config_prefix(wrapper))
+            else:
+                self.printer.load_object(wrapper, section)
         # After the fabrication loop, so the first unit owns the bridge.
         self.printer.register_event_handler("klippy:ready", self._scout_ready)
         self.printer.register_event_handler("afc:save_vars", self._handle_save_vars)
@@ -4011,7 +4016,7 @@ class afcBridgeBox:
         :param chip: the chip's name, None for this chain's own
         """
         import types as _types
-        from extras.AFC_BambuAMS import _register_bambu_buffer_chip
+        from afc_lib.bambu.ams import _register_bambu_buffer_chip
         shim = _types.SimpleNamespace(printer=self.printer,
                                       buffer_chip_name=chip or self.buffer_chip_name,
                                       fps_buffer_value=lambda: None, scout_stub=True)

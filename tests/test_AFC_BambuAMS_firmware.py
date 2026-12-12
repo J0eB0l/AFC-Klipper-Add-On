@@ -1,4 +1,4 @@
-"""Unit tests for extras/AFC_BambuAMS_firmware.py."""
+"""Unit tests for lib/src/afc_lib/bambu/firmware.py."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
-from extras import AFC_BambuAMS_firmware as fw_mod
-from extras.AFC_BambuAMS import afcBambuAMS
-from extras.AFC_BambuAMS_firmware import (
+import afc_lib.bambu.firmware as fw_mod
+from afc_lib.bambu.ams import afcBambuAMS
+from afc_lib.bambu.firmware import (
     AmsFirmware,
     board_name,
     board_of_code,

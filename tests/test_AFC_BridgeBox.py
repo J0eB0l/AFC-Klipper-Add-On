@@ -14,8 +14,9 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 import pytest
 
-from extras import AFC_BambuAMS, AFC_BambuAMS_bridge as bridge_mod, AFC_BridgeBox as bb_module
-from extras.AFC_BambuAMS import _BambuBufferChip, afcBambuAMS, DEFAULT_BOWDEN_MM
+from extras import AFC_BambuAMS_bridge as bridge_mod, AFC_BridgeBox as bb_module
+import afc_lib.bambu.ams as AFC_BambuAMS
+from afc_lib.bambu.ams import _BambuBufferChip, afcBambuAMS, DEFAULT_BOWDEN_MM
 from extras.AFC_BambuAMS_bridge import BambuBridge, TcpPort
 from extras.AFC_BridgeBox import (
     _ChildCommand,

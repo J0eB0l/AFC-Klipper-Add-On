@@ -38,7 +38,7 @@ from afc_lib.sensors import PollingEndstopWrapper
 from tests.test_AFC_lane import _make_afc_lane
 from typing import Any, Callable, List, Optional, Tuple
 
-from extras.AFC_BambuAMS_buffer import AFCBambuBuffer
+from afc_lib.bambu.buffer import AFCBambuBuffer
 from extras.AFC_buffer import load_config_prefix
 from tests.conftest import MockAFC, MockConfig, MockPrinter
 
