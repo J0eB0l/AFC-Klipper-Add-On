@@ -15,13 +15,14 @@ from functools import cached_property
 
 from typing import Any, Callable, Optional, TYPE_CHECKING, Dict
 
-try: from extras.AFC_utils import ERROR_STR
+try: from afc_lib.utils import ERROR_STR
 except:
-    raise_string = "Error when trying to import AFC_utils.ERROR_STR\n{trace}".format(trace=traceback.format_exc())
+    raise_string = "Error when trying to import afc_lib.utils.ERROR_STR\n{trace}".format(
+        trace=traceback.format_exc())
     raise error(raise_string)
 
-try: from extras.AFC_utils import PollingEndstopWrapper
-except: raise error(ERROR_STR.format(import_lib="AFC_utils", trace=traceback.format_exc()))
+try: from afc_lib.sensors import PollingEndstopWrapper
+except: raise error(ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
 
 try: from extras.AFC_lane import AFCLane, AFCHomingPoints, VALID_DIRECT_HUB
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
@@ -30,7 +31,7 @@ try: from extras.AFC_buffer import FPS_PSF_TYPES
 except: raise error(ERROR_STR.format(import_lib="AFC_buffer", trace=traceback.format_exc()))
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from toolhead import ToolHead
     from stepper import PrinterStepper
     from mcu import MCU_endstop

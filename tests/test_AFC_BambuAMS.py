@@ -32295,8 +32295,8 @@ class TestModuleImport:
          "Error trying to import AFC_BambuAMS_bridge, please rerun "
          "install-afc.sh script in your AFC-Klipper-Add-On directory then "
          "restart klipper\n\nTraceback (most recent call last):\n"),
-        ("extras.AFC_utils",
-         "Error when trying to import from AFC_utils\nTraceback (most recent "
+        ("afc_lib.utils",
+         "Error when trying to import from afc_lib.utils\nTraceback (most recent "
          "call last):\n"),
         ("extras.AFC_unit",
          "Error trying to import AFC_unit, please rerun "
@@ -32311,7 +32311,7 @@ class TestModuleImport:
          "install-afc.sh script in your AFC-Klipper-Add-On directory then "
          "restart klipper\n\nTraceback (most recent call last):\n"),
     ], ids=["AFC_BambuAMS-needs-AFC_BambuAMS_bridge",
-            "AFC_BambuAMS-needs-AFC_utils",
+            "AFC_BambuAMS-needs-afc_lib.utils",
             "AFC_BambuAMS-needs-AFC_unit",
             "AFC_BambuAMS-needs-AFC_lane",
             "AFC_BambuAMS-needs-AFC_RFID"])
@@ -32323,13 +32323,13 @@ class TestModuleImport:
         assert message.startswith(head)
         assert message.endswith(self._refused(blocked))
 
-    def test_a_missing_AFC_utils_is_reported_without_needing_ERROR_STR(self):
-        # ERROR_STR lives in AFC_utils, so that guard formats its own text.
-        error = self._import_error("extras.AFC_utils")
+    def test_a_missing_afc_lib_utils_is_reported_without_needing_ERROR_STR(self):
+        # ERROR_STR lives in afc_lib.utils, so that guard formats its own text.
+        error = self._import_error("afc_lib.utils")
         assert type(error) is configparser.Error
         lines = str(error).splitlines()
-        assert lines[0] == "Error when trying to import from AFC_utils"
-        assert lines[-1] == "ImportError: extras.AFC_utils is not deployed"
+        assert lines[0] == "Error when trying to import from afc_lib.utils"
+        assert lines[-1] == "ImportError: afc_lib.utils is not deployed"
 
     def test_the_guards_do_not_fire_on_a_healthy_install(self):
         # Re-executed from source with nothing it needs refused.

@@ -42,7 +42,7 @@ from extras.AFC_ACE import (
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from extras.AFC_lane import AFCLane
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from gcode import GCodeCommand
     from reactor import SelectReactor as Reactor
 

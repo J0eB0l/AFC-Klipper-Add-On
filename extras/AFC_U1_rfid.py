@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from configfile import ConfigWrapper
     from extras.AFC import afc
     from extras.AFC_lane import AFCLane

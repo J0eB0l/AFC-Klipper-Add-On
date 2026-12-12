@@ -98,7 +98,7 @@ if TYPE_CHECKING:
     from gcode import GCodeCommand
 
     from extras.AFC_extruder import AFCExtruder
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
 
 #: The letters printed on the switch, for its inlets and for its outlets.
 LETTERS = ("A", "B")

@@ -58,7 +58,11 @@ class TestSnapmakerInstallBehavior:
             InstallOptions(selection=UnitSelection()), euid=0, oem_dir=oem,
         )
         assert (oem / ".debug").is_file()
-        assert runner.calls == []
+        python = str(ctx.klipper_venv / "python")
+        package_dir = str(ctx.afc_path / "lib")
+        assert runner.calls == [
+            [python, "-m", "pip", "install", "--disable-pip-version-check", "-e", package_dir]
+        ]
 
     def test_configs_only_leaves_klippers_modules_and_the_debug_file_alone(
         self, tmp_path: Path

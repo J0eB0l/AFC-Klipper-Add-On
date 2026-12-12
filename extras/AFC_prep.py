@@ -14,7 +14,7 @@ from extras.AFC_lane import AFCLaneState
 
 if TYPE_CHECKING:
     from extras.AFC import afc
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
 
 if TYPE_CHECKING:
     from extras.AFC import afc

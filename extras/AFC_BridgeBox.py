@@ -21,7 +21,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
 
 from extras.AFC_BambuAMS import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
 from extras.AFC_BambuAMS_bridge import routine_info

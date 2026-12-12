@@ -19,7 +19,7 @@ from urllib.request import Request
 from urllib.parse import urljoin, quote
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from klippy import Printer
     from extras.AFC_lane import AFCLane
 

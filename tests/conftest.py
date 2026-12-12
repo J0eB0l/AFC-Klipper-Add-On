@@ -6,6 +6,10 @@ here at the module level so that all test files can import AFC extras modules
 without a running Klipper instance.
 """
 
+# Opts in to the `pytester` fixture, used by test_klippy_conftest.py to run the
+# tests/klippy/ pytest plugin end to end against a fake klippy.py.
+pytest_plugins = ["pytester"]
+
 import configparser
 import inspect
 import logging
@@ -651,7 +655,7 @@ class MockPrinter:
         # Real Klipper keeps a single objects dict backing both attribute
         # names; alias them so writes through either name (lookup_object's
         # cache vs. code that reaches into printer.objects directly, like
-        # AFC_utils.add_filament_switch) are visible from the other.
+        # afc_lib.sensors.add_filament_switch) are visible from the other.
         self.objects: dict = self._objects
         self._event_handlers: dict = {}
     

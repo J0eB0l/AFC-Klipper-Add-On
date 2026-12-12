@@ -21,7 +21,7 @@ import zlib
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
 
 # Transport lives in AFC_BambuAMS_bridge so it can be tested without a printer.
 UF2_BLOCK        = 512
@@ -154,10 +154,10 @@ def uf2_to_image(blob: bytes) -> Tuple[bytes, Optional[str]]:
     return bytes(out), (sorted(chips)[0] if chips else None)
 
 
-try: from extras.AFC_utils import ERROR_STR
+try: from afc_lib.utils import ERROR_STR
 except:
     trace = traceback.format_exc()
-    err_str = f"Error when trying to import from AFC_utils\n{trace}"
+    err_str = f"Error when trying to import from afc_lib.utils\n{trace}"
     raise error(err_str)
 
 try: from extras.AFC_BambuAMS_bridge import (

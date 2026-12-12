@@ -1251,6 +1251,10 @@ class TestMoveAdvancedStepperlessDelegation:
 
         lane.unit_obj.lane_move.assert_called_once_with(lane, 25.0, SpeedMode.SHORT)
         lane.move.assert_not_called()
+        assert lane.logger.messages == [
+            ("debug", f"[AFC_lane:{lane.name}] Move start distance=25.0 "
+                      f"speed_mode={SpeedMode.SHORT}")
+        ]
 
     def test_unit_obj_none_does_not_delegate(self):
         lane = self._make()
@@ -1309,7 +1313,8 @@ class TestMoveAdvancedStepperlessDelegation:
         assert unit.lane_move.call_args_list == [call(lane, -50.0, SpeedMode.LONG)]
         unit.select_lane.assert_not_called()
         lane.drive_stepper.move.assert_not_called()
-        assert lane.logger.messages == []
+        assert lane.logger.messages == [
+            ("debug", "[AFC_lane:lane1] Move start distance=-50.0 speed_mode=SpeedMode.LONG")]
 
     def test_move_advanced_native_stepper_path_untouched(self):
         unit = MagicMock(spec=["stepperless_drive", "lane_move", "select_lane"])
@@ -1323,7 +1328,8 @@ class TestMoveAdvancedStepperlessDelegation:
         assert unit.select_lane.call_args_list == [call(lane, gcmd=gcmd)]
         # SHORT moves at the short speed and accel; AssistActive.NO means no assist.
         assert lane.drive_stepper.move.call_args_list == [call(30.0, 50.0, 400.0, False, gcmd=gcmd)]
-        assert lane.logger.messages == []
+        assert lane.logger.messages == [
+            ("debug", "[AFC_lane:lane1] Move start distance=30.0 requested_speed=50.0 accel=400.0 assist=False")]
 
     def test_move_advanced_stepperless_without_lane_move_falls_through(self):
         # Stepperless alone does not delegate: the unit must also provide lane_move.
@@ -1336,7 +1342,23 @@ class TestMoveAdvancedStepperlessDelegation:
 
         assert unit.select_lane.call_args_list == [call(lane, gcmd=gcmd)]
         assert lane.drive_stepper.move.call_args_list == [call(30.0, 50.0, 400.0, False, gcmd=gcmd)]
-        assert lane.logger.messages == []
+        assert lane.logger.messages == [
+            ("debug", "[AFC_lane:lane1] Move start distance=30.0 requested_speed=50.0 accel=400.0 assist=False")]
+
+    def test_default_path_logs_move_start_debug_message(self):
+        """Non-homing moves have no equivalent of do_homing_move's "Homing start"
+        debug line, so move_advanced logs its own to keep AFC.log showing every
+        move made while loading, not just the homed ones."""
+        lane = self._make()
+        lane.unit_obj = None
+        gcmd = MagicMock()
+
+        lane.move_advanced(25.0, SpeedMode.SHORT, gcmd=gcmd)
+
+        assert lane.logger.messages == [
+            ("debug", f"[AFC_lane:{lane.name}] Move start distance=25.0 "
+                      "requested_speed=50 accel=100 assist=False")
+        ]
 
 
 # ── _prep_capture_td1: unit hook interception ────────────────────────────────

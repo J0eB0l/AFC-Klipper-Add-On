@@ -18,7 +18,7 @@ from typing import List, Optional, Tuple, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from extras.AFC import afc
     from extras.AFC_extruder import AFCExtruder
     from extras.AFC_hub import afc_hub
@@ -28,8 +28,14 @@ if TYPE_CHECKING:
     from pins import PrinterPins
     from query_endstops import QueryEndstops
 
-try: from extras.AFC_utils import ERROR_STR, add_filament_switch, natural_sort_key, get_led_color
-except: raise error("Error when trying to import AFC_utils.ERROR_STR, add_filament_switch\n{trace}".format(trace=traceback.format_exc()))
+try: from afc_lib.utils import ERROR_STR, get_led_color, natural_sort_key
+except: raise error(
+    "Error when trying to import afc_lib.utils\n{trace}".format(
+        trace=traceback.format_exc()))
+
+try: from afc_lib.sensors import add_filament_switch
+except: raise error(
+    ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
 
 try: from extras import AFC_assist
 except: raise error(ERROR_STR.format(import_lib="AFC_assist", trace=traceback.format_exc()))
@@ -1110,8 +1116,8 @@ class AFCLane:
                 return False, 0, AFCMoveWarning.ERROR
 
 
-    def move_advanced(self, distance, speed_mode: SpeedMode,
-                      assist_active: AssistActive = AssistActive.NO, *, gcmd: AFCGcmd):
+    def move_advanced(self, distance: float, speed_mode: SpeedMode,
+                      assist_active: AssistActive = AssistActive.NO, *, gcmd: AFCGcmd) -> None:
         """
         Wrapper for move function and is used to compute several arguments
         to move the lane accordingly.
@@ -1128,6 +1134,8 @@ class AFCLane:
         if (unit_obj is not None
             and getattr(unit_obj, 'stepperless_drive', False)
             and hasattr(unit_obj, 'lane_move')):
+            self.logger.debug(f"[AFC_lane:{self.name}] Move start distance={distance} "
+                              f"speed_mode={speed_mode}")
             unit_obj.lane_move(self, distance, speed_mode)
             return
 
@@ -1135,6 +1143,8 @@ class AFCLane:
 
         assist = self.get_active_assist(distance, assist_active)
 
+        self.logger.debug(f"[AFC_lane:{self.name}] Move start distance={distance} "
+                          f"requested_speed={speed} accel={accel} assist={assist}")
         self.move(distance, speed, accel, assist, gcmd=gcmd)
 
     def set_afc_prep_done(self):

@@ -1307,7 +1307,7 @@ class TestAddPolledEndstop:
         return s
 
     def test_registers_a_polling_endstop_under_the_key(self):
-        from extras.AFC_utils import PollingEndstopWrapper
+        from afc_lib.sensors import PollingEndstopWrapper
         s = self._make_polled_stepper()
 
         s.add_polled_endstop("filament_switch", lambda: False)

@@ -15,14 +15,14 @@ from typing import Any, Callable, Dict, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
 
 # That module imports this one back lazily, so there is no import cycle.
 from extras.AFC_BambuAMS import BAMBU_BRAND, _split_bambu_material
 
-try: from extras.AFC_utils import ERROR_STR
+try: from afc_lib.utils import ERROR_STR
 except:
-    error_str = f"Error when trying to import AFC_utils.ERROR_STR\n{traceback.format_exc()}"
+    error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
     raise error(error_str)
 
 try: from extras.AFC_RFID import (sync_rfid_to_spoolman,

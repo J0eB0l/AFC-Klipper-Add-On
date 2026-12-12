@@ -3401,13 +3401,13 @@ class TestAFCBambuAMSRFIDForUnit:
             "ImportError: AFC_RFID is not deployed\n")
 
     def test_with_afc_utils_absent_the_module_refuses_to_load(self, monkeypatch):
-        monkeypatch.setitem(sys.modules, "extras.AFC_utils", None)
+        monkeypatch.setitem(sys.modules, "afc_lib.utils", None)
         spec = importlib.util.spec_from_file_location(
             "extras._bambu_rfid_import_guard_probe", rfid_mod.__file__)
         with pytest.raises(configparser.Error) as exc_info:
             spec.loader.exec_module(importlib.util.module_from_spec(spec))
         assert str(exc_info.value).startswith(
-            "Error when trying to import AFC_utils.ERROR_STR")
+            "Error when trying to import afc_lib.utils.ERROR_STR")
 
 
 class TestLoadConfig:

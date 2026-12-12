@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple, TYPE_CHECKING
 from extras.AFC_RFID import SpoolmanClient
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from configfile import ConfigWrapper
     from gcode import GCodeCommand
 

@@ -23,7 +23,7 @@ from extras.AFC_rfid_readers import (ANYCUBIC_IMAGE_START, CLASSIC_DEFAULT_KEY, 
                                      read_tag, write_tag)
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
 
 #: How long a write may take before the g-code gives up. Every page write and
 #: read-back is a round trip over the ACE2's serial passthrough.

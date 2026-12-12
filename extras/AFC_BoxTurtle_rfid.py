@@ -36,9 +36,9 @@ try:                                        # pragma: no cover - import shim
 except Exception:                           # pragma: no cover
     serial = None
 
-try: from extras.AFC_utils import ERROR_STR
+try: from afc_lib.utils import ERROR_STR
 except:
-    error_str = f"Error when trying to import AFC_utils.ERROR_STR\n{traceback.format_exc()}"
+    error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
     raise error(error_str)
 
 try: from extras.AFC_lane import AssistActive, MoveDirection, SpeedMode
@@ -51,7 +51,7 @@ from extras.AFC_rfid_write import StageError, register_reader
 from extras.AFC_RFID import (AFCUnitRFID, map_tag_to_slot_info, resolve_rfid_keys)
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from configfile import ConfigWrapper
 
 #: VersionReg, the probe register. 0x91/0x92 = genuine MFRC522 v1/v2;

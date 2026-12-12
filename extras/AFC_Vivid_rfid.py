@@ -12,9 +12,9 @@ import traceback
 from configparser import Error as error
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
-try: from extras.AFC_utils import ERROR_STR
+try: from afc_lib.utils import ERROR_STR
 except:
-    error_str = f"Error when trying to import AFC_utils.ERROR_STR\n{traceback.format_exc()}"
+    error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
     raise error(error_str)
 
 
@@ -32,7 +32,7 @@ except:
     raise error(error_str)
 
 if TYPE_CHECKING:
-    from extras.AFC_utils import AFCGcmd
+    from afc_lib.utils import AFCGcmd
     from configfile import ConfigWrapper
     from gcode import GCodeCommand
     from extras.AFC_lane import AFCLane

@@ -225,9 +225,9 @@ class TestModuleImportGuards:
 
     def test_afc_utils_import_failure_raises_config_error(self, monkeypatch):
         with pytest.raises(configparser.Error) as exc_info:
-            self._load_with_blocked(monkeypatch, "extras.AFC_utils")
+            self._load_with_blocked(monkeypatch, "afc_lib.utils")
         assert str(exc_info.value).startswith(
-            "Error when trying to import AFC_utils.ERROR_STR")
+            "Error when trying to import afc_lib.utils.ERROR_STR")
 
     def test_afc_rfid_import_failure_raises_config_error(self, monkeypatch):
         with pytest.raises(configparser.Error) as exc_info:
