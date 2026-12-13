@@ -2490,6 +2490,17 @@ class afcBambuAMS(afcUnit):
             return "?"
         return "none" if ack is None else f"0x{int(ack):04X}"
 
+    def rfid_scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of one of this unit's bays: AFC_BAMBU_SCAN, which feeds the filament
+        past the bay's reader, so not on the lane in the toolhead.
+
+        :param lane: an AFC lane of the unit
+        :return Optional[tuple]: the command and whether it can run now
+        """
+        return (f"AFC_BAMBU_SCAN UNIT={self.name} LANE={lane.name}",
+                not getattr(lane, "tool_loaded", False))
+
     def cmd_AFC_BAMBU_SCAN(self, gcmd: Any) -> None:
         """
         Trigger an RFID/tag scan on demand: the exact read the auto-scan runs on a fresh insert, but

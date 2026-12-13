@@ -17,7 +17,7 @@
 from __future__ import annotations
 import traceback
 from configparser import Error as error
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 try: from afc_lib.utils import ERROR_STR
 except:
@@ -323,6 +323,19 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         :return int: The mapped physical slot, or None if unmapped.
         """
         return self._lane_slot.get(lane_name)
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: AFC_OAMS_RFID_SCAN feeds the spool past the reader and
+        unwinds it, so not on the lane in the toolhead.
+
+        :param lane: an AFC lane of the unit
+        :return Optional[tuple]: the command and whether it can run now, None without a slot
+        """
+        if self._get_slot(lane.name) is None:
+            return None
+        return (f"AFC_OAMS_RFID_SCAN UNIT={lane.unit_obj.name} LANE={lane.name}",
+                not getattr(lane, "tool_loaded", False))
 
     def read_slot(self, slot: int) -> Optional[dict]:
         """

@@ -16,7 +16,7 @@
 from __future__ import annotations
 import traceback
 from configparser import Error as error
-from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 try: from afc_lib.utils import ERROR_STR
 except:
@@ -277,6 +277,18 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         :return Optional[int]: The mapped slot, or None if the lane is unmapped.
         """
         return self._lane_slot.get(lane_name)
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: VIVID_RFID_READ reads in place, so the lane in the
+        toolhead scans too.
+
+        :param lane: an AFC lane of the unit
+        :return Optional[tuple]: the command and whether it can run now, None without a slot
+        """
+        if self._get_slot(lane.name) is None:
+            return None
+        return f"VIVID_RFID_READ LANE={lane.name}", True
 
     def _sibling_slot(self, slot: int) -> Optional[int]:
         """

@@ -13,7 +13,7 @@ import json
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
@@ -1208,6 +1208,19 @@ class AFC_U1_RFID:
                 return
             self.reactor.pause(self.reactor.monotonic() + _FORCE_READ_POLL_STEP)
         self._check_channel(lane_name, channel, gcmd=gcmd)
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[Callable[[AFCGcmd], None], bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane on one of the U1's channels: force_read, which reads in
+        place and applies the tag even when it is the one read before, so the lane in the
+        toolhead scans too.
+
+        :param lane: an AFC lane, of any unit
+        :return Optional[tuple]: the read and whether it can run now, None off the channels
+        """
+        if lane.name not in self._lane_channel_map:
+            return None
+        return (lambda gcmd, _name=lane.name: self.force_read(_name, gcmd)), True
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
