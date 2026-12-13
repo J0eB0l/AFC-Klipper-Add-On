@@ -12,7 +12,7 @@ AMS bus, so unplugging it, even mid-print, changes nothing on the printer.
 
 ## The files
 
-Both are version AFC-1.68, in this folder, `firmwares/BridgeBox_Display/`.
+Both are version AFC-1.70, in this folder, `firmwares/BridgeBox_Display/`.
 
 | file | flash at | keeps the saved WiFi and printer | use it for |
 |---|---|---|---|
@@ -99,15 +99,42 @@ Tick **All AFC units** in that list to add the printer's other AFC units (Box
 Turtle, ACE, OpenAMS, EMU and the rest). Their cards show each lane and its
 T# / Runout button, plus temperature and humidity when the unit reports them,
 and the unit's buffer when it has one (its state, and a gauge when the buffer
-has a position sensor). An ACE or ACE 2 card also has a **Dryer Menu** to start
-and stop its dryer, and a lane with an AFC RFID reader has **Scan Tag**, which
-reads the tag and applies it. OpenAMS, Box Turtle and ACE 2 lanes pull the
-spool in past the reader and back (AFC_OAMS_RFID_SCAN, AFC_BT_RFID_STAGE,
-ACE_RFID_RESCAN), so the OpenAMS or Box Turtle lane in the tool shows Tool
-loaded instead, and the ACE 2 lane in the tool reads in place (ACE_RFID_READ).
-ACE and ViViD lanes read in place.
+has a position sensor). An ACE or ACE 2 card also has a **Dryer Menu** (see
+Drying), and any lane a tag reader covers, a Bambu bay or another unit's
+lane alike, has **Scan Tag**, which sends `AFC_RFID_SCAN LANE=`: AFC runs that
+reader's own scan and applies the tag to the lane. The lanes come from AFC's
+`AFC_RFID_scan` object, which also says whether each read can run now. A read
+that pulls the spool in past the reader (a Bambu bay, OpenAMS, Box Turtle,
+ACE 2) can't run on the lane in the tool, which shows Tool loaded instead; a
+read in place (ViViD, a V1 ACE's firmware, the U1's toolhead readers) runs
+there too.
 A unit with more than four lanes has a **Lanes 1-4 of N** button that shows the
 next four.
+
+## Drying
+
+A unit with a heater has a **Dryer Menu**. On an AMS HT it sits on the card
+under the dryer's state: a ring with the humidity, the temperature and, while
+drying, the time left. The menu is laid out and works like OrcaSlicer's AMS
+drying window:
+
+- Pick the filament type (PLA, PETG, ABS, ASA, PC, HIPS, PA, PA-CF, TPU, PVA,
+  PP, PPS) and the temperature and time come from OrcaSlicer's drying table
+  for that unit, the values Bambu's filament profiles give an AMS 2 Pro and an
+  AMS HT (and their lower values while the unit feeds a print). Either can be
+  changed, from 45 C up to the unit's maximum (65 C on an AMS 2 Pro, 85 C on
+  an AMS HT) and from 1 to 24 h; an ACE takes 40 C up and 1 to 12 h. It starts
+  on the coolest setting among the spools in the unit, and a filament type it
+  doesn't know counts as PLA.
+- **Next** checks the spools: each one whose heat distortion temperature is
+  below the setting is marked, and **Start drying** stays off until those
+  spools are taken out (on an ACE the marks are only advice). The **Rotate spool when drying** switch is here; it is
+  off while a lane is at the hub or in the toolhead.
+- **Start drying** sends `AFC_BAMBU_HEATER_START` (`AFC_ACE_DRY` on an ACE)
+  and shows OrcaSlicer's start steps until the unit reports drying or refuses.
+- A unit that can't dry says why: not connected, its bus supply already used
+  by another boxed unit, or an AMS HT with its filament in the toolhead (with
+  **Unload** when nothing is printing). **Stop** is always there.
 
 ## Filament switch
 
