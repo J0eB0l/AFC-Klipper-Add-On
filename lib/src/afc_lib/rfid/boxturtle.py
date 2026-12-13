@@ -555,6 +555,18 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         self._register_writers()
         self.reactor.register_timer(self._connect_timer, self.reactor.monotonic() + 1.0)
 
+    def scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: AFC_BT_RFID_STAGE feeds the spool past the reader, so
+        not on the lane in the toolhead.
+
+        :param lane: an AFC lane of the unit
+        :return Optional[tuple]: the command and whether it can run now, None without a reader
+        """
+        if lane.name not in self._reader_by_lane:
+            return None
+        return f"AFC_BT_RFID_STAGE LANE={lane.name}", not getattr(lane, "tool_loaded", False)
+
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
         Report which reader covers each lane.

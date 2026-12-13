@@ -3617,6 +3617,18 @@ class afcACE(afcUnit):
             lines.append("  (no raw field map, V1 ACE Pro or empty read)")
         gcmd.respond_info("\n".join(lines))
 
+    def rfid_scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: a V1 ACE asks its firmware, which reads in place, so the
+        lane in the toolhead scans too. An ACE 2 reads through its RFID coordinator instead.
+
+        :param lane: an AFC lane of the unit
+        :return Optional[tuple]: the command and whether it can run now, None on an ACE 2
+        """
+        if not self._uses_firmware_rfid:
+            return None
+        return f"AFC_ACE_RFID_RESCAN UNIT={self.name} LANE={lane.name}", True
+
     #: How long a V1 rescan waits for the firmware to finish recognizing a tag.
     RESCAN_RECOGNIZE_S = 5.0
     cmd_AFC_ACE_RFID_RESCAN_help = (

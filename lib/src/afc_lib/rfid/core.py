@@ -2692,6 +2692,16 @@ class AFCUnitRFID:
     Mixin base for per-unit RFID adapters (ACE2, ViViD, and future units).
     """
 
+    def scan_command(self, lane: Any) -> Optional[Tuple[Any, bool]]:
+        """
+        How AFC_RFID_SCAN reads a lane's tag with this reader (see afc_lib.rfid.scan).
+
+        :param lane: an AFC lane of the unit
+        :return Optional[tuple]: the read (a g-code command, or a function given the command)
+            and whether it can run now, or None when this reader does not cover the lane
+        """
+        return None
+
     def _resolve_auto_create(self, lane: Any) -> bool:
         """
         Resolve whether Spoolman auto-create is allowed for this lane: the lane/unit/extruder

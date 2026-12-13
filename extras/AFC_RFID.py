@@ -70,6 +70,8 @@ class AFC_RFID:
             self.u1 = AFC_U1_RFID(PrefixedConfig(config, "u1_", "AFC_U1_rfid", shared=config,
                                                  shared_options=SHARED_OPTIONS))
             self.printer.add_object("AFC_U1_rfid", self.u1)
+            from afc_lib.rfid.scan import register as register_rfid_scan
+            register_rfid_scan(self.printer).add_reader(self.u1)
 
     def get_status(self, eventtime: Optional[float] = None) -> dict:
         """

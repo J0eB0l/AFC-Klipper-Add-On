@@ -66,6 +66,10 @@ try: from afc_lib.moonraker import AFC_moonraker
 except: raise error(
     ERROR_STR.format(import_lib="afc_lib.moonraker", trace=traceback.format_exc()))
 
+try: from afc_lib.rfid.scan import register as register_rfid_scan
+except: raise error(
+    ERROR_STR.format(import_lib="afc_lib.rfid.scan", trace=traceback.format_exc()))
+
 try: from extras.AFC_stats import AFCStats
 except: raise error(ERROR_STR.format(import_lib="AFC_stats", trace=traceback.format_exc()))
 
@@ -112,6 +116,8 @@ class afc:
         self.error: afcError = self.printer.load_object(config, 'AFC_error')
         # Runs the installer for a panel; optional, since an older install has no link to it.
         self.printer.load_object(config, 'AFC_installer', None)
+        # AFC_RFID_SCAN: one tag scan for any lane with a reader, by that reader's own read.
+        register_rfid_scan(self.printer)
 
         self.function.afc = self
         self.function.logger = self.logger
