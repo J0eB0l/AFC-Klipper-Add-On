@@ -378,6 +378,9 @@ _FW_DIAG_RE = re.compile(r"^\s*\[(?:HT-MEAS|BB-GATE|CAP)\]")
 
 _ACK_ROUTINE = frozenset(("assist", "select", "stop", "hold", "follow"))
 
+# Scan and measure commands: what we send and every answer is written to AFC.log in full.
+_SCAN_CMDS = frozenset(("capscan", "cali", "scan", "reread", "reid"))
+
 _UNSET = object()
 
 _BRIDGE_EVENTS_KNOWN = frozenset((
@@ -1648,6 +1651,9 @@ class BambuBridge:
             self._expect_reset = True
         try:
             self._wq.put_nowait((json.dumps(obj) + "\n").encode())
+            if obj.get("cmd") in _SCAN_CMDS:
+                self.logger.debug(f"BridgeBox: sent {json.dumps(obj, sort_keys=True)}",
+                                  only_debug=True)
             if obj.get("cmd") == "raw":
                 # The bridge's echo never sees a raw frame, so the capture gets it here.
                 self._narrate_to_file(f'{{"evt":"tx","dir":"raw","hex":"{obj.get("hex", "")}"}}',
@@ -1925,7 +1931,10 @@ class BambuBridge:
                 self.logger.debug(f"BridgeBox: bridge identities already stored ({n} units)")
         elif obj.get("evt") == "ack":
             _ack_cmd = str(obj.get("cmd") or "")
-            if (_ack_cmd not in _ACK_ROUTINE
+            if _ack_cmd in _SCAN_CMDS:
+                self.logger.debug(f"BridgeBox: bridge ack {json.dumps(obj, sort_keys=True)}",
+                                  only_debug=True)
+            elif (_ack_cmd not in _ACK_ROUTINE
                 or self._verbose()):
                 self.logger.debug(f"BridgeBox: bridge ack {_ack_cmd} (slot {obj.get('slot')})",
                                   only_debug=_ack_cmd in _ACK_ROUTINE)
@@ -2279,6 +2288,9 @@ class BambuBridge:
                 self.logger.debug(msg)
             except Exception:
                 pass
+        elif obj.get("evt") == "capscan":
+            self.logger.debug(f"BridgeBox: bridge answered {json.dumps(obj, sort_keys=True)}",
+                              only_debug=True)
         elif obj.get("evt") == "cali":
             try:
                 _extra = " ".join(f"{k}={v}" for k, v in obj.items()

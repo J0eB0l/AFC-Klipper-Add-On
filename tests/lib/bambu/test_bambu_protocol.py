@@ -3340,6 +3340,17 @@ class TestBambuBridgeSend:
         assert bambu_bridge._wq.empty()
         assert bambu_bridge.logger.messages == []
 
+    def test_scan_and_measure_traffic_lands_in_the_log(self, bambu_bridge):
+        # What we asked the unit and every answer, in full and off the console.
+        bambu_bridge.send({"cmd": "capscan", "trig": 1, "ins": 1, "unit": 0, "slot": 1})
+        bambu_bridge.handle_line('{"evt":"ack","cmd":"capscan","unit":0,"slot":1,"ok":0}')
+        bambu_bridge.handle_line('{"evt":"capscan","unit":0,"slot":1,"res":2}')
+        sent = 'BridgeBox: sent {"cmd": "capscan", "ins": 1, "slot": 1, "trig": 1, "unit": 0}'
+        ack = ('BridgeBox: bridge ack {"cmd": "capscan", "evt": "ack", "ok": 0, '
+               '"slot": 1, "unit": 0}')
+        ans = 'BridgeBox: bridge answered {"evt": "capscan", "res": 2, "slot": 1, "unit": 0}'
+        assert bambu_bridge.logger.file_only == [sent, ack, ans]
+
     def test_send_without_serial_is_noop(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch, connected=False)
         bridge.send({"cmd": "stop"})                # no raise, nothing queued

@@ -18611,6 +18611,28 @@ class TestAfcBambuAMSFinalizeScan:
         assert unit.lanes["lane1"].weight == 1000
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
+    def test_a_no_tag_scan_stops_expecting_a_measurement(self, monkeypatch):
+        # The unit measures only a tag it read, so the bay does not wait out 180 s.
+        unit = self._unit(monkeypatch)
+        unit._cap_open_pending(0, asked=True)
+        assert 0 in unit._cap_live_pending()
+        unit._cycle_end_seen = {0: True}
+        unit._finalize_scan(0)
+        assert unit._cap_live_pending() == {}
+
+    def test_our_own_backstop_keeps_the_wait(self, monkeypatch):
+        # The unit never ended the cycle, so a measurement may still come.
+        unit = self._unit(monkeypatch)
+        unit._cap_open_pending(0, asked=True)
+        unit._finalize_scan(0)
+        assert 0 in unit._cap_live_pending()
+
+    def test_an_unscanned_default_keeps_the_wait(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._cap_open_pending(0, asked=True)
+        unit._finalize_scan(0, scanned=False, no_record=True)
+        assert 0 in unit._cap_live_pending()
+
     # the wording says what was and was not asked
     def test_the_hardware_claim_is_gone_from_both_branches(self, monkeypatch):
         # Neither wording claims the bay reader saw no chip.

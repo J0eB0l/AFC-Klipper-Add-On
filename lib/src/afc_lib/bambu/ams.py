@@ -7559,6 +7559,18 @@ class afcBambuAMS(afcUnit):
                 + (f"no readable tag profile in slot {slot}" if scanned
                    else f"no tag on record for slot {slot}")
                 + f"; applied lane defaults to {lane.name}" + _why)
+            if (scanned
+                and not _uid
+                and (getattr(self, "_cycle_end_seen", None) or {}).get(slot)):
+                # The unit itself ended the cycle with no tag, and it measures only a spool
+                # whose tag it read, so no percent follows: stop expecting one, or the bay
+                # waits out _PENDING_MAX_S for nothing. A notag from our own silence backstop
+                # keeps the wait, in case the unit is still mid-cycle.
+                afcBambuAMS._cap_close_pending(self, slot)
+                if not afcBambuAMS._cap_live_pending(self):
+                    rel = getattr(self._bridge, "release_bus", None)
+                    if callable(rel):
+                        rel(self.name)
             # Saved on the boot path, defaults would replace a record still in flight.
             if scanned:
                 self._save_lane_vars()
