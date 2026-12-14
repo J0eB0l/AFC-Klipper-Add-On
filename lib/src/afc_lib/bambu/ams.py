@@ -2743,6 +2743,38 @@ class afcBambuAMS(afcUnit):
             return None
         return pend
 
+    def _bay_mid_cycle(self, slot: int) -> Optional[int]:
+        """
+        Another bay of this unit that the unit is still reading or measuring, or None.
+
+        A bay is mid-cycle from its scan until the unit answers it: the scan stays open until the
+        unit reports a read or no tag, and a read stays owed its measurement until one lands.
+
+        :param slot: the bay about to be scanned
+        :return int: the bay still running, or None when the unit is free for ``slot``
+        """
+        if (self._is_ht()
+            or self._is_lite()):
+            return None
+        slots = getattr(self, "_slots", None) or []
+        t0 = getattr(self, "_scan_t0", None) or []
+        try:
+            pend = afcBambuAMS._cap_live_pending(self)
+        except Exception:
+            pend = {}
+        answered = getattr(self, "_cap_answered", None) or set()
+        for s in range(len(slots)):
+            if (s == slot
+                or not (slots[s] or {}).get("present")):
+                continue
+            if (s < len(t0)
+                and t0[s] is not None):
+                return s
+            if (s in pend
+                and s not in answered):
+                return s
+        return None
+
     def _start_capscan(self, slot: int, cali: bool = False, insert: bool = False) -> bool:
         """
         Kick the capacity choreography for one slot: one tag read, then the spool measurement, with
@@ -7180,6 +7212,8 @@ class afcBambuAMS(afcUnit):
             # Or the deferred scan would fire into the next load.
             if afcBambuAMS._afc_motion_busy(self):
                 return
+            if afcBambuAMS._bay_mid_cycle(self, slot) is not None:
+                return
             afc_d = getattr(self, "afc", None)
             try:
                 if (afc_d is not None
@@ -7277,6 +7311,19 @@ class afcBambuAMS(afcUnit):
                               f"when AFC is idle -- a lane is loading or unloading and a "
                               f"scan now would take the bus out from under it")
             return
+        # The unit reads and measures one bay at a time; a scan sent for another bay ends the
+        # one running with no tag.
+        ahead = afcBambuAMS._bay_mid_cycle(self, slot)
+        if ahead is not None:
+            self._auto_scanned[slot] = True
+            defer = getattr(self, "_scan_defer", None)
+            if (defer is not None
+                and 0 <= slot < len(defer)):
+                defer[slot] = True
+                self.logger.debug(f"{self.name}: spool in slot {slot} will be scanned "
+                                  f"when slot {ahead} finishes -- the unit reads one bay "
+                                  f"at a time")
+                return
         afcBambuAMS._start_tag_scan(self, slot, info)
 
     def _maybe_insert_pullin(self, slot: int) -> None:
