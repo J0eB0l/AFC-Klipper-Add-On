@@ -2706,7 +2706,7 @@ class TestAFCU1RFIDNotifyScan:
             ("respond_info", "Spool scanned on lane1:\n  Name: Bambu PLA Basic\n"
                              "  Brand: Bambu\n  Material: PLA\n  Color: #FF0000")]
         assert display.raised == [{"id": 529, "index": 2, "code": 99,
-                                   "message": "Spool Scanned: Bambu PLA Basic",
+                                   "message": "Spool Scanned: Bambu PLA Basic, #FF0000",
                                    "oneshot": 1, "level": 1}]
         prompt = [
             ("raw", "// action:prompt_begin Spool Scanned"),
@@ -2750,6 +2750,24 @@ class TestAFCU1RFIDNotifyScan:
             self.FOOTER,
             ("raw", "// action:prompt_show"),
         ]
+
+    def test_scanner_exception_carries_temps_and_spool_id(self):
+        display = self._ExceptionManager()
+        reader = self._reader(display)
+        lane = U1Lane("lane1", spool_id=176, material="PLA")
+        lane.extruder_temp = 210
+        lane.bed_temp = 35
+        reader.register_lane(lane, 0)
+        reader._notify_scan("Bambu", "PLA", "e8dbb7", {"sub_type": "Matte"},
+                            lane_name="lane1", is_scanner=True)
+        assert [r["message"] for r in display.raised] == [
+            "Spool Scanned: Bambu PLA Matte, #E8DBB7, 210/35°C, Spool #176"]
+
+    def test_scanner_exception_nozzle_only(self):
+        display = self._ExceptionManager()
+        reader = self._reader(display)
+        reader._notify_scan("", "PETG", "", {"extruder_temp": 240}, is_scanner=True)
+        assert [r["message"] for r in display.raised] == ["Spool Scanned: PETG, 240°C"]
 
     def test_scanner_no_exception_manager(self):
         reader = self._reader()

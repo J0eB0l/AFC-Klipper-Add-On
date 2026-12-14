@@ -1176,8 +1176,19 @@ class AFC_U1_RFID:
 
                 em = self.printer.lookup_object("exception_manager", None)
                 if em is not None:
+                    # The stock screen shows one line of text, so the prompt's
+                    # details go on it in short: name, color, temps, spool.
                     label = name or " ".join(p for p in (brand, material) if p)
-                    msg = "%s: %s" % (title, label) if label else title
+                    parts = [label] if label else []
+                    if color:
+                        parts.append(f"#{color.upper()}")
+                    if ext and bed:
+                        parts.append(f"{ext}/{bed}°C")
+                    elif ext:
+                        parts.append(f"{ext}°C")
+                    if spool_id:
+                        parts.append(f"Spool #{spool_id}")
+                    msg = "%s: %s" % (title, ", ".join(parts)) if parts else title
                     channel = self._lane_channel_map.get(lane_name, 0)
                     em.raise_exception_async(id=529, index=channel, code=99, message=msg,
                                              oneshot=1, level=1)
