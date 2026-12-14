@@ -2773,7 +2773,58 @@ class afcBambuAMS(afcUnit):
             if (s in pend
                 and s not in answered):
                 return s
+        # An AMS 2's cycle ends on its "Calibration rst" after the percent, not on the percent.
+        open_s = getattr(self, "_cycle_open_slot", None)
+        if (open_s is not None
+            and open_s != slot
+            and 0 <= open_s < len(slots)
+            and (slots[open_s] or {}).get("present")
+            and open_s in (getattr(self, "_cycle_owes_end", None) or ())
+            and self.profile.get("quiet_while_measuring")):
+            getc = getattr(self._bridge, "last_ht_cali", None)
+            try:
+                cali = getc(self.ams_index) if callable(getc) else None
+            except Exception:
+                cali = None
+            if not (cali
+                    and cali.get("t", 0) > getattr(self, "_cycle_open_t0", 0.0)):
+                return open_s
         return None
+
+    def _scan_unanswered(self, slot: int) -> bool:
+        """
+        Whether a scan is open on ``slot`` and the unit has reported nothing for it yet.
+
+        :param slot: 0-based AMS slot index on this unit
+        :return bool: True while the bay's scan sequence is still the one it started from
+        """
+        try:
+            t0 = getattr(self, "_scan_t0", None) or []
+            if not (0 <= slot < len(t0)
+                    and t0[slot] is not None):
+                return False
+            info = (self._slots[slot]
+                    if 0 <= slot < len(getattr(self, "_slots", []) or [])
+                    else None) or {}
+            seq = info.get("scan_seq")
+            base = (getattr(self, "_scan_seq0", None) or {}).get(slot)
+            return seq is not None and seq == base
+        except Exception:
+            return False
+
+    def _cycle_measured(self, slot: int) -> None:
+        """
+        A bay's measurement landed: on a model that ends its cycle after it, the next bay waits
+        for that end.
+
+        :param slot: the measured bay
+        """
+        if getattr(self, "_cycle_open_slot", None) != slot:
+            return
+        owes = getattr(self, "_cycle_owes_end", None)
+        if owes is None:
+            owes = self._cycle_owes_end = set()
+        owes.add(slot)
 
     def _start_capscan(self, slot: int, cali: bool = False, insert: bool = False) -> bool:
         """
@@ -2810,6 +2861,9 @@ class afcBambuAMS(afcUnit):
                     routine_info(self.logger, msg)
                 return False
         afcBambuAMS._cap_open_pending(self, slot, asked=not insert)
+        self._cycle_open_slot = slot
+        self._cycle_open_t0 = getattr(self, "_cap_pending_t0", 0.0)
+        self._cycle_owes_end = set()
         if self._is_ht():
             # The HT measures on every scan, so cali is ignored.
             return self.scan(slot)
@@ -5736,6 +5790,8 @@ class afcBambuAMS(afcUnit):
                                                             "physical AMS measurement", seq=mseq)
                         # Marked, not closed: get_status records it and hands the bus back.
                         _waiting = getattr(self, "_cap_pending", None) or {}
+                        if _took:
+                            afcBambuAMS._cycle_measured(self, slot)
                         if (_took
                             and slot in _waiting):
                             _ans = getattr(self, "_cap_answered", None)
@@ -8668,6 +8724,13 @@ class afcBambuAMS(afcUnit):
                     if cali.get("t", 0) != getattr(self, "_cap_cali_seen_t", None):
                         self._cap_cali_seen_t = cali.get("t", 0)
                         rst = cali.get("rst")
+                        if afcBambuAMS._scan_unanswered(self, pend):
+                            # The unit has not answered this bay's scan yet, so the end it
+                            # narrated closes the cycle before it.
+                            self.logger.debug(f"{self.name}: a cycle end (rst:{rst}) landed "
+                                              f"before slot {pend}'s scan was answered -- "
+                                              f"it closes the cycle before, not slot {pend}'s")
+                            rst = None
                         # The measurement lands after the tag read. rst:0 only ends the cycle, so
                         # the percent decides.
                         measured = None
@@ -8746,7 +8809,7 @@ class afcBambuAMS(afcUnit):
                                                   f"revolution of filament past the reader, "
                                                   f"so a large or full reel can come up "
                                                   f"short. Running it again often lands it.")
-                        else:
+                        elif rst is not None:
                             self.logger.debug(
                                 f"{self.name}: slot {pend} calibration "
                                 + ({0: "completed (rst:0) -- re-reading the bay "
@@ -8814,6 +8877,7 @@ class afcBambuAMS(afcUnit):
                         # meas["t"] is the sequence identity, compared only for equality.
                         self._adopt_measured_remain(owner, pct, "capscan", seq=meas.get("t"))
                         afcBambuAMS._cap_close_pending(self, owner)
+                        afcBambuAMS._cycle_measured(self, owner)
                         self._cap_adopted_t = meas.get("t")
                         # The claim also lapses on cycle-end: a failed measure cannot wedge the bus.
                         rel = getattr(self._bridge, "release_bus", None)

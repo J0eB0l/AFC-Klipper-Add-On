@@ -17646,6 +17646,29 @@ class TestAfcBambuAMSMaybeAutoScan:
         unit._cap_answered = {0}
         assert unit._bay_mid_cycle(1) is None
 
+    def test_an_ams2_bay_measured_holds_the_next_until_its_cycle_ends(self, monkeypatch):
+        # Its "Calibration rst" comes after the percent; a scan sent between them is lost.
+        unit = _p4_unit(monkeypatch, scan_primed=True,
+                        lanes=[LaneSpec("lane1", 0), LaneSpec("lane2", 1)])
+        unit._slots[0] = slot_info(0)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        unit._release_scan_hold(0)
+        unit._cap_close_pending(0)
+        unit._cycle_measured(0)
+        assert unit._bay_mid_cycle(1) == 0
+        unit._bridge.cali_by_unit[0] = {"rst": 0, "t": unit._cycle_open_t0 + 1.0}
+        assert unit._bay_mid_cycle(1) is None
+
+    def test_an_ams1_bay_is_free_once_measured(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, model="ams1", scan_primed=True,
+                        lanes=[LaneSpec("lane1", 0), LaneSpec("lane2", 1)])
+        unit._slots[0] = slot_info(0)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        unit._release_scan_hold(0)
+        unit._cap_close_pending(0)
+        unit._cycle_measured(0)
+        assert unit._bay_mid_cycle(1) is None
+
     def test_a_pulled_bay_does_not_hold_the_next(self, monkeypatch):
         unit = _p4_unit(monkeypatch, scan_primed=True,
                         lanes=[LaneSpec("lane1", 0), LaneSpec("lane2", 1)])
@@ -21230,6 +21253,19 @@ class TestAfcBambuAMSGetStatus:
         assert unit._cap_pending == {0: 60.0}
         assert unit._cap_cali_seen_t == 50.0
         assert unit.logger.messages == [("debug", _P5_RETRYING)]
+
+    def test_an_end_before_the_unit_answered_the_scan_is_the_cycle_before(self, monkeypatch):
+        # The previous bay's "Calibration rst" lands just after this bay's scan went out: the
+        # unit has not answered this bay, so it is not this bay's end and nothing is retried.
+        unit = _bambu_p5_one_edged_unit(monkeypatch)
+        unit._slots[0]["scan_seq"] = 3
+        unit._open_scan(0)
+        unit.get_status()
+        assert unit._bridge.sent == []
+        assert unit._cap_cali_seen_t == 50.0
+        assert unit.logger.messages == [
+            ("debug", "HT: a cycle end (rst:0) landed before slot 0's scan was answered "
+                      "-- it closes the cycle before, not slot 0's")]
 
     def test_a_real_measurement_does_not_retry(self, monkeypatch):
         # The unit narrated a percent before the verdict.
