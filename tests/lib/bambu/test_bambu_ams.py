@@ -17612,6 +17612,48 @@ class TestAfcBambuAMSMaybeAutoScan:
         assert unit._fresh_insert == {0: 1}
         assert unit.logger.messages == [self._inserted(), self.SCANNING]
 
+    def test_a_second_insert_waits_for_the_bay_being_read(self, monkeypatch):
+        # A scan sent for another bay ends the running one with no tag, so the next bay waits
+        # for the unit's answer on the first.
+        unit = _p4_unit(monkeypatch, scan_primed=True,
+                        lanes=[LaneSpec("lane1", 0), LaneSpec("lane2", 1)])
+        unit._slots[0] = slot_info(0)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        unit._slots[1] = slot_info(1)
+        unit._maybe_auto_scan(1, True, slot_info(1), "callback")
+        assert unit._bridge.sent == [self.CAPSCAN]
+        assert unit._scan_defer[1] is True
+        assert unit.logger.messages[-1] == (
+            "debug", "Bambu_AMS_1: spool in slot 1 will be scanned when slot 0 "
+                     "finishes -- the unit reads one bay at a time")
+        # Still reading bay 0: the next frame keeps bay 1 waiting.
+        unit._maybe_auto_scan(1, True, slot_info(1), "callback")
+        assert len(unit._bridge.sent) == 1
+        # The unit answered bay 0 (its read and its measurement): bay 1 goes.
+        unit._release_scan_hold(0)
+        unit._cap_close_pending(0)
+        unit._maybe_auto_scan(1, True, slot_info(1), "callback")
+        assert unit._bridge.sent[-1] == dict(self.CAPSCAN, slot=1)
+        assert unit._scan_defer[1] is False
+
+    def test_a_read_still_owed_its_measurement_holds_the_next_bay(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, scan_primed=True,
+                        lanes=[LaneSpec("lane1", 0), LaneSpec("lane2", 1)])
+        unit._slots[0] = slot_info(0)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        unit._release_scan_hold(0)
+        assert unit._bay_mid_cycle(1) == 0
+        unit._cap_answered = {0}
+        assert unit._bay_mid_cycle(1) is None
+
+    def test_a_pulled_bay_does_not_hold_the_next(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, scan_primed=True,
+                        lanes=[LaneSpec("lane1", 0), LaneSpec("lane2", 1)])
+        unit._slots[0] = slot_info(0)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        unit._slots[0] = slot_info(0, present=False)
+        assert unit._bay_mid_cycle(1) is None
+
     def test_an_ams_lite_insert_is_a_fresh_spool(self, monkeypatch):
         # Its tip is pulled in to the outlet, so its first load runs the whole path.
         unit = self._unit(monkeypatch, model="lite")
