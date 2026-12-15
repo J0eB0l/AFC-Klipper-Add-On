@@ -2492,9 +2492,8 @@ class afcBambuAMS(afcUnit):
 
     def _scan_blocked_by(self, lane: Any) -> Any:
         """
-        The lane in a toolhead that keeps a tag read of this lane's bay from running, by the
-        insert scan's own rules: the read feeds the spool into the chain's path and pulses the
-        unit's follower.
+        The lane of this unit in a toolhead that keeps a tag read of this lane's bay from
+        running: the read feeds the spool into the unit's path and pulses its follower.
 
         :param lane: an AFC lane of the unit
         :return: the lane in the way, or None
@@ -2504,9 +2503,6 @@ class afcBambuAMS(afcUnit):
                                                  AFCLaneState.TOOL_LOADING,
                                                  AFCLaneState.TOOL_UNLOADING)):
             return lane
-        busy = afcBambuAMS._chain_lane_in_toolhead(self)
-        if busy is not None:
-            return busy
         if (self._is_ht()
             or self._is_lite()):
             return None
@@ -2515,7 +2511,7 @@ class afcBambuAMS(afcUnit):
     def rfid_scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
         """
         AFC_RFID_SCAN's read of one of this unit's bays: AFC_BAMBU_SCAN, which feeds the filament
-        past the bay's reader, so not while a lane of the unit or its chain is in a toolhead.
+        past the bay's reader, so not while a lane of the unit is in a toolhead.
 
         :param lane: an AFC lane of the unit
         :return Optional[tuple]: the command and whether it can run now
@@ -2559,8 +2555,7 @@ class afcBambuAMS(afcUnit):
                               f"when the tag reads, remaining % when the measurement "
                               f"finishes (~30s).")
             return
-        loaded = (_lane_in_toolhead(self)
-                  or afcBambuAMS._chain_lane_in_toolhead(self))
+        loaded = _lane_in_toolhead(self)
         if loaded is not None:
             error_str = (f"AFC_BAMBU_SCAN: {self.name} can't be scanned while {loaded.name} is "
                          f"in a toolhead, because the scan feeds its spools into that path. "
