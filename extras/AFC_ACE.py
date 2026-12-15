@@ -398,6 +398,9 @@ class afcACE(afcUnit):
         self._prev_states_stale = False
         self._prev_slot_states: dict[str, bool] = {}
         self._hub_load_suppressed: set[str] = set()
+        # Lanes a failed load left fed out past the hub, short of the toolhead.
+        self._out_past_hub: set[str] = set()
+        self._load_fed: Optional[str] = None
         # Lanes kept loaded in their toolhead while their slot reads empty
         # outside a print, so the hold is logged once.
         self._held_in_tool: set[str] = set()
@@ -1005,7 +1008,17 @@ class afcACE(afcUnit):
             occupancy is derived from tool_loaded, not the staged flag.
         """
         if self._is_virtual_hub(lane):
-            lane._load_state = lane.tool_loaded
+            lane._load_state = self._hub_signal(lane)
+
+    def _hub_signal(self, lane: AFCLane) -> bool:
+        """
+        The virtual hub's reading for a lane: filament out past the hub, either loaded in its
+        toolhead or left in the bowden by a failed load.
+
+        :param lane: Lane whose hub-presence signal to read.
+        :return bool: True while the lane has filament out past the hub.
+        """
+        return bool(lane.tool_loaded) or lane.name in self._out_past_hub
 
     def _sync_slot_states(self, hw_status: Dict[str, Any], gcmd: AFCGcmd) -> None:
         """
@@ -1040,8 +1053,13 @@ class afcACE(afcUnit):
                 or not isinstance(slots[slot], dict)):
                 continue
 
+            if (lane.name in self._out_past_hub
+                and slots[slot].get("status", "") == "empty"
+                and not unit_busy):
+                # The spool came out, so nothing is left in the bowden.
+                self._out_past_hub.discard(lane.name)
             if self._is_virtual_hub(lane):
-                lane._load_state = lane.tool_loaded
+                lane._load_state = self._hub_signal(lane)
 
             slot_status = slots[slot].get("status", "")
             slot_ready = slot_status == "ready"
@@ -2665,8 +2683,19 @@ class afcACE(afcUnit):
         :return bool: True on a successful load transport.
         """
         self._operation_active = True
+        self._load_fed = None
         try:
-            return self._ace_load_inner(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
+            ok = self._ace_load_inner(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
+            if ok:
+                self._out_past_hub.discard(cur_lane.name)
+            elif (self._load_fed == cur_lane.name
+                  and not cur_lane.tool_loaded):
+                self._out_past_hub.add(cur_lane.name)
+                self._set_hub_state(cur_lane, True)
+                self.logger.info(f"{cur_lane.name}: the failed load left filament out past the "
+                                 f"hub; AFC_RESET lists it, and its reset unwinds it back to "
+                                 f"the hub")
+            return ok
         finally:
             self._operation_active = False
             self._prev_states_stale = True
@@ -2801,6 +2830,8 @@ class afcACE(afcUnit):
             return False
 
         stalled = False
+        # From here on the unit feeds, so a failure leaves filament out past the hub.
+        self._load_fed = cur_lane.name
         approach = min(max(self.load_approach_length, 0.0), feed_dist)
         # A unit whose own buffer is the toolhead sensor ends the load itself
         # (_ram_to_buffer) instead of with the approach feed and retry pulses.
@@ -4385,7 +4416,10 @@ class afcACE(afcUnit):
 
         Usage
         -------
-        `AFC_ACE_LANE_RESET UNIT=<unit> LANE=<lane>`
+        `AFC_ACE_LANE_RESET UNIT=<unit> LANE=<lane> [BOWDEN=1]`
+
+        A lane a failed load left out past the hub unwinds back to the hub; BOWDEN=1 does that
+        for a lane not loaded in its toolhead whatever this session saw, otherwise it is ejected.
 
         Example
         -------
@@ -4401,8 +4435,54 @@ class afcACE(afcUnit):
             gcmd.respond_info("Usage: AFC_ACE_LANE_RESET LANE=<lane_name>")
             return
         cur_lane = self.lanes[lane_name]
+        if (lane_name in self._out_past_hub
+            or (gcmd.get_int('BOWDEN', 0)
+                and not cur_lane.tool_loaded)):
+            if self._unwind_to_hub(cur_lane):
+                gcmd.respond_info(f"Lane {lane_name} reset to the hub")
+            return
         self.eject_lane(cur_lane, gcmd=gcmd)
         gcmd.respond_info(f"Lane {lane_name} reset")
+
+    def _unwind_to_hub(self, lane: AFCLane) -> bool:
+        """
+        Bring back to the hub the filament a failed load left in the bowden: the unload's own
+        unwind, from short of the toolhead.
+
+        :param lane: Lane a failed load left out past the hub.
+        :return bool: True when the unwind completed.
+        """
+        slot = self._get_slot(lane.name)
+        if not (self._ace
+                and self._ace.connected):
+            self.logger.error(f"ACE reset {lane.name}: {self.name} is not connected")
+            return False
+        hub = lane.hub_obj
+        bowden = (getattr(hub, 'afc_unload_bowden_length', getattr(hub, 'afc_bowden_length', 0))
+                  if hub else 0)
+        margin = hub.hub_clear_move_dis if (hub and hub.is_virtual_pin()) else 0
+        dist = bowden + margin
+        with self._operation():
+            try:
+                self._stop_feed_assist(slot)
+                self._wait_for_ace_ready()
+                self.logger.info(f"ACE reset {lane.name}: unwinding {dist:.0f}mm back to the hub")
+                self._ace.unwind_filament(slot, dist, self.retract_speed)
+                if not self._wait_for_feed_complete(slot, dist, self.retract_speed):
+                    self.logger.error(f"ACE reset failed for {lane.name}: the unwind did not "
+                                      f"complete")
+                    return False
+            except Exception as e:
+                self.logger.error(f"ACE reset failed for {lane.name}: {e}")
+                return False
+        self._out_past_hub.discard(lane.name)
+        lane.loaded_to_hub = True
+        self._set_hub_state(lane, False)
+        if lane.status == AFCLaneState.ERROR:
+            lane.status = AFCLaneState.LOADED
+        self._hub_load_suppressed.add(lane.name)
+        self.afc.save_vars()
+        return True
 
     cmd_AFC_ACE_FEED_ASSIST_help = (
         "Start/stop feed assist for a lane/slot, or report its tracked state "
