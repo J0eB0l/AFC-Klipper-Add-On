@@ -1906,6 +1906,15 @@ class TestAfcACESetHubState:
         assert staged._load_state is False
         assert loaded._load_state is True
 
+    def test_a_failed_load_left_out_past_the_hub_reads_occupied(self):
+        unit = ace_p1_unit("lane0")
+        lane = unit.lanes["lane0"]
+        unit._out_past_hub.add("lane0")
+
+        unit._set_hub_state(lane, False)
+
+        assert lane._load_state is True
+
     def test_real_hub_left_alone(self):
         unit = ace_p1_unit(LaneSpec("lane0", tool_loaded=True))
         lane = unit.lanes["lane0"]
@@ -9229,6 +9238,57 @@ class TestAfcACECmdAFCACELaneReset:
         assert unit.printer.logger.messages == [
             ("info", "ACE eject lane1: unwinding 575mm (dist_hub=100mm)")]
 
+
+    def _reset_to_hub(self, out_past: bool, **params: Any) -> Tuple[afcACE, Any, Any]:
+        unit = ace_p2_unit(LaneSpec("lane1", prep=True, load=True, status=AFCLaneState.ERROR,
+                                    values={"dist_hub": 100}),
+                           operation_active=True)
+        lane = unit.lanes["lane1"]
+        if out_past:
+            unit._out_past_hub.add("lane1")
+        ready, busy = {"status": "ready"}, {"status": "busy"}
+        unit._ace.set_reply("get_status", ready, busy, ready, ready)
+        gcmd = make_gcmd(LANE="lane1", **params)
+        unit.cmd_AFC_ACE_LANE_RESET(gcmd)
+        return unit, lane, gcmd
+
+    def test_a_failed_load_unwinds_back_to_the_hub(self):
+        # The filament is out in the bowden: the unload's unwind brings it back, not an eject.
+        unit, lane, gcmd = self._reset_to_hub(True)
+        hub = lane.hub_obj
+        dist = float(getattr(hub, "afc_unload_bowden_length", hub.afc_bowden_length)
+                     + (hub.hub_clear_move_dis if hub.is_virtual_pin() else 0))
+        assert [c for c in unit._ace.commands if c[0] == "unwind_filament"] == [
+            ("unwind_filament", {"index": 0, "length": dist, "speed": 100.0,
+                                 "mode": "normal"})]
+        assert unit._out_past_hub == set()
+        assert lane.loaded_to_hub is True
+        assert lane.status == AFCLaneState.LOADED
+        assert gcmd.messages == [("info", "Lane lane1 reset to the hub")]
+
+    def test_bowden_1_unwinds_to_the_hub_without_the_record(self):
+        unit, lane, gcmd = self._reset_to_hub(False, BOWDEN=1)
+        assert gcmd.messages == [("info", "Lane lane1 reset to the hub")]
+        assert lane.loaded_to_hub is True
+
+    def test_a_load_that_fed_and_failed_is_marked_out_past_the_hub(self, monkeypatch):
+        unit = ace_p1_unit("lane0")
+        lane = unit.lanes["lane0"]
+
+        def inner(cur_lane, *_a, **_k):
+            unit._load_fed = cur_lane.name
+            return False
+        monkeypatch.setattr(unit, "_ace_load_inner", inner)
+        assert unit._ace_load_sequence(lane, None, gcmd="callback") is False
+        assert unit._out_past_hub == {"lane0"}
+        assert lane._load_state is True
+
+    def test_a_load_that_never_fed_is_not_marked(self, monkeypatch):
+        unit = ace_p1_unit("lane0")
+        lane = unit.lanes["lane0"]
+        monkeypatch.setattr(unit, "_ace_load_inner", lambda *_a, **_k: False)
+        assert unit._ace_load_sequence(lane, None, gcmd="callback") is False
+        assert unit._out_past_hub == set()
 
     def test_empty_slot_resets_the_lane_to_unloaded(self):
         unit = ace_p2_unit(LaneSpec("lane1", status=AFCLaneState.LOADED,
