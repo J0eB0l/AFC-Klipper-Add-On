@@ -208,7 +208,7 @@ class TestAfcRfidScanCommand:
 
     def test_refuses_a_read_that_cannot_run_now(self) -> None:
         scan, printer = _scan(_lane("lane1", _unit(rfid=PlanReader(["lane1"], ready=False))))
-        with pytest.raises(ScanCmdError, match="Unload it first"):
+        with pytest.raises(ScanCmdError, match="Unload that lane first"):
             scan.cmd_AFC_RFID_SCAN(ScanCmd(LANE="lane1"))
         assert printer.afc.scripts == []
 

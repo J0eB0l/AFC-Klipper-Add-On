@@ -18408,6 +18408,44 @@ class TestAfcBambuAMSChainPathGate:
         unit._maybe_auto_scan(0, True, slot_info(0), "callback")
         assert unit._bridge.sent == [TestAfcBambuAMSMaybeAutoScan.CAPSCAN]
 
+    def test_a_scan_is_refused_while_another_lane_of_the_unit_is_in_a_toolhead(self):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer, lanes=["lane12", "lane13"])
+        unit.lanes["lane13"].tool_loaded = True
+        assert unit.rfid_scan_command(unit.lanes["lane12"]) == (
+            "AFC_BAMBU_SCAN UNIT=Bambu_AMS_1 LANE=lane12", False)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
+        assert str(exc.value) == (
+            "AFC_BAMBU_SCAN: lane12 can't be scanned while lane13 is in a toolhead, because "
+            "the scan feeds the spool into its path. Unload lane13 first.")
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            printer.gcode.run("AFC_BAMBU_SCAN", UNIT="Bambu_AMS_1")
+        assert str(exc.value) == (
+            "AFC_BAMBU_SCAN: Bambu_AMS_1 can't be scanned while lane13 is in a toolhead, "
+            "because the scan feeds its spools into that path. Unload lane13 first.")
+        assert unit._bridge.sent == []
+
+    def test_a_scan_is_refused_while_the_chain_has_a_lane_in_a_toolhead(self, monkeypatch):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer, lanes=["lane12"])
+        self._chain(monkeypatch, unit,
+                    self._other(unit, status=AFCLaneState.TOOL_LOADING))
+        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is False
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
+        assert "while lane13 is in a toolhead" in str(exc.value)
+        assert unit._bridge.sent == []
+
+    def test_a_scan_runs_when_only_another_chain_has_a_lane_in_a_toolhead(self, monkeypatch):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer, lanes=["lane12"])
+        self._chain(monkeypatch, unit, self._other(unit, bridge=object(), tool_loaded=True))
+        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is True
+        printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
+        assert unit._bridge.sent == [{"cmd": "capscan", "trig": 1, "ins": 0,
+                                      "unit": 0, "slot": 0}]
+
     def test_pathload_is_sent_on_change_only(self, monkeypatch):
         unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
         lane = next(iter(unit.lanes.values()))
