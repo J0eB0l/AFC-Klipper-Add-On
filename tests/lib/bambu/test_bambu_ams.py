@@ -18426,16 +18426,16 @@ class TestAfcBambuAMSChainPathGate:
             "because the scan feeds its spools into that path. Unload lane13 first.")
         assert unit._bridge.sent == []
 
-    def test_a_scan_is_refused_while_the_chain_has_a_lane_in_a_toolhead(self, monkeypatch):
+    def test_a_scan_runs_while_another_unit_on_the_chain_has_a_lane_in_a_toolhead(
+            self, monkeypatch):
         printer = make_printer()
         unit = make_bambu_unit(printer=printer, lanes=["lane12"])
         self._chain(monkeypatch, unit,
                     self._other(unit, status=AFCLaneState.TOOL_LOADING))
-        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is False
-        with pytest.raises(BambuPrinter.command_error) as exc:
-            printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
-        assert "while lane13 is in a toolhead" in str(exc.value)
-        assert unit._bridge.sent == []
+        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is True
+        printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
+        assert unit._bridge.sent == [{"cmd": "capscan", "trig": 1, "ins": 0,
+                                      "unit": 0, "slot": 0}]
 
     def test_a_scan_runs_when_only_another_chain_has_a_lane_in_a_toolhead(self, monkeypatch):
         printer = make_printer()
