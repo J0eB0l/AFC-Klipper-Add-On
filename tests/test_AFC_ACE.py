@@ -1925,6 +1925,20 @@ class TestAfcACESetHubState:
 
         assert lane._load_state is False
 
+    def test_real_hub_lane_left_out_past_by_a_failed_load_reads_loaded(self):
+        # The lane has no sensor of its own, so AFC_RESET lists it from the mark.
+        unit = ace_p1_unit("lane0")
+        lane = unit.lanes["lane0"]
+        lane.hub_obj = unit.printer.add_hub("real_hub", switch_pin="PA1")
+        unit._out_past_hub.add("lane0")
+
+        unit._set_hub_state(lane, False)
+        assert lane._load_state is True
+
+        unit._out_past_hub.clear()
+        unit._set_hub_state(lane, False)
+        assert lane._load_state is False
+
 
 class TestAfcACESyncSlotStates:
     @staticmethod
