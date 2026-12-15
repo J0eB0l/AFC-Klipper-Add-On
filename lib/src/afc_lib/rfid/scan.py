@@ -141,8 +141,9 @@ class RfidScan:
             raise gcmd.error(error_str)
         read, ready = plan
         if not ready:
-            error_str = (f"AFC_RFID_SCAN: {lane_name} is loaded in the toolhead, and its reader "
-                         f"moves the spool to read it. Unload it first.")
+            error_str = (f"AFC_RFID_SCAN: {lane_name} can't be scanned now: its reader moves "
+                         f"the spool, and {lane_name} or a lane sharing its path is in a "
+                         f"toolhead. Unload that lane first.")
             raise gcmd.error(error_str)
         if callable(read):
             read(gcmd)

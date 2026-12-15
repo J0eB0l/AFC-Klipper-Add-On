@@ -2490,16 +2490,38 @@ class afcBambuAMS(afcUnit):
             return "?"
         return "none" if ack is None else f"0x{int(ack):04X}"
 
+    def _scan_blocked_by(self, lane: Any) -> Any:
+        """
+        The lane in a toolhead that keeps a tag read of this lane's bay from running, by the
+        insert scan's own rules: the read feeds the spool into the chain's path and pulses the
+        unit's follower.
+
+        :param lane: an AFC lane of the unit
+        :return: the lane in the way, or None
+        """
+        if (getattr(lane, "tool_loaded", False)
+            or getattr(lane, "status", None) in (AFCLaneState.TOOL_LOADED,
+                                                 AFCLaneState.TOOL_LOADING,
+                                                 AFCLaneState.TOOL_UNLOADING)):
+            return lane
+        busy = afcBambuAMS._chain_lane_in_toolhead(self)
+        if busy is not None:
+            return busy
+        if (self._is_ht()
+            or self._is_lite()):
+            return None
+        return _lane_in_toolhead(self)
+
     def rfid_scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
         """
         AFC_RFID_SCAN's read of one of this unit's bays: AFC_BAMBU_SCAN, which feeds the filament
-        past the bay's reader, so not on the lane in the toolhead.
+        past the bay's reader, so not while a lane of the unit or its chain is in a toolhead.
 
         :param lane: an AFC lane of the unit
         :return Optional[tuple]: the command and whether it can run now
         """
         return (f"AFC_BAMBU_SCAN UNIT={self.name} LANE={lane.name}",
-                not getattr(lane, "tool_loaded", False))
+                afcBambuAMS._scan_blocked_by(self, lane) is None)
 
     def cmd_AFC_BAMBU_SCAN(self, gcmd: Any) -> None:
         """
@@ -2512,6 +2534,12 @@ class afcBambuAMS(afcUnit):
         lane_name = gcmd.get("LANE", None)
         if lane_name is not None:
             lane, slot = self._gcmd_lane_slot("AFC_BAMBU_SCAN", gcmd, lane_name)
+            loaded = afcBambuAMS._scan_blocked_by(self, lane)
+            if loaded is not None:
+                error_str = (f"AFC_BAMBU_SCAN: {lane_name} can't be scanned while "
+                             f"{loaded.name} is in a toolhead, because the scan feeds the "
+                             f"spool into its path. Unload {loaded.name} first.")
+                raise gcmd.error(error_str)
             busy = self._measure_in_flight_slot()
             if busy is not None:
                 error_str = (f"AFC_BAMBU_SCAN: {self.name} is already measuring slot "
@@ -2531,6 +2559,13 @@ class afcBambuAMS(afcUnit):
                               f"when the tag reads, remaining % when the measurement "
                               f"finishes (~30s).")
             return
+        loaded = (_lane_in_toolhead(self)
+                  or afcBambuAMS._chain_lane_in_toolhead(self))
+        if loaded is not None:
+            error_str = (f"AFC_BAMBU_SCAN: {self.name} can't be scanned while {loaded.name} is "
+                         f"in a toolhead, because the scan feeds its spools into that path. "
+                         f"Unload {loaded.name} first.")
+            raise gcmd.error(error_str)
         nslots = min(len(self._auto_scanned), getattr(self, "unit_slots", len(self._auto_scanned)))
         for i in range(nslots):
             self._auto_scanned[i] = False
