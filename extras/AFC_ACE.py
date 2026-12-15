@@ -48,6 +48,9 @@ except:
                  f"{traceback.format_exc()}")
     raise error(error_str)
 
+# Saved in a lane's record while a failed load has left its filament out past the hub.
+OUT_PAST_HUB_KEY = "ace_out_past_hub"
+
 try: from extras.AFC_lane import AFCLaneState
 except:
     error_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
@@ -433,6 +436,7 @@ class afcACE(afcUnit):
         self.gcode: GCodeDispatch = self.printer.lookup_object('gcode')
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
+        self.printer.register_event_handler("afc:save_vars", self._handle_save_vars)
         self.printer.register_event_handler("afc:tool_loaded", self._handle_tool_loaded)
         self.printer.register_event_handler("extruder:activate_extruder",
                                             self._handle_extruder_activated)
@@ -652,6 +656,7 @@ class afcACE(afcUnit):
         defer the ACE serial connect onto a reactor callback so it runs once the
         reactor is fully up.
         """
+        self._restore_out_past_hub()
         # Seed each lane's virtual-hub state now, so the hub is right even if the
         # ACE never connects. No-op for physical hubs.
         for lane in self.lanes.values():
@@ -1037,6 +1042,36 @@ class afcACE(afcUnit):
         if self._is_virtual_hub(lane):
             lane._load_state = self._hub_signal(lane)
 
+    def _handle_save_vars(self, data: Dict[str, Any]) -> None:
+        """
+        Saves the lanes a failed load left out past the hub with the lane records, the way a
+        hub sensor would still read them after a restart.
+
+        :param data: The snapshot AFC.save_vars writes, unit name -> lane name -> record
+        """
+        unit = data.get(self.name)
+        if not isinstance(unit, dict):
+            return
+        for name in self._out_past_hub:
+            if isinstance(unit.get(name), dict):
+                unit[name][OUT_PAST_HUB_KEY] = True
+
+    def _restore_out_past_hub(self) -> None:
+        """
+        Reads back the lanes a failed load left out past the hub, from the saved lane records.
+        """
+        try:
+            with open(f"{self.afc.VarFile}.unit") as fh:
+                saved = json.load(fh).get(self.name) or {}
+        except Exception:
+            return
+        for name, rec in saved.items():
+            if (name in self.lanes
+                and isinstance(rec, dict)
+                and rec.get(OUT_PAST_HUB_KEY)
+                and not self.lanes[name].tool_loaded):
+                self._out_past_hub.add(name)
+
     def _hub_signal(self, lane: AFCLane) -> bool:
         """
         The virtual hub's reading for a lane: filament out past the hub, either loaded in its
@@ -1162,6 +1197,13 @@ class afcACE(afcUnit):
                     lane.enable_buffer()
                     if self._use_feed_assist(lane):
                         self._start_feed_assist(slot)
+                elif lane.name in self._out_past_hub:
+                    # Its filament is still out in the bowden: staging would push more in.
+                    self.logger.info(f"ACE: {lane.name} still has filament out past the hub from "
+                                     f"a failed load; AFC_RESET lists it")
+                    lane.loaded_to_hub = True
+                    self._set_hub_state(lane, True)
+                    lane.status = AFCLaneState.ERROR
                 else:
                     if lane.name in self._hub_load_suppressed:
                         lane._load_suppressed = True
@@ -2719,6 +2761,7 @@ class afcACE(afcUnit):
                   and not cur_lane.tool_loaded):
                 self._out_past_hub.add(cur_lane.name)
                 self._set_hub_state(cur_lane, True)
+                self.afc.save_vars()
                 self.logger.info(f"{cur_lane.name}: the failed load left filament out past the "
                                  f"hub; AFC_RESET lists it, and its reset unwinds it back to "
                                  f"the hub")
