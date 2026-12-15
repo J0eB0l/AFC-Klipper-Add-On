@@ -2168,6 +2168,21 @@ class TestAfcACESyncSlotStates:
         assert unit.logger.messages == [
             ("info", "ACE: lane0 restoring TOOLED state from saved vars")]
 
+    def test_a_lane_left_out_past_the_hub_is_not_staged_at_restart(self):
+        # Its filament is still in the bowden, so it stays listed for AFC_RESET.
+        unit, lane, runout = self._unit(prev_ready=True, status=AFCLaneState.NONE)
+        unit._out_past_hub.add("lane0")
+
+        unit._sync_slot_states(self._hw("ready"), gcmd="callback")
+
+        assert runout.calls == []
+        assert lane.loaded_to_hub is True
+        assert lane._load_state is True
+        assert lane.status == AFCLaneState.ERROR
+        assert unit.logger.messages == [
+            ("info", "ACE: lane0 still has filament out past the hub from a failed load; "
+                     "AFC_RESET lists it")]
+
     def test_ready_tooled_idle_lane_restores_idle_state(self):
         unit, lane, runout = self._unit(prev_ready=True, tool_loaded=True,
                                         status=AFCLaneState.NONE, current="other_lane")
@@ -9213,6 +9228,20 @@ class TestAfcACECmdAFCACELaneReset:
         assert unit._ace_load_sequence(lane, None, gcmd="callback") is False
         assert unit._out_past_hub == {"lane0"}
         assert lane._load_state is True
+
+    def test_the_mark_is_saved_with_the_lane_and_read_back(self, tmp_path):
+        unit = ace_p1_unit("lane0", "lane1")
+        unit._out_past_hub.add("lane0")
+        data = {unit.name: {"lane0": {"name": "lane0"}, "lane1": {"name": "lane1"}}}
+        unit._handle_save_vars(data)
+        assert data[unit.name]["lane0"]["ace_out_past_hub"] is True
+        assert "ace_out_past_hub" not in data[unit.name]["lane1"]
+
+        unit.afc.VarFile = str(tmp_path / "AFC.var")
+        (tmp_path / "AFC.var.unit").write_text(json.dumps(data))
+        unit._out_past_hub.clear()
+        unit._restore_out_past_hub()
+        assert unit._out_past_hub == {"lane0"}
 
     def test_a_load_that_never_fed_is_not_marked(self, monkeypatch):
         unit = ace_p1_unit("lane0")
