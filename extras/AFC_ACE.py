@@ -1005,8 +1005,9 @@ class afcACE(afcUnit):
         - Virtual (pinless) hub: no physical sensor, so synthesize the live signal
           from tool_loaded (occupied when loaded to toolhead, clear when only
           staged or empty).
-        - Real hub switch: the hub reads its own pin, so raw_load_state is left
-          alone.
+        - Real hub switch: the hub reads its own pin; the lane has no sensor of
+          its own, so raw_load_state reads only a failed load's filament left out
+          past the hub, which AFC_RESET lists.
 
         :param lane: Lane whose hub-presence signal to drive.
         :param state: Unused for the live signal (kept for call-site symmetry);
@@ -1014,6 +1015,8 @@ class afcACE(afcUnit):
         """
         if self._is_virtual_hub(lane):
             lane._load_state = self._hub_signal(lane)
+        elif lane.hub_obj is not None:
+            lane._load_state = lane.name in self._out_past_hub
 
     def _handle_save_vars(self, data: Dict[str, Any]) -> None:
         """
@@ -1093,8 +1096,7 @@ class afcACE(afcUnit):
                 and not unit_busy):
                 # The spool came out, so nothing is left in the bowden.
                 self._out_past_hub.discard(lane.name)
-            if self._is_virtual_hub(lane):
-                lane._load_state = self._hub_signal(lane)
+            self._set_hub_state(lane, False)
 
             slot_status = slots[slot].get("status", "")
             slot_ready = slot_status == "ready"
