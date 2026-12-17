@@ -14,6 +14,7 @@ import hmac
 import importlib.util
 import json
 import os
+import runpy
 import socket
 import subprocess
 import sys
@@ -184,10 +185,11 @@ class TestParseTarget:
 # Saved_key
 
 class TestSavedKey:
-    def test_reads_the_units_key(self, tmp_path):
+    def test_reads_the_units_key(self, tmp_path, capsys):
         path = tmp_path / "AFC.var.hub"
         path.write_text(json.dumps({"Turtle_1": HUB_KEY, "Turtle_2": "other"}))
         assert hk.saved_key(str(path), "Turtle_1") == HUB_KEY
+        assert lines(capsys) == []
 
     def test_missing_file(self, tmp_path, capsys):
         path = str(tmp_path / "AFC.var.hub")
@@ -429,7 +431,7 @@ class TestOpenTty:
 # Relay
 
 class TestRelay:
-    def test_carries_bytes_both_ways_until_exit(self, pair, stub):
+    def test_carries_bytes_both_ways_until_exit(self, pair, stub, capsys):
         a, b = pair
         hub = FakeHub(b, {})
         hub.start()
@@ -440,8 +442,9 @@ class TestRelay:
         finally:
             os.close(master)
         assert hub.received == b"PING"
+        assert lines(capsys) == []
 
-    def test_exit_code_passed_on(self, pair, stub, monkeypatch):
+    def test_exit_code_passed_on(self, pair, stub, monkeypatch, capsys):
         a, b = pair
         FakeHub(b, {}).start()
         monkeypatch.setenv("STUB_EXIT", "4")
@@ -451,8 +454,9 @@ class TestRelay:
             assert hk.relay(a, master, proc) == 4
         finally:
             os.close(master)
+        assert lines(capsys) == []
 
-    def test_already_exited(self, pair):
+    def test_already_exited(self, pair, capsys):
         a, _ = pair
         proc = FakeProc([], 5)
         master, _ = hk.open_tty()
@@ -461,6 +465,7 @@ class TestRelay:
         finally:
             os.close(master)
         assert proc.killed is False
+        assert lines(capsys) == []
 
     def test_hub_closes_during_flash(self, pair, capsys):
         a, b = pair
@@ -474,7 +479,7 @@ class TestRelay:
         assert proc.killed is True
         assert lines(capsys) == ["hub: the hub closed the connection during the flash"]
 
-    def test_other_tty_errors_raise(self, pair, monkeypatch):
+    def test_other_tty_errors_raise(self, pair, monkeypatch, capsys):
         a, _ = pair
 
         def bad_read(fd, n):
@@ -488,6 +493,7 @@ class TestRelay:
         finally:
             monkeypatch.undo()
             os.close(master)
+        assert lines(capsys) == []
 
 
 # Flash
@@ -630,10 +636,9 @@ class TestMain:
         port = listener.getsockname()[1]
         listener.close()
         assert hk.main([f"127.0.0.1:{port}", fw, "--flashtool", tool]) == 1
-        out = lines(capsys)
-        assert len(out) == 1
-        assert out[0].startswith(f"hub: cannot connect to 127.0.0.1:{port}: ")
-        assert "Connection refused" in out[0]
+        assert lines(capsys) == [
+            f"hub: cannot connect to 127.0.0.1:{port}: "
+            f"[Errno {errno.ECONNREFUSED}] Connection refused"]
 
     def test_connects_and_flashes(self, files, listener, fast, monkeypatch, capsys):
         fw, tool = files
@@ -704,3 +709,12 @@ class TestMain:
                              capture_output=True, text=True, timeout=30)
         assert res.returncode == 2
         assert res.stderr.splitlines()[-1].endswith("error: hub:x is not <host>[:<port>]")
+
+    def test_run_as_script_in_process(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", [str(TOOL), "hub:x", "fw.bin"])
+        with pytest.raises(SystemExit) as e:
+            runpy.run_path(str(TOOL), run_name="__main__")
+        assert e.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.splitlines()[-1].endswith("error: hub:x is not <host>[:<port>]")

@@ -10,7 +10,7 @@ import select
 import socket
 import threading
 from typing import Any, List, Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -177,6 +177,73 @@ class TestStoredLinkKey:
                         f"[Errno 2] No such file or directory: '{path}.tmp'")]
 
 
+class TestSavedOrNewKey:
+    @pytest.fixture
+    def path(self, tmp_path):
+        return str(tmp_path / "AFC.var.hub")
+
+    def saved(self, path):
+        with open(path) as f:
+            return json.load(f)
+
+    def test_no_file_and_no_make(self, path):
+        logger = MockLogger()
+        assert hub_link._saved_or_new_key(path, "Ace_1", False, logger) is None
+        assert not os.path.exists(path)
+        assert logger.messages == []
+
+    def test_returns_the_saved_key(self, path):
+        with open(path, "w") as f:
+            json.dump({"Ace_1": HUB_KEY}, f)
+        with patch.object(hub_link.secrets, "token_hex") as token:
+            assert hub_link._saved_or_new_key(path, "Ace_1", True, MockLogger()) == HUB_KEY
+        token.assert_not_called()
+
+    def test_saved_key_not_a_string(self, path):
+        with open(path, "w") as f:
+            json.dump({"Ace_1": 5}, f)
+        assert hub_link._saved_or_new_key(path, "Ace_1", False, MockLogger()) is None
+
+    def test_saved_key_the_hub_would_not_take(self, path):
+        with open(path, "w") as f:
+            json.dump({"Ace_1": "has space"}, f)
+        assert hub_link._saved_or_new_key(path, "Ace_1", False, MockLogger()) is None
+
+    def test_file_not_a_dict_is_replaced(self, path):
+        with open(path, "w") as f:
+            f.write("[1, 2]")
+        with patch.object(hub_link.secrets, "token_hex", return_value=HUB_KEY):
+            assert hub_link._saved_or_new_key(path, "Ace_1", True, MockLogger()) == HUB_KEY
+        assert self.saved(path) == {"Ace_1": HUB_KEY}
+
+    def test_bad_json_is_replaced(self, path):
+        with open(path, "w") as f:
+            f.write("not json")
+        with patch.object(hub_link.secrets, "token_hex", return_value=HUB_KEY):
+            assert hub_link._saved_or_new_key(path, "Ace_1", True, MockLogger()) == HUB_KEY
+        assert self.saved(path) == {"Ace_1": HUB_KEY}
+
+    def test_makes_and_saves_beside_other_units(self, path):
+        with open(path, "w") as f:
+            json.dump({"Turtle_1": "other"}, f)
+        logger = MockLogger()
+        with patch.object(hub_link.secrets, "token_hex", return_value=HUB_KEY) as token:
+            assert hub_link._saved_or_new_key(path, "Ace_1", True, logger) == HUB_KEY
+        token.assert_called_once_with(16)
+        assert self.saved(path) == {"Turtle_1": "other", "Ace_1": HUB_KEY}
+        assert not os.path.exists(f"{path}.tmp")
+        assert logger.messages == []
+
+    def test_cannot_save(self, tmp_path):
+        path = str(tmp_path / "missing" / "AFC.var.hub")
+        logger = MockLogger()
+        with patch.object(hub_link.secrets, "token_hex", return_value=HUB_KEY):
+            assert hub_link._saved_or_new_key(path, "Ace_1", True, logger) is None
+        assert logger.messages == [
+            ("warning", f"Ace_1: cannot save the hub's link key in {path}: "
+                        f"[Errno 2] No such file or directory: '{path}.tmp'")]
+
+
 # The exchange's pieces
 
 class TestAuthLine:
@@ -266,19 +333,47 @@ def pair():
     b.close()
 
 
-class TestHubSocket:
+class TestHubSocketInit:
+    def test_keeps_its_arguments_and_goes_non_blocking(self, pair):
+        a, _ = pair
+        port = HubSocket(a, "tcp://10.0.0.2", rest=b"abc")
+        assert port.sock is a
+        assert port.port == "tcp://10.0.0.2"
+        assert port._rest == b"abc"
+        assert a.gettimeout() == 0.0
+
+    def test_rest_defaults_to_empty(self, pair):
+        a, _ = pair
+        assert HubSocket(a, "tcp://10.0.0.2")._rest == b""
+
+
+class TestHubSocketFileno:
+    def test_the_sockets_fd(self, pair):
+        a, _ = pair
+        assert HubSocket(a, "tcp://10.0.0.2").fileno() == a.fileno()
+
+
+class TestHubSocketRead:
     def test_rest_first_then_the_socket(self, pair):
         a, b = pair
         port = HubSocket(a, "tcp://10.0.0.2", rest=b"abc")
-        assert a.gettimeout() == 0.0
         b.sendall(b"def")
         assert port.read(2) == b"ab"
+        assert port._rest == b"c"
         assert port.read(10) == b"c"
+        assert port._rest == b""
         assert port.read(10) == b"def"
 
     def test_nothing_yet(self, pair):
         a, _ = pair
         assert HubSocket(a, "tcp://10.0.0.2").read(10) == b""
+
+    def test_interrupted_reads_as_nothing_yet(self, pair):
+        a, _ = pair
+        port = HubSocket(a, "tcp://10.0.0.2")
+        port.sock = MagicMock()
+        port.sock.recv.side_effect = InterruptedError
+        assert port.read(10) == b""
 
     def test_closed_reads_as_disconnected(self, pair):
         a, b = pair
@@ -288,24 +383,15 @@ class TestHubSocket:
             port.read(10)
         assert str(e.value) == "tcp://10.0.0.2: the hub closed the connection (disconnected)"
 
-    def test_write_flush_and_fileno(self, pair):
+
+class TestHubSocketWrite:
+    def test_sends_at_once(self, pair):
         a, b = pair
         port = HubSocket(a, "tcp://10.0.0.2")
         assert port.write(b"frame") == 5
-        port.flush()
-        port.reset_output_buffer()
         assert b.recv(10) == b"frame"
-        assert port.fileno() == a.fileno()
 
-    def test_reset_input_drops_what_arrived(self, pair):
-        a, b = pair
-        port = HubSocket(a, "tcp://10.0.0.2", rest=b"old")
-        b.sendall(b"stale")
-        assert select.select([a], [], [], 1.0)[0]
-        port.reset_input_buffer()
-        assert port.read(10) == b""
-
-    def test_write_gives_up_when_the_hub_takes_nothing(self, pair, monkeypatch):
+    def test_gives_up_when_the_hub_takes_nothing(self, pair, monkeypatch):
         a, _ = pair
         a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         port = HubSocket(a, "tcp://10.0.0.2")
@@ -314,7 +400,18 @@ class TestHubSocket:
             port.write(b"x" * 4_000_000)
         assert str(e.value) == "tcp://10.0.0.2: write timeout"
 
-    def test_write_waits_for_room(self, pair, monkeypatch):
+    def test_gives_up_when_the_time_is_already_spent(self, pair, monkeypatch):
+        a, _ = pair
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        port = HubSocket(a, "tcp://10.0.0.2")
+        monkeypatch.setattr(HubSocket, "WRITE_TIMEOUT", -1.0)
+        with patch.object(hub_link.select, "select") as sel:
+            with pytest.raises(OSError) as e:
+                port.write(b"x" * 4_000_000)
+        assert str(e.value) == "tcp://10.0.0.2: write timeout"
+        sel.assert_not_called()
+
+    def test_waits_for_room(self, pair, monkeypatch):
         a, b = pair
         a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         port = HubSocket(a, "tcp://10.0.0.2")
@@ -329,18 +426,122 @@ class TestHubSocket:
         t.join(2)
         assert bytes(got) == b"y" * 200_000
 
-    def test_reset_input_on_a_closed_peer(self, pair):
+
+class TestHubSocketFlush:
+    def test_does_nothing(self, pair):
         a, b = pair
-        port = HubSocket(a, "tcp://10.0.0.2")
+        port = HubSocket(a, "tcp://10.0.0.2", rest=b"r")
+        port.write(b"frame")
+        assert port.flush() is None
+        assert port._rest == b"r"
+        assert b.recv(10) == b"frame"
+
+
+class TestHubSocketResetInputBuffer:
+    def test_drops_what_arrived(self, pair):
+        a, b = pair
+        port = HubSocket(a, "tcp://10.0.0.2", rest=b"old")
+        b.sendall(b"stale")
+        assert select.select([a], [], [], 1.0)[0]
+        port.reset_input_buffer()
+        assert port._rest == b""
+        assert port.read(10) == b""
+
+    def test_closed_peer(self, pair):
+        a, b = pair
+        port = HubSocket(a, "tcp://10.0.0.2", rest=b"old")
+        b.sendall(b"stale")
         b.close()
         port.reset_input_buffer()
+        assert port._rest == b""
+        with pytest.raises(OSError) as e:
+            port.read(10)
+        assert str(e.value) == "tcp://10.0.0.2: the hub closed the connection (disconnected)"
 
-    def test_reset_input_after_close(self, pair):
+    def test_after_close(self, pair):
+        a, _ = pair
+        port = HubSocket(a, "tcp://10.0.0.2", rest=b"old")
+        port.close()
+        port.reset_input_buffer()
+        assert port._rest == b""
+        assert a.fileno() == -1
+
+
+class TestHubSocketResetOutputBuffer:
+    def test_does_nothing(self, pair):
+        a, b = pair
+        port = HubSocket(a, "tcp://10.0.0.2", rest=b"r")
+        port.write(b"frame")
+        assert port.reset_output_buffer() is None
+        assert port._rest == b"r"
+        assert b.recv(10) == b"frame"
+
+
+class TestHubSocketClose:
+    def test_closes_the_socket(self, pair):
         a, _ = pair
         port = HubSocket(a, "tcp://10.0.0.2")
         port.close()
-        port.reset_input_buffer()
         assert a.fileno() == -1
+
+
+# _read_auth
+
+class TestReadAuth:
+    def test_takes_the_hubs_line_and_keeps_the_rest(self, pair):
+        a, b = pair
+        b.sendall(b'{"evt":"auth","ok":1}\nunit')
+        buf = bytearray()
+        assert hub_link._read_auth(a, buf, 1.0) == {"evt": "auth", "ok": 1}
+        assert buf == bytearray(b"unit")
+
+    def test_line_already_in_the_buffer(self, pair):
+        a, _ = pair
+        buf = bytearray(b'{"evt":"auth","open":1}\n')
+        assert hub_link._read_auth(a, buf, 0.0) == {"evt": "auth", "open": 1}
+        assert buf == bytearray()
+
+    def test_no_time_left(self, pair):
+        a, b = pair
+        b.sendall(b'{"evt":"auth","ok":1}\n')
+        buf = bytearray(b"part")
+        assert hub_link._read_auth(a, buf, 0.0) is None
+        assert buf == bytearray(b"part")
+
+    def test_too_long_without_a_newline(self, pair, monkeypatch):
+        a, b = pair
+        monkeypatch.setattr(hub_link, "AUTH_LINE_MAX", 4)
+        b.sendall(b'{"evt":"auth","ok":1}\n')
+        buf = bytearray(b"12345")
+        assert hub_link._read_auth(a, buf, 1.0) is None
+        assert buf == bytearray(b"12345")
+
+    def test_nothing_comes(self, pair):
+        a, _ = pair
+        buf = bytearray(b"x")
+        assert hub_link._read_auth(a, buf, 0.05) is None
+        assert buf == bytearray(b"x")
+
+    def test_hub_closed(self, pair):
+        a, b = pair
+        b.close()
+        with pytest.raises(HubLinkError) as e:
+            hub_link._read_auth(a, bytearray(), 1.0)
+        assert str(e.value) == "the hub closed the connection"
+
+    def test_not_json(self, pair):
+        a, b = pair
+        b.sendall(b"\xff\xfe\n")
+        buf = bytearray()
+        assert hub_link._read_auth(a, buf, 1.0) is None
+        assert buf == bytearray(b"\xff\xfe\n")
+
+    def test_not_a_hub_line(self, pair):
+        a, b = pair
+        b.sendall(b'{"id":1}\nmore')
+        buf = bytearray()
+        assert hub_link._read_auth(a, buf, 1.0) is None
+        assert buf == bytearray(b'{"id":1}\nmore')
 
 
 # Open_hub
