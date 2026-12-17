@@ -332,6 +332,28 @@ class VividLane:
         return True, abs(distance), None
 
 
+class VividFlappingLane(VividLane):
+    """
+    A VividLane whose load switch gives scripted readings, one per look, then
+    its last one, as a switch that flips between two reads of it would.
+    """
+
+    def __init__(self, name: str, readings: Sequence[bool]) -> None:
+        """
+        :param name: the lane's name
+        :param readings: what the load switch reads at each look
+        """
+        super().__init__(name)
+        self.readings = list(readings)
+
+    @property
+    def raw_load_state(self) -> bool:
+        """:return bool: the next scripted reading"""
+        if len(self.readings) > 1:
+            return self.readings.pop(0)
+        return self.readings[0]
+
+
 class VividBareAfc:
     """An AFC object without a ``lanes`` table."""
 
@@ -827,6 +849,28 @@ class TestAFCVividrfidOnReady:
             ("warning", "AFC_Vivid_rfid: slot 0 served by more than one reader; "
                         "keeping reader0"),
             ("info", "AFC_Vivid_rfid: 3 slot(s) mapped across 2 reader(s)")]
+
+
+class TestAFCVividrfidForeign:
+    def test_no_unit_owns_every_lane(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        assert rig.unit.unit is None
+        assert rig.unit._foreign("lane7") is False
+
+    def test_a_lane_of_this_unit_is_not_foreign(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.unit.unit = SimpleNamespace(lanes={"lane0": None})
+        assert rig.unit._foreign("lane0") is False
+
+    def test_another_units_lane_is_foreign(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.unit.unit = SimpleNamespace(lanes={"lane0": None})
+        assert rig.unit._foreign("lane7") is True
+
+    def test_a_unit_without_lanes_finds_every_lane_foreign(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.unit.unit = SimpleNamespace(lanes=None)
+        assert rig.unit._foreign("lane0") is True
 
 
 class TestAFCVividrfidSiblingSlot:
@@ -1904,6 +1948,67 @@ class TestAFCVividrfidRetractSibling:
         assert p == {"slot": 0}
         assert rig.logger.messages == [VIVID_REFUSED]
 
+    def test_a_switch_that_releases_before_the_first_hop_moves_nothing(self, monkeypatch):
+        # Seated when checked, released by the time the stepped retract looks again.
+        sibling = VividFlappingLane("lane1", [True, False])
+        rig = vivid_pair_rig(monkeypatch, sibling=sibling)
+        p: Dict[str, Any] = {"slot": 0}
+        rig.unit._retract_sibling(p, gcmd="sub_command")
+        assert sibling.moves == []
+        assert p == {"slot": 0}
+        assert rig.logger.messages == [VIVID_RETRACTING]
+
+
+class TestAFCVividrfidHomingAvailable:
+    def test_move_to_endstop_and_homing_enabled(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.printer.afc.homing_enabled = True
+        assert rig.unit._homing_available(VividLane("lane0")) is True
+
+    def test_no_move_to_is_unavailable(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.printer.afc.homing_enabled = True
+        lane = SimpleNamespace(move_to=None, load_es="load")
+        assert rig.unit._homing_available(lane) is False
+
+    def test_no_load_endstop_is_unavailable(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.printer.afc.homing_enabled = True
+        lane = VividLane("lane0")
+        lane.load_es = None
+        assert rig.unit._homing_available(lane) is False
+
+    def test_homing_off_in_afc_is_unavailable(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.printer.afc.homing_enabled = False
+        assert rig.unit._homing_available(VividLane("lane0")) is False
+
+    def test_afc_without_a_homing_setting_is_unavailable(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.unit.afc = VividBareAfc()
+        assert rig.unit._homing_available(VividLane("lane0")) is False
+
+
+class TestAFCVividrfidSeated:
+    def test_the_raw_reading_wins_over_the_debounced_one(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        lane = VividLane("lane0", pos=-5.0)
+        lane.load_state = True
+        assert rig.unit._seated(lane) is False
+
+    def test_a_raw_reading_of_filament_is_seated(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        assert rig.unit._seated(VividLane("lane0")) is True
+
+    def test_without_a_raw_reading_the_debounced_one_is_used(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        assert rig.unit._seated(SimpleNamespace(load_state=1)) is True
+        assert rig.unit._seated(SimpleNamespace(load_state=0)) is False
+
+    def test_a_lane_with_no_switch_reading_is_not_seated(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        assert rig.unit._seated(SimpleNamespace()) is False
+
 
 class TestAFCVividrfidRestoreSibling:
     #: The unhomed give-back of a 30mm retract.
@@ -2051,6 +2156,16 @@ class TestAFCVividrfidRestoreSibling:
         assert rig.logger.messages == [
             ("error", "ViViD RFID: FAILED to restore sibling by 75mm: boom")]
 
+    def test_a_switch_back_on_before_the_creep_needs_no_creep(self, monkeypatch):
+        # Released right after the give-back, back on by the first creep look.
+        sib = VividFlappingLane("lane1", [False, True])
+        rig = self._rig(monkeypatch, sib, homing=False)
+        p: Dict[str, Any] = {"slot": 0, "sib_lane": sib, "sib_dist": 30.0}
+        rig.unit._restore_sibling(p, gcmd="sub_command")
+        assert sib.moves == [self.GIVE_BACK_30]
+        assert p == {"slot": 0, "sib_lane": None, "sib_dist": 0.0}
+        assert rig.logger.messages == []
+
 
 class TestAFCVividrfidAfcIsPrinting:
     def test_false_when_no_print_stats(self, monkeypatch):
@@ -2079,6 +2194,27 @@ class TestAFCVividrfidAfcIsPrinting:
                             Recorder(raises=RuntimeError("boom")))
         assert rig.unit._afc_is_printing() is False
         assert rig.logger.messages == []
+
+
+class TestAFCVividrfidSisterBlockedHint:
+    def test_names_both_lanes(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.unit._sister_blocked_hint("lane0", "lane1")
+        assert rig.console == [(
+            "respond_info",
+            "ViViD RFID: couldn't read lane0's RFID, lane lane1's spool is on the shared "
+            "reader blocking it. Manually move lane lane1's spool and re-run "
+            "VIVID_RFID_READ, or set lane0's spool id by hand.")]
+        assert rig.logger.messages == []
+
+    def test_no_active_lane_says_this_lane(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.unit._sister_blocked_hint(None, "lane1")
+        assert rig.console == [(
+            "respond_info",
+            "ViViD RFID: couldn't read this lane's RFID, lane lane1's spool is on the shared "
+            "reader blocking it. Manually move lane lane1's spool and re-run "
+            "VIVID_RFID_READ, or set this lane's spool id by hand.")]
 
 
 class TestAFCVividrfidStageReadEnd:

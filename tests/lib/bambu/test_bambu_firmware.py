@@ -30,6 +30,7 @@ from afc_lib.bambu.firmware import (
     pull_back_answer,
     pull_back_frame,
     read_json,
+    takes_pull_back,
     updater_dir,
     version_answer,
     version_key,
@@ -349,6 +350,19 @@ class TestIsBmcu:
         (None, None, False)])
     def test_an_ams_1_answer_from_10_on_is_a_bmcu(self, version, model, bmcu):
         assert is_bmcu(version, model) is bmcu
+
+
+class TestTakesPullBack:
+    @pytest.mark.parametrize("version, model, takes", [
+        ("11.00.00.01", "AMS08", True),
+        ("11.02.00.00", "AMS08", True),
+        ("10.40.00.01", "AMS08", True),
+        ("10.40.00.02", "AMS08", False),
+        ("11.00.00.00", "AMS08", False),
+        ("11.00.00.01", "N3F05", False),
+        (None, None, False)])
+    def test_a_bmcu_built_to_take_it(self, version, model, takes):
+        assert takes_pull_back(version, model) is takes
 
 
 class TestPullBackFrame:
@@ -1841,6 +1855,26 @@ class TestAmsFirmwareShowResult:
         assert self._show(tmp_path, record) == [
             begin("AMS update stopped"), text("Bambu_AMS_1 did not answer."),
             text(self.LOG)] + self.TAIL
+
+
+class TestAmsFirmwareSinceStart:
+    def test_a_result_written_since_the_run_began(self, tmp_path):
+        firmware = AmsFirmware(make_printer())
+        result = tmp_path / RESULT
+        write_json(result, {"ok": True})
+        os.utime(result, (firmware._started + 5.0, firmware._started + 5.0))
+        assert firmware._since_start(str(result)) is True
+
+    def test_a_result_from_an_earlier_run(self, tmp_path):
+        firmware = AmsFirmware(make_printer())
+        result = tmp_path / RESULT
+        write_json(result, {"ok": True})
+        os.utime(result, (firmware._started - 60.0, firmware._started - 60.0))
+        assert firmware._since_start(str(result)) is False
+
+    def test_no_result_file(self, tmp_path):
+        firmware = AmsFirmware(make_printer())
+        assert firmware._since_start(str(tmp_path / RESULT)) is False
 
 
 class TestAmsFirmwareCachedChoices:

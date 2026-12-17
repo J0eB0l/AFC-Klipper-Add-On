@@ -217,7 +217,7 @@ def _boom(*args, **kwargs):
 
 # Module-level import guards
 
-class TestModuleImportGuards:
+class TestOpenAMSRfidModuleImportGuards:
     def _load_with_blocked(self, monkeypatch, blocked):
         monkeypatch.setitem(sys.modules, blocked, None)
         spec = importlib.util.spec_from_file_location(

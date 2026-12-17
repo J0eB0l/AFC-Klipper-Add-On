@@ -26,6 +26,7 @@ from extras.afc_dryer import (
     _lane_bays,
     _make_handler,
     _merge_bays,
+    _minutes_to_s,
     _PAGE_TEMPLATE,
     _reading,
     _secs,
@@ -480,6 +481,21 @@ class TestSecs:
         assert _secs(None) is None
 
 
+
+class TestMinutesToS:
+    def test_minutes_become_seconds(self):
+        assert _minutes_to_s("90") == 5400
+
+    def test_zero_is_no_cycle(self):
+        assert _minutes_to_s(0) is None
+
+    def test_none_is_none(self):
+        assert _minutes_to_s(None) is None
+
+    def test_junk_text_is_none(self):
+        assert _minutes_to_s("soon") is None
+
+
 class TestReading:
     def test_zero_is_absent(self):
         assert _reading(0.0) is None
@@ -658,6 +674,101 @@ class TestBambuBackendSlots:
         assert _BambuBackend().slots(DryerBambuUnit(), {"slots": None}) == []
 
 
+
+class TestBambuBackendHasHeater:
+    def test_a_unit_with_a_heater(self):
+        assert _BambuBackend().has_heater(DryerBambuUnit(heater=True)) is True
+
+    def test_a_unit_without_one(self):
+        assert _BambuBackend().has_heater(DryerBambuUnit(heater=False)) is False
+
+    def test_a_unit_that_does_not_say(self):
+        assert _BambuBackend().has_heater(SimpleNamespace()) is False
+
+
+class TestBambuBackendStartScript:
+    def test_the_heater_start_line(self):
+        assert _BambuBackend().start_script("AMS_2", 55, 60, 1) == (
+            "AFC_BAMBU_HEATER_START UNIT=AMS_2 TEMP=55 TIME=60 ROTATE=1")
+
+    def test_rotate_off_is_sent_too(self):
+        assert _BambuBackend().start_script("AMS_HT", 85, 480, 0) == (
+            "AFC_BAMBU_HEATER_START UNIT=AMS_HT TEMP=85 TIME=480 ROTATE=0")
+
+
+class TestBambuBackendStopScript:
+    def test_the_heater_stop_line(self):
+        assert _BambuBackend().stop_script("AMS_2") == "AFC_BAMBU_HEATER_STOP UNIT=AMS_2"
+
+
+class TestAceBackendFind:
+    def test_covers_both_unit_classes(self):
+        # The ACE 2 Pro registers under its own prefix.
+        ace1, ace2 = DryerAceUnit("Ace_1"), DryerAce2Unit("Ace2_1")
+        printer = dryer_sensor_printer({"AFC_ACE Ace_1": ace1, "AFC_ACE2 Ace2_1": ace2,
+                                        "AFC_BambuAMS AMS_2": DryerBambuUnit("AMS_2")})
+        assert _AceBackend().object_prefixes == ("AFC_ACE", "AFC_ACE2")
+        assert _AceBackend().find(printer) == [ace1, ace2]
+
+
+class TestAceBackendHasHeater:
+    def test_a_ceiling_above_zero(self):
+        assert _AceBackend().has_heater(DryerAceUnit(max_temp="40")) is True
+
+    def test_zero_opts_a_unit_out(self):
+        assert _AceBackend().has_heater(DryerAceUnit(max_temp=0)) is False
+
+    def test_no_ceiling_reads_as_the_default(self):
+        assert _AceBackend().has_heater(SimpleNamespace()) is True
+
+
+class TestAceBackendIsV2:
+    def test_a_v1_ace(self):
+        assert _AceBackend._is_v2(DryerAceUnit()) is False
+
+    def test_an_ace_2_pro(self):
+        assert _AceBackend._is_v2(DryerAce2Unit()) is True
+
+    def test_a_subclass_of_an_ace_2_pro(self):
+        # Any class in the MRO naming ACE2 marks the second generation.
+        class Ace2Variant(DryerAce2Unit):
+            pass
+
+        class Variant(Ace2Variant):
+            pass
+
+        assert _AceBackend._is_v2(Variant()) is True
+
+
+class TestAceBackendDescribe:
+    def test_a_v1_ace(self):
+        assert _AceBackend().describe(DryerAceUnit(max_temp="60.5")) == {
+            "model": "ace", "label": "ACE", "max_temp": 60, "slots": 4}
+
+    def test_an_ace_2_pro(self):
+        assert _AceBackend().describe(DryerAce2Unit(max_temp=65.0)) == {
+            "model": "ace", "label": "ACE 2", "max_temp": 65, "slots": 4}
+
+    def test_defaults_for_what_the_unit_does_not_say(self):
+        assert _AceBackend().describe(SimpleNamespace()) == {
+            "model": "ace", "label": "ACE", "max_temp": 55, "slots": 4}
+
+
+class TestAceBackendStartScript:
+    def test_rotate_adds_the_flag(self):
+        assert _AceBackend().start_script("Ace_1", 55, 60, 1) == (
+            "AFC_ACE_DRY UNIT=Ace_1 TEMP=55 DURATION=60 ROTATE=1")
+
+    def test_no_rotate_leaves_it_off(self):
+        assert _AceBackend().start_script("Ace_1", 45, 120, 0) == (
+            "AFC_ACE_DRY UNIT=Ace_1 TEMP=45 DURATION=120")
+
+
+class TestAceBackendStopScript:
+    def test_the_dry_stop_line(self):
+        assert _AceBackend().stop_script("Ace_1") == "AFC_ACE_DRY_STOP UNIT=Ace_1"
+
+
 class TestAceBackendCycleLength:
     def test_an_ace_2_zero_duration_is_none(self):
         assert _AceBackend()._cycle_length(DryerAce2Unit(), 0) is None
@@ -809,6 +920,63 @@ class TestEnvReading:
             "temperature_sensor ams_1": DryerSensor({"temperature": 29.0})})
         unit = SimpleNamespace(printer=printer, name="ams_1")
         assert _env_reading(unit) == {"temperature": 29.0, "humidity": None}
+
+
+
+class DryerToolchangerUnit(DryerOtherUnit):
+    """A tool-changer registered in afc.units: holds tools, not filament."""
+
+
+class TestGenericBackendFind:
+    def test_every_afc_unit_but_a_toolchanger(self):
+        turtle, night = DryerOtherUnit("Turtle_1"), DryerOtherUnit("Owl_1")
+        printer = MockPrinter()
+        printer._afc.units = {"Turtle_1": turtle, "Tools": DryerToolchangerUnit("Tools"),
+                              "Owl_1": night}
+        assert _GenericBackend().find(printer) == [turtle, night]
+
+    def test_no_afc(self):
+        printer = MockPrinter()
+        printer._afc = None
+        assert _GenericBackend().find(printer) == []
+
+    def test_afc_without_units(self):
+        printer = MockPrinter()
+        printer._afc = SimpleNamespace()
+        assert _GenericBackend().find(printer) == []
+
+    def test_afc_with_no_units_yet(self):
+        printer = MockPrinter()
+        printer._afc = SimpleNamespace(units={})
+        assert _GenericBackend().find(printer) == []
+
+
+class TestGenericBackendIsExcluded:
+    def test_a_toolchanger(self):
+        assert _GenericBackend()._is_excluded(DryerToolchangerUnit()) is True
+
+    def test_a_subclass_of_a_toolchanger(self):
+        class Variant(DryerToolchangerUnit):
+            pass
+
+        assert _GenericBackend()._is_excluded(Variant()) is True
+
+    def test_a_filament_unit(self):
+        assert _GenericBackend()._is_excluded(DryerOtherUnit()) is False
+
+
+class TestGenericBackendDescribe:
+    def test_the_declared_type_without_underscores(self):
+        unit = DryerOtherUnit(type_="Box_Turtle", lanes={"lane1": DryerLane(),
+                                                         "lane2": DryerLane()})
+        assert _GenericBackend().describe(unit) == {
+            "model": "generic", "label": "BoxTurtle", "max_temp": 0, "slots": 2}
+
+    def test_no_declared_type_uses_the_class_name(self):
+        unit = DryerOtherUnit(type_=None)
+        unit.lanes = None
+        assert _GenericBackend().describe(unit) == {
+            "model": "generic", "label": "DryerOtherUnit", "max_temp": 0, "slots": 0}
 
 
 class TestGenericBackendHasHeater:
@@ -2503,6 +2671,8 @@ class TestHandlerLogMessage:
         assert panel.logger.messages == []
 
 
+# Module constants: PAGE, PAGE_VERSION, _PAGE_TEMPLATE
+
 class TestPage:
     def test_served_page_has_the_version_substituted(self):
         # The page compares its own version with the one /api/state reports.
@@ -2537,46 +2707,3 @@ class TestPageTemplate:
         assert served == before + dryer_page_version() + after
         assert served != _PAGE_TEMPLATE
         assert panel.logger.messages == []
-
-
-class TestAceBackendObjectPrefixes:
-    def test_ace_backend_covers_both_unit_classes(self):
-        # The ACE 2 Pro registers under its own prefix.
-        ace1, ace2 = DryerAceUnit("Ace_1"), DryerAce2Unit("Ace2_1")
-        printer = dryer_sensor_printer({"AFC_ACE Ace_1": ace1, "AFC_ACE2 Ace2_1": ace2,
-                                        "AFC_BambuAMS AMS_2": DryerBambuUnit("AMS_2")})
-        assert _AceBackend().object_prefixes == ("AFC_ACE", "AFC_ACE2")
-        assert _AceBackend().find(printer) == [ace1, ace2]
-
-
-class TestBackendInterface:
-    @pytest.mark.parametrize("backend, unit, expected", [
-        (_BambuBackend(), DryerBambuUnit("AMS_2"), {
-            "kind": "bambu", "has_heater": True,
-            "describe": {"model": "ams2", "label": "AMS 2 Pro", "max_temp": 65,
-                         "slots": 4},
-            "snapshot": {"online": False, "drying": False, "temperature": None,
-                         "humidity": None, "target": None, "remaining": None,
-                         "duration": None, "note": "", "error": ""},
-            "start": "AFC_BAMBU_HEATER_START UNIT=AMS_2 TEMP=55 TIME=60 ROTATE=1",
-            "stop": "AFC_BAMBU_HEATER_STOP UNIT=AMS_2"}),
-        (_AceBackend(), DryerAceUnit("Ace_1"), {
-            "kind": "ace", "has_heater": True,
-            "describe": {"model": "ace", "label": "ACE", "max_temp": 55, "slots": 4},
-            "snapshot": {"online": False, "drying": False, "temperature": None,
-                         "humidity": None, "target": None, "remaining": None,
-                         "duration": None, "note": ""},
-            "start": "AFC_ACE_DRY UNIT=Ace_1 TEMP=55 DURATION=60 ROTATE=1",
-            "stop": "AFC_ACE_DRY_STOP UNIT=Ace_1"}),
-    ], ids=["bambu", "ace"])
-    def test_every_backend_implements_the_hooks(self, backend, unit, expected):
-        # Every hook answers for its own unit.
-        printer = dryer_sensor_printer({f"{unit.PREFIX} {unit.name}": unit})
-        assert backend.kind == expected["kind"]
-        assert backend.find(printer) == [unit]
-        assert backend.has_heater(unit) is expected["has_heater"]
-        assert backend.describe(unit) == expected["describe"]
-        assert backend.snapshot(unit, {}) == expected["snapshot"]
-        assert backend.slots(unit, {}) == []
-        assert backend.start_script(unit.name, 55, 60, 1) == expected["start"]
-        assert backend.stop_script(unit.name) == expected["stop"]

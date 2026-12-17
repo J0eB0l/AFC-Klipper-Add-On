@@ -467,7 +467,7 @@ class TestIsCheckout:
         assert not is_checkout(str(tmp_path))
 
 
-# BRANCH_NAME
+# Module constants: BRANCH_NAME
 
 class TestBranchName:
     @pytest.mark.parametrize("name", ["DEV", "BridgeBox-turtle", "feature/two_spools", "v1.2", "a",
@@ -1196,6 +1196,35 @@ class TestAfcInstallerCmdAfcInstallerAnswer:
         os.close(write_end)
         assert inst._active == 0.0
 
+    def test_menus_answered_over_a_terminal_that_cannot_ask_for_passwords(self, tmp_path,
+                                                                          monkeypatch):
+        script = ("if (exec 3</dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi\n"
+                  "printf 'Enter your choice: '\n"
+                  "read answer\n"
+                  "echo \"chose $answer\"\n"
+                  "exit 3\n")
+        inst = make_installer(tmp_path, monkeypatch)
+        for name in ("update-afc.sh", "install-afc.sh"):
+            pathlib.Path(inst.repo, name).write_text(script)
+        inst.cmd_AFC_INSTALLER(FakeGcmd({}))
+        deadline = time.monotonic() + 10.0
+        log = pathlib.Path(inst.log_path)
+        while (b"Enter your choice: " not in log.read_bytes()
+               and time.monotonic() < deadline):
+            inst._handle_read(inst.printer.reactor.now)
+            time.sleep(0.01)
+        inst.cmd_AFC_INSTALLER_ANSWER(FakeGcmd({"HEX": "U".encode().hex()}))
+        while (inst._proc is not None
+               and time.monotonic() < deadline):
+            inst._tick(inst.printer.reactor.now)
+            time.sleep(0.01)
+        text = log.read_bytes().decode()
+        assert "NO_TTY" in text and "HAS_TTY" not in text
+        assert "Enter your choice: U\r\nchose U\r\n" in text
+        assert (inst.result, inst.exit_code, inst.size) == ("failed", 3, len(text.encode()))
+        assert logged(inst) == [STARTED["update"],
+                                ("info", "AFC update ended: failed (exit status 3)")]
+
 
 # afcInstaller._asks_password
 
@@ -1279,6 +1308,35 @@ class TestAfcInstallerHandlePassword:
                                     + os.strerror(errno.EIO))
         assert inst._active == 100.0
 
+    def test_a_password_prompt_answered_through_the_endpoint_shows_nowhere(self, tmp_path,
+                                                                            monkeypatch):
+        script = ("printf 'Password: '\n"
+                  "read -s secret\n"
+                  "echo\n"
+                  "echo \"got ${#secret} characters\"\n")
+        inst = make_installer(tmp_path, monkeypatch)
+        for name in ("update-afc.sh", "install-afc.sh"):
+            pathlib.Path(inst.repo, name).write_text(script)
+        inst.cmd_AFC_INSTALLER(FakeGcmd({}))
+        deadline = time.monotonic() + 10.0
+        log = pathlib.Path(inst.log_path)
+        while (not inst._asks_password()
+               and time.monotonic() < deadline):
+            inst._handle_read(inst.printer.reactor.now)
+            time.sleep(0.01)
+        request = FakeWebRequest({"password": "hunter2"})
+        inst._handle_password(request)
+        while (inst._proc is not None
+               and time.monotonic() < deadline):
+            inst._tick(inst.printer.reactor.now)
+            time.sleep(0.01)
+        text = log.read_bytes().decode()
+        assert request.response == {"sent": True}
+        assert "Password: " in text and "got 7 characters" in text
+        assert "hunter2" not in text
+        assert (inst.result, inst.exit_code) == ("done", 0)
+        assert "hunter2" not in repr(logged(inst))
+
 
 # afcInstaller.cmd_AFC_INSTALLER_STOP
 
@@ -1333,65 +1391,3 @@ class TestAfcInstallerGetStatus:
         set_echo(slave, False)
         assert inst.get_status()["asks_password"] is True
         os.close(slave)
-
-
-# A real session
-
-class TestARealSession:
-    def test_menus_answered_over_a_terminal_that_cannot_ask_for_passwords(self, tmp_path,
-                                                                          monkeypatch):
-        script = ("if (exec 3</dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi\n"
-                  "printf 'Enter your choice: '\n"
-                  "read answer\n"
-                  "echo \"chose $answer\"\n"
-                  "exit 3\n")
-        inst = make_installer(tmp_path, monkeypatch)
-        for name in ("update-afc.sh", "install-afc.sh"):
-            pathlib.Path(inst.repo, name).write_text(script)
-        inst.cmd_AFC_INSTALLER(FakeGcmd({}))
-        deadline = time.monotonic() + 10.0
-        log = pathlib.Path(inst.log_path)
-        while (b"Enter your choice: " not in log.read_bytes()
-               and time.monotonic() < deadline):
-            inst._handle_read(inst.printer.reactor.now)
-            time.sleep(0.01)
-        inst.cmd_AFC_INSTALLER_ANSWER(FakeGcmd({"HEX": "U".encode().hex()}))
-        while (inst._proc is not None
-               and time.monotonic() < deadline):
-            inst._tick(inst.printer.reactor.now)
-            time.sleep(0.01)
-        text = log.read_bytes().decode()
-        assert "NO_TTY" in text and "HAS_TTY" not in text
-        assert "Enter your choice: U\r\nchose U\r\n" in text
-        assert (inst.result, inst.exit_code, inst.size) == ("failed", 3, len(text.encode()))
-        assert logged(inst) == [STARTED["update"],
-                                ("info", "AFC update ended: failed (exit status 3)")]
-
-    def test_a_password_prompt_answered_through_the_endpoint_shows_nowhere(self, tmp_path,
-                                                                            monkeypatch):
-        script = ("printf 'Password: '\n"
-                  "read -s secret\n"
-                  "echo\n"
-                  "echo \"got ${#secret} characters\"\n")
-        inst = make_installer(tmp_path, monkeypatch)
-        for name in ("update-afc.sh", "install-afc.sh"):
-            pathlib.Path(inst.repo, name).write_text(script)
-        inst.cmd_AFC_INSTALLER(FakeGcmd({}))
-        deadline = time.monotonic() + 10.0
-        log = pathlib.Path(inst.log_path)
-        while (not inst._asks_password()
-               and time.monotonic() < deadline):
-            inst._handle_read(inst.printer.reactor.now)
-            time.sleep(0.01)
-        request = FakeWebRequest({"password": "hunter2"})
-        inst._handle_password(request)
-        while (inst._proc is not None
-               and time.monotonic() < deadline):
-            inst._tick(inst.printer.reactor.now)
-            time.sleep(0.01)
-        text = log.read_bytes().decode()
-        assert request.response == {"sent": True}
-        assert "Password: " in text and "got 7 characters" in text
-        assert "hunter2" not in text
-        assert (inst.result, inst.exit_code) == ("done", 0)
-        assert "hunter2" not in repr(logged(inst))

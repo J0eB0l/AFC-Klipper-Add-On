@@ -9,6 +9,7 @@ import contextlib
 import importlib
 import json
 import queue
+import struct
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -58,7 +59,9 @@ from tests.bambu_helpers import (
     FakeBridge,
     FakeBuffer,
     FakeGcmd,
+    FakeReactor,
     FakeSpoolmanClient,
+    FakeTimer,
     FakeToolheadExtruder,
     GcmdRecorder,
     LaneSpec,
@@ -1538,15 +1541,6 @@ class TestBambuBufferADCSetupAdcCallback:
         adc.push(0.9)
         assert (got, later) == ([0.5], [0.9])
 
-    def test_push_with_no_consumer_delivers_nothing(self):
-        adc = _BambuBufferADC(_bambu_chip_of(make_bambu_unit()))
-        adc.push(0.5)
-        # Nothing is buffered: a consumer added later sees only later pushes.
-        got: List[float] = []
-        adc.setup_adc_callback(0.1, got.append)
-        adc.push(0.9)
-        assert got == [0.9]
-
 
 class TestBambuBufferChipSetupPin:
     def test_setup_pin_adc_only(self):
@@ -1924,6 +1918,12 @@ class TestGcmdInt:
         assert _gcmd_int(self._gcmd(P="0xFF"), "P", 0, 0, 255) == 255
         assert _gcmd_int(self._gcmd(P="0x0"), "P", 9, 0, 255) == 0
         assert _gcmd_int(self._gcmd(P="0"), "P", 9, 0, 255) == 0
+
+    def test_an_unreadable_parameter_takes_the_default(self):
+        gcmd = SimpleNamespace(get_int=Recorder(raises=ValueError("hex")),
+                               get=Recorder(raises=RuntimeError("torn")))
+        assert _gcmd_int(gcmd, "ADDR", 7, 0, 99) == 7
+        assert gcmd.get.calls == [(("ADDR", None), {})]
 
 
 class TestClampSpeed:
@@ -2479,6 +2479,47 @@ class TestAfcBambuAMSInit:
             assert (printer.gcode.ready_gcode_handlers["AFC_BAMBU_FIRMWARE"]
                     == mgr.cmd_AFC_BAMBU_FIRMWARE)
 
+    @pytest.mark.parametrize("model,heater,addr,max_temp,slots", [
+        ("ht", True, 0x1800, 85, 1),
+        ("ams2", True, 0x0700, 65, 4),
+        ("ams1", False, 0x0700, 65, 4),             # no heater
+    ])
+    def test_dry_models_table(self, monkeypatch, model, heater, addr,
+                              max_temp, slots):
+        # The addresses are the ones the units answer from in captured [AMS_DBG] frames.
+        unit = _p6_unit(monkeypatch, model=model, ams_index=5)
+        assert unit.has_heater is heater
+        assert unit.dry_dev_addr == addr
+        assert unit.dry_max_temp == max_temp
+        assert unit.unit_slots == slots
+        assert unit.dry_ams_id == 0x81
+        assert unit.logger.messages == []
+
+    def test_the_default_name_is_unchanged(self, monkeypatch):
+        # Existing configs say `adc_pin: bambu_buffer:fps`.
+        unit = _p6_unit(monkeypatch)
+        assert unit.buffer_chip_name == "bambu_buffer"
+        chips = unit.printer._bambu_buffer_chips
+        assert list(chips) == ["bambu_buffer"]
+        assert chips["bambu_buffer"]._unit is unit
+        assert unit.logger.messages == []
+
+    def test_a_buffer_pin_that_cannot_register_is_warned(self, monkeypatch):
+        monkeypatch.setattr(bambu_mod, "_register_bambu_buffer_chip",
+                            Recorder(raises=RuntimeError("no pin")))
+        unit = afcBambuAMS(unit_config())
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: buffer pin unavailable: no pin")]
+
+    def test_sensor_types_that_cannot_register_are_warned(self):
+        printer = make_printer()
+        printer._objects["heaters"] = SimpleNamespace()
+        unit = afcBambuAMS(unit_config(printer=printer))
+        assert unit.logger.messages == [
+            ("warning", "AFC_BambuAMS: temperature_bambu factory not registered "
+                        "('types.SimpleNamespace' object has no attribute "
+                        "'add_sensor_factory')")]
+
 
 class TestAfcBambuAMSRegisterGcodeCommands:
     LANE_COMMANDS = ("AFC_BAMBU_CAPSCAN", "AFC_BAMBU_FEED",
@@ -2845,6 +2886,34 @@ class TestAfcBambuAMSReloadBeforeResume:
         assert (unit._resume_needs_reload, unit._auto_recover_armed) == (
             True, True)
         assert unit.logger.messages == []
+
+    def test_an_unreadable_pause_state_is_untouched(self):
+        unit, _lane, scripts = _bambu_faulted_unit()
+        unit.afc.function.is_paused = Recorder(raises=RuntimeError("gone"))
+        gcmd = FakeGcmd()
+        unit._reload_before_resume(gcmd)
+        assert (scripts, gcmd.messages) == ([], [])
+        assert (unit._resume_needs_reload, unit._auto_resume_count) == (True, 2)
+
+    def test_units_that_cannot_be_listed_keep_their_count(self, monkeypatch):
+        unit, _lane, scripts = _bambu_faulted_unit()
+        real = unit._bambu_units
+        calls = iter([Recorder(raises=RuntimeError("gone")), real])
+        monkeypatch.setattr(unit, "_bambu_units", lambda: next(calls)())
+        gcmd = FakeGcmd()
+        unit._reload_before_resume(gcmd)
+        assert unit._auto_resume_count == 2
+        assert scripts == ["CHANGE_TOOL LANE=lane15"]
+        assert gcmd.messages == [self.RELOADING]
+
+    def test_a_lane_without_a_name_is_not_reloaded(self, monkeypatch):
+        unit, _lane, scripts = _bambu_faulted_unit()
+        monkeypatch.setattr(unit, "_resume_reload_target",
+                            lambda: (unit, SimpleNamespace(name="")))
+        gcmd = FakeGcmd()
+        unit._reload_before_resume(gcmd)
+        assert (scripts, gcmd.messages) == ([], [])
+        assert unit._resume_needs_reload is True
 
 
 class TestAfcBambuAMSCmdAFCBambuClearfault:
@@ -3272,6 +3341,113 @@ class TestAfcBambuAMSCmdAFCBambuScan:
             "measurement finishes (~30s).")]
         assert unit.logger.messages == []
 
+    def test_a_scan_is_refused_while_another_lane_of_the_unit_is_in_a_toolhead(self):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer, lanes=["lane12", "lane13"])
+        unit.lanes["lane13"].tool_loaded = True
+        assert unit.rfid_scan_command(unit.lanes["lane12"]) == (
+            "AFC_BAMBU_SCAN UNIT=Bambu_AMS_1 LANE=lane12", False)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
+        assert str(exc.value) == (
+            "AFC_BAMBU_SCAN: lane12 can't be scanned while lane13 is in a toolhead, because "
+            "the scan feeds the spool into its path. Unload lane13 first.")
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            printer.gcode.run("AFC_BAMBU_SCAN", UNIT="Bambu_AMS_1")
+        assert str(exc.value) == (
+            "AFC_BAMBU_SCAN: Bambu_AMS_1 can't be scanned while lane13 is in a toolhead, "
+            "because the scan feeds its spools into that path. Unload lane13 first.")
+        assert unit._bridge.sent == []
+
+    def test_a_scan_runs_while_another_unit_on_the_chain_has_a_lane_in_a_toolhead(
+            self, monkeypatch):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer, lanes=["lane12"])
+        _ChainGate._chain(monkeypatch, unit,
+                    _ChainGate._other(unit, status=AFCLaneState.TOOL_LOADING))
+        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is True
+        printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
+        assert unit._bridge.sent == [{"cmd": "capscan", "trig": 1, "ins": 0,
+                                      "unit": 0, "slot": 0}]
+
+    def test_a_scan_runs_when_only_another_chain_has_a_lane_in_a_toolhead(self, monkeypatch):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer, lanes=["lane12"])
+        _ChainGate._chain(monkeypatch, unit,
+                          _ChainGate._other(unit, bridge=object(), tool_loaded=True))
+        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is True
+        printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
+        assert unit._bridge.sent == [{"cmd": "capscan", "trig": 1, "ins": 0,
+                                      "unit": 0, "slot": 0}]
+
+    @staticmethod
+    def _plain(**kwargs: Any) -> afcBambuAMS:
+        """:return afcBambuAMS: an idle unit with lane1 and lane2 on bays 1 and 2"""
+        return make_bambu_unit(lanes=["lane1", "lane2"], **kwargs)
+
+    def test_no_bridge_is_refused(self):
+        unit = self._plain(offline=True)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SCAN(FakeGcmd({"LANE": "lane1"}))
+        assert str(exc.value) == "AFC_BAMBU_SCAN: bridge not connected for Bambu_AMS_1"
+
+    def test_a_bay_already_measuring_is_refused(self, monkeypatch):
+        unit = self._plain()
+        monkeypatch.setattr(unit, "_measure_in_flight_slot", lambda: 2)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SCAN(FakeGcmd({"LANE": "lane1"}))
+        assert str(exc.value) == (
+            "AFC_BAMBU_SCAN: Bambu_AMS_1 is already measuring slot 2 (AMS bay 3) -- one "
+            "bay at a time, so this would be dropped. Wait ~40s, then retry.")
+        assert unit._bridge.sent == []
+
+    def test_a_scan_that_is_not_issued_is_refused(self, monkeypatch):
+        unit = self._plain()
+        monkeypatch.setattr(afcBambuAMS, "_start_capscan", Recorder(result=False))
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SCAN(FakeGcmd({"LANE": "lane2"}))
+        assert str(exc.value) == (
+            "AFC_BAMBU_SCAN: scan command not issued for lane2 on Bambu_AMS_1")
+        assert afcBambuAMS._start_capscan.calls == [((unit, 1), {})]
+        assert unit._auto_scanned[1] is False
+
+    def test_a_slot_past_the_scan_marks_is_still_scanned(self, monkeypatch):
+        unit = self._plain()
+        unit._auto_scanned = []
+        monkeypatch.setattr(afcBambuAMS, "_start_capscan", Recorder(result=True))
+        monkeypatch.setattr(unit, "_open_scan", Recorder())
+        gcmd = FakeGcmd({"LANE": "lane2"})
+        unit.cmd_AFC_BAMBU_SCAN(gcmd)
+        assert unit._auto_scanned == []
+        assert unit._open_scan.calls == [((1,), {})]
+        assert gcmd.messages == [(
+            "respond_info",
+            "AFC_BAMBU_SCAN: scanning lane2 (slot 1) on Bambu_AMS_1 at 0x0700; material "
+            "lands when the tag reads, remaining % when the measurement finishes (~30s).")]
+
+    def test_a_whole_unit_scan_is_refused_with_a_lane_in_a_toolhead(self):
+        unit = self._plain()
+        unit.lanes["lane2"].tool_loaded = True
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SCAN(FakeGcmd())
+        assert str(exc.value) == (
+            "AFC_BAMBU_SCAN: Bambu_AMS_1 can't be scanned while lane2 is in a toolhead, "
+            "because the scan feeds its spools into that path. Unload lane2 first.")
+        assert unit._bridge.sent == []
+
+    def test_a_whole_unit_scan_that_is_not_issued_is_refused(self, monkeypatch):
+        unit = self._plain()
+        unit._slots[0] = {"present": True}
+        monkeypatch.setattr(unit, "_open_scan", Recorder())
+        monkeypatch.setattr(unit, "scan", Recorder(result=False))
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SCAN(FakeGcmd())
+        assert str(exc.value) == "AFC_BAMBU_SCAN: scan command not issued for Bambu_AMS_1"
+        # Only the bay with a spool waits for an answer.
+        assert unit._open_scan.calls == [((0,), {})]
+        assert unit._auto_scanned == [False] * 4
+        assert unit.scan.calls == [((None,), {})]
+
 
 class TestAfcBambuAMSCapOpenPending:
     def test_a_bad_clock_does_not_break_the_marker(self, monkeypatch):
@@ -3322,6 +3498,14 @@ class TestAfcBambuAMSCapLivePending:
         assert other._cap_pending_slot == 3
         assert unit.logger.messages == []
         assert other.logger.messages == []
+
+    def test_an_unreadable_clock_reads_as_zero(self):
+        unit = make_bambu_unit()
+        unit._cap_pending = {1: 50.0}
+        unit.afc.reactor.monotonic = Recorder(raises=RuntimeError("gone"))
+        # At time 0 nothing has expired.
+        assert unit._cap_live_pending() == {1: 50.0}
+        assert unit.logger.messages == []
 
 
 class TestAfcBambuAMSMeasureInFlightSlot:
@@ -3527,6 +3711,33 @@ class TestAfcBambuAMSStartCapscan:
         assert unit._bridge is None
         assert unit.logger.messages == []
 
+    def test_an_unreadable_clock_claims_at_zero(self):
+        unit = make_bambu_unit(lanes=["lane1"], slots=[slot_info(0)])
+        claim = Recorder(result=True)
+        unit._bridge.try_claim_bus = claim
+        reads = iter([RuntimeError("gone")])
+
+        def _monotonic() -> float:
+            exc = next(reads, None)
+            if exc is not None:
+                raise exc
+            return 100.0
+        unit.afc.reactor.monotonic = _monotonic
+        assert unit._start_capscan(0) is True
+        assert claim.calls == [(("Bambu_AMS_1", 0.0), {})]
+
+    @pytest.mark.parametrize("tries, level", [(0, "info"), (2, "debug")],
+                             ids=["first", "retry"])
+    def test_a_bus_owned_elsewhere_defers_the_scan(self, tries, level):
+        unit = make_bambu_unit(lanes=["lane1"], slots=[slot_info(0)])
+        unit._bridge.claimed_bus = "Bambu_AMS_2"
+        unit._scan_claim_tries = {0: tries}
+        assert unit._start_capscan(0) is False
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [
+            (level, "Bambu_AMS_1: deferring the scan of slot 0 -- Bambu_AMS_2 has a spool "
+                    "operation running on this bus. It will be retried; nothing is lost.")]
+
 
 class TestAfcBambuAMSCmdAFCBambuCapscan:
     ARMED = ("AFC_BAMBU_CAPSCAN: capacity re-scan armed for lane8 (slot 1) on "
@@ -3574,6 +3785,59 @@ class TestAfcBambuAMSCmdAFCBambuCapscan:
     def test_no_capscan_warning_otherwise(self, section, spool_id,
                                           afc_spoolman):
         assert self._capscan(section, spool_id, afc_spoolman) == []
+
+    @staticmethod
+    def _plain(**kwargs: Any) -> afcBambuAMS:
+        """:return afcBambuAMS: an idle unit with lane1 on a bay holding a spool"""
+        return make_bambu_unit(lanes=["lane1"], slots=[slot_info(0)], **kwargs)
+
+    @staticmethod
+    def _refused(unit: afcBambuAMS) -> str:
+        """:return str: why AFC_BAMBU_CAPSCAN LANE=lane1 was refused"""
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_CAPSCAN(FakeGcmd({"LANE": "lane1"}))
+        return str(exc.value)
+
+    def test_no_bridge_is_refused(self):
+        assert self._refused(self._plain(offline=True)) == (
+            "AFC_BAMBU_CAPSCAN: bridge not connected")
+
+    def test_a_print_is_refused(self):
+        unit = self._plain()
+        unit.afc.function.in_print = lambda: True
+        assert self._refused(unit) == "AFC_BAMBU_CAPSCAN: refused while printing"
+        assert unit._bridge.sent == []
+
+    def test_a_printer_that_cannot_say_is_not_printing(self):
+        unit = self._plain()
+        unit.afc.function.in_print = Recorder(raises=AttributeError("in_print"))
+        gcmd = FakeGcmd({"LANE": "lane1"})
+        unit.cmd_AFC_BAMBU_CAPSCAN(gcmd)
+        assert unit._bridge.sent == [{"cmd": "cali", "auto": 0, "unit": 0, "slot": 0}]
+        assert gcmd.messages == [(
+            "respond_info",
+            "AFC_BAMBU_CAPSCAN: capacity re-scan armed for lane1 (slot 0) on Bambu_AMS_1 -- "
+            "the AMS pulls the spool, re-reads the tag and measures remain%; check the "
+            "slot's remain_pct in about a minute")]
+
+    def test_a_tool_loaded_lane_is_refused(self):
+        unit = self._plain()
+        unit.lanes["lane1"].tool_loaded = True
+        assert self._refused(unit) == (
+            "AFC_BAMBU_CAPSCAN: refused -- a lane on this unit is tool-loaded and the "
+            "probe bounces the unit's link mode")
+
+    def test_a_bay_already_measuring_is_refused(self, monkeypatch):
+        unit = self._plain()
+        monkeypatch.setattr(unit, "_measure_in_flight_slot", lambda: 3)
+        assert self._refused(unit) == (
+            "AFC_BAMBU_CAPSCAN: Bambu_AMS_1 is already measuring slot 3 (AMS bay 4) -- "
+            "one bay at a time, so this would be dropped. Wait ~40s, then retry.")
+
+    def test_a_measure_that_does_not_start_is_refused(self):
+        unit = make_bambu_unit(lanes=["lane1"], slots=[slot_info(0, present=False)])
+        assert self._refused(unit) == (
+            "AFC_BAMBU_CAPSCAN: not started -- no spool present in slot 0 (AMS bay 1)")
 
 
 class TestAfcBambuAMSCmdAFCBambuHeaterStart:
@@ -4209,6 +4473,19 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
         assert unit._bridge.sent == [dict(self.HT_FRAME, rotate=1)]
         assert unit.logger.messages == []
 
+    def test_a_follower_that_cannot_be_stood_down_is_dropped(self, monkeypatch):
+        unit = self._unit(lanes=(LaneSpec("lane5", 1),))
+        unit._following_lane = unit.lanes["lane5"]
+        monkeypatch.setattr(unit, "set_feed_assist", Recorder(raises=RuntimeError("bus")))
+        gcmd = self._start(unit)
+        assert unit._following_lane is None
+        assert unit._bridge.sent == [
+            {"cmd": "dry", "unit": 1, "on": 1, "temp": 55, "time": 480,
+             "rotate": 0, "addr": 0x0700, "amsid": 1}]
+        assert gcmd.messages == [(
+            "respond_info", "AFC_BAMBU_HEATER_START: Bambu_AMS_2 drying at "
+                            "55C for 480min (addr 0x0700, id 1).")]
+
 
 class TestAfcBambuAMSCmdAFCBambuHeaterStop:
     STOPPED = ("respond_info",
@@ -4300,6 +4577,24 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStop:
         assert unit._bridge.sent == []
         assert unit.logger.messages == []
 
+    def test_a_unit_without_a_heater_has_nothing_to_stop(self):
+        unit = make_bambu_unit(model="ams1")
+        gcmd = FakeGcmd()
+        unit.cmd_AFC_BAMBU_HEATER_STOP(gcmd)
+        assert unit._bridge.sent == []
+        assert gcmd.messages == [(
+            "respond_info", "AFC_BAMBU_HEATER_STOP: Bambu_AMS_1 has no drying heater "
+                            "(heater: false) -- nothing to stop.")]
+
+    def test_no_bridge_is_refused(self):
+        unit = self._ht()
+        unit._bridge = None
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_HEATER_STOP(FakeGcmd())
+        assert str(exc.value) == (
+            "AFC_BAMBU_HEATER_STOP: bridge not connected for Bambu_AMS_HT")
+        assert unit._drying is True
+
 
 class TestAfcBambuAMSCmdAFCBambuSniff:
     """AFC_BAMBU_SNIFF: hands the bus to the printer, or takes it back."""
@@ -4376,6 +4671,13 @@ class TestAfcBambuAMSCmdAFCBambuSniff:
         assert str(exc.value) == (
             "AFC_BAMBU_SNIFF: bridge not connected for Bambu_AMS_1")
         assert unit.logger.messages == []
+
+    def test_a_printer_that_cannot_say_is_not_printing(self):
+        unit = self._unit()
+        unit.afc.function.in_print = Recorder(raises=RuntimeError("gone"))
+        gcmd = self._sniff(unit, ON=1)
+        assert unit._bridge.sent == [{"cmd": "sniff", "on": 1}]
+        assert gcmd.messages == [("respond_info", self.LISTEN)]
 
 
 #: The printer's bus address, and the devices a boxed unit and an AMS HT answer as, each
@@ -4790,6 +5092,70 @@ class TestAfcBambuAMSReportUids:
             "respond_info", "AFC_BAMBU_UIDS: no AMS UIDs read yet -- run it "
                             "again in a moment.")]
 
+    @staticmethod
+    def _chain(bridge: FakeBridge) -> afcBambuAMS:
+        """
+        :param bridge: the bus
+        :return afcBambuAMS: an AMS at index 0 (measure off in config), HTs at 1 (measure on)
+          and 2, and a stand-in with no index, all on ``bridge``
+        """
+        printer = make_printer()
+        unit = make_bambu_unit("Bambu_AMS_1", printer=printer, bridge=bridge, model="ams1")
+        unit.measure_on_insert = False
+        ht1 = make_bambu_unit("HT_1", printer=printer, bridge=bridge, model="ht", ams_index=1)
+        ht1.measure_on_insert = True
+        ht2 = make_bambu_unit("HT_2", printer=printer, bridge=bridge, model="ht", ams_index=2)
+        ht2.measure_on_insert = False
+        printer.add_object("AFC_BambuAMS Odd", SimpleNamespace(
+            _bridge=bridge, ams_index="x", name="Odd", measure_on_insert=True))
+        return unit
+
+    def test_the_full_diagnostics(self):
+        bridge = FakeBridge(uids=["AAA", "BBB", "CCC"])
+        bridge.diag = (0b010, "0.4.1", (0x81, 3, 2))
+        bridge._chain_tags = "07,,1A"
+        bridge._chain_capdiag, bridge._chain_capn = 0x1201, 5
+        bridge._chain_capwhy, bridge._chain_capwhy_unit, bridge._chain_capwhy_slot = 3, 1, 2
+        bridge._chain_capmask = 0b011
+        bridge.mcaddr = [0x0700, 0x1800, 0]
+        unit = self._chain(bridge)
+        unit._report_uids(0.0)
+        assert unit.gcode.messages == [("respond_info", (
+            "Bambu AMS bus (firmware 0.4.1) -- copy each UID into that unit's `unit_uid`:\n"
+            "  chain index 0: AAA  tag=07  <- (empty)\n"
+            "  chain index 1: BBB  [HT-flagged]  <- (empty)\n"
+            "  chain index 2: CCC  tag=1A  <- (empty)\n"
+            "  capacity: capn=5 poll_ub=0x12 boxed_burst=1\n"
+            "  last capacity window [unit 1 slot 2]: REFUSED -- this bay ran a window "
+            "inside the last 45s\n"
+            "HT select probe: sent=3 acked=2 locked_id=0x81\n"
+            "Firmware MC addressing: 0:0x0700, 1:0x1800\n"
+            "Configured units:\n"
+            "  Bambu_AMS_1 -> chain index 0  measure=on  [MISMATCH -- config says off; "
+            "re-push with a Klipper restart]\n"
+            "  HT_1 -> chain index 1  [HT, flag OK]  measure=on\n"
+            "  HT_2 -> chain index 2  [HT, FLAG MISSING -- insert-scan will NOT fire]  "
+            "measure=off\n"
+            "  Odd -> chain index x  measure=on"))]
+
+    def test_unset_addressing_and_an_unknown_window(self):
+        bridge = FakeBridge(uids=["AAA"])
+        bridge.diag = (0, "0.4.1", (-1, 1, 0))
+        bridge._chain_capwhy, bridge._chain_capwhy_unit = 9, 8
+        bridge.mcaddr = [0, 0]
+        unit = make_bambu_unit(bridge=bridge)
+        unit._report_uids(0.0)
+        assert unit.gcode.messages == [("respond_info", (
+            "Bambu AMS bus (firmware 0.4.1) -- copy each UID into that unit's `unit_uid`:\n"
+            "  chain index 0: AAA  <- (empty)\n"
+            "  capacity: capn=0 poll_ub=0x00 boxed_burst=0\n"
+            "  last capacity window: unknown (9)\n"
+            "HT select probe: sent=1 acked=0 locked_id=none yet\n"
+            "Firmware MC addressing: NONE SET -- the log drain falls back to 0x0700 only, "
+            "so an HT at 0x1800 is never asked for narration\n"
+            "Configured units:\n"
+            "  Bambu_AMS_1 -> chain index 0  measure=off (firmware pre-dates the readback)"))]
+
 
 class TestAfcBambuAMSRecoverToBay:
     """AFC_BAMBU_RECOVER / eject-based recovery of a stuck load."""
@@ -4937,6 +5303,41 @@ class TestAfcBambuAMSRecoverToBay:
             False, True, "LOADED")
         assert unit.afc.save_vars.calls == [((), {})]
 
+    @staticmethod
+    def _quiet(monkeypatch: pytest.MonkeyPatch, present: bool) -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: a unit whose reel-back is skipped, and lane1 in a toolhead"""
+        unit = make_bambu_unit(lanes=[LaneSpec("lane1", 0, tool_loaded=True)],
+                               slots=[slot_info(0, present=present)])
+        monkeypatch.setattr(unit, "_clear_latched_error", Recorder(result=False))
+        unit.afc.save_vars = Recorder(raises=RuntimeError("disk full"))
+        return unit, unit.lanes["lane1"]
+
+    def test_a_present_bay_whose_hooks_fail_still_reads_loaded(self, monkeypatch):
+        unit, lane = self._quiet(monkeypatch, present=True)
+        monkeypatch.setattr(unit, "lane_loaded", Recorder(raises=RuntimeError("led")))
+        unit._recover_to_bay(lane, FakeGcmd())
+        assert (lane.tool_loaded, lane.loaded_to_hub, lane.status) == (
+            False, True, AFCLaneState.LOADED)
+        assert unit.lane_loaded.call_count == 1
+        assert unit.afc.save_vars.call_count == 1
+        assert unit.logger.messages == []
+
+    def test_an_empty_bay_whose_hook_fails_still_reads_empty(self, monkeypatch):
+        unit, lane = self._quiet(monkeypatch, present=False)
+        monkeypatch.setattr(unit, "lane_not_ready", Recorder(raises=RuntimeError("led")))
+        unit._recover_to_bay(lane, FakeGcmd())
+        assert (lane.tool_loaded, lane.loaded_to_hub, lane.status) == (
+            False, False, AFCLaneState.NONE)
+        assert unit.lane_not_ready.call_count == 1
+
+    def test_a_lane_that_cannot_be_settled_is_left(self, monkeypatch):
+        unit, lane = self._quiet(monkeypatch, present=True)
+        monkeypatch.setattr(unit, "_slot_of", Recorder(raises=RuntimeError("torn")))
+        unit._recover_to_bay(lane, FakeGcmd())
+        assert lane.tool_loaded is False
+        assert lane.status == AFCLaneState.TOOLED
+        assert unit.afc.save_vars.call_count == 1
+
 
 class TestAfcBambuAMSHandleDisconnect:
     def test_tears_down_shared_bridge(self, monkeypatch):
@@ -5047,6 +5448,20 @@ class TestAfcBambuAMSHandleDisconnect:
         assert second._bridge is None
         assert bridge.stopped is True
         assert first.logger.messages == second.logger.messages == []
+
+    def test_a_bridge_that_will_not_stop_is_still_dropped(self, monkeypatch):
+        printer = make_printer(monkeypatch=monkeypatch)
+        unit = make_bambu_unit(printer=printer)
+        bridge = unit._bridge
+        bridge.stop = Recorder(raises=RuntimeError("thread stuck"))
+        unit._scanned_bays = None
+        unit._meas_baselined = None
+        unit._handle_disconnect()
+        assert bridge.stop.call_count == 1
+        assert bambu_mod._bridge_mod._BRIDGES == {}
+        assert unit._bridge is None
+        # Records that are not sets are left alone.
+        assert (unit._scanned_bays, unit._meas_baselined) == (None, None)
 
 
 class TestAfcBambuAMSResetLookupState:
@@ -6357,6 +6772,52 @@ class TestAfcBambuAMSRestoreClaimedLaneVars:
         assert lane.sub_type == "Silk"
         assert unit.logger.messages == []
 
+    class _RefusingLane(SimpleNamespace):
+        """A lane that refuses to take the attributes named in ``refuse``."""
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            """:raises AttributeError: for a refused attribute"""
+            if name in getattr(self, "refuse", ()):
+                raise AttributeError(f"{name} is read-only")
+            super().__setattr__(name, value)
+
+    def test_a_lane_that_refuses_its_fields_keeps_what_it_had(self):
+        unit = make_bambu_unit(lanes=["lane15"])
+        lane = self._RefusingLane(name="lane15", sub_type="", color="",
+                                  refuse={"sub_type", "material", "need_purge",
+                                          "spool_id"})
+        rec = {"spool_id": 159, "material": "PLA", "color": "#050505",
+               "sub_type": "Matte", "need_purge": True}
+        assert unit._restore_claimed_lane_vars(lane, rec, gcmd="callback") is False
+        assert (lane.sub_type, lane.color) == ("", "#050505")
+        assert not hasattr(lane, "material")
+        assert not hasattr(lane, "need_purge")
+        assert not hasattr(lane, "spool_id")
+
+    def test_a_fetch_whose_signature_cannot_be_read_gets_no_callback(self):
+        class _OddFetch:
+            """A fetch inspect cannot read."""
+
+            __signature__ = "not a signature"
+
+            def __init__(self) -> None:
+                """Start with no calls."""
+                self.calls: List[Tuple[tuple, dict]] = []
+
+            def __call__(self, *args: Any, **kwargs: Any) -> None:
+                """Record the call."""
+                self.calls.append((args, kwargs))
+
+        unit = make_bambu_unit(lanes=["lane15"])
+        unit.afc.spoolman = "http://spoolman:7912"
+        fetch = _OddFetch()
+        unit.afc.spool.set_spoolID = fetch
+        lane = unit.lanes["lane15"]
+        assert unit._restore_claimed_lane_vars(lane, {"spool_id": 159},
+                                               gcmd="callback") is True
+        assert lane.spool_id == 159
+        assert fetch.calls == [((lane, 159), {"gcmd": "callback", "save_vars": False})]
+
 
 class TestAfcBambuAMSApplyHeldLanes:
     """What the claim puts on the lanes from the records it was handed."""
@@ -6554,6 +7015,18 @@ class TestAfcBambuAMSApplyHeldLanes:
         assert unit._toolhead_record_is_mine("lane24") is True
         assert unit.logger.messages == self.CLAIMED
 
+    def test_a_record_that_fails_to_restore_is_logged(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane15"])
+        unit._held_lanes = {"lane15": {"material": "PLA"}}
+        monkeypatch.setattr(afcBambuAMS, "_restore_claimed_lane_vars",
+                            Recorder(raises=RuntimeError("bad record")))
+        monkeypatch.setattr(afcBambuAMS, "_restore_toolhead_lane", Recorder())
+        unit._apply_held_lanes("callback")
+        assert unit._toolhead_records == set()
+        assert afcBambuAMS._restore_toolhead_lane.calls == [((unit, "callback"), {})]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: claim restore lane15: bad record")]
+
 
 class TestAfcBambuAMSDropHeldRecord:
     """A restored record the bay's tag shows is another spool's goes."""
@@ -6617,6 +7090,22 @@ class TestAfcBambuAMSDropHeldRecord:
             ("info", "AMS: lane15 -- the tag in bay 1 replaces the "
                      "AFC defaults saved for this lane")]
         assert unit.lanes["lane15"].material == ""
+
+    def test_a_unit_without_owned_bays_drops_the_record(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane15"])
+        lane = unit.lanes["lane15"]
+        lane.spool_id = ""
+        unit._afc_owned = None
+        monkeypatch.setattr(unit, "_clear_lane_filament", Recorder())
+        monkeypatch.setattr(unit, "_unbind_spool", Recorder())
+        unit._drop_held_record(lane, {"index": 0}, defaults=True)
+        assert unit._afc_owned is None
+        assert unit._clear_lane_filament.calls == [((lane,), {})]
+        assert unit._unbind_spool.calls == [
+            ((lane, "the tag in the bay is another spool's"), {})]
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane15 -- the tag in bay 1 replaces the AFC defaults "
+                     "saved for this lane")]
 
 
 class TestAfcBambuAMSLinkLanded:
@@ -6770,6 +7259,23 @@ class TestAfcBambuAMSLinkLanded:
         assert unit.afc.save_vars.call_count == saves
         assert unit.logger.messages == []
 
+    def test_a_lane_that_cannot_post_its_data_is_still_saved(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        lane = unit.lanes["lane1"]
+        lane.spool_id = 159
+        unit._dropped_links = {"lane1": "159"}
+        monkeypatch.setattr(unit, "_clear_lane_filament", Recorder())
+        monkeypatch.setattr(unit, "_unbind_spool", Recorder())
+        monkeypatch.setattr(lane, "send_lane_data", Recorder(raises=ConnectionError("down")))
+        monkeypatch.setattr(unit, "_save_lane_vars", Recorder())
+        unit._link_landed(lane, 159, "callback")
+        assert unit._dropped_links == {}
+        assert lane.send_lane_data.call_count == 1
+        assert unit._save_lane_vars.call_count == 1
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: spool 159's Spoolman data landed on lane1 after its "
+                      "saved record was dropped -- clearing it again")]
+
 
 class TestAfcBambuAMSKeptLinkContradicted:
     """Spoolman's answer that a kept link is not the reel in its bay."""
@@ -6904,6 +7410,33 @@ class TestAfcBambuAMSResolveHeldLanes:
             "#3A7BD5", [], "")
         assert unit.logger.messages[0] == _p2_dropped(
             "PLA Basic #3A7BD5", "PLA #E94B3C")
+
+    @staticmethod
+    def _untagged(monkeypatch: pytest.MonkeyPatch, defaults: bool) -> afcBambuAMS:
+        """:return afcBambuAMS: lane1 holding a PLA record over an untagged bay, no bay sets"""
+        unit = make_bambu_unit(lanes=["lane1"], slots=[slot_info(0)])
+        unit.lanes["lane1"].material = "PLA"
+        unit._held_lanes = {"lane1": {"material": "PLA"}}
+        unit._defaulted_bays = unit._restored_bays = None
+        monkeypatch.setattr(afcBambuAMS, "_lane_on_defaults", lambda _s, _l: defaults)
+        return unit
+
+    def test_a_lane_on_defaults_starts_the_defaulted_set(self, monkeypatch):
+        unit = self._untagged(monkeypatch, defaults=True)
+        unit._resolve_held_lanes(gcmd="callback")
+        assert (unit._defaulted_bays, unit._restored_bays) == ({0}, None)
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane1 has only the AFC defaults saved last session, as "
+                     "nothing has read its spool; reseat it, or run AFC_BAMBU_SCAN "
+                     "LANE=lane1")]
+
+    def test_a_kept_record_starts_the_restored_set(self, monkeypatch):
+        unit = self._untagged(monkeypatch, defaults=False)
+        unit._resolve_held_lanes(gcmd="callback")
+        assert (unit._defaulted_bays, unit._restored_bays) == (None, {0})
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: restored the saved record of the untagged spool on "
+                     "lane1")]
 
 
 class TestAfcBambuAMSSettleRestoredBay:
@@ -7142,6 +7675,22 @@ class TestAfcBambuAMSPrepClaimedLanes:
         assert unit._spoolman_latched == set()
         assert unit.logger.messages == []
 
+    def test_an_untagged_present_bay_is_left_for_the_defaults(self, monkeypatch):
+        unit = self._unit(monkeypatch, [{}])
+        unit._prep_claimed_lanes(gcmd="callback")
+        assert unit.lanes["lane0"].material in (None, "")
+        assert unit._afc_owned == set()
+        assert unit._spoolman_latched == set()
+        assert unit.logger.messages == []
+
+    def test_a_mapped_lane_that_is_gone_is_skipped(self, monkeypatch):
+        unit = self._unit(monkeypatch, [{"material": "PLA Glow", "uid": "fa0950a9"}])
+        unit._slot_map = {"lane9": 0}
+        unit._prep_claimed_lanes(gcmd="callback")
+        assert unit.lanes["lane0"].material in (None, "")
+        assert unit._afc_owned == set()
+        assert unit.logger.messages == []
+
 
 class TestAfcBambuAMSPrintClaimedPrep:
     """The PREP block a live-claimed unit missed at boot."""
@@ -7193,6 +7742,26 @@ class TestAfcBambuAMSPrintClaimedPrep:
             ("info", f"lane8 tool cmd: NONE EMPTY READY FOR SPOOL "
                      f"{_P2_OFFLINE}"),
             ("raw", self.LOGO_ERROR)]
+
+    def test_a_mapped_lane_that_is_gone_is_skipped(self, monkeypatch):
+        unit = self._unit(monkeypatch, FakeBridge(online=[True]))
+        unit._slot_map["lane9"] = 2
+        unit._print_claimed_prep()
+        assert unit.logger.messages == [
+            ("info", "BambuAMS Bambu_AMS_1 Prepping lanes"),
+            ("info", "lane7 tool cmd: T7 <span class=success--text>LOCKED "
+                     "AND LOADED</span> (PLA Basic)"),
+            ("info", "lane8 tool cmd: NONE EMPTY READY FOR SPOOL"),
+            ("raw", self.LOGO)]
+
+    def test_a_printout_that_fails_is_logged(self, monkeypatch):
+        unit = self._unit(monkeypatch, FakeBridge(online=[True]))
+        monkeypatch.setattr(unit.lanes["lane7"], "map_to_string",
+                            Recorder(raises=RuntimeError("no map")))
+        unit._print_claimed_prep()
+        assert unit.logger.messages == [
+            ("info", "BambuAMS Bambu_AMS_1 Prepping lanes"),
+            ("debug", "Bambu_AMS_1: claimed-unit PREP printout failed: no map")]
 
 
 class TestAfcBambuAMSApplyLearned:
@@ -7575,6 +8144,68 @@ class TestAfcBambuAMSClaim:
         self._frames(unit, 3)
         assert client.searches == 2
 
+    def test_the_same_bmcu_claimed_again_keeps_them_off(self, monkeypatch):
+        unit = _Bmcu._pool(monkeypatch)
+        assert unit.claim(_Bmcu.UID, "ams1", "callback") is True
+        assert (unit.fw_version, unit.fw_model) == _Bmcu.BMCU
+        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: a BMCU, so measure_on_insert is off"),
+            *_Bmcu._claimed(_Bmcu.UID)]
+
+    def test_another_unit_claiming_the_bay_gets_them_back(self, monkeypatch):
+        unit = _Bmcu._pool(monkeypatch)
+        other = "AAAA00000000000000000002"
+        assert unit.claim(other, "ams1", "callback") is True
+        assert (unit.fw_version, unit.fw_model) == (None, None)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit.logger.messages == _Bmcu._claimed(other)
+
+    def test_a_unit_that_is_not_a_spare_is_not_claimed(self):
+        unit = make_bambu_unit()
+        assert unit.claim(self.UID, "ams1", "callback") is False
+        assert unit.unit_uid is None
+        assert unit.logger.messages == []
+
+    def test_an_unknown_model_with_no_bridge_stays_offline(self, monkeypatch):
+        use_bridges(monkeypatch, {})
+        unit = make_bambu_unit("AMS", model="ams1", lanes=["lane15"], values={"pool": True},
+                               id_resolved=False, offline=True)
+        assert unit.claim(self.UID, "x9", "callback") is False
+        assert unit.has_heater is False
+        assert unit.pool is True
+        assert unit.logger.messages == [
+            ("warning", "AMS: claimed unknown model 'x9'; assuming NO heater. Known: "
+                        "ams1, ams2, boxed, ht, lite"),
+            ("warning", f"AMS: claim found no live bridge on {unit.serial_port}; unit "
+                        f"stays offline until restart.")]
+
+    def test_every_step_that_fails_is_survived(self, monkeypatch):
+        bridge = FakeBridge(uids=[self.UID])
+        bridge.add_reconnect_listener = Recorder(raises=RuntimeError("listeners"))
+        unit = make_bambu_unit("AMS", model="ams1", lanes=["lane15"], values={"pool": True},
+                               id_resolved=False, offline=True)
+        use_bridges(monkeypatch, {unit.serial_port: bridge})
+        monkeypatch.setattr(afcBambuAMS, "_built_measure_objs",
+                            Recorder(raises=RuntimeError("memos")))
+        monkeypatch.setattr(bambu_mod, "build_slot_map", Recorder(raises=ValueError("bays")))
+        monkeypatch.setattr(afcBambuAMS, "_apply_held_lanes",
+                            Recorder(raises=RuntimeError("records")))
+        monkeypatch.setattr(unit, "_resolve_uid_index", Recorder(raises=RuntimeError("chain")))
+        monkeypatch.setattr(unit, "_announce_unit", Recorder(raises=RuntimeError("bus")))
+        unit.afc.reactor.register_callback = Recorder(raises=RuntimeError("reactor"))
+        unit.afc.reactor.register_timer = Recorder(raises=RuntimeError("reactor"))
+        assert unit.claim(self.UID, "ams1", "callback") is True
+        assert unit._bridge is bridge
+        assert bridge.listeners == [unit._on_status]
+        assert unit._scan_primed is True
+        assert unit.logger.messages == [
+            ("warning", "AMS: claim slot map: bays"),
+            ("warning", "AMS: claim could not restore the saved lane records: records"),
+            ("warning", "AMS: claim resolve: chain"),
+            ("debug", f"AMS: claimed UID {self.UID} as ams1 and brought online live "
+                      f"(ams_index=0).")]
+
 
 class TestAfcBambuAMSRelease:
     """A claimed unit dropped back to the idle pool."""
@@ -7659,6 +8290,16 @@ class TestAfcBambuAMSRelease:
         assert bridge.reconnect_listeners == [unit._on_bridge_reconnect]
         assert (unit.pool, unit._bridge, unit.unit_uid) == (True, None, None)
         assert unit.logger.messages == []
+
+    def test_a_bridge_and_memos_that_fail_are_still_released(self, monkeypatch):
+        unit = _held_claim(None)
+        bridge = unit._bridge
+        bridge.remove_listener = Recorder(raises=RuntimeError("listeners"))
+        monkeypatch.setattr(afcBambuAMS, "_built_measure_objs",
+                            Recorder(raises=RuntimeError("memos")))
+        unit.release()
+        assert bridge.remove_listener.call_count == 1
+        assert (unit._bridge, unit.unit_uid, unit.pool) == (None, None, True)
 
 
 class TestAfcBambuAMSResolveUidIndex:
@@ -7886,6 +8527,29 @@ class TestAfcBambuAMSAdoptIndex:
             ("debug", "AMS: pinned to UID AAAA at chain index 5 (was "
                      "ams_index 0)")]
 
+    def test_a_first_confirmation_whose_poll_fails_still_registers(self, monkeypatch):
+        unit = self._unit(monkeypatch, resolved=False)
+        send = unit._bridge.send
+
+        def _no_status(frame: Dict[str, Any]) -> None:
+            if frame == {"cmd": "status"}:
+                raise RuntimeError("closed")
+            send(frame)
+        unit._bridge.send = _no_status
+        unit._adopt_index(0)
+        assert unit._slots == [{}, {}, {}, {}]
+        assert unit._bridge.sent == _p2_registers(0, units=False)
+        assert unit.logger.messages == [self.CONFIRMED]
+
+    def test_a_move_whose_registrations_fail_is_still_pinned(self, monkeypatch):
+        unit = self._unit(monkeypatch, resolved=False)
+        unit._bridge.raising["send"] = RuntimeError("closed")
+        unit._adopt_index(1)
+        assert (unit.ams_index, unit._id_resolved) == (1, True)
+        assert unit._slots == [{}, {}, {}, {}]
+        assert unit.logger.messages == [
+            ("debug", "AMS: pinned to UID AAAA at chain index 1 (was ams_index 0)")]
+
 
 class TestAfcBambuAMSResolveUidBlocking:
     """unit_uid resolved to ams_index BEFORE lanes are seeded, or PREP reads the wrong physical
@@ -7968,6 +8632,32 @@ class TestAfcBambuAMSResolveUidBlocking:
             ("debug", "AMS: unit_uid AABB not on the chain after 1s "
                       "(chain so far: empty); holding chain index 0 until it "
                       "appears (background retry)")]
+
+    def test_a_chain_request_that_fails_still_resolves(self, monkeypatch):
+        unit = _p2_chain_unit(monkeypatch, "AABB", ["ZZZZ", "AABB"])
+        unit._bridge.raising["send"] = RuntimeError("closed")
+        assert unit._resolve_uid_blocking() is True
+        assert unit.ams_index == 1
+        assert unit._bridge.sent == []
+
+    def test_a_chain_that_cannot_be_read_holds_the_index(self, monkeypatch):
+        unit = _p2_chain_unit(monkeypatch, "AABB", ["AABB"])
+        unit._bridge.raising["chain_uids"] = RuntimeError("torn")
+        assert unit._resolve_uid_blocking() is False
+        assert unit.ams_index == 0
+        assert [when for _cb, when in unit.reactor.callbacks] == [102.0]
+        assert unit.logger.messages == [
+            ("debug", "AMS: unit_uid AABB not on the chain after 30s (chain so far: empty); "
+                      "holding chain index 0 until it appears (background retry)")]
+
+    def test_a_retry_that_cannot_be_logged_or_scheduled_gives_up(self, monkeypatch):
+        unit = _p2_chain_unit(monkeypatch, "AABB", ["AABB"])
+        unit._bridge.raising["chain_uids"] = RuntimeError("torn")
+        unit.logger.debug = Recorder(raises=RuntimeError("closed"))
+        unit.afc.reactor.register_callback = Recorder(raises=RuntimeError("reactor"))
+        assert unit._resolve_uid_blocking() is False
+        assert unit.logger.debug.call_count == 1
+        assert unit.afc.reactor.register_callback.call_count == 1
 
 
 class TestAfcBambuAMSAnnounceUnit:
@@ -8190,6 +8880,32 @@ class TestAfcBambuAMSAnnounceUnit:
         unit._announce_unit()
         assert unit._bridge.sent == [{"cmd": "units", "n": 1}]
         assert unit.logger.messages == [self._failed("variant")]
+
+    def test_the_idle_sweep_stays_off(self, monkeypatch):
+        # At the firmware's 520ms default an arm frame lands mid-calibration and the HT loses its
+        # second odometer edge.
+        unit = _p6_unit(monkeypatch)
+        unit._announce_unit()
+        assert unit._bridge.sent == [
+            {"cmd": "units", "n": 1},
+            {"cmd": "htunit", "unit": 0, "on": 0},
+            {"cmd": "capen", "unit": 0, "on": 0},
+            {"cmd": "pathload", "unit": 0, "on": 0},
+            {"cmd": "model", "unit": 0, "m": 1},
+            {"cmd": "mcaddr", "unit": 0, "addr": 0x0700, "pay": 0},
+            {"cmd": "armms", "ms": 600000}]
+        assert unit.logger.messages == []
+
+    def test_a_deferral_with_no_clock_starts_at_zero(self, monkeypatch):
+        unit = _p2_chain_unit(monkeypatch, "AABB")
+        unit._announce_defer_t0 = 0.0
+        unit.afc.reactor.monotonic = Recorder(raises=RuntimeError("gone"))
+        unit._announce_unit()
+        assert (unit._announce_deferred, unit._announce_defer_t0) == (True, 0.0)
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [
+            ("debug", "AMS: chain index not resolved yet (UID AABB); holding this unit's "
+                      "registrations until the chain map arrives")]
 
 
 class TestAfcBambuAMSOnBridgeReconnect:
@@ -8631,6 +9347,19 @@ class TestAfcBambuAMSRelinkAfterReboot:
         assert unit.logger.tracebacks[0][1].endswith("RuntimeError: gone\n")
         assert unit.reactor.callbacks == []
 
+    def test_a_bridge_that_cannot_say_is_not_relinked(self):
+        unit = make_bambu_unit()
+        unit._bridge = SimpleNamespace(sent=[])
+        unit._relink_after_reboot()
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_no_bridge_relinks_nothing(self):
+        unit = make_bambu_unit(offline=True)
+        unit._relink_after_reboot()
+        assert unit._bridge is None
+        assert unit.logger.messages == []
+
 
 class TestAfcBambuAMSStartupRestoreLoaded:
     """A lane tool-loaded across a reboot gets its tray and follower back."""
@@ -8651,6 +9380,16 @@ class TestAfcBambuAMSStartupRestoreLoaded:
         unit = _p2_follow_unit(monkeypatch, offline=True)
         unit._startup_restore_loaded("callback")
         assert unit.logger.messages == []
+
+    def test_an_unhomed_machine_leaves_the_follower_for_later(self, monkeypatch):
+        unit = _p2_follow_unit(monkeypatch)
+        monkeypatch.setattr(unit, "_ready_to_follow", lambda _lane: False)
+        unit._startup_restore_loaded("callback")
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [
+            ("debug", "AMS: lane15 loaded at startup on an unhomed machine with a "
+                      "de-energised extruder; leaving the follower for the poll loop to "
+                      "arm once either changes")]
 
 
 class TestAfcBambuAMSRestoreLoadedFollower:
@@ -8796,6 +9535,15 @@ class TestAfcBambuAMSRestoreLoadedFollower:
             assert unit._bridge.sent == []
             assert unit.logger.messages == [waits]
         assert unit._loaded_restore_done is True
+
+    def test_a_restore_that_fails_is_warned(self, monkeypatch):
+        unit = _p2_follow_unit(monkeypatch, tool_loaded=False)
+        monkeypatch.setattr(unit, "_startup_restore_loaded",
+                            Recorder(raises=RuntimeError("bus")))
+        assert unit._restore_loaded_follower(gcmd="callback") is False
+        assert unit.lanes["lane15"].tool_loaded is True
+        assert unit.logger.messages == [
+            ("warning", "AMS: loaded-follower restore failed: bus")]
 
 
 class TestAfcBambuAMSRestoreFollowerOnReturn:
@@ -9178,6 +9926,25 @@ class TestAfcBambuAMSSystemTest:
         assert unit.logger.messages == [
             ("info", "lane21 tool cmd: T1 <span class=error--text>BRIDGE NOT "
                      "CONNECTED</span>")]
+
+    def test_a_lane_is_given_its_t_command_when_asked(self, monkeypatch):
+        import extras.AFC_BridgeBox as bridgebox_mod
+        assign = Recorder()
+        monkeypatch.setattr(bridgebox_mod, "assign_pool_tcmd", assign)
+        unit = self._unit(monkeypatch, material="PLA", spool_id=109)
+        lane = unit.lanes["lane21"]
+        assert unit.system_Test(lane, 0.0, True, False, FakeGcmd()) is True
+        assert assign.calls == [((lane, unit.afc), {})]
+        assert unit.logger.messages == [self.LOADED]
+
+    def test_a_t_command_that_cannot_be_given_is_warned(self, monkeypatch):
+        import extras.AFC_BridgeBox as bridgebox_mod
+        monkeypatch.setattr(bridgebox_mod, "assign_pool_tcmd",
+                            Recorder(raises=RuntimeError("taken")))
+        unit = self._unit(monkeypatch, material="PLA", spool_id=109)
+        assert unit.system_Test(unit.lanes["lane21"], 0.0, True, False, FakeGcmd()) is True
+        assert unit.logger.messages == [
+            ("warning", "BridgeBox: TcmdAssign failed: taken"), self.LOADED]
 
 
 class TestAfcBambuAMSOnStatus:
@@ -10476,6 +11243,49 @@ class TestAfcBambuAMSOnStatus:
                          "slots": [{"i": 0, "present": True,
                                     "material": "PLA"}]})
         assert unit._slots[0]["material"] == "PLA"
+        assert unit.logger.messages == []
+
+    @staticmethod
+    def _known(monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit with no UID whose bays read as polled, its pass recorded"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        monkeypatch.setattr(afcBambuAMS, "_presence_known", lambda _s, _o: True)
+        monkeypatch.setattr(unit, "_sync_lanes", Recorder())
+        return unit
+
+    def test_a_unit_without_a_uid_is_not_checked_for_re_enrollment(self, monkeypatch):
+        unit = self._known(monkeypatch)
+        unit._bridge.raising["chain_uids"] = AssertionError("not asked")
+        unit._on_status({"units": [{"n": 0, "preslen": 60}]})
+        assert unit._presence_ok is True
+        assert unit._presence_answered is True
+        assert unit._sync_lanes.calls == [(("callback",), {})]
+        assert unit.logger.messages == []
+
+    def test_a_frame_that_cannot_be_read_has_no_presence_answer(self, monkeypatch):
+        unit = self._known(monkeypatch)
+        monkeypatch.setattr(afcBambuAMS, "_unit_entry", Recorder(raises=RuntimeError("torn")))
+        unit._on_status({"units": [{"n": 0, "preslen": 60}]})
+        assert unit._presence_answered is False
+        assert unit._sync_lanes.call_count == 1
+
+    def test_a_first_seed_starts_the_seen_set(self, monkeypatch):
+        unit = self._known(monkeypatch)
+        unit._seed_present_seen = True
+        unit._present_seen = None
+        unit._prev_present = [True, False, True, False]
+        unit._on_status({"units": [{"n": 0, "preslen": 60}]})
+        assert unit._present_seen == {0, 2}
+        assert unit._seed_present_seen is False
+
+    @pytest.mark.parametrize("chain", [[], ["ZZZZ"]], ids=["no-chain", "not-on-it"])
+    def test_a_uid_not_on_the_chain_keeps_its_index(self, monkeypatch, chain):
+        unit = self._known(monkeypatch)
+        unit.unit_uid, unit._id_resolved = "AABB", True
+        unit._bridge.uids = chain
+        unit._on_status({"units": [{"n": 0, "preslen": 60}]})
+        assert unit.ams_index == 0
+        assert unit._sync_lanes.call_count == 1
         assert unit.logger.messages == []
 
 
@@ -14597,6 +15407,160 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 611.0 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)")]
 
+    # Remaining branches, driven one at a time.
+
+    def test_a_departed_stamp_that_cannot_be_compared_is_dropped(self, monkeypatch):
+        unit = self._staged(monkeypatch, slot_info(0, mseq=3))
+        unit._meas_departed = {0: ("x", 50)}
+        unit._sync_lanes("callback")
+        assert unit._meas_departed == {}
+        assert unit.logger.messages == [
+            self._verdict("Bambu_AMS_1", 0, "none")]
+
+    def _seq_notag(self, monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
+        """
+        :return afcBambuAMS: "BambuAMS_2" with a scan open on bay 0 that the firmware resolved as
+          no tag (seq 4 -> 5, res 3), on a record that still carries the PLA Matte profile and UID
+        """
+        unit = self._scanning(monkeypatch, slot_info(0, sseq=4, sres=1,
+                                                     **self.MATTE))
+        unit._open_scan(0)
+        unit._slots[0] = slot_info(0, sseq=5, sres=3, **self.MATTE)
+        unit._cycle_end_seen = {0: True}
+        return unit
+
+    #: The verdict line for the seq-resolved no-tag record.
+    SEQ_NOTAG = ("debug", "BambuAMS_2: slot 0 scan verdict -> notag (fw seq=5 res=3 | "
+                          "record: mat=PLA Matte uid=01d0ec0f present=True)")
+
+    def test_a_fresh_insert_rereading_its_tag_is_held_for_the_answer(self, monkeypatch):
+        unit = self._seq_notag(monkeypatch)
+        unit._fresh_insert = {0: 1}
+        unit._sync_lanes("callback")
+        assert unit._fresh_insert == {0: 2}
+        assert self._matte_lane(unit.lanes["lane23"]) == self.BLANK
+        assert unit._scan_t0 == [100.0, None, None, None]
+        assert unit.logger.messages == [
+            self.SEQ_NOTAG,
+            ("debug", "BambuAMS_2: lane23 -- fresh insert re-read its own tag; the "
+                      "measurement is still coming, holding the lane for the unit's answer")]
+
+    def test_a_cycle_still_running_holds_the_lane_quietly(self, monkeypatch):
+        unit = self._seq_notag(monkeypatch)
+        unit._fresh_insert = {}
+        unit._sync_lanes("callback")
+        assert unit._fresh_insert == {}
+        assert self._matte_lane(unit.lanes["lane23"]) == self.BLANK
+        assert unit._scan_t0 == [100.0, None, None, None]
+        assert unit.logger.messages == [self.SEQ_NOTAG]
+
+    #: The lines for the record kept on the lane once the wait is over.
+    KEPT = [("debug", "BambuAMS_2: lane23 -- the unit ran its scan and measure and reported "
+                      "no NEW read; keeping the tag already on this bay (PLA Matte 01D0EC0F) "
+                      "for the lane rather than giving it defaults"),
+            APPLIED_LINE, READOUT]
+
+    def test_the_time_cap_ends_the_wait_and_says_so(self, monkeypatch):
+        unit = self._seq_notag(monkeypatch)
+        unit.reactor.now = 200.0
+        unit._sync_lanes("callback")
+        assert self._matte_lane(unit.lanes["lane23"]) == self.APPLIED
+        assert unit._scan_t0 == [None] * 4
+        assert unit.logger.messages == [
+            self.SEQ_NOTAG,
+            ("warning", "BambuAMS_2: lane23 -- gave up waiting after 45s (SCAN_FALLBACK_CAP); "
+                        "the unit had NOT ended its cycle, so anything below is our timer's "
+                        "verdict and not the unit's. A measurement arriving after this is "
+                        "late, not absent.")] + self.KEPT
+
+    def test_a_bridge_that_fails_to_answer_counts_as_ended(self, monkeypatch):
+        unit = self._seq_notag(monkeypatch)
+        unit._bridge.raising["rfid_cycle_ended_since"] = RuntimeError("bridge down")
+        unit._sync_lanes("callback")
+        assert self._matte_lane(unit.lanes["lane23"]) == self.APPLIED
+        assert unit._scan_t0 == [None] * 4
+        assert unit.logger.messages == [self.SEQ_NOTAG] + self.KEPT
+
+    def test_a_clock_that_fails_never_caps_the_wait(self, monkeypatch):
+        unit = self._seq_notag(monkeypatch)
+        unit.reactor.now = 200.0
+        monkeypatch.setattr(unit.afc.reactor, "monotonic", _bambu_p3_fails)
+        unit._sync_lanes("callback")
+        assert self._matte_lane(unit.lanes["lane23"]) == self.BLANK
+        assert unit._scan_t0 == [100.0, None, None, None]
+        assert unit.logger.messages == [self.SEQ_NOTAG]
+
+    def test_a_read_on_a_model_still_measuring_holds_the_lane(self, monkeypatch):
+        unit = _bambu_p3_unit(monkeypatch, "BambuAMS_2", model="ams2",
+                              lanes=[LaneSpec("lane23", 0)],
+                              slots=[slot_info(0, **self.MATTE)])
+        unit.measure_on_insert = True
+        unit._open_scan(0)
+        unit._bridge.rfid_ok[unit.dry_dev_addr] = 100.0
+        unit._sync_lanes("callback")
+        assert self._matte_lane(unit.lanes["lane23"]) == self.BLANK
+        assert unit._scan_t0 == [100.0, None, None, None]
+        assert unit.logger.messages == [
+            self._verdict("BambuAMS_2", 0, "read", mat="PLA Matte", uid="01d0ec0f"),
+            ("debug", "BambuAMS_2: lane23 read its tag; holding the lane until the unit "
+                      "finishes measuring the spool -- this model stops calibrating if we "
+                      "write mid-cycle")]
+
+    def _measured(self, monkeypatch: pytest.MonkeyPatch, pct: Any = 60) -> afcBambuAMS:
+        """
+        :param pct: the percent bay 0's record carries, at seq 7
+        :return afcBambuAMS: "Bambu_AMS_1", bay 0 already looked at for a boot stamp
+        """
+        unit = self._staged(monkeypatch, slot_info(0, mseq=7, mpct=60))
+        unit._slots[0]["meas_pct"] = pct
+        unit._stamp_looked = {0}
+        return unit
+
+    def test_a_departed_stamp_starts_the_baselined_set(self, monkeypatch):
+        unit = self._measured(monkeypatch)
+        unit._meas_baselined = None
+        unit._meas_departed = {0: (7, 60)}
+        unit._sync_lanes("callback")
+        assert unit._meas_seen == {0: (7, 60)}
+        assert unit._meas_baselined == {0}
+        assert unit.logger.messages == [
+            self._verdict("Bambu_AMS_1", 0, "none"),
+            ("debug", "Bambu_AMS_1: slot 0 carries measurement 60% (seq 7) from before its "
+                      "spool came out; recorded, not applied")]
+
+    @pytest.mark.parametrize("took", [True, False])
+    def test_a_taken_measurement_answers_the_waiting_capscan(self, monkeypatch, took):
+        unit = self._measured(monkeypatch)
+        adopt = Recorder(result=took)
+        monkeypatch.setattr(unit, "_adopt_measured_remain", adopt)
+        unit._cap_pending = {0: 100.0}
+        unit._cap_answered = None
+        unit._sync_lanes("callback")
+        assert adopt.calls == [((0, 60, "physical AMS measurement"), {"seq": 7})]
+        assert unit._cap_answered == ({0} if took else None)
+        assert unit._meas_seen == {0: (7, 60)}
+        assert unit.logger.messages == [self._verdict("Bambu_AMS_1", 0, "none")]
+
+    def test_a_measurement_that_cannot_be_read_is_skipped(self, monkeypatch):
+        unit = self._measured(monkeypatch, pct="abc")
+        adopt = Recorder(result=True)
+        monkeypatch.setattr(unit, "_adopt_measured_remain", adopt)
+        unit._sync_lanes("callback")
+        assert adopt.calls == []
+        assert unit._meas_seen == {0: (7, "abc")}
+        assert unit.logger.messages == [self._verdict("Bambu_AMS_1", 0, "none")]
+
+    def test_an_owned_lane_with_no_lookup_keeps_its_profile(self, monkeypatch):
+        unit = self._staged(monkeypatch, slot_info(0, **self.MATTE), material="PETG")
+        unit._afc_owned = {0}
+        unit._lookup_unbound = None
+        lane = unit.lanes["lane1"]
+        unit._sync_lanes("callback")
+        assert lane.material == "PETG"
+        assert unit._afc_owned == {0}
+        assert unit.logger.messages == [
+            self._verdict("Bambu_AMS_1", 0, "none", mat="PLA Matte", uid="01d0ec0f")]
+
 
 class TestAfcBambuAMSMeasureSettled:
     """The unit "BambuAMS_2" maps bay 0 to lane19."""
@@ -14748,6 +15712,11 @@ class TestAfcBambuAMSMeasureSettled:
         # and once it advances, the lane may be written.
         assert unit._measure_settled(0, {"meas_seq": 8}) is True
         assert unit.logger.messages == [("debug", self.HOLDING)]
+
+    def test_a_unit_without_a_profile_may_be_written(self, monkeypatch):
+        unit = make_bambu_unit()
+        monkeypatch.setattr(afcBambuAMS, "profile", property(lambda _s: None))
+        assert unit._measure_settled(0, {}) is True
 
 
 class TestAfcBambuAMSFillMissingVariant:
@@ -15615,6 +16584,21 @@ class TestAfcBambuAMSOpenScan:
         assert unit._scan_verdict(0) == "none"
         assert unit.logger.messages == []
 
+    def test_memos_that_fail_to_reset_still_open_the_scan(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"], slots=[slot_info(0, uid="0a1b2c3d")])
+        monkeypatch.setattr(afcBambuAMS, "_built_measure_objs",
+                            Recorder(raises=RuntimeError("memos")))
+        unit._measure_wait_said = [0]
+        unit._scan_seq0 = ()
+        unit._cycle_end_seen = [1]
+        unit._meas_seq0 = ()
+        unit._open_scan(0)
+        assert unit._scan_t0[0] == 100.0
+        assert (unit._measure_wait_said, unit._scan_seq0) == ([0], ())
+        assert (unit._cycle_end_seen, unit._meas_seq0) == ([1], ())
+        assert [when for _cb, when in unit.reactor.callbacks] == [191.0]
+        assert afcBambuAMS._built_measure_objs.call_count == 2
+
 
 class TestAfcBambuAMSScanVerdict:
     """The scan open on bay 0 was commanded at 100.0 and the clock reads 101.0 unless a test moves
@@ -15934,6 +16918,25 @@ class TestAfcBambuAMSScanVerdict:
         assert unit._scan_verdict(0) == "read"
         assert unit.logger.messages == []
 
+    @staticmethod
+    def _open(seq: Any, seq0: Any) -> afcBambuAMS:
+        """:return afcBambuAMS: bay 1's scan open since 99 with no clock, its record at ``seq``"""
+        unit = make_bambu_unit()
+        unit._scan_t0[0] = 99.0
+        unit._slots[0] = {"scan_seq": seq}
+        unit._scan_seq0 = seq0
+        unit.afc.reactor.monotonic = Recorder(raises=RuntimeError("gone"))
+        return unit
+
+    def test_an_unanswered_scan_with_no_clock_is_waiting(self):
+        assert self._open(3, {0: 3})._scan_verdict(0) == "waiting"
+
+    def test_a_torn_record_with_no_clock_is_waiting(self):
+        # The baseline is unreadable, so the bridge is asked; it has not answered.
+        unit = self._open(3, [0])
+        assert unit._scan_verdict(0) == "waiting"
+        assert unit.afc.reactor.monotonic.call_count == 1
+
 
 class TestAfcBambuAMSBayRanOut:
     @staticmethod
@@ -15984,6 +16987,33 @@ class TestAfcBambuAMSBayRanOut:
         del unit._slot_map["lane14"]
         assert unit._bay_ran_out(lane) is False
         assert unit.logger.messages == []
+
+    def test_a_lane_off_the_bays_has_not_run_out(self):
+        unit = make_bambu_unit(lanes=[LaneSpec("lane1", 0, tool_loaded=True)])
+        unit._presence_ok = True
+        unit._slots = []
+        assert unit._bay_ran_out(unit.lanes["lane1"]) is False
+
+    def test_bays_not_yet_polled_have_not_run_out(self):
+        unit = make_bambu_unit(lanes=[LaneSpec("lane1", 0, tool_loaded=True)],
+                               slots=[slot_info(0, present=False)])
+        unit._presence_ok = False
+        assert unit._bay_ran_out(unit.lanes["lane1"]) is False
+
+    def test_a_bay_with_no_record_has_not_run_out(self):
+        unit = make_bambu_unit(lanes=[LaneSpec("lane1", 0, tool_loaded=True)])
+        unit._presence_ok = True
+        unit._slots[0] = {}
+        assert unit._bay_ran_out(unit.lanes["lane1"]) is False
+
+    def test_an_inlet_that_cannot_be_read_has_not_run_out(self, monkeypatch):
+        unit = make_bambu_unit(lanes=[LaneSpec("lane1", 0, tool_loaded=True)],
+                               slots=[slot_info(0)])
+        unit._presence_ok = True
+        inlet = Recorder(raises=RuntimeError("torn"))
+        monkeypatch.setattr(afcBambuAMS, "_inlet_ran_out_at", inlet)
+        assert unit._bay_ran_out(unit.lanes["lane1"]) is False
+        assert inlet.calls == [((unit, 0), {})]
 
 
 class TestAfcBambuAMSHubReadsFilament:
@@ -16209,6 +17239,30 @@ class TestAfcBambuAMSCheckRunoutDrain:
             ("info", "Bambu_AMS_1: stopped pushing lane4's "
                      "leftover: the hub sensor reads it gone (0xB1)")]
 
+    def test_a_follower_that_cannot_be_stopped_is_still_reported(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        lane = unit.lanes["lane1"]
+        monkeypatch.setattr(afcBambuAMS, "_bay_ran_out", lambda _s, _l: True)
+        monkeypatch.setattr(afcBambuAMS, "_hub_empty_max", lambda _s: 10)
+        monkeypatch.setattr(unit, "set_feed_assist", Recorder(raises=RuntimeError("bus")))
+        unit._runout_hub_clear_t = 97.0
+        unit._check_runout_drain(0, {"hub_raw": 5})
+        assert unit._runout_cleared is lane
+        assert unit._runout_hub_clear_t is None
+        assert unit.set_feed_assist.calls == [((lane, False), {})]
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane1 ran out and its hub sensor reads clear (0x05): "
+                     "stopped the follower. AFC still records lane1 at the toolhead: unload "
+                     "it, or run UNSET_LANE_LOADED if the toolhead is empty too.")]
+
+    def test_a_torn_record_is_skipped(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        lane = unit.lanes["lane1"]
+        unit._runout_drain = lane
+        unit._check_runout_drain(0, "torn")
+        assert unit._runout_drain is lane
+        assert unit.logger.messages == []
+
 
 class TestAfcBambuAMSEndRunoutDrain:
     @staticmethod
@@ -16253,6 +17307,16 @@ class TestAfcBambuAMSEndRunoutDrain:
         assert unit._runout_drain is None
         assert unit._bridge.sent == []
         assert unit.logger.messages == []
+
+    def test_a_follower_and_log_that_fail_still_end_the_drain(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._runout_drain = unit.lanes["lane1"]
+        monkeypatch.setattr(unit, "set_feed_assist", Recorder(raises=RuntimeError("bus")))
+        unit.logger.info = Recorder(raises=RuntimeError("closed"))
+        unit._end_runout_drain("the bay was refilled")
+        assert unit._runout_drain is None
+        assert unit.set_feed_assist.call_count == 1
+        assert unit.logger.info.call_count == 1
 
 
 class TestAfcBambuAMSArmPresenceRunout:
@@ -16452,6 +17516,50 @@ class TestAfcBambuAMSArmPresenceRunout:
         self._empty(unit)
         assert getattr(unit, "_runout_pending", None) is None
         assert unit.logger.messages == []
+
+    @staticmethod
+    def _armed(monkeypatch: pytest.MonkeyPatch) -> Tuple[afcBambuAMS, Recorder]:
+        """:return tuple: a unit whose lane1 would run out, and its confirm recorder"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        monkeypatch.setattr(afcBambuAMS, "check_runout", lambda _s, _l: True)
+        confirm = Recorder()
+        monkeypatch.setattr(afcBambuAMS, "_confirm_presence_runout", confirm)
+        return unit, confirm
+
+    EMPTIED_BAY1 = ("debug", "Bambu_AMS_1: AMS bay 1 went empty under lane1 while "
+                             "printing; runout if it stays empty for 1.5s")
+
+    def test_a_lane_that_cannot_be_found_arms_nothing(self, monkeypatch):
+        unit, confirm = self._armed(monkeypatch)
+        monkeypatch.setattr(afcBambuAMS, "_lane_for_slot", Recorder(raises=RuntimeError("x")))
+        unit._runout_pending = {}
+        unit._arm_presence_runout(0, gcmd="callback")
+        assert unit._runout_pending == {}
+        assert confirm.calls == []
+        assert unit.logger.messages == []
+
+    def test_no_reactor_confirms_at_once(self, monkeypatch):
+        unit, confirm = self._armed(monkeypatch)
+        unit.afc.reactor.register_callback = None
+        unit._arm_presence_runout(0, gcmd="callback")
+        assert confirm.calls == [((unit, 0, 100.0, "callback"), {})]
+        assert unit.logger.messages == [self.EMPTIED_BAY1]
+
+    def test_the_window_confirms_when_it_passes(self, monkeypatch):
+        unit, confirm = self._armed(monkeypatch)
+        unit._arm_presence_runout(0, gcmd="PRINT")
+        assert confirm.calls == []
+        unit.reactor.run_callbacks(until=101.5)
+        assert confirm.calls == [((unit, 0, 100.0, "callback"), {})]
+        assert unit.logger.messages == [self.EMPTIED_BAY1]
+
+    def test_a_window_that_cannot_be_scheduled_is_dropped(self, monkeypatch):
+        unit, confirm = self._armed(monkeypatch)
+        unit.afc.reactor.register_callback = Recorder(raises=RuntimeError("reactor"))
+        unit._arm_presence_runout(0, gcmd="callback")
+        assert unit._runout_pending == {}
+        assert confirm.calls == []
+        assert unit.logger.messages == [self.EMPTIED_BAY1]
 
 
 class TestAfcBambuAMSProfile:
@@ -16971,6 +18079,14 @@ class TestAfcBambuAMSSendHtFlag:
                       "(RuntimeError('port closed')), pathload "
                       "(RuntimeError('port closed'))")]
 
+    def test_a_unit_that_cannot_say_it_is_an_ht_is_flagged_off(self, monkeypatch):
+        unit = make_bambu_unit()
+        monkeypatch.setattr(unit, "_is_ht", Recorder(raises=RuntimeError("torn")))
+        unit._send_ht_flag(unit._bridge)
+        assert unit._bridge.sent == [{"cmd": "htunit", "unit": 0, "on": 0},
+                                     {"cmd": "capen", "unit": 0, "on": 0},
+                                     {"cmd": "pathload", "unit": 0, "on": 0}]
+
 
 class TestAfcBambuAMSSendBindings:
     """
@@ -17101,6 +18217,12 @@ class TestAfcBambuAMSSendBindings:
             {"cmd": "idsave"}]
         assert unit.logger.messages == []
 
+    def test_units_that_cannot_be_listed_send_nothing(self, monkeypatch):
+        unit = make_bambu_unit(values={"unit_uid": "0123456789ABCDEF01234567"})
+        monkeypatch.setattr(unit.printer, "lookup_objects", Recorder(raises=RuntimeError("x")))
+        unit._send_bindings(unit._bridge)
+        assert unit._bridge.sent == []
+
 
 class TestAfcBambuAMSSendMcAddr:
     """
@@ -17156,6 +18278,32 @@ class TestAfcBambuAMSSendMcAddr:
         unit = _p4_unit(monkeypatch, model="ht")
         unit._send_mc_addr(None)
         assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_bambuams_accepts_every_model_bridgebox_can_emit(self,
+                                                             monkeypatch):
+        # BridgeBox writes its roster tag straight into ams_model, its own boxed and lite included.
+        from extras.AFC_BridgeBox import _SLOTS_BY_MODEL
+        mc_addr = {"ams1": 0x0700, "ams2": 0x0700, "boxed": 0x0700,
+                   "ht": 0x1800, "lite": 0x1200}
+        assert sorted(_SLOTS_BY_MODEL) == sorted(mc_addr)
+        for model, addr in mc_addr.items():
+            unit = _p6_unit(monkeypatch, model=model)
+            assert unit.ams_model == model
+            assert unit.unit_slots == _SLOTS_BY_MODEL[model]
+            unit._send_mc_addr(unit._bridge)
+            assert unit._bridge.sent == [{"cmd": "mcaddr", "unit": 0,
+                                          "addr": addr, "pay": 0}]
+            assert unit.logger.messages == []
+
+    def test_the_ht_payload_is_the_one_it_actually_answers(self,
+                                                           monkeypatch):
+        # A 0x80 base draws no reply at all from an HT.
+        unit = _p6_unit(monkeypatch, model="ht", ams_index=1)
+        assert unit.mc_id_base == 0x00
+        unit._send_mc_addr(unit._bridge)
+        assert unit._bridge.sent == [{"cmd": "mcaddr", "unit": 1,
+                                      "addr": 0x1800, "pay": 1}]
         assert unit.logger.messages == []
 
 
@@ -17359,6 +18507,20 @@ class TestAfcBambuAMSReconcileEmptyBays:
             self._cleared("lane15", 1),
             ("debug", "Bambu_AMS_1: unbinding lane15 from spool 71 "
                       "-- the bay is empty")]
+
+    def test_a_lane_that_cannot_post_its_data_is_still_cleared(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"], slots=[slot_info(0, present=False)])
+        lane = unit.lanes["lane1"]
+        lane.material = "PLA"
+        monkeypatch.setattr(lane, "send_lane_data", Recorder(raises=ConnectionError("down")))
+        monkeypatch.setattr(unit, "_save_lane_vars", Recorder())
+        unit._reconcile_empty_bays()
+        assert lane.material in (None, "")
+        assert lane.send_lane_data.call_count == 1
+        assert unit._save_lane_vars.call_count == 1
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: bay 1 is empty but lane1 still held filament data -- "
+                      "clearing it")]
 
 
 class TestAfcBambuAMSScanInFlight:
@@ -18170,8 +19332,274 @@ class TestAfcBambuAMSMaybeAutoScan:
             ("debug", "Bambu_AMS_1: new spool detected in slot 1, "
                       "scanning tag")]
 
+    def test_an_insert_keeps_the_spool_for_its_bay(self, monkeypatch):
+        unit = _Staged._unit(monkeypatch)
+        _Staged._insert(unit)
+        assert unit.afc.spool.next_spool_id is None
+        assert unit._staged_spool == {0: 174}
+        assert _Staged._links(unit) == []
 
-class TestAfcBambuAMSStagedSpool:
+    def test_without_spoolman_the_next_load_keeps_it(self, monkeypatch):
+        # As AFC's own load does.
+        unit = _Staged._unit(monkeypatch, spoolman=False)
+        _Staged._insert(unit)
+        assert unit.afc.spool.next_spool_id == 174
+        assert "_staged_spool" not in vars(unit)
+
+    def test_a_spool_taken_out_outside_a_scan_hands_it_back(self, monkeypatch):
+        unit = _Staged._unit(monkeypatch)
+        _Staged._insert(unit)
+        # The scan is over, so the bay switch is the spool again.
+        unit._release_scan_hold(0)
+        unit._scan_motion_t0[0] = None
+        unit.logger.messages.clear()
+        out = slot_info(0, present=False)
+        unit._slots[0] = out
+        unit._maybe_auto_scan(0, False, out, "callback")
+        assert unit.afc.spool.next_spool_id == 174
+        assert unit._staged_spool == {}
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: spool REMOVED from slot 0 (AMS bay 1)"), _Staged.HANDED_BACK]
+
+    @pytest.mark.parametrize("loaded, status", [
+        (True, None),
+        (False, AFCLaneState.TOOL_LOADING),
+        (False, AFCLaneState.TOOL_UNLOADING)])
+    def test_an_insert_is_not_scanned_while_the_chain_has_a_lane_in_a_toolhead(
+            self, monkeypatch, loaded, status):
+        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
+        _ChainGate._chain(monkeypatch, unit,
+                          _ChainGate._other(unit, tool_loaded=loaded, status=status))
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._bridge.sent == []
+        assert unit._auto_scanned[0] is True
+        assert unit._defaults_due == {0: 100.0 + afcBambuAMS.DEFAULTS_SETTLE_S}
+        assert 0 in unit._defaults_quiet
+        assert unit.logger.messages == [
+            TestAfcBambuAMSMaybeAutoScan._inserted(), _ChainGate.SKIPPED]
+
+    def test_a_lane_in_a_toolhead_on_another_chain_does_not_hold_the_scan(self, monkeypatch):
+        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
+        _ChainGate._chain(monkeypatch, unit,
+                          _ChainGate._other(unit, bridge=object(), tool_loaded=True))
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._bridge.sent == [TestAfcBambuAMSMaybeAutoScan.CAPSCAN]
+
+    def test_a_loaded_lane_out_of_its_toolhead_does_not_hold_the_scan(self, monkeypatch):
+        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
+        _ChainGate._chain(monkeypatch, unit,
+                    _ChainGate._other(unit, status=AFCLaneState.LOADED))
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._bridge.sent == [TestAfcBambuAMSMaybeAutoScan.CAPSCAN]
+
+    def test_a_unit_list_that_cannot_be_read_does_not_hold_the_scan(self, monkeypatch):
+        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
+
+        def _gone(name: str) -> Any:
+            raise RuntimeError("objects being rebuilt")
+        monkeypatch.setattr(unit.printer, "lookup_objects", _gone)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._bridge.sent == [TestAfcBambuAMSMaybeAutoScan.CAPSCAN]
+
+    # Remaining branches, driven one at a time.
+
+    def test_a_slot_below_the_bays_is_ignored(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        before = list(unit._prev_present)
+        unit._maybe_auto_scan(-1, True, slot_info(0), "callback")
+        assert -1 not in (unit._present_seen or set())
+        assert unit._prev_present == before
+        assert unit.logger.messages == []
+
+    def test_a_bay_an_ht_lacks_is_ignored(self, monkeypatch):
+        unit = self._unit(monkeypatch, model="ht")
+        unit._maybe_auto_scan(2, True, slot_info(2), "callback")
+        assert 2 not in (unit._present_seen or set())
+        assert unit._prev_present[2] is False
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("flag", ["_unload_in_progress", "_load_in_progress"])
+    def test_a_load_or_unload_in_flight_records_presence_only(self, monkeypatch, flag):
+        unit = self._unit(monkeypatch)
+        setattr(unit, flag, True)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._prev_present[0] is True
+        assert unit._auto_scanned[0] is False
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_an_insert_ends_the_drain_on_its_bay(self, monkeypatch):
+        unit = self._unit(monkeypatch, auto_scan=False)
+        unit._runout_drain = unit.lanes["lane1"]
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._runout_drain is None
+        assert unit._bridge.sent == [{"cmd": "assist", "unit": 0, "slot": 0, "on": False}]
+        assert unit.logger.messages == [
+            self._inserted(),
+            ("info", "Bambu_AMS_1: stopped pushing lane1's leftover: a spool went into its bay")]
+
+    def test_an_insert_frees_a_calibration_latched_on_its_bay(self, monkeypatch):
+        unit = self._unit(monkeypatch, auto_scan=False)
+        unit._auto_cali_slot = 0
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._auto_cali_slot is None
+        assert unit.logger.messages == [self._inserted()]
+
+    def test_an_inlet_runout_not_armed_is_not_remembered(self, monkeypatch):
+        # Nothing is printing from the bay, so the runout is not armed and the narration stays
+        # unconsumed.
+        unit = self._unit(monkeypatch, prev=True, auto_scan=False)
+        inlet = Recorder(result=90.0)
+        monkeypatch.setattr(afcBambuAMS, "_inlet_ran_out_at", inlet)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._inlet_runout_armed == {}
+        assert inlet.calls == [((unit, 0), {}), ((unit, 0), {})]
+        assert unit.logger.messages == []
+
+    def test_a_removal_record_that_cannot_be_kept_still_clears_the_bay(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True)
+        unit._removed_bays = []
+        unit._auto_scanned[0] = True
+        unit._maybe_auto_scan(0, False, slot_info(0, present=False, mseq=3, mpct=80),
+                              "callback")
+        assert unit._cleared_bays == set()
+        assert unit._meas_departed == {}
+        assert unit._auto_scanned[0] is False
+        assert unit.logger.messages == [self._removed()]
+
+    def test_a_delegate_memo_that_cannot_be_cleared_stops_the_sweep(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True)
+        delegate = make_bambu_spoolman(unit, section=False)
+        delegate._measured_remain = ["x"]
+        delegate._meas_seq_seen = {0: 5}
+        unit._maybe_auto_scan(0, False, slot_info(0, present=False), "callback")
+        assert delegate._meas_seq_seen == {0: 5}
+        assert unit._auto_scanned[0] is False
+        assert unit.logger.messages == [self._removed()]
+
+    def test_a_removal_save_that_fails_still_resets_the_bay(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True)
+        save = Recorder(raises=RuntimeError("disk full"))
+        monkeypatch.setattr(unit, "_save_lane_vars", save)
+        unit._auto_scanned[0] = True
+        unit._maybe_auto_scan(0, False, slot_info(0, present=False), "callback")
+        assert len(save.calls) == 1
+        assert unit._auto_scanned[0] is False
+        assert unit.logger.messages == [self._removed()]
+
+    def test_a_removal_on_a_unit_without_replay_flags(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True)
+        unit._untagged_rearmed = None
+        unit._scan_defer = None
+        unit._scan_notag[0] = True
+        unit._maybe_auto_scan(0, False, slot_info(0, present=False), "callback")
+        assert unit._untagged_rearmed is None
+        assert unit._scan_defer is None
+        assert unit._scan_notag[0] is False
+        assert unit.logger.messages == [self._removed()]
+
+    def test_quiet_defaults_whose_save_fails_are_still_applied(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True)
+        unit._defaults_due = {0: 99.0}
+        unit._defaults_quiet = {0}
+        # The unit answers presence polls, so a blank lane's insert counts.
+        unit._presence_answered = True
+        save = Recorder(raises=RuntimeError("disk full"))
+        monkeypatch.setattr(unit, "_save_lane_vars", save)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._defaults_due == {}
+        assert unit._defaults_quiet == set()
+        assert unit.lanes["lane1"].weight == 1000
+        assert len(save.calls) == 1
+        assert unit.logger.messages == []
+
+    def test_a_held_scan_waits_while_afc_moves_filament(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True)
+        unit._scan_defer = [True, False, False, False]
+        monkeypatch.setattr(afcBambuAMS, "_afc_motion_busy", Recorder(result=True))
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._scan_defer == [True, False, False, False]
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_a_held_scan_waits_while_printing(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True, printing=True)
+        unit._scan_defer = [True, False, False, False]
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._scan_defer == [True, False, False, False]
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_a_held_scan_goes_when_the_print_state_cannot_be_read(self, monkeypatch):
+        unit = self._unit(monkeypatch, prev=True)
+        unit._scan_defer = [True, False, False, False]
+        monkeypatch.setattr(unit.afc.function, "in_print", _bambu_p3_fails)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._scan_defer == [False, False, False, False]
+        assert unit._bridge.sent == [self.CAPSCAN]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: unit is free -- scanning the spool in slot 0 that was "
+                      "held back"),
+            self.SCANNING]
+
+    def test_a_chain_hold_builds_its_defaults_memos(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        _ChainGate._chain(monkeypatch, unit, _ChainGate._other(unit, tool_loaded=True))
+        unit._defaults_due = None
+        unit._defaults_quiet = None
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._defaults_due == {0: 102.0}
+        assert unit._defaults_quiet == {0}
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [self._inserted(), _ChainGate.SKIPPED]
+
+    def test_a_held_insert_on_a_unit_without_replay_flags(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, scan_primed=True, lanes=[
+            LaneSpec("lane1", 0, tool_loaded=True), LaneSpec("lane2", 1)],
+            slots=[slot_info(0)])
+        unit._scan_defer = None
+        unit._defaults_due = None
+        unit._defaults_quiet = None
+        unit._maybe_auto_scan(1, True, slot_info(1), "callback")
+        assert unit._scan_defer is None
+        assert unit._auto_scanned[1] is True
+        assert unit._defaults_due == {1: 102.0}
+        assert unit._defaults_quiet == {1}
+        assert unit.logger.messages == [self._inserted(1), self.HELD, self.PULL_IN]
+
+    #: The line for an insert held until AFC is idle.
+    IDLE_LATER = ("debug", "Bambu_AMS_1: spool in slot 0 will be scanned when AFC is idle -- a "
+                           "lane is loading or unloading and a scan now would take the bus out "
+                           "from under it")
+
+    @pytest.mark.parametrize("defer, after", [
+        ([False] * 4, [True, False, False, False]),
+        (None, None)], ids=["flags", "no-flags"])
+    def test_an_insert_while_afc_moves_filament_is_held(self, monkeypatch, defer, after):
+        unit = self._unit(monkeypatch)
+        unit._scan_defer = defer
+        monkeypatch.setattr(afcBambuAMS, "_afc_motion_busy", Recorder(result=True))
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._scan_defer == after
+        assert unit._auto_scanned[0] is True
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [self._inserted(), self.IDLE_LATER]
+
+    def test_a_second_insert_without_replay_flags_scans_at_once(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, scan_primed=True,
+                        lanes=[LaneSpec("lane1", 0), LaneSpec("lane2", 1)])
+        unit._slots[0] = slot_info(0)
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        unit._scan_defer = None
+        unit._slots[1] = slot_info(1)
+        unit._maybe_auto_scan(1, True, slot_info(1), "callback")
+        assert unit._bridge.sent == [self.CAPSCAN, dict(self.CAPSCAN, slot=1)]
+        assert unit.logger.messages == [
+            self._inserted(), self.SCANNING, self._inserted(1),
+            ("debug", "Bambu_AMS_1: new spool detected in slot 1, scanning tag")]
+
+
+class _Staged:
     """A spool set for the next load (a spool scanner, SET_NEXT_SPOOL_ID) goes to the next bay a
     spool is put into, once the bay is read."""
 
@@ -18207,7 +19635,8 @@ class TestAfcBambuAMSStagedSpool:
 
     LINKED = ("info", "Bambu_AMS_1: lane1 is spool #174, set for the next load")
 
-    def _insert(self, unit: afcBambuAMS, info: Optional[dict] = None) -> None:
+    @staticmethod
+    def _insert(unit: afcBambuAMS, info: Optional[dict] = None) -> None:
         """
         Put a spool into bay 0.
 
@@ -18218,105 +19647,11 @@ class TestAfcBambuAMSStagedSpool:
         unit._slots[0] = info
         unit._maybe_auto_scan(0, True, info, "callback")
 
-    def test_an_insert_keeps_the_spool_for_its_bay(self, monkeypatch):
-        unit = self._unit(monkeypatch)
-        self._insert(unit)
-        assert unit.afc.spool.next_spool_id is None
-        assert unit._staged_spool == {0: 174}
-        assert self._links(unit) == []
-
-    def test_without_spoolman_the_next_load_keeps_it(self, monkeypatch):
-        # As AFC's own load does.
-        unit = self._unit(monkeypatch, spoolman=False)
-        self._insert(unit)
-        assert unit.afc.spool.next_spool_id == 174
-        assert "_staged_spool" not in vars(unit)
-
-    def test_a_bay_with_no_readable_tag_gets_the_kept_spool(self, monkeypatch):
-        # Printer 3: a Snapmaker reel, scanned at the U1's reader, into an AMS 1 bay.
-        unit = self._unit(monkeypatch)
-        self._insert(unit)
-        bind = Recorder()
-        monkeypatch.setattr(unit, "_bind_by_uid_bg", bind)
-        unit.logger.messages.clear()
-        unit._finalize_scan(0, gcmd="callback")
-        assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
-        assert unit.afc.spool.gcmds == ["callback"]
-        assert unit._staged_spool == {}
-        assert bind.calls == []
-        assert unit.logger.messages[-1] == self.LINKED
-
-    def test_a_read_tag_gets_the_kept_spool_instead_of_its_own(self, monkeypatch):
-        unit = self._unit(monkeypatch)
-        info = slot_info(0, material="PLA", color="ff0000ff", uid="0BADF00D")
-        self._insert(unit, info)
-        delegate = make_bambu_spoolman(unit)
-        sync = GcmdRecorder()
-        monkeypatch.setattr(delegate, "_spoolman_sync", sync)
-        unit._surface_slot_info(unit.lanes["lane1"], info, gcmd="callback")
-        assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
-        assert sync.calls == []
-        # The next spool in the bay is its own again.
-        unit._surface_slot_info(unit.lanes["lane1"], info, gcmd="callback")
-        assert len(self._links(unit)) == 1
-
     HANDED_BACK = ("info", "Bambu_AMS_1: the spool came out of slot 0 before it was read, so "
                            "spool #174 is set for the next load again")
 
-    def test_a_spool_taken_out_during_its_scan_hands_it_back(self, monkeypatch):
-        unit = self._unit(monkeypatch)
-        self._insert(unit)
-        unit.logger.messages.clear()
-        unit._slots[0] = slot_info(0, present=False)
-        unit._finalize_scan(0, gcmd="callback")
-        assert unit.afc.spool.next_spool_id == 174
-        assert unit._staged_spool == {}
-        assert self._links(unit) == []
-        assert unit.logger.messages == [self.HANDED_BACK]
 
-    def test_a_spool_taken_out_outside_a_scan_hands_it_back(self, monkeypatch):
-        unit = self._unit(monkeypatch)
-        self._insert(unit)
-        # The scan is over, so the bay switch is the spool again.
-        unit._release_scan_hold(0)
-        unit._scan_motion_t0[0] = None
-        unit.logger.messages.clear()
-        out = slot_info(0, present=False)
-        unit._slots[0] = out
-        unit._maybe_auto_scan(0, False, out, "callback")
-        assert unit.afc.spool.next_spool_id == 174
-        assert unit._staged_spool == {}
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: spool REMOVED from slot 0 (AMS bay 1)"), self.HANDED_BACK]
-
-    def test_a_spool_set_since_is_not_overwritten(self, monkeypatch):
-        unit = self._unit(monkeypatch)
-        self._insert(unit)
-        unit.afc.spool.next_spool_id = 175
-        unit._slots[0] = slot_info(0, present=False)
-        unit._finalize_scan(0, gcmd="callback")
-        assert unit.afc.spool.next_spool_id == 175
-        assert unit._staged_spool == {}
-
-    def test_defaults_for_an_unscanned_insert_link_it(self, monkeypatch):
-        # A mid-print insert is never scanned, so its defaults are the end of it.
-        unit = self._unit(monkeypatch, printing=True)
-        self._insert(unit)
-        unit._removed_bays = {0}
-        unit._defaults_until_read(0, {"present": True}, gcmd="callback")
-        assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
-
-    def test_defaults_before_a_held_scan_leave_it_for_the_scan(self, monkeypatch):
-        unit = self._unit(monkeypatch, printing=True)
-        self._insert(unit)
-        unit._removed_bays = {0}
-        unit._scan_defer[0] = True
-        unit._defaults_until_read(0, {"present": True}, gcmd="callback")
-        assert self._links(unit) == []
-        assert unit._staged_spool == {0: 174}
-
-
-class TestAfcBambuAMSChainPathGate:
+class _ChainGate:
     """
     An insert is not scanned while another unit on the chain has a lane in a toolhead: the scan
     feeds into that lane's path.
@@ -18350,116 +19685,6 @@ class TestAfcBambuAMSChainPathGate:
         objs = [("AFC_BambuAMS Bambu_AMS_1", unit)] + [
             (f"AFC_BambuAMS other{i}", o) for i, o in enumerate(others)]
         monkeypatch.setattr(unit.printer, "lookup_objects", lambda name: objs)
-
-    @pytest.mark.parametrize("loaded, status", [
-        (True, None),
-        (False, AFCLaneState.TOOL_LOADING),
-        (False, AFCLaneState.TOOL_UNLOADING)])
-    def test_an_insert_is_not_scanned_while_the_chain_has_a_lane_in_a_toolhead(
-            self, monkeypatch, loaded, status):
-        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
-        self._chain(monkeypatch, unit, self._other(unit, tool_loaded=loaded, status=status))
-        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
-        assert unit._bridge.sent == []
-        assert unit._auto_scanned[0] is True
-        assert unit._defaults_due == {0: 100.0 + afcBambuAMS.DEFAULTS_SETTLE_S}
-        assert 0 in unit._defaults_quiet
-        assert unit.logger.messages == [
-            TestAfcBambuAMSMaybeAutoScan._inserted(), self.SKIPPED]
-
-    def test_a_lane_in_a_toolhead_on_another_chain_does_not_hold_the_scan(self, monkeypatch):
-        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
-        self._chain(monkeypatch, unit, self._other(unit, bridge=object(), tool_loaded=True))
-        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
-        assert unit._bridge.sent == [TestAfcBambuAMSMaybeAutoScan.CAPSCAN]
-
-    def test_a_loaded_lane_out_of_its_toolhead_does_not_hold_the_scan(self, monkeypatch):
-        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
-        self._chain(monkeypatch, unit,
-                    self._other(unit, status=AFCLaneState.LOADED))
-        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
-        assert unit._bridge.sent == [TestAfcBambuAMSMaybeAutoScan.CAPSCAN]
-
-    def test_a_unit_list_that_cannot_be_read_does_not_hold_the_scan(self, monkeypatch):
-        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
-
-        def _gone(name: str) -> Any:
-            raise RuntimeError("objects being rebuilt")
-        monkeypatch.setattr(unit.printer, "lookup_objects", _gone)
-        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
-        assert unit._bridge.sent == [TestAfcBambuAMSMaybeAutoScan.CAPSCAN]
-
-    def test_a_scan_is_refused_while_another_lane_of_the_unit_is_in_a_toolhead(self):
-        printer = make_printer()
-        unit = make_bambu_unit(printer=printer, lanes=["lane12", "lane13"])
-        unit.lanes["lane13"].tool_loaded = True
-        assert unit.rfid_scan_command(unit.lanes["lane12"]) == (
-            "AFC_BAMBU_SCAN UNIT=Bambu_AMS_1 LANE=lane12", False)
-        with pytest.raises(BambuPrinter.command_error) as exc:
-            printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
-        assert str(exc.value) == (
-            "AFC_BAMBU_SCAN: lane12 can't be scanned while lane13 is in a toolhead, because "
-            "the scan feeds the spool into its path. Unload lane13 first.")
-        with pytest.raises(BambuPrinter.command_error) as exc:
-            printer.gcode.run("AFC_BAMBU_SCAN", UNIT="Bambu_AMS_1")
-        assert str(exc.value) == (
-            "AFC_BAMBU_SCAN: Bambu_AMS_1 can't be scanned while lane13 is in a toolhead, "
-            "because the scan feeds its spools into that path. Unload lane13 first.")
-        assert unit._bridge.sent == []
-
-    def test_a_scan_runs_while_another_unit_on_the_chain_has_a_lane_in_a_toolhead(
-            self, monkeypatch):
-        printer = make_printer()
-        unit = make_bambu_unit(printer=printer, lanes=["lane12"])
-        self._chain(monkeypatch, unit,
-                    self._other(unit, status=AFCLaneState.TOOL_LOADING))
-        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is True
-        printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
-        assert unit._bridge.sent == [{"cmd": "capscan", "trig": 1, "ins": 0,
-                                      "unit": 0, "slot": 0}]
-
-    def test_a_scan_runs_when_only_another_chain_has_a_lane_in_a_toolhead(self, monkeypatch):
-        printer = make_printer()
-        unit = make_bambu_unit(printer=printer, lanes=["lane12"])
-        self._chain(monkeypatch, unit, self._other(unit, bridge=object(), tool_loaded=True))
-        assert unit.rfid_scan_command(unit.lanes["lane12"])[1] is True
-        printer.gcode.run("AFC_BAMBU_SCAN", LANE="lane12")
-        assert unit._bridge.sent == [{"cmd": "capscan", "trig": 1, "ins": 0,
-                                      "unit": 0, "slot": 0}]
-
-    def test_pathload_is_sent_on_change_only(self, monkeypatch):
-        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
-        lane = next(iter(unit.lanes.values()))
-        unit._pathload_sent = 0
-        afcBambuAMS._sync_pathload(unit)
-        assert unit._bridge.sent == []
-        lane.tool_loaded = True
-        afcBambuAMS._sync_pathload(unit)
-        afcBambuAMS._sync_pathload(unit)
-        assert unit._bridge.sent == [{"cmd": "pathload", "unit": 0, "on": 1}]
-        lane.tool_loaded = False
-        afcBambuAMS._sync_pathload(unit)
-        assert unit._bridge.sent[-1] == {"cmd": "pathload", "unit": 0, "on": 0}
-        assert len(unit._bridge.sent) == 2
-
-    def test_pathload_waits_for_the_bindings(self, monkeypatch):
-        # Before the connect bindings carry it, nothing is known to be sent.
-        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
-        next(iter(unit.lanes.values())).tool_loaded = True
-        afcBambuAMS._sync_pathload(unit)
-        assert unit._bridge.sent == []
-
-    def test_a_failed_pathload_send_is_retried(self, monkeypatch):
-        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
-        next(iter(unit.lanes.values())).tool_loaded = True
-        unit._pathload_sent = 0
-        unit._bridge.raising["send"] = RuntimeError("port closed")
-        afcBambuAMS._sync_pathload(unit)
-        assert unit._pathload_sent == 0
-        del unit._bridge.raising["send"]
-        afcBambuAMS._sync_pathload(unit)
-        assert unit._bridge.sent == [{"cmd": "pathload", "unit": 0, "on": 1}]
-        assert unit._pathload_sent == 1
 
 
 class TestAfcBambuAMSStartTagScan:
@@ -18511,6 +19736,33 @@ class TestAfcBambuAMSStartTagScan:
         assert unit._scan_t0[0] == 100.0
         assert unit._scan_motion_t0 is None
         assert unit._bridge.sent == [self.CAPSCAN]
+        assert unit.logger.messages == [self.SCANNING]
+
+    def test_a_busy_bus_defers_the_scan_for_a_retry(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, lanes=["lane1"])
+        monkeypatch.setattr(afcBambuAMS, "_start_capscan", Recorder(result=False))
+        scan = Recorder()
+        monkeypatch.setattr(unit, "scan", scan)
+        unit._start_tag_scan(0, slot_info(0))
+        assert scan.calls == []
+        assert unit._scan_claim_tries == {0: 1}
+        # The scan's backstop, then the retry.
+        assert [when for _cb, when in unit.reactor.callbacks] == [191.0, 105.0]
+        assert unit.logger.messages == [
+            self.SCANNING,
+            ("debug", "Bambu_AMS_1: bus busy, deferring slot 0 tag scan (try 1)")]
+
+    def test_retries_run_out_and_the_burst_scan_goes(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, lanes=["lane1"])
+        monkeypatch.setattr(afcBambuAMS, "_start_capscan", Recorder(result=False))
+        scan = Recorder()
+        monkeypatch.setattr(unit, "scan", scan)
+        unit._scan_claim_tries = {0: 24}
+        unit._start_tag_scan(0, slot_info(0))
+        assert scan.calls == [((0,), {})]
+        assert unit._scan_claim_tries == {}
+        # Only the scan's backstop: no retry.
+        assert [when for _cb, when in unit.reactor.callbacks] == [191.0]
         assert unit.logger.messages == [self.SCANNING]
 
 
@@ -18975,6 +20227,116 @@ class TestAfcBambuAMSFinalizeScan:
         assert save.call_count == 1
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
+    def test_a_bay_with_no_readable_tag_gets_the_kept_spool(self, monkeypatch):
+        # Printer 3: a Snapmaker reel, scanned at the U1's reader, into an AMS 1 bay.
+        unit = _Staged._unit(monkeypatch)
+        _Staged._insert(unit)
+        bind = Recorder()
+        monkeypatch.setattr(unit, "_bind_by_uid_bg", bind)
+        unit.logger.messages.clear()
+        unit._finalize_scan(0, gcmd="callback")
+        assert _Staged._links(unit) == [("lane1", 174, unit._save_lane_vars)]
+        assert unit.afc.spool.gcmds == ["callback"]
+        assert unit._staged_spool == {}
+        assert bind.calls == []
+        assert unit.logger.messages[-1] == _Staged.LINKED
+
+    def test_a_spool_taken_out_during_its_scan_hands_it_back(self, monkeypatch):
+        unit = _Staged._unit(monkeypatch)
+        _Staged._insert(unit)
+        unit.logger.messages.clear()
+        unit._slots[0] = slot_info(0, present=False)
+        unit._finalize_scan(0, gcmd="callback")
+        assert unit.afc.spool.next_spool_id == 174
+        assert unit._staged_spool == {}
+        assert _Staged._links(unit) == []
+        assert unit.logger.messages == [_Staged.HANDED_BACK]
+
+    def test_a_spool_set_since_is_not_overwritten(self, monkeypatch):
+        unit = _Staged._unit(monkeypatch)
+        _Staged._insert(unit)
+        unit.afc.spool.next_spool_id = 175
+        unit._slots[0] = slot_info(0, present=False)
+        unit._finalize_scan(0, gcmd="callback")
+        assert unit.afc.spool.next_spool_id == 175
+        assert unit._staged_spool == {}
+
+    # Remaining branches, driven one at a time.
+
+    def test_a_delegate_memo_that_cannot_be_read_keeps_no_weight(self, monkeypatch):
+        unit = self._unit(monkeypatch, lane=LaneSpec("lane1", 0, weight=518))
+        delegate = make_bambu_spoolman(unit, section=False)
+        delegate._measured_remain = ["x"]
+        unit._finalize_scan(0, gcmd="callback")
+        assert unit.lanes["lane1"].weight == 1000
+        assert unit.logger.messages == [self._applied(self.SCANNED)]
+
+    def test_a_kept_weight_line_that_fails_is_skipped(self, monkeypatch):
+        unit = self._unit(monkeypatch, lane=LaneSpec("lane1", 0, weight=518))
+        delegate = make_bambu_spoolman(unit, section=False)
+        delegate._measured_remain[0] = 63
+        monkeypatch.setattr(unit.logger, "debug", _bambu_p3_fails)
+        unit._finalize_scan(0, gcmd="callback")
+        assert unit.lanes["lane1"].weight == 518
+        assert unit.lanes["lane1"].material == "Unknown"
+        assert unit.logger.messages == [self._applied(self.SCANNED)]
+
+    def test_a_bay_list_that_cannot_be_read_quotes_no_uid(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, lanes=[LaneSpec("lane2", 1)],
+                        slots=[slot_info(0), slot_info(1, uid="0badf00d")])
+        unit.afc.default_material_type = "Unknown"
+        unit.afc.default_color = "#FFFFFF"
+        unit._slots[0] = None
+        unit._finalize_scan(1, gcmd="callback")
+        assert unit.lanes["lane2"].material == "Unknown"
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: no readable tag profile in slot 1; applied lane defaults "
+                     "to lane2" + self.SCANNED)]
+
+    def test_a_uid_bind_that_fails_still_names_the_uid(self, monkeypatch):
+        unit = self._unit(monkeypatch, info=slot_info(0, uid="0badf00d"))
+        bind = Recorder(raises=RuntimeError("no Spoolman"))
+        monkeypatch.setattr(unit, "_bind_by_uid_bg", bind)
+        unit._finalize_scan(0, gcmd="callback")
+        assert len(bind.calls) == 1
+        assert unit.lanes["lane1"].material == "Unknown"
+        assert unit.logger.messages == [
+            self._applied(" -- the tag's UID is 0BADF00D, bind it to a spool in Spoolman to "
+                          "track this reel")]
+
+    def test_another_bay_still_measuring_keeps_the_bus(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, lanes=["lane1", "lane2"],
+                        slots=[slot_info(0), slot_info(1)])
+        unit.afc.default_material_type = "Unknown"
+        unit.afc.default_color = "#FFFFFF"
+        unit._scan_t0[0] = 100.0
+        unit._cap_open_pending(0, asked=True)
+        unit._cap_open_pending(1, asked=True)
+        unit._cycle_end_seen = {0: True}
+        unit._finalize_scan(0, gcmd="callback")
+        assert list(unit._cap_live_pending()) == [1]
+        assert unit._bridge.released_bus == []
+        assert unit.logger.messages == [self._applied(self.SCANNED)]
+
+    def test_a_bridge_without_a_bus_release_still_closes_the_wait(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._cap_open_pending(0, asked=True)
+        unit._cycle_end_seen = {0: True}
+        unit._bridge.release_bus = None
+        unit._finalize_scan(0, gcmd="callback")
+        assert unit._cap_live_pending() == {}
+        assert unit.logger.messages == [self._applied(self.SCANNED)]
+
+    def test_a_default_apply_that_fails_is_logged(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        monkeypatch.setattr(afcBambuAMS, "_apply_lane_defaults",
+                            Recorder(raises=RuntimeError("no defaults")))
+        unit._finalize_scan(0, gcmd="callback")
+        assert unit.lanes["lane1"].material == ""
+        assert unit.afc.save_vars.call_count == 0
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: default apply for slot 0 failed: no defaults")]
+
 
 class TestAfcBambuAMSLogTagReadout:
     """What the tag said, as one DEBUG line per distinct answer."""
@@ -19244,6 +20606,14 @@ class TestAfcBambuAMSLogTagReadout:
                               force=True)
         assert unit.logger.messages == [_p4_readout("90% MEASURED (~621 g)")]
 
+    def test_a_baseline_memo_that_cannot_be_read_is_not_stale(self, monkeypatch):
+        unit = self._unit(monkeypatch, delegate=False)
+        unit._meas_baselined = {0}
+        unit._meas_seen = {0: 5}
+        unit._log_tag_readout(unit.lanes["lane12"], self._tag(meas_pct=139), force=True)
+        assert unit.logger.messages == [
+            _p4_readout(f"139% MEASURED (~1000 g{self.PROUD})")]
+
 
 class TestAfcBambuAMSBootHold:
     """
@@ -19433,6 +20803,29 @@ class TestAfcBambuAMSLookupUnbound:
         assert [m for m, _tb in unit.logger.tracebacks] == [
             "Bambu_AMS_1: lookup for an unbound lane failed"]
 
+    def test_a_lookup_latch_the_unit_lacks_is_built(self, monkeypatch):
+        unit = _p4_lane15_unit(monkeypatch)
+        delegate = make_bambu_spoolman(unit)
+        sync = GcmdRecorder()
+        monkeypatch.setattr(delegate, "_spoolman_sync", sync)
+        unit._spoolman_latched = None
+        lane, info = unit.lanes["lane15"], unit._slots[3]
+        unit._lookup_unbound(lane, info, gcmd="callback")
+        assert sync.calls == [((lane, info), {"restored": True, "gcmd": "callback"})]
+        assert unit._spoolman_latched == {3}
+        assert unit.logger.messages == [self.LOOKUP]
+
+    def test_a_failure_whose_line_also_fails_is_swallowed(self, monkeypatch):
+        unit = _p4_lane15_unit(monkeypatch)
+        delegate = make_bambu_spoolman(unit)
+        sync = GcmdRecorder()
+        monkeypatch.setattr(delegate, "_spoolman_sync", sync)
+        monkeypatch.setattr(unit.logger, "debug", _bambu_p3_fails)
+        unit._lookup_unbound(unit.lanes["lane15"], unit._slots[3], gcmd="callback")
+        assert sync.calls == []
+        assert unit._spoolman_latched == {3}
+        assert unit.logger.messages == []
+
 
 class TestAfcBambuAMSDefaultsUntilRead:
     """A spool put in during a print: lane defaults until it is read."""
@@ -19586,6 +20979,41 @@ class TestAfcBambuAMSDefaultsUntilRead:
                 "failed")
         assert unit.logger.messages == [("debug", line)]
         assert [m for m, _tb in unit.logger.tracebacks] == [line]
+
+    def test_defaults_for_an_unscanned_insert_link_it(self, monkeypatch):
+        # A mid-print insert is never scanned, so its defaults are the end of it.
+        unit = _Staged._unit(monkeypatch, printing=True)
+        _Staged._insert(unit)
+        unit._removed_bays = {0}
+        unit._defaults_until_read(0, {"present": True}, gcmd="callback")
+        assert _Staged._links(unit) == [("lane1", 174, unit._save_lane_vars)]
+
+    def test_defaults_before_a_held_scan_leave_it_for_the_scan(self, monkeypatch):
+        unit = _Staged._unit(monkeypatch, printing=True)
+        _Staged._insert(unit)
+        unit._removed_bays = {0}
+        unit._scan_defer[0] = True
+        unit._defaults_until_read(0, {"present": True}, gcmd="callback")
+        assert _Staged._links(unit) == []
+        assert unit._staged_spool == {0: 174}
+
+    def test_a_save_that_fails_keeps_the_defaults(self, monkeypatch):
+        unit = self._unit(monkeypatch, blank=True)
+        unit._presence_answered = True
+        save = Recorder(raises=RuntimeError("disk full"))
+        monkeypatch.setattr(unit, "_save_lane_vars", save)
+        unit._defaults_until_read(3, {"present": True}, blank_ok=True, gcmd="callback")
+        assert unit.lanes["lane15"].material == "Unknown"
+        assert len(save.calls) == 1
+        assert unit.logger.messages == [self.NOTICE]
+
+    def test_a_failure_whose_line_also_fails_is_swallowed(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._removed_bays = {3}
+        monkeypatch.setattr(unit.logger, "debug", _bambu_p3_fails)
+        unit._defaults_until_read(3, None, gcmd="callback")
+        assert unit.lanes["lane15"].material == "PLA"
+        assert unit.logger.messages == []
 
 
 class TestAfcBambuAMSSurfaceSlotInfo:
@@ -20146,6 +21574,41 @@ class TestAfcBambuAMSSurfaceSlotInfo:
         unit._surface_slot_info(unit.lanes["lane1"], self._green(), gcmd="callback")
         assert unit._spoolman_latched == {0}
         assert unit.logger.messages == self._green_lines()
+
+    def test_a_read_tag_gets_the_kept_spool_instead_of_its_own(self, monkeypatch):
+        unit = _Staged._unit(monkeypatch)
+        info = slot_info(0, material="PLA", color="ff0000ff", uid="0BADF00D")
+        _Staged._insert(unit, info)
+        delegate = make_bambu_spoolman(unit)
+        sync = GcmdRecorder()
+        monkeypatch.setattr(delegate, "_spoolman_sync", sync)
+        unit._surface_slot_info(unit.lanes["lane1"], info, gcmd="callback")
+        assert _Staged._links(unit) == [("lane1", 174, unit._save_lane_vars)]
+        assert sync.calls == []
+        # The next spool in the bay is its own again.
+        unit._surface_slot_info(unit.lanes["lane1"], info, gcmd="callback")
+        assert len(_Staged._links(unit)) == 1
+
+    def test_a_uid_only_record_builds_the_lookup_latch(self, monkeypatch):
+        unit, syncs = self._dispatched(monkeypatch, set(), slot_info(0, uid="5EED0001"))
+        unit._spoolman_latched = None
+        unit._surface_slot_info(unit.lanes["lane15"], slot_info(0, uid="5EED0002"),
+                                gcmd="callback")
+        assert unit._spoolman_latched == {0}
+        assert syncs == [{"gcmd": "callback"}]
+        assert unit.logger.messages == []
+
+    def test_a_uid_only_record_gets_the_kept_spool_instead_of_a_lookup(self, monkeypatch):
+        unit = _Staged._unit(monkeypatch)
+        info = slot_info(0, uid="0BADF00D")
+        _Staged._insert(unit, info)
+        delegate = make_bambu_spoolman(unit)
+        sync = GcmdRecorder()
+        monkeypatch.setattr(delegate, "_spoolman_sync", sync)
+        unit._surface_slot_info(unit.lanes["lane1"], info, gcmd="callback")
+        assert _Staged._links(unit) == [("lane1", 174, unit._save_lane_vars)]
+        assert sync.calls == []
+        assert unit._spoolman_latched == {0}
 
 
 class TestAfcBambuAMSRecordFresh:
@@ -21532,6 +22995,135 @@ class TestAfcBambuAMSGetStatus:
         assert unit.get_status()["bridge_held"] is False
         assert unit.logger.messages == []
 
+    # The chamber, the drying fields and the unit's own sensors.
+
+    @staticmethod
+    def _chamber_unit(monkeypatch: pytest.MonkeyPatch, *, drying: bool = False,
+                      chmb: Optional[Dict[int, dict]] = None,
+                      status: Optional[dict] = None,
+                      bridge: Optional[FakeBridge] = None) -> afcBambuAMS:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param drying: the host's drying flag
+        :param chmb: the bridge's chamber records by chain index
+        :param status: the bridge's latest status frame
+        :param bridge: the bridge; a FakeBridge with ``chmb`` and ``status`` when None
+        :return afcBambuAMS: an AMS 2 at chain index 0, the clock at 200.0
+        """
+        if bridge is None:
+            bridge = FakeBridge(chmb=chmb, status=status)
+        printer = make_printer(monkeypatch=monkeypatch, now=200.0)
+        return make_bambu_unit(printer=printer, model="ams2", bridge=bridge, drying=drying)
+
+    #: A chamber record the unit narrated a second ago: 52C, driving to 55C, state 2.
+    LIVE = {0: {"temp": 52.0, "target": 55.0, "state": 2, "seen": 199.0}}
+
+    def test_live_chamber_telemetry_is_adopted_as_drying(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch, chmb=self.LIVE)
+        status = unit.get_status()
+        assert unit._drying is True
+        assert unit._dry_seen_live is True
+        assert status["temperature"] == 52.0
+        assert status["drying"] is True
+        assert status["dry_confirmed"] is True
+        assert (status["dry_target"], status["dry_state"]) == (55.0, 2)
+        assert (status["dry_error"], status["dry_note"]) == (None, "")
+        assert unit.logger.messages == []
+
+    def test_an_error_while_the_chamber_runs_is_a_note(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch, chmb=self.LIVE)
+        unit._bridge.dry_err_by_unit[0] = "humidity sensor warning"
+        status = unit.get_status()
+        assert status["drying"] is True
+        assert status["dry_note"] == "humidity sensor warning"
+        assert status["dry_error"] == ""
+        assert unit.logger.messages == []
+
+    def test_the_motion_odometer_is_published_in_meters(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch, status={"units": [{"n": 0, "odom": 1500}]})
+        assert unit.get_status()["odom_m"] == 1.5
+
+    def test_the_units_own_sensors_fill_in(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch,
+                                  status={"units": [{"n": 0, "envt": 31, "envh": 45}]})
+        status = unit.get_status()
+        assert (status["temperature"], status["humidity"]) == (31.0, 45)
+
+    def _refused(self, monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
+        """
+        :return afcBambuAMS: a unit whose dry was commanded at 100.0 and refused ("busy")
+        """
+        unit = self._chamber_unit(monkeypatch, drying=True)
+        unit._dry_started_at = 100.0
+        unit._bridge.dry_err_by_unit[0] = "busy"
+        return unit
+
+    def test_a_refused_dry_is_dropped_and_said_once(self, monkeypatch):
+        unit = self._refused(monkeypatch)
+        first = unit.get_status()
+        second = unit.get_status()
+        assert unit._drying is False
+        assert unit._dry_refusal_logged is True
+        assert (first["drying"], first["dry_error"]) == (False, "busy")
+        assert (second["drying"], second["dry_error"]) == (False, "busy")
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: not drying -- the unit refused: busy")]
+
+    def test_a_refusal_already_said_is_not_said_again(self, monkeypatch):
+        unit = self._refused(monkeypatch)
+        unit._dry_refusal_logged = True
+        status = unit.get_status()
+        assert unit._drying is False
+        assert status["drying"] is False
+        assert unit.logger.messages == []
+
+    def test_our_own_cycle_reads_its_length_and_target_from_the_echo(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch, drying=True)
+        unit._dry_started_at = 100.0
+        unit._bridge.last_dry_cfg = lambda _unit: {"dur": 120, "tmpr": 60, "rotate": 1}
+        status = unit.get_status()
+        assert status["drying"] is True
+        assert status["dry_minutes"] == 120
+        assert status["dry_remaining"] == 7100
+        assert status["dry_target"] == 60
+        assert status["dry_rotate"] == 0             # the command wins
+        assert unit.logger.messages == []
+
+    def test_a_cycle_we_did_not_start_reads_the_echo(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch)
+        unit._bridge.last_dry_cfg = lambda _unit: {"dur": 30, "rotate": 1}
+        status = unit.get_status()
+        assert status["drying"] is False
+        assert status["dry_minutes"] == 30
+        assert status["dry_remaining"] is None
+        assert status["dry_rotate"] == 1
+        assert status["dry_target"] is None
+        assert unit.logger.messages == []
+
+    def test_without_an_echo_the_commanded_target_is_shown(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch, drying=True)
+        unit._dry_started_at = 100.0
+        unit._dry_temp = 55
+        status = unit.get_status()
+        assert status["drying"] is True
+        assert status["dry_target"] == 55
+        assert unit.logger.messages == []
+
+    class _EchoRaises(FakeBridge):
+        """A bridge whose dry echo accessor cannot be looked up."""
+
+        @property
+        def last_dry_cfg(self) -> Any:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("echo garbled")
+
+    def test_an_echo_that_cannot_be_read_is_no_echo(self, monkeypatch):
+        unit = self._chamber_unit(monkeypatch, bridge=self._EchoRaises())
+        status = unit.get_status()
+        assert status["dry_minutes"] is None
+        assert status["dry_rotate"] is None
+        assert unit.logger.messages == []
+
 
 class TestAfcBambuAMSStatusApplyMeasurements:
     SECTIONS = pytest.mark.parametrize("section", [None, True],
@@ -22290,6 +23882,46 @@ class TestAfcBambuAMSStatusApplyMeasurements:
                      "(rst:0) -- re-reading the bay to collect the measured "
                      "percent")]
 
+    # Remaining branches, driven one at a time.
+
+    def test_a_reading_that_cannot_be_fetched_counts_as_none(self, monkeypatch):
+        unit = _bambu_p5_one_edged_unit(monkeypatch, model="ams1")
+        unit._bridge.raising["last_cap_measure"] = RuntimeError("bridge down")
+        unit._status_apply_measurements({"slots": []})
+        assert unit._cap_cali_seen_t == 50.0
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [("debug", _P5_ONE_PULL)]
+
+    def test_a_reread_that_cannot_be_sent_is_skipped(self, monkeypatch):
+        unit = _bambu_p5_one_edged_unit(
+            monkeypatch, model="ams1",
+            measured={"pct": 56, "pct_raw": 56, "tray": None, "restored": False,
+                      "save_tray": 0, "t": 55.0})
+        unit._bridge.raising["send"] = RuntimeError("bridge down")
+        unit._status_apply_measurements({"slots": []})
+        assert unit._cap_cali_seen_t == 50.0
+        assert unit._bridge.sent == []                 # no reread went out
+        assert unit.lanes["lane23"].weight == 460      # the reading is still adopted
+        assert unit.logger.messages == [
+            ("debug", "HT: slot 0 calibration completed (rst:0) -- re-reading the bay to "
+                      "collect the measured percent"),
+            ("debug", "capsample unit=HT slot=0 lane=lane23 spool=None material='PLA Basic' "
+                      "density=1.24 pct_raw=56 radius_m=None circ_m=None save_r_m=None "
+                      "radius_src=narration source='capscan' nominal=1000 grams_written=460 "
+                      "grams_modelled=460"),
+            ("info", "HT lane23: tag read: PLA Basic. Measured about 56% left -- roughly 460 g "
+                     "of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its "
+                     "chain).")]
+
+    def test_a_stale_reading_naming_no_tray_and_no_owner_says_so(self, monkeypatch):
+        unit = self._attributing(monkeypatch, {1: 8700.0, 3: 8710.0},
+                                 self._meas(t=8650.0))
+        unit._status_apply_measurements({"slots": []})
+        assert unit._cap_stale_t == 8650.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: the last 142% reading (no tray named) is not newer than "
+                      "this capscan (meas t=8650.0, window t0=8710.0) -- not adopted")]
+
 
 class TestAfcBambuAMSSlotOf:
     def test_slot_of_is_total_so_it_cannot_abort_an_unload(self, monkeypatch):
@@ -22944,6 +24576,21 @@ class TestAfcBambuAMSToolLoadedLane:
         assert unit._tool_loaded_lane() is None
         assert unit.logger.messages == []
 
+    def test_afc_s_lane_that_cannot_be_placed_falls_back_to_the_loaded_one(self, monkeypatch):
+        unit = self._unit(monkeypatch, [LaneSpec("lane1", 0, tool_loaded=True)])
+        unit.afc.tools["extruder"].lane_loaded = "lane1"
+        real = unit._slot_of
+        calls: List[Any] = []
+
+        def _slot_of(lane: Any) -> Optional[int]:
+            calls.append(lane)
+            if len(calls) == 1:
+                raise RuntimeError("torn")
+            return real(lane)
+        monkeypatch.setattr(unit, "_slot_of", _slot_of)
+        assert unit._tool_loaded_lane() is unit.lanes["lane1"]
+        assert len(calls) >= 2
+
 
 class TestAfcBambuAMSCommittedLanes:
     @staticmethod
@@ -23200,6 +24847,23 @@ class TestAfcBambuAMSRaiseAmsFault:
         assert unit._fault_lane is None
         assert unit._bridge.sent == []
         assert unit.afc.error.messages == []
+
+    def test_every_hook_that_fails_is_survived(self, monkeypatch):
+        unit = _bambu_p5_unit(monkeypatch,
+                              lanes=[LaneSpec("lane15", 0, tool_loaded=True)])
+        lane = unit.lanes["lane15"]
+        monkeypatch.setattr(unit, "set_feed_assist", Recorder(raises=RuntimeError("bus")))
+        unit.afc.function.in_print = Recorder(raises=RuntimeError("gone"))
+        unit.afc.error.AFC_error = Recorder(raises=RuntimeError("no toolhead"))
+        unit._raise_ams_fault(lane, "jam", gcmd="callback")
+        assert unit._follow_fault_hold is True
+        assert unit._fault_lane is lane
+        assert unit.afc.error.AFC_error.calls == [
+            (("jam",), {"pause": False, "gcmd": "callback"})]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: could not drop assist on stall: bus"),
+            ("warning", "Bambu_AMS_1: stall fault reported but the pause could not run "
+                        "(no toolhead); left the follower held. Original: jam")]
 
 
 class TestAfcBambuAMSMaybeAutoRecover:
@@ -23511,6 +25175,52 @@ class TestAfcBambuAMSMaybeAutoRecover:
         assert unit._auto_recover_armed is False
         assert unit.reactor.callbacks == []
         assert unit.logger.messages == []
+
+    def test_a_lane_with_no_name_is_not_recovered(self, monkeypatch):
+        unit = self._unit(monkeypatch, loaded=True)
+        unit._maybe_auto_recover(SimpleNamespace(name=""))
+        assert (unit._in_auto_recover, unit._auto_recover_armed) == (False, False)
+        assert unit.reactor.callbacks == []
+        assert unit.logger.messages == []
+
+    def test_an_attempt_that_cannot_be_queued_is_disarmed(self, monkeypatch):
+        unit = self._unit(monkeypatch, loaded=True)
+        unit.afc.reactor.register_callback = Recorder(raises=RuntimeError("reactor"))
+        unit._maybe_auto_recover(unit.lanes["lane15"])
+        assert (unit._in_auto_recover, unit._auto_recover_armed) == (False, False)
+        assert unit.logger.messages == [("info", self.ARMED)]
+
+    @staticmethod
+    def _pause_object(monkeypatch: pytest.MonkeyPatch, unit: afcBambuAMS,
+                      paused: Optional[bool]) -> None:
+        """
+        Make AFC unable to say whether the print is paused, leaving Klipper's pause_resume to say
+        ``paused`` (None: it cannot say either).
+        """
+        unit.afc.function.is_paused = Recorder(raises=RuntimeError("gone"))
+        real = unit.printer.lookup_object
+
+        def _lookup(name: str, *args: Any) -> Any:
+            if name != "pause_resume":
+                return real(name, *args)
+            if paused is None:
+                raise RuntimeError("no pause_resume")
+            return SimpleNamespace(is_paused=paused)
+        monkeypatch.setattr(unit.printer, "lookup_object", _lookup)
+
+    def test_klippers_pause_state_is_asked_when_afc_cannot_say(self, monkeypatch):
+        unit = self._unit(monkeypatch, loaded=True)
+        self._pause_object(monkeypatch, unit, True)
+        self._attempt(unit)
+        assert unit.gcode.scripts == [self.UNLOAD, self.LOAD, "RESUME"]
+        assert unit.logger.messages == [("info", self.ARMED), ("info", self.RESUMED)]
+
+    def test_no_pause_state_at_all_is_not_paused(self, monkeypatch):
+        unit = self._unit(monkeypatch, loaded=True)
+        self._pause_object(monkeypatch, unit, None)
+        self._attempt(unit)
+        assert unit.gcode.scripts == [self.UNLOAD, self.LOAD]
+        assert unit.logger.messages == [("info", self.ARMED), ("info", self.NOT_PAUSED)]
 
 
 class TestAfcBambuAMSCheckChainResolve:
@@ -24002,6 +25712,20 @@ class TestAfcBambuAMSCheckAmsFault:
         assert unit._fault_seen == 0
         assert unit.logger.messages == []
 
+    def test_a_bridge_without_fault_reports_is_not_checked(self, monkeypatch):
+        unit = self._unit(monkeypatch, self.FEED_STALL)
+        unit._bridge.last_fault = None
+        unit._check_ams_fault(unit.lanes["lane22"], "callback")
+        assert unit.afc.error.calls == []
+        assert unit.logger.messages == []
+
+    def test_an_unreadable_error_code_is_left_out(self, monkeypatch):
+        unit = self._unit(monkeypatch, self.FEED_STALL)
+        unit._bridge.last_err_code = Recorder(raises=RuntimeError("torn"))
+        unit._check_ams_fault(unit.lanes["lane22"], "callback")
+        msg = self._stall_msg("lane22", self.FEED_STALL)
+        assert unit.afc.error.calls == [("AFC_error", (msg, True), {})]
+
 
 class TestAfcBambuAMSRunStallChecks:
     #: The state-byte stall raised on lane1 at the toolhead, mid-print.
@@ -24105,6 +25829,24 @@ class TestAfcBambuAMSRunStallChecks:
         assert unit.afc.error.messages == [("AFC_error", _P5_NARRATED)]
         assert unit._bridge.sent == [_bambu_p5_assist(False)]
         assert unit.logger.messages == []
+
+    def test_a_ran_out_bay_with_an_unreadable_fault_is_left(self, monkeypatch):
+        unit = self._unit(monkeypatch, state=0x07)
+        monkeypatch.setattr(afcBambuAMS, "_bay_ran_out", lambda _s, _l: True)
+        unit._bridge.last_fault = Recorder(raises=RuntimeError("torn"))
+        unit._fault_seen = 5
+        unit._run_stall_checks(unit.lanes["lane1"], "callback")
+        assert unit._fault_seen == 5
+        assert unit.afc.error.messages == []
+
+    def test_a_held_fault_with_an_unreadable_bridge_is_left(self, monkeypatch):
+        unit = self._unit(monkeypatch, state=0x07)
+        unit._follow_fault_hold = True
+        unit._bridge.last_fault = Recorder(raises=RuntimeError("torn"))
+        unit._fault_seen = 5
+        unit._run_stall_checks(unit.lanes["lane1"], "callback")
+        assert unit._fault_seen == 5
+        assert unit.afc.error.messages == []
 
 
 class TestAfcBambuAMSCheckLiteClog:
@@ -24382,6 +26124,15 @@ class TestAfcBambuAMSCheckFeedStopped:
             self._tick(unit, e)
         assert "_feed_stop_t" not in vars(unit)
 
+    def test_a_position_that_cannot_be_read_starts_no_count(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        lane = unit.lanes["lane1"]
+        monkeypatch.setattr(unit.afc.toolhead, "get_position", _bambu_p3_fails)
+        assert unit._check_feed_stopped(lane, "callback") is False
+        assert unit._feed_stop_base is None
+        assert unit._feed_stop_t == 100.0
+        assert unit.afc.error.messages == []
+
 
 class TestAfcBambuAMSAutoArm:
     @staticmethod
@@ -24443,6 +26194,16 @@ class TestAfcBambuAMSAutoArm:
         assert unit._bridge.sent == TestAfcBambuAMSFollowTick.ENGAGE
         assert unit._following_lane is lane
         assert unit.logger.messages == []
+
+    def test_another_lane_that_ran_out_leaves_this_follower(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        lane = unit.lanes["lane1"]
+        other = SimpleNamespace(name="lane9")
+        unit._runout_cleared = other
+        monkeypatch.setattr(afcBambuAMS, "_bay_ran_out", lambda _s, _l: True)
+        assert unit._auto_arm(10.0, lane, "callback") is lane
+        assert unit._runout_cleared is other
+        assert unit._bridge.sent == []
 
 
 class TestAfcBambuAMSDetectorTick:
@@ -25046,6 +26807,55 @@ class TestAfcBambuAMSFollowTick:
             ("warning", f"Bambu_AMS_1: fault check raised {err}; "
                         f"follower tick continuing.")]
 
+    def test_the_mode_names_are_kept_as_documentation(self, monkeypatch):
+        # IDLE (0) means the unit dropped the follow: put it back.
+        unit = _ModeIdle._tick(monkeypatch, 0)
+        assert unit._bridge.sent == [_ModeIdle.ASSIST_ON]
+        assert unit._follow_reassert_last == 10.0
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("fstate", [1, 2, 3, 4],
+                             ids=["assist", "moving", "done", "following"])
+    def test_the_other_modes_are_left_alone(self, monkeypatch, fstate):
+        unit = _ModeIdle._tick(monkeypatch, fstate)
+        assert unit._bridge.sent == []
+        assert "_follow_reassert_last" not in vars(unit)
+        assert unit.logger.messages == []
+
+    def test_checks_that_raise_do_not_stop_the_tick(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._check_chain_resolve = Recorder(raises=ValueError("chain"))
+        monkeypatch.setattr(unit, "_check_link_loss", Recorder(raises=ValueError("link")))
+        monkeypatch.setattr(unit, "_auto_arm", Recorder(result=None))
+        monkeypatch.setattr(unit, "_tool_loaded_lane", Recorder(raises=RuntimeError("torn")))
+        assert unit._follow_tick(10.0) == 10.0 + unit.follow_poll_interval
+        assert unit._tool_loaded_lane.call_count == 1
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: fault auto-reset raised ValueError('chain'); follower "
+                        "tick continuing."),
+            ("warning", "Bambu_AMS_1: link-loss check raised ValueError('link'); follower "
+                        "tick continuing.")]
+
+    def test_a_unit_without_a_logger_still_ticks(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._check_chain_resolve = Recorder(raises=ValueError("chain"))
+        monkeypatch.setattr(unit, "_check_link_loss", Recorder(raises=ValueError("link")))
+        monkeypatch.setattr(unit, "_auto_arm", Recorder(result=None))
+        monkeypatch.setattr(unit, "_tool_loaded_lane", Recorder(result=None))
+        unit.logger = None
+        assert unit._follow_tick(10.0) == 10.0 + unit.follow_poll_interval
+        assert unit._check_link_loss.call_count == 1
+
+    def test_a_unit_without_the_chain_check_still_ticks(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._check_chain_resolve = None
+        monkeypatch.setattr(unit, "_check_link_loss", Recorder())
+        monkeypatch.setattr(unit, "_auto_arm", Recorder(result=None))
+        monkeypatch.setattr(unit, "_tool_loaded_lane", Recorder(result=None))
+        assert unit._follow_tick(10.0) == 10.0 + unit.follow_poll_interval
+        assert unit._check_link_loss.calls == [(("callback",), {})]
+        assert unit.logger.messages == []
+
 
 class TestAfcBambuAMSRelink:
     @staticmethod
@@ -25102,6 +26912,19 @@ class TestAfcBambuAMSRelink:
         assert unit._bridge.sent == [{"cmd": "relink"}]
         assert unit.logger.messages == []
 
+    def test_a_settle_that_cannot_be_scheduled_replays_at_once(self, monkeypatch):
+        unit, fired = self._unit(monkeypatch, listeners=2)
+        unit.afc.reactor.register_callback = Recorder(raises=RuntimeError("reactor"))
+        assert unit.relink() is True
+        assert fired == [0, 1]
+
+    def test_a_replay_that_fails_too_is_swallowed(self, monkeypatch):
+        unit, _fired = self._unit(monkeypatch, listeners=0)
+        unit.afc.reactor.register_callback = Recorder(raises=RuntimeError("reactor"))
+        unit._bridge.replay_reconnect_listeners = Recorder(raises=RuntimeError("bus"))
+        assert unit.relink() is True
+        assert unit._bridge.replay_reconnect_listeners.call_count == 1
+
 
 class TestAfcBambuAMSBridgeFinish:
     def test_no_bridge_sends_nothing(self, monkeypatch):
@@ -25148,6 +26971,22 @@ class TestAfcBambuAMSBridgeFinish:
         unit = _bambu_p5_unit(monkeypatch, model="lite", offline=True)
         assert unit.bridge_finish() is False
         assert unit.logger.messages == []
+
+    def test_frames_are_defined_on_the_class(self, monkeypatch):
+        # bridge_finish reads them off self.
+        unit = _p6_unit(monkeypatch)
+        assert unit.bridge_finish() is True
+        assert unit._bridge.sent == [
+            {"cmd": "raw", "hex": "3DC50CC803000900A502800C"},   # mode 09
+            {"cmd": "raw", "hex": "3DC50CC8030007000002514C"},   # mode 07
+            {"cmd": "raw", "hex": "3DC50CC8030007007F023654"}]   # finish
+        assert unit.logger.messages == []
+
+    def test_an_arrival_the_bridge_drives_sends_nothing(self, monkeypatch):
+        unit = _bambu_p5_unit(monkeypatch, bridge=FakeBridge())
+        unit._arrival_driving = True
+        assert unit.bridge_finish() is True
+        assert unit._bridge.sent == []
 
 
 class TestAfcBambuAMSWaitMove:
@@ -25687,6 +27526,28 @@ class TestAfcBambuAMSWaitMove:
         monkeypatch.setattr(unit.reactor, "monotonic", _no_clock)
         assert unit._wait_move(10.0, 20.0, accept_tray_release=2) is False
         assert unit.logger.messages == self._deadline(6)
+
+    def test_the_deadline_rate_is_separate_from_the_wire_speed(self,
+                                                               monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        assert unit.retract(unit.lanes["lane1"], 300.0) is True
+        assert unit._bridge.sent == [{"cmd": "retract", "unit": 0, "slot": 0,
+                                      "mm": 300.0, "mmps": 20.0}]
+        # 300mm at 60mm/s is 5s, doubled plus 5: 15s.
+        assert unit._wait_move(300.0) is False
+        assert unit.reactor.now - 100.0 == pytest.approx(15.0, abs=0.11)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
+                      "(15s) -- no signal arrived")]
+
+    def test_the_cap_matches_the_pre_change_worst_case(self, monkeypatch):
+        # 3250mm at 60mm/s computes 113s.
+        unit = _p6_unit(monkeypatch)
+        assert unit._wait_move(3250.0) is False
+        assert unit.reactor.now - 100.0 == pytest.approx(35.0, abs=0.11)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
+                      "(35s) -- no signal arrived")]
 
 
 class TestAfcBambuAMSStatusBay:
@@ -26654,6 +28515,74 @@ class TestAfcBambuAMSFeedUntilSensor:
         assert unit._bridge.sent == [self.STOP]          # never kicked
         assert unit.logger.messages == []
 
+    def test_a_reading_kept_from_before_a_restart_is_not_the_start(self, monkeypatch):
+        # The bridge still holds the lane's last reading from before the BMCU restarted.
+        bridge = FakeBridge(status=_p6_frame(odom=6900, seltray=0))
+        unit = _Bmcu._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
+        lane = unit.lanes["lane1"]
+        unit._hold_odom_start(lane)
+        assert (unit._load_odom_held, unit._load_odom_start) == (6900.0, None)
+        _p6_at(unit, 100.2, lambda: setattr(
+            bridge, "status", _p6_frame(odom=1132, seltray=0)))
+        _p6_at(unit, 100.6, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2813, seltray=0)))
+        assert unit._feed_until_sensor(lane, 5.0) is True
+        assert (unit._load_odom_start, unit._load_odom_at_sensor) == (1132.0, 2813.0)
+        assert unit._path_measurement() == (1681.0, "odometer")
+
+    def test_a_load_starts_where_it_first_reads_the_lane(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
+        unit = _Bmcu._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
+        lane = unit.lanes["lane1"]
+        unit._load_odom_start = unit._feed_odom_mm(lane)      # as the load takes it
+        _p6_at(unit, 100.2, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2500, seltray=0)))
+        _p6_at(unit, 100.6, lambda: setattr(
+            bridge, "status", _p6_frame(odom=4000, seltray=0)))
+        assert unit._feed_until_sensor(lane, 5.0) is True
+        assert (unit._load_odom_start, unit._load_odom_at_sensor) == (2500.0, 4000.0)
+        assert unit._path_measurement() == (1500.0, "odometer")
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: feeding lane1 to sensor (kick 1); letting the AMS run its "
+                      "own retry"),
+            ("debug", "Bambu_AMS_1: lane1 pressed 0mm past the toolhead sensor, stopped on its "
+                      "own buffer"),
+            ("debug", "Bambu_AMS_1: lane1 reached the toolhead sensor after 1 feed kick(s)")]
+
+    def test_no_timeout_given_uses_the_configured_one(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch)
+        unit.load_retry_timeout = 0.3
+        assert unit._feed_until_sensor(lane) is False
+        assert unit._bridge.sent == [self.FEED, self.STOP]
+        assert 100.3 <= unit.reactor.now < 100.4
+        assert unit.logger.messages == [self._kick(1)]
+
+    def test_a_printer_style_arrival_ends_the_feed(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch)
+        arrival = Recorder(result=True)
+        monkeypatch.setattr(unit, "_printer_arrival", arrival)
+        assert unit._feed_until_sensor(lane, 5.0) is True
+        assert arrival.calls == [((lane, None), {})]
+        assert unit._bridge.sent == [self.FEED]          # the arrival owns the stop
+        assert unit.logger.messages == [self._kick(1)]
+
+    def test_a_faulted_ams_lite_that_trips_unkicked_says_so(self, monkeypatch):
+        # The fault left from before holds the kick, and the sensor trips first.
+        unit, lane, _bridge = self._lite(monkeypatch, odom=0, seltray=0, lerr=[2, 1])
+        lane.extruder_obj.fila_tool_start.runout_helper = _P6Sensor([False, True])
+        assert unit._feed_until_sensor(lane, 60.0) is True
+        assert unit._bridge.sent == [self.STOP]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: sensor triggered for lane1, AMS stopped")]
+
+    def test_a_reactor_that_cannot_pause_ends_the_feed(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch)
+        monkeypatch.setattr(unit.afc.reactor, "pause", _bambu_p3_fails)
+        assert unit._feed_until_sensor(lane, 5.0) is False
+        assert unit._bridge.sent == [self.FEED, self.STOP]
+        assert unit.reactor.now == 100.0
+        assert unit.logger.messages == [self._kick(1)]
+
 
 class TestAfcBambuAMSAdvanceIntoExtruder:
     """Bite, wait for the unit to settle, arm the assist, advance the rest."""
@@ -26965,6 +28894,11 @@ class TestAfcBambuAMSUnitLoadLane:
         assert unit.unit_load_lane(lane, lane.extruder_obj, gcmd="callback") is True
         assert unit._reeled_home_lane == "lane2"
         assert unit.logger.messages == self.LOADED
+
+    def test_the_unit_method_accepts_gcmd(self):
+        # AFC passes the running command to this unit method by keyword.
+        import inspect
+        assert "gcmd" in inspect.signature(afcBambuAMS.unit_load_lane).parameters
 
 
 class TestAfcBambuAMSPrivateUnitLoadLane:
@@ -28286,6 +30220,247 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         bridge.status = _p6_frame(lerr="x")
         assert unit._lite_fault() is None
 
+    def test_the_timeout_is_sized_from_the_measured_rate(self, monkeypatch):
+        # The 3000mm default plus the 250mm to the hub at 60mm/s is 54.2s, plus the 40s retry
+        # budget.
+        unit, _lane, cause = _p6_unseen_load(monkeypatch)
+        assert cause == _p6_unseen_cause(94)
+        assert unit._bridge.sent[2] == {"cmd": "feed", "unit": 0, "slot": 0,
+                                        "mm": 3250.0, "mmps": 20.0}
+        assert unit.logger.messages == []
+
+    def test_the_bowden_default_is_long_enough_for_a_first_load(
+            self, monkeypatch):
+        # A short default would abort the very load during which the unit measures its path.
+        unit, _lane, cause = _p6_unseen_load(monkeypatch)
+        assert unit.afc_bowden_length == 3000.0
+        assert unit.afc_unload_bowden_length == 3000.0
+        assert unit._bridge.sent[2]["mm"] == 3250.0      # bowden + hub
+        assert cause == _p6_unseen_cause(94)
+        assert unit.logger.messages == []
+
+    def test_it_is_a_constant_not_a_config_option(self, monkeypatch):
+        # A dist_hub option in the section changes nothing.
+        unit, _lane, cause = _p6_unseen_load(
+            monkeypatch, values={"afc_bowden_length": 100.0,
+                                 "dist_hub": 50.0})
+        assert unit._bridge.sent[2] == {"cmd": "feed", "unit": 0, "slot": 0,
+                                        "mm": 350.0, "mmps": 20.0}
+        assert cause == _p6_unseen_cause(46)     # 350mm at 60mm/s, plus 40s
+        assert unit.logger.messages == []
+
+    def test_a_staged_lane_feeds_only_the_bowden(self, monkeypatch):
+        unit, _lane, cause = _p6_unseen_load(
+            monkeypatch, values={"afc_bowden_length": 100.0}, staged=True)
+        assert unit._bridge.sent[2] == {"cmd": "feed", "unit": 0, "slot": 0,
+                                        "mm": 100.0, "mmps": 20.0}
+        assert cause == _p6_unseen_cause(42)     # 100mm at 60mm/s, plus 40s
+        assert unit.logger.messages == []
+
+    def test_it_is_NOT_capped_like_the_move_watchdog(self, monkeypatch):
+        # One move's watchdog stops at 35s.
+        unit, _lane, cause = _p6_unseen_load(monkeypatch)
+        assert cause == _p6_unseen_cause(94)
+        assert 94.16 < unit.reactor.now - 100.0 < 94.3
+        assert unit.logger.messages == []
+
+    def test_the_window_clears_the_bulk_feed_plus_the_retry_budget(
+            self, monkeypatch):
+        # 3250mm at 60mm/s is 54.2s of travel.
+        unit, _lane, cause = _p6_unseen_load(
+            monkeypatch, values={"load_retry_timeout": 60.0})
+        assert cause == _p6_unseen_cause(114)
+        assert unit.logger.messages == []
+
+    def test_the_ams_gets_room_for_several_of_its_own_retry_cycles(
+            self, monkeypatch):
+        # 54.2s + 150s is past the ceiling.
+        unit, _lane, cause = _p6_unseen_load(
+            monkeypatch, values={"load_retry_timeout": 150.0})
+        assert cause == _p6_unseen_cause(180)
+        assert 180.0 <= unit.reactor.now - 100.0 < 180.2
+        assert unit.logger.messages == []
+
+    def test_a_load_the_extruder_takes_passes(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch, pulls=[True])
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        assert lane.status == AFCLaneState.TOOL_LOADED
+        assert _Grip.BACK not in bridge.sent
+        assert unit.afc.error.calls == []
+
+    def test_a_gear_only_load_is_not_judged_on_a_pull(self, monkeypatch):
+        # The buffer never drops, because the extruder pulled nothing.
+        unit, lane, bridge = _Grip._unit(monkeypatch, pulls=[False])
+        assert unit._unit_load_lane(lane, None, True, gcmd="callback") is True
+        assert lane.status == AFCLaneState.TOOL_LOADED
+        assert _Grip.BACK not in bridge.sent
+        assert unit.afc.e_moves == []
+        assert unit.afc.error.calls == []
+
+    def test_a_load_the_extruder_did_not_take_is_fed_again(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch, pulls=[False, True])
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        assert lane.status == AFCLaneState.TOOL_LOADED
+        back = bridge.sent.index(_Grip.BACK)
+        assert bridge.sent[back - 1] == {"cmd": "select", "unit": 0,
+                                         "slot": 0}
+        assert bridge.sent[back + 1] == _Grip.STOP
+        assert bridge.sent.count(_Grip.BACK) == 1
+        # The extruder reverses with the unit, so a tip whose edge the gears caught comes out too.
+        assert unit.afc.e_moves[1] == (-50.0, 25.0, "grip back off", False)
+        assert [m[2] for m in unit.afc.e_moves] == [
+            "tool stn", "grip back off", "tool stn"]
+        assert unit.logger.messages == _Grip.TO_SENSOR + [
+            ("info", f"Bambu_AMS_1: {_Grip.UNFELT} Backing it off 50mm and "
+                     "feeding it again (1/1)."),
+            ("debug", "Bambu_AMS_1: the extruder took lane1: the buffer "
+                      "dropped 0.22 from 0.92 0.5s into the push")]
+        assert unit.afc.error.calls == []
+        assert unit._load_full_path is False
+
+    def test_a_load_that_never_grips_is_reeled_into_the_bay(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch, pulls=[False, False],
+                                        print_state="printing")
+        eject = Recorder(result=True)
+        unit.eject_lane = eject
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        # Backed off once for the retry, then reeled all the way back, so the reload finds the hub
+        # clear.
+        assert bridge.sent.count(_Grip.BACK) == 1
+        assert eject.calls == [((lane, "callback"), {})]
+        assert [m[2] for m in unit.afc.e_moves].count("grip back off") == 2
+        assert bridge.sent[-1] == _Grip.STOP
+        assert lane.status == AFCLaneState.ERROR
+        assert unit._fault_lane is lane
+        assert unit._resume_needs_reload is True
+        assert unit.afc.error.calls == [
+            ("handle_lane_failure",
+             (lane, f"{_Grip.UNFELT} Feeding it again did not help, so it was "
+                    f"reeled back into the bay.{_Grip.CHECK}"),
+             {"pause": True})]
+
+    def test_without_retries_it_is_reeled_into_the_bay(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        monkeypatch.setattr(bambu_mod, "GRIP_RETRIES", 0)
+        unit.eject_lane = Recorder(result=True)
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        assert _Grip.BACK not in bridge.sent
+        assert unit._failed_load_lane is lane
+        assert unit.afc.error.calls == [
+            ("handle_lane_failure",
+             (lane, f"{_Grip.UNFELT} It was reeled back into the bay."
+                    f"{_Grip.CHECK}"),
+             {"pause": False})]
+
+    def test_a_reel_back_that_does_not_finish_says_so(self, monkeypatch):
+        unit, lane, _ = _Grip._unit(monkeypatch)
+        monkeypatch.setattr(bambu_mod, "GRIP_RETRIES", 0)
+        unit.eject_lane = Recorder(raises=RuntimeError("link lost"))
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        assert unit.logger.messages == _Grip.TO_SENSOR + [
+            ("warning", "Bambu_AMS_1: reel-back of lane1 did not "
+                        "complete: link lost")]
+        assert unit.afc.error.calls == [
+            ("handle_lane_failure",
+             (lane, f"{_Grip.UNFELT} It could not be reeled back into the "
+                    f"bay, so clear the path by hand.{_Grip.CHECK}"),
+             {"pause": False})]
+
+    def test_a_refeed_that_never_reaches_the_sensor_fails(self, monkeypatch):
+        class _GoneAfterBackOff:
+            """Filament at the sensor until the unit backs it off."""
+
+            def __init__(self) -> None:
+                self.unit: Optional[afcBambuAMS] = None
+                self.reads = 0
+
+            @property
+            def filament_present(self) -> bool:
+                """:return bool: past the pre-feed guard, until backed off"""
+                self.reads += 1
+                sent = self.unit._bridge.sent if self.unit else []
+                return (self.reads > 1
+                        and not any(f["cmd"] == "retract" for f in sent))
+        helper = _GoneAfterBackOff()
+        unit, lane, bridge = _Grip._unit(monkeypatch, sensor=helper)
+        helper.unit = unit
+        unit.eject_lane = Recorder(result=True)
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        assert bridge.sent.count(_Grip.BACK) == 1
+        assert unit.afc.error.calls == [
+            ("handle_lane_failure",
+             (lane, f"was backed off 50mm because the extruder did not "
+                    f"take it, and the feed did not bring it back to the "
+                    f"toolhead sensor within 7s. It was reeled back into the "
+                    f"bay.{_Grip.CHECK}"),
+             {"pause": False})]
+
+    # Remaining branches, driven one at a time.
+
+    def test_a_lane_off_the_bays_is_not_loaded(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch)
+        unit._slot_map = {}
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        assert unit._bridge.sent == []
+        assert unit.afc.error.calls == []
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: lane lane1 is not mapped to an AMS slot")]
+
+    def test_a_bay_that_cannot_be_named_is_not_primed(self, monkeypatch):
+        # A select that answers with no bay, and a lane no bay can be found for.
+        unit, lane = self._rig(monkeypatch, values={"load_recover_attempts": 0})
+        monkeypatch.setattr(unit, "select_lane", Recorder(result=(True, None)))
+        monkeypatch.setattr(unit, "_slot_of", Recorder(result=None))
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        # No prime, and no feed can name a bay either: only the window's stop goes out.
+        assert unit._bridge.sent == [self.STOP]
+        assert unit.logger.messages == [self.KICKED]
+        assert unit.afc.error.calls == self._failed(lane, self._timed_out())
+
+    def test_a_bridge_gone_mid_load_is_still_retried(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch, values={"load_recover_attempts": 1})
+        feed = unit._feed_until_sensor
+        bridge = unit._bridge
+
+        def _then_gone(*args: Any, **kwargs: Any) -> bool:
+            out = feed(*args, **kwargs)
+            unit._bridge = None
+            return out
+        monkeypatch.setattr(unit, "_feed_until_sensor", _then_gone)
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        # The retry goes nowhere: there is no bridge left to send it to.
+        assert bridge.sent == [self.SELECT, self.PRIME] + self.WINDOW
+        assert unit.logger.messages == [self.KICKED, self._recover(1, 1), self.KICKED]
+        assert unit.afc.error.calls == self._failed(lane, self._timed_out())
+
+    def test_a_jam_location_that_cannot_be_told_is_left_off(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch, odom=(0.0, 5004.0))
+        monkeypatch.setattr(unit, "_jam_location", _bambu_p3_fails)
+        unit._unit_load_lane(lane, gcmd="callback")
+        assert unit.afc.error.messages == [("handle_lane_failure", self._timed_out())]
+        assert unit.logger.messages == self._stalled()
+
+    def test_a_link_check_that_raises_names_no_cause(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch, sensor=[False, False, True, False])
+
+        def _torn() -> bool:
+            if any(m[2] == "tool stn" for m in unit.afc.e_moves):
+                raise RuntimeError("link state torn")
+            return True
+        monkeypatch.setattr(unit._bridge, "is_connected", _torn)
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        assert unit.afc.error.messages == [
+            ("handle_lane_failure", self.LOST.format(dropped=""))]
+        assert unit.logger.messages == [self.KICKED, self.ARRIVED]
+
+    def test_a_bmcu_whose_moves_cannot_be_waited_still_loads(self, monkeypatch):
+        unit, lane = self._rig(monkeypatch, model="ht", sensor=[False, False, True])
+        unit.fw_version, unit.fw_model = "10.40.00.01", "AMS08"
+        monkeypatch.setattr(unit.afc.toolhead, "wait_moves", _bambu_p3_fails)
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        assert unit._bridge.sent == [self.SELECT, self.BULK] + self.ARRIVAL
+        assert lane.status == AFCLaneState.TOOL_LOADED
+
 
 def _bmcu_pull_back_hex(mm: int, answer: bool = False) -> str:
     """
@@ -28318,7 +30493,7 @@ def _as_bmcu(unit: afcBambuAMS, bridge: Any) -> None:
     bridge.on_send = on_send
 
 
-class TestAfcBambuAMSBoxedGrip:
+class _Grip:
     """After a boxed unit's load, the extruder must pull the buffer down."""
 
     STOP = {"cmd": "stop"}
@@ -28335,14 +30510,6 @@ class TestAfcBambuAMSBoxedGrip:
                  ("debug", "Bambu_AMS_1: lane1 reached the toolhead sensor after 1 feed "
                            "kick(s)")]
 
-    def test_a_bmcu_is_told_the_back_off_length_first(self, monkeypatch):
-        # It keeps the last length it was sent, an unload's whole path for one.
-        unit, lane, bridge = self._unit(monkeypatch)
-        _as_bmcu(unit, bridge)
-        unit._grip_back_off(lane, lane.extruder_obj, "callback")
-        told = {"cmd": "raw", "hex": _bmcu_pull_back_hex(50), "us": 100000}
-        assert bridge.sent.index(told) < bridge.sent.index(self.BACK)
-
     @staticmethod
     def _frame(buff: int = 92, odom: float = 0.0) -> Dict[str, Any]:
         """
@@ -28354,7 +30521,8 @@ class TestAfcBambuAMSBoxedGrip:
         frame.update(buff=buff, buffn=5)
         return frame
 
-    def _unit(self, monkeypatch: pytest.MonkeyPatch, *,
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *,
               sensor: Any = (False, False, True),
               pulls: Sequence[bool] = (),
               **kwargs: Any) -> Tuple[afcBambuAMS, Any, FakeBridge]:
@@ -28366,7 +30534,7 @@ class TestAfcBambuAMSBoxedGrip:
         lane = unit.lanes["lane1"]
         if script is None:
             lane.extruder_obj.fila_tool_start.runout_helper = sensor
-        bridge = FakeBridge(status=self._frame())
+        bridge = FakeBridge(status=_Grip._frame())
         unit._bridge = bridge
         plan = list(pulls)
 
@@ -28376,216 +30544,18 @@ class TestAfcBambuAMSBoxedGrip:
                 if (plan
                     and plan.pop(0)):
                     _p6_at(unit, unit.reactor.now + 0.5,
-                           lambda: setattr(br, "status", self._frame(70)))
+                           lambda: setattr(br, "status", _Grip._frame(70)))
             elif frame["cmd"] == "retract":
-                br.status = self._frame(5, odom=-50.0)
+                br.status = _Grip._frame(5, odom=-50.0)
             elif frame["cmd"] == "feed":
-                br.status = self._frame(92)
+                br.status = _Grip._frame(92)
         bridge.on_send = on_send
         unit._load_in_progress = True        # as unit_load_lane holds it
         return unit, lane, bridge
 
     # the check on its own
 
-    def test_a_drop_during_the_push_is_a_grip(self, monkeypatch):
-        unit, lane, bridge = self._unit(monkeypatch)
-        _p6_at(unit, 100.5, lambda: setattr(bridge, "status",
-                                            self._frame(70)))
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.92, 0)) is None
-        assert unit.reactor.now == pytest.approx(100.5, abs=0.06)
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: the extruder took lane1: the "
-                      "buffer dropped 0.22 from 0.92 0.5s into the push")]
-
-    def test_the_buffer_need_not_drain(self, monkeypatch):
-        unit, lane, bridge = self._unit(monkeypatch)
-        _p6_at(unit, 101.0, lambda: setattr(bridge, "status",
-                                            self._frame(76)))
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.92, 0)) is None
-
-    def test_the_drop_counts_from_the_highest_reading(self, monkeypatch):
-        # The unit's own push can compress it further after the arrival.
-        unit, lane, bridge = self._unit(monkeypatch)
-        bridge.status = self._frame(80)
-        _p6_at(unit, 100.3, lambda: setattr(bridge, "status",
-                                            self._frame(96)))
-        _p6_at(unit, 100.6, lambda: setattr(bridge, "status",
-                                            self._frame(79)))
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.80, 0)) is None
-        assert unit.reactor.now == pytest.approx(100.6, abs=0.06)
-
-    def test_a_refill_is_a_grip(self, monkeypatch):
-        unit, lane, bridge = self._unit(monkeypatch)
-
-        def refill() -> None:
-            bridge.refill_seq = 4
-            bridge.refill = (0.10, 0.73, 49.0)
-        bridge.refill_seq = 3
-        _p6_at(unit, 100.4, refill)
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.92, 3)) is None
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: the extruder took lane1: the "
-                      "AMS refilled its buffer (49mm) 0.4s into the push")]
-
-    def test_a_buffer_that_never_drops_fails(self, monkeypatch):
-        # A wobble is not a pull.
-        unit, lane, bridge = self._unit(monkeypatch)
-        _p6_at(unit, 101.0, lambda: setattr(bridge, "status",
-                                            self._frame(85)))
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.92, 0)) == self.UNFELT
-        # 72mm at 25mm/s, plus GRIP_WAIT_S.
-        assert unit.reactor.now == pytest.approx(105.88, abs=0.06)
-        assert unit.logger.messages == []
-
-    def test_no_reading_at_the_arrival_is_not_judged(self, monkeypatch):
-        unit, lane, _ = self._unit(monkeypatch)
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (None, 0)) is None
-        assert unit.reactor.now == 100.0
-
-    def test_with_fault_detect_off_it_is_not_judged(self, monkeypatch):
-        unit, lane, _ = self._unit(monkeypatch)
-        unit.fault_detect = False
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.92, 0)) is None
-        assert unit.reactor.now == 100.0
-
-    def test_a_short_advance_is_not_judged(self, monkeypatch):
-        unit, lane, _ = self._unit(monkeypatch)
-        lane.extruder_obj.tool_stn = 8.0
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.92, 0)) is None
-
-    def test_a_dead_link_is_not_judged(self, monkeypatch):
-        # Its last frame is frozen, not a buffer that held still.
-        unit, lane, bridge = self._unit(monkeypatch)
-        bridge.connected = False
-        assert unit._boxed_grip_check(lane, lane.extruder_obj,
-                                      (0.92, 0)) is None
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: no grip check for lane1: the "
-                      "link to the bridge is down")]
-
     # in the load
-
-    def test_a_load_the_extruder_takes_passes(self, monkeypatch):
-        unit, lane, bridge = self._unit(monkeypatch, pulls=[True])
-        assert unit._unit_load_lane(lane, gcmd="callback") is True
-        assert lane.status == AFCLaneState.TOOL_LOADED
-        assert self.BACK not in bridge.sent
-        assert unit.afc.error.calls == []
-
-    def test_a_gear_only_load_is_not_judged_on_a_pull(self, monkeypatch):
-        # The buffer never drops, because the extruder pulled nothing.
-        unit, lane, bridge = self._unit(monkeypatch, pulls=[False])
-        assert unit._unit_load_lane(lane, None, True, gcmd="callback") is True
-        assert lane.status == AFCLaneState.TOOL_LOADED
-        assert self.BACK not in bridge.sent
-        assert unit.afc.e_moves == []
-        assert unit.afc.error.calls == []
-
-    def test_a_load_the_extruder_did_not_take_is_fed_again(self, monkeypatch):
-        unit, lane, bridge = self._unit(monkeypatch, pulls=[False, True])
-        assert unit._unit_load_lane(lane, gcmd="callback") is True
-        assert lane.status == AFCLaneState.TOOL_LOADED
-        back = bridge.sent.index(self.BACK)
-        assert bridge.sent[back - 1] == {"cmd": "select", "unit": 0,
-                                         "slot": 0}
-        assert bridge.sent[back + 1] == self.STOP
-        assert bridge.sent.count(self.BACK) == 1
-        # The extruder reverses with the unit, so a tip whose edge the gears caught comes out too.
-        assert unit.afc.e_moves[1] == (-50.0, 25.0, "grip back off", False)
-        assert [m[2] for m in unit.afc.e_moves] == [
-            "tool stn", "grip back off", "tool stn"]
-        assert unit.logger.messages == self.TO_SENSOR + [
-            ("info", f"Bambu_AMS_1: {self.UNFELT} Backing it off 50mm and "
-                     "feeding it again (1/1)."),
-            ("debug", "Bambu_AMS_1: the extruder took lane1: the buffer "
-                      "dropped 0.22 from 0.92 0.5s into the push")]
-        assert unit.afc.error.calls == []
-        assert unit._load_full_path is False
-
-    def test_a_load_that_never_grips_is_reeled_into_the_bay(self, monkeypatch):
-        unit, lane, bridge = self._unit(monkeypatch, pulls=[False, False],
-                                        print_state="printing")
-        eject = Recorder(result=True)
-        unit.eject_lane = eject
-        assert unit._unit_load_lane(lane, gcmd="callback") is False
-        # Backed off once for the retry, then reeled all the way back, so the reload finds the hub
-        # clear.
-        assert bridge.sent.count(self.BACK) == 1
-        assert eject.calls == [((lane, "callback"), {})]
-        assert [m[2] for m in unit.afc.e_moves].count("grip back off") == 2
-        assert bridge.sent[-1] == self.STOP
-        assert lane.status == AFCLaneState.ERROR
-        assert unit._fault_lane is lane
-        assert unit._resume_needs_reload is True
-        assert unit.afc.error.calls == [
-            ("handle_lane_failure",
-             (lane, f"{self.UNFELT} Feeding it again did not help, so it was "
-                    f"reeled back into the bay.{self.CHECK}"),
-             {"pause": True})]
-
-    def test_without_retries_it_is_reeled_into_the_bay(self, monkeypatch):
-        unit, lane, bridge = self._unit(monkeypatch)
-        monkeypatch.setattr(bambu_mod, "GRIP_RETRIES", 0)
-        unit.eject_lane = Recorder(result=True)
-        assert unit._unit_load_lane(lane, gcmd="callback") is False
-        assert self.BACK not in bridge.sent
-        assert unit._failed_load_lane is lane
-        assert unit.afc.error.calls == [
-            ("handle_lane_failure",
-             (lane, f"{self.UNFELT} It was reeled back into the bay."
-                    f"{self.CHECK}"),
-             {"pause": False})]
-
-    def test_a_reel_back_that_does_not_finish_says_so(self, monkeypatch):
-        unit, lane, _ = self._unit(monkeypatch)
-        monkeypatch.setattr(bambu_mod, "GRIP_RETRIES", 0)
-        unit.eject_lane = Recorder(raises=RuntimeError("link lost"))
-        assert unit._unit_load_lane(lane, gcmd="callback") is False
-        assert unit.logger.messages == self.TO_SENSOR + [
-            ("warning", "Bambu_AMS_1: reel-back of lane1 did not "
-                        "complete: link lost")]
-        assert unit.afc.error.calls == [
-            ("handle_lane_failure",
-             (lane, f"{self.UNFELT} It could not be reeled back into the "
-                    f"bay, so clear the path by hand.{self.CHECK}"),
-             {"pause": False})]
-
-    def test_a_refeed_that_never_reaches_the_sensor_fails(self, monkeypatch):
-        class _GoneAfterBackOff:
-            """Filament at the sensor until the unit backs it off."""
-
-            def __init__(self) -> None:
-                self.unit: Optional[afcBambuAMS] = None
-                self.reads = 0
-
-            @property
-            def filament_present(self) -> bool:
-                """:return bool: past the pre-feed guard, until backed off"""
-                self.reads += 1
-                sent = self.unit._bridge.sent if self.unit else []
-                return (self.reads > 1
-                        and not any(f["cmd"] == "retract" for f in sent))
-        helper = _GoneAfterBackOff()
-        unit, lane, bridge = self._unit(monkeypatch, sensor=helper)
-        helper.unit = unit
-        unit.eject_lane = Recorder(result=True)
-        assert unit._unit_load_lane(lane, gcmd="callback") is False
-        assert bridge.sent.count(self.BACK) == 1
-        assert unit.afc.error.calls == [
-            ("handle_lane_failure",
-             (lane, f"was backed off 50mm because the extruder did not "
-                    f"take it, and the feed did not bring it back to the "
-                    f"toolhead sensor within 7s. It was reeled back into the "
-                    f"bay.{self.CHECK}"),
-             {"pause": False})]
 
 
 class TestAfcBambuAMSPublishedSlots:
@@ -28706,6 +30676,12 @@ class TestAfcBambuAMSUidClaimedElsewhere:
             [{"present": True, "rfid_uid": "04c07001"}])
         assert unit._uid_claimed_elsewhere("04c07001") is False
         assert unit.logger.messages == []
+
+    def test_units_that_cannot_be_listed_claim_nothing(self):
+        unit = make_bambu_unit()
+        unit.afc.units = SimpleNamespace(values=Recorder(raises=RuntimeError("rebuilding")))
+        assert unit._uid_claimed_elsewhere("0123456789ABCDEF01234567") is False
+        assert unit.afc.units.values.call_count == 1
 
 
 class TestAfcBambuAMSUnbindSpool:
@@ -28994,6 +30970,14 @@ class TestAfcBambuAMSLaneRemainPct:
             ("debug", "Bambu_AMS_1: could not build the measurement "
                       "delegate -- measurements will not reach the lanes")]
 
+    def test_a_capacity_model_that_fails_says_nothing(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].weight = 500.0
+        inv = Recorder(raises=RuntimeError("model"))
+        unit._spool_looked_up, unit._spool_obj = True, SimpleNamespace(_pct_for=inv)
+        assert unit._lane_remain_pct(0, {"weight": 1000}) is None
+        assert inv.calls == [((0, unit.lanes["lane1"], 500.0, 1000.0), {})]
+
 
 class TestAfcBambuAMSForgetSpoolmanMiss:
     """The no-match memo is the delegate's to drop."""
@@ -29117,6 +31101,18 @@ class TestAfcBambuAMSSpoolmanSync:
         assert synced == [True]
         assert unit.logger.messages == [self.UNBOUND]
 
+    @pytest.mark.parametrize("args", [("lane1",), ("lane1", "not a record")],
+                             ids=["no-record", "not-a-dict"])
+    def test_without_a_bay_record_no_binding_is_checked(self, monkeypatch, args):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace(_spoolman_sync=Recorder())
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        check = Recorder()
+        monkeypatch.setattr(afcBambuAMS, "_answer_binding_check", check)
+        unit._spoolman_sync(*args, force=True)
+        assert check.calls == []
+        assert sp._spoolman_sync.calls == [(args, {"force": True})]
+
 
 class TestAfcBambuAMSApplyRemainWeight:
     """What a measurement still owes a bay, settled on its delegate."""
@@ -29147,6 +31143,15 @@ class TestAfcBambuAMSApplyRemainWeight:
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: owed measurement follow-up "
                       "failed")]
+
+    def test_a_failure_that_cannot_be_logged_is_swallowed(self):
+        unit = make_bambu_unit()
+        unit._spool_obj = SimpleNamespace(
+            _apply_remain_weight=Recorder(raises=RuntimeError("owed")))
+        unit.logger.debug = Recorder(raises=RuntimeError("closed"))
+        unit._apply_remain_weight(1)
+        assert unit._spool_obj._apply_remain_weight.call_count == 1
+        assert unit.logger.debug.call_count == 1
 
 
 class TestAfcBambuAMSAdoptMeasuredRemain:
@@ -29275,6 +31280,14 @@ class TestAfcBambuAMSAdoptMeasuredRemain:
             ("debug", "Bambu_AMS_1: measurement apply failed")]
         assert [m for m, _tb in unit.logger.tracebacks] == [
             "Bambu_AMS_1: measurement apply failed"]
+
+    def test_a_failure_that_cannot_be_logged_is_still_false(self):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace(_adopt_measured_remain=Recorder(raises=RuntimeError("lane")))
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        unit.logger.warning = Recorder(raises=RuntimeError("closed"))
+        assert unit._adopt_measured_remain(1, 63, "capscan") is False
+        assert unit.logger.warning.call_count == 1
 
 
 class TestAfcBambuAMSAckFaults:
@@ -30257,6 +32270,68 @@ class TestAfcBambuAMSUnitUnloadLane:
             ("debug", "Bambu_AMS_1: the bay's hub sensor is clear and "
                      "the AMS already reeled lane1 home, so it is unloaded")]
 
+    def test_the_unit_method_accepts_gcmd(self):
+        # AFC passes the running command to this unit method by keyword.
+        import inspect
+        assert "gcmd" in inspect.signature(afcBambuAMS.unit_unload_lane).parameters
+
+    # Remaining branches, driven one at a time.
+
+    def test_a_bmcu_not_told_a_length_is_pulled_back_in_steps(self, monkeypatch):
+        unit, lane = self._bmcu(monkeypatch, version="10.40.00.00")
+        monkeypatch.setattr(unit, "_feed_odom_mm", Recorder(result=1200.0))
+        steps = Recorder()
+        monkeypatch.setattr(unit, "_pull_back_in_steps", steps)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        # 50mm short of the 350mm unload length.
+        assert steps.calls == [((lane, 300.0, 1200.0, "callback"), {})]
+        assert unit.logger.messages == [self.ISSUED]
+
+    def test_a_sensor_that_cannot_be_read_counts_as_cleared(self, monkeypatch):
+        unit, lane, _ = self._rig(monkeypatch, sensor=[True])
+        left = Recorder(raises=RuntimeError("sensor torn"))
+        monkeypatch.setattr(unit, "_unload_left_filament", left)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert len(left.calls) == 1
+        assert unit._bridge.sent.count(self.RETRACT) == 1
+        assert unit.logger.messages == [self.ISSUED, self.DEADLINE]
+
+    class _TornState(dict):
+        """A bay record whose state cannot be read."""
+
+        def get(self, key: Any, default: Any = None) -> Any:
+            """:raises RuntimeError: for "state"; otherwise a dict's get"""
+            if key == "state":
+                raise RuntimeError("state torn")
+            return super().get(key, default)
+
+    def test_a_bay_state_that_cannot_be_read_is_quoted_as_unknown(self, monkeypatch):
+        unit, lane, _ = self._rig(monkeypatch, sensor=[True])
+        unit._slots[0] = self._TornState(unit._slots[0])
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is False
+        rekick = [("debug", f"Bambu_AMS_1: toolhead sensor still sees filament after "
+                            f"retract for lane1 (AMS slot state: ?), re-kicking "
+                            f"(stop/select/retract, attempt {n})") for n in (1, 2)]
+        assert unit.logger.messages == [self.ISSUED, self.DEADLINE, rekick[0], self.DEADLINE,
+                                        rekick[1], self.DEADLINE]
+
+    def test_a_latched_unit_whose_sensor_cannot_be_read_is_called_gripped(
+            self, monkeypatch):
+        unit, lane, _ = self._rig(monkeypatch, sensor=[True], fault=self.LATCH)
+        reads: List[int] = []
+
+        def _left(_lane: Any) -> bool:
+            reads.append(1)
+            if len(reads) > 1:
+                raise RuntimeError("sensor torn")
+            return True
+        monkeypatch.setattr(unit, "_unload_left_filament", _left)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is False
+        assert len(reads) == 2
+        assert unit.afc.error.messages == [
+            ("handle_lane_failure", self._gripped("[AMS_LED]TIMEOUT error 2"))]
+        assert unit.logger.messages == [self.ISSUED, self.FAULT_ENDED]
+
 
 class TestAfcBambuAMSPrepPostLoad:
     """
@@ -30374,6 +32449,17 @@ class TestAfcBambuAMSFeedOdomMm:
                                                       fields):
         unit, lane = self._rig(monkeypatch, "lite", odom=-1200, **fields)
         assert unit._feed_odom_mm(lane) is None
+        assert unit.logger.messages == []
+
+    def test_it_reads_only_the_lane_it_has_selected(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
+        unit = _Bmcu._bmcu(monkeypatch, bridge=bridge)
+        lane = unit.lanes["lane1"]
+        assert unit._feed_odom_mm(lane) is None
+        bridge.status = _p6_frame(odom=2500, seltray=1)
+        assert unit._feed_odom_mm(lane) is None
+        bridge.status = _p6_frame(odom=2500, seltray=0)
+        assert unit._feed_odom_mm(lane) == 2500.0
         assert unit.logger.messages == []
 
 
@@ -30576,6 +32662,21 @@ class TestAfcBambuAMSMeasurePathFromOdom:
         unit = self._rig(monkeypatch, 0.0, mm)
         unit.ams_model = "lite"
         assert unit._measure_path_from_odom() == measured
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("start", [2500.0, 48000.0])
+    def test_its_path_is_the_odometer_less_its_start(self, monkeypatch, start):
+        # 48 m in is a lane that has printed most of a spool since power on.
+        unit = _Bmcu._bmcu(monkeypatch, lanes=())
+        unit._load_odom_start, unit._load_odom_at_sensor = start, start + 1500.0
+        assert unit._measure_path_from_odom() == 1500.0
+        assert unit.logger.messages == []
+
+    def test_a_reading_the_bridge_may_have_stopped_measures_nothing(self, monkeypatch):
+        # The bridge keeps its last reading once one reaches 10 km.
+        unit = _Bmcu._bmcu(monkeypatch, lanes=())
+        unit._load_odom_start, unit._load_odom_at_sensor = 9998000.0, 9999500.0
+        assert unit._measure_path_from_odom() is None
         assert unit.logger.messages == []
 
 
@@ -32432,7 +34533,7 @@ class TestModuleImport:
             assert fresh._bridge_mod is bridge_mod
 
 
-class TestAMSModeIdle:
+class _ModeIdle:
     """Mode 0 is the one follower state the tick re-asserts from."""
 
     #: The re-assert: assist back on for bay 0.
@@ -32453,85 +34554,8 @@ class TestAMSModeIdle:
         unit._follow_tick(10.0)
         return unit
 
-    def test_the_mode_names_are_kept_as_documentation(self, monkeypatch):
-        # IDLE (0) means the unit dropped the follow: put it back.
-        unit = self._tick(monkeypatch, 0)
-        assert unit._bridge.sent == [self.ASSIST_ON]
-        assert unit._follow_reassert_last == 10.0
-        assert unit.logger.messages == []
 
-    @pytest.mark.parametrize("fstate", [1, 2, 3, 4],
-                             ids=["assist", "moving", "done", "following"])
-    def test_the_other_modes_are_left_alone(self, monkeypatch, fstate):
-        unit = self._tick(monkeypatch, fstate)
-        assert unit._bridge.sent == []
-        assert "_follow_reassert_last" not in vars(unit)
-        assert unit.logger.messages == []
-
-
-class TestDeadlineMmps:
-    """Watchdogs are sized at 60mm/s; the wire still carries 20mm/s."""
-
-    def test_the_deadline_rate_is_separate_from_the_wire_speed(self,
-                                                               monkeypatch):
-        unit = _p6_unit(monkeypatch)
-        assert unit.retract(unit.lanes["lane1"], 300.0) is True
-        assert unit._bridge.sent == [{"cmd": "retract", "unit": 0, "slot": 0,
-                                      "mm": 300.0, "mmps": 20.0}]
-        # 300mm at 60mm/s is 5s, doubled plus 5: 15s.
-        assert unit._wait_move(300.0) is False
-        assert unit.reactor.now - 100.0 == pytest.approx(15.0, abs=0.11)
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
-                      "(15s) -- no signal arrived")]
-
-    def test_the_timeout_is_sized_from_the_measured_rate(self, monkeypatch):
-        # The 3000mm default plus the 250mm to the hub at 60mm/s is 54.2s, plus the 40s retry
-        # budget.
-        unit, _lane, cause = _p6_unseen_load(monkeypatch)
-        assert cause == _p6_unseen_cause(94)
-        assert unit._bridge.sent[2] == {"cmd": "feed", "unit": 0, "slot": 0,
-                                        "mm": 3250.0, "mmps": 20.0}
-        assert unit.logger.messages == []
-
-
-class TestDefaultBowdenMm:
-    """A unit that has not measured its path assumes a long one."""
-
-    def test_the_bowden_default_is_long_enough_for_a_first_load(
-            self, monkeypatch):
-        # A short default would abort the very load during which the unit measures its path.
-        unit, _lane, cause = _p6_unseen_load(monkeypatch)
-        assert unit.afc_bowden_length == 3000.0
-        assert unit.afc_unload_bowden_length == 3000.0
-        assert unit._bridge.sent[2]["mm"] == 3250.0      # bowden + hub
-        assert cause == _p6_unseen_cause(94)
-        assert unit.logger.messages == []
-
-
-class TestDistHubMm:
-    """The bay to the virtual hub is a fixed 250mm."""
-
-    def test_it_is_a_constant_not_a_config_option(self, monkeypatch):
-        # A dist_hub option in the section changes nothing.
-        unit, _lane, cause = _p6_unseen_load(
-            monkeypatch, values={"afc_bowden_length": 100.0,
-                                 "dist_hub": 50.0})
-        assert unit._bridge.sent[2] == {"cmd": "feed", "unit": 0, "slot": 0,
-                                        "mm": 350.0, "mmps": 20.0}
-        assert cause == _p6_unseen_cause(46)     # 350mm at 60mm/s, plus 40s
-        assert unit.logger.messages == []
-
-    def test_a_staged_lane_feeds_only_the_bowden(self, monkeypatch):
-        unit, _lane, cause = _p6_unseen_load(
-            monkeypatch, values={"afc_bowden_length": 100.0}, staged=True)
-        assert unit._bridge.sent[2] == {"cmd": "feed", "unit": 0, "slot": 0,
-                                        "mm": 100.0, "mmps": 20.0}
-        assert cause == _p6_unseen_cause(42)     # 100mm at 60mm/s, plus 40s
-        assert unit.logger.messages == []
-
-
-class TestExtSupplyMinV:
+class TestAfcBambuAMSBusSupplyConflict:
     """18V at a drying unit's jack means its own adapter, not the bus."""
 
     @staticmethod
@@ -32569,162 +34593,15 @@ class TestExtSupplyMinV:
             f"FORCE=1 overrides.")
         assert unit.logger.messages == []
 
-
-class TestFollowArmMs:
-    """The idle keep-alive sweep is announced as 10 minutes: off."""
-
-    def test_the_idle_sweep_stays_off(self, monkeypatch):
-        # At the firmware's 520ms default an arm frame lands mid-calibration and the HT loses its
-        # second odometer edge.
-        unit = _p6_unit(monkeypatch)
-        unit._announce_unit()
-        assert unit._bridge.sent == [
-            {"cmd": "units", "n": 1},
-            {"cmd": "htunit", "unit": 0, "on": 0},
-            {"cmd": "capen", "unit": 0, "on": 0},
-            {"cmd": "pathload", "unit": 0, "on": 0},
-            {"cmd": "model", "unit": 0, "m": 1},
-            {"cmd": "mcaddr", "unit": 0, "addr": 0x0700, "pay": 0},
-            {"cmd": "armms", "ms": 600000}]
-        assert unit.logger.messages == []
+    def test_a_unit_that_cannot_be_read_is_skipped(self):
+        unit = self._starter(0.6)
+        dryer = unit.printer.lookup_object("AFC_BambuAMS Bambu_AMS_1")
+        dryer._is_ht = Recorder(raises=RuntimeError("half built"))
+        assert unit._bus_supply_conflict() == ""
+        assert dryer._is_ht.call_count == 1
 
 
-class TestLoadSensorMaxS:
-    """The load window covers the bulk feed plus the unit's own retries, up to 180s."""
-
-    def test_it_is_NOT_capped_like_the_move_watchdog(self, monkeypatch):
-        # One move's watchdog stops at 35s.
-        unit, _lane, cause = _p6_unseen_load(monkeypatch)
-        assert cause == _p6_unseen_cause(94)
-        assert 94.16 < unit.reactor.now - 100.0 < 94.3
-        assert unit.logger.messages == []
-
-    def test_the_window_clears_the_bulk_feed_plus_the_retry_budget(
-            self, monkeypatch):
-        # 3250mm at 60mm/s is 54.2s of travel.
-        unit, _lane, cause = _p6_unseen_load(
-            monkeypatch, values={"load_retry_timeout": 60.0})
-        assert cause == _p6_unseen_cause(114)
-        assert unit.logger.messages == []
-
-    def test_the_ams_gets_room_for_several_of_its_own_retry_cycles(
-            self, monkeypatch):
-        # 54.2s + 150s is past the ceiling.
-        unit, _lane, cause = _p6_unseen_load(
-            monkeypatch, values={"load_retry_timeout": 150.0})
-        assert cause == _p6_unseen_cause(180)
-        assert 180.0 <= unit.reactor.now - 100.0 < 180.2
-        assert unit.logger.messages == []
-
-
-class TestMoveDeadlineMaxS:
-    """No single move's watchdog runs past 35s."""
-
-    def test_the_cap_matches_the_pre_change_worst_case(self, monkeypatch):
-        # 3250mm at 60mm/s computes 113s.
-        unit = _p6_unit(monkeypatch)
-        assert unit._wait_move(3250.0) is False
-        assert unit.reactor.now - 100.0 == pytest.approx(35.0, abs=0.11)
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
-                      "(35s) -- no signal arrived")]
-
-
-class TestNominalMmps:
-    """A move with no speed asks for 20mm/s; none goes past 30mm/s."""
-
-    def test_the_constants_are_the_old_defaults(self, monkeypatch):
-        unit = _p6_unit(monkeypatch)
-        lane = unit.lanes["lane1"]
-        assert unit.feed(lane, 50.0) is True
-        assert unit.retract(lane, 50.0) is True
-        assert unit.feed(lane, 50.0, 45.0) is True
-        assert unit._bridge.sent == [
-            {"cmd": "feed", "unit": 0, "slot": 0, "mm": 50.0, "mmps": 20.0},
-            {"cmd": "retract", "unit": 0, "slot": 0, "mm": 50.0,
-             "mmps": 20.0},
-            {"cmd": "feed", "unit": 0, "slot": 0, "mm": 50.0, "mmps": 30.0}]
-        assert unit.logger.messages == []
-
-
-class TestAMSModels:
-    """The model table sets each unit's heater, drying address, ceiling and bay count."""
-
-    @pytest.mark.parametrize("model,heater,addr,max_temp,slots", [
-        ("ht", True, 0x1800, 85, 1),
-        ("ams2", True, 0x0700, 65, 4),
-        ("ams1", False, 0x0700, 65, 4),             # no heater
-    ])
-    def test_dry_models_table(self, monkeypatch, model, heater, addr,
-                              max_temp, slots):
-        # The addresses are the ones the units answer from in captured [AMS_DBG] frames.
-        unit = _p6_unit(monkeypatch, model=model, ams_index=5)
-        assert unit.has_heater is heater
-        assert unit.dry_dev_addr == addr
-        assert unit.dry_max_temp == max_temp
-        assert unit.unit_slots == slots
-        assert unit.dry_ams_id == 0x81
-        assert unit.logger.messages == []
-
-    def test_bambuams_accepts_every_model_bridgebox_can_emit(self,
-                                                             monkeypatch):
-        # BridgeBox writes its roster tag straight into ams_model, its own boxed and lite included.
-        from extras.AFC_BridgeBox import _SLOTS_BY_MODEL
-        mc_addr = {"ams1": 0x0700, "ams2": 0x0700, "boxed": 0x0700,
-                   "ht": 0x1800, "lite": 0x1200}
-        assert sorted(_SLOTS_BY_MODEL) == sorted(mc_addr)
-        for model, addr in mc_addr.items():
-            unit = _p6_unit(monkeypatch, model=model)
-            assert unit.ams_model == model
-            assert unit.unit_slots == _SLOTS_BY_MODEL[model]
-            unit._send_mc_addr(unit._bridge)
-            assert unit._bridge.sent == [{"cmd": "mcaddr", "unit": 0,
-                                          "addr": addr, "pay": 0}]
-            assert unit.logger.messages == []
-
-
-class TestBufferChipName:
-    """A unit with no buffer_chip_name serves the bambu_buffer pin."""
-
-    def test_the_default_name_is_unchanged(self, monkeypatch):
-        # Existing configs say `adc_pin: bambu_buffer:fps`.
-        unit = _p6_unit(monkeypatch)
-        assert unit.buffer_chip_name == "bambu_buffer"
-        chips = unit.printer._bambu_buffer_chips
-        assert list(chips) == ["bambu_buffer"]
-        assert chips["bambu_buffer"]._unit is unit
-        assert unit.logger.messages == []
-
-
-class TestMCAddressing:
-    """An HT is polled at its own device with no id offset."""
-
-    def test_the_ht_payload_is_the_one_it_actually_answers(self,
-                                                           monkeypatch):
-        # A 0x80 base draws no reply at all from an HT.
-        unit = _p6_unit(monkeypatch, model="ht", ams_index=1)
-        assert unit.mc_id_base == 0x00
-        unit._send_mc_addr(unit._bridge)
-        assert unit._bridge.sent == [{"cmd": "mcaddr", "unit": 1,
-                                      "addr": 0x1800, "pay": 1}]
-        assert unit.logger.messages == []
-
-
-class TestAfcBambuAMSFinishFrames:
-    """The load-complete handoff the follower and the load send."""
-
-    def test_frames_are_defined_on_the_class(self, monkeypatch):
-        # bridge_finish reads them off self.
-        unit = _p6_unit(monkeypatch)
-        assert unit.bridge_finish() is True
-        assert unit._bridge.sent == [
-            {"cmd": "raw", "hex": "3DC50CC803000900A502800C"},   # mode 09
-            {"cmd": "raw", "hex": "3DC50CC8030007000002514C"},   # mode 07
-            {"cmd": "raw", "hex": "3DC50CC8030007007F023654"}]   # finish
-        assert unit.logger.messages == []
-
-
-class TestBridgeMayBeLate:
+class TestAfcBambuAMSBridgeMayBeLate:
     @pytest.mark.parametrize("port,late", [
         ("/dev/serial/by-id/usb-pico", False),
         (" TCP://bridge.local:3333", True),
@@ -32740,7 +34617,7 @@ class TestBridgeMayBeLate:
         assert unit._bridge_may_be_late() is late
 
 
-class TestOpenSerial:
+class TestAfcBambuAMSOpenSerial:
     def test_a_usb_port_opens_the_board_its_chain_found(self, monkeypatch):
         opened: List[tuple] = []
         serial = ModuleType("serial")
@@ -32753,18 +34630,29 @@ class TestOpenSerial:
         assert opened == [(("/dev/ttyACM3", 115200),
                            {"timeout": 0.1, "write_timeout": 0.5})]
 
+    def test_a_tcp_bridge_is_said_once_then_quietly(self, monkeypatch):
+        class _Port:
+            """TcpPort, recording what it was opened with."""
 
-class TestAfcBambuAMSTakesTheCommand:
-    # AFC passes the running command to these unit methods by keyword.
-    @pytest.mark.parametrize("name", ["calibrate_bowden", "calibrate_lane",
-                                      "unit_load_lane", "unit_unload_lane"])
-    def test_the_unit_method_accepts_gcmd(self, name):
-        import inspect
-        params = inspect.signature(getattr(afcBambuAMS, name)).parameters
-        assert "gcmd" in params
+            parse = staticmethod(bambu_bridge_mod.TcpPort.parse)
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.opened = (args, kwargs)
+
+        monkeypatch.setattr(bambu_mod, "TcpPort", _Port)
+        unit = make_bambu_unit(values={"serial_port": "tcp://bridge.local:3333",
+                                       "tcp_key": "k3y"})
+        unit.logger.messages.clear()
+        first = unit._open_serial()
+        second = unit._open_serial()
+        assert first.opened == second.opened == (
+            ("bridge.local", 3333), {"timeout": 0.1, "write_timeout": 0.5, "key": "k3y"})
+        said = ("Bambu_AMS_1: bridge over TCP at tcp://bridge.local:3333 (opt-in "
+                "transport -- USB-CDC is the supported one)")
+        assert unit.logger.messages == [("info", said), ("debug", said)]
 
 
-class TestAfcBambuAMSBmcu:
+class _Bmcu:
     """
     A BMCU answers the version query as an AMS 1 on 10.00.00.00 or later. It measures no spool and
     reads no tag, and its odometer counts from power on, for the lane it has selected.
@@ -32788,7 +34676,8 @@ class TestAfcBambuAMSBmcu:
             """:return str: the override's value for key, or None"""
             return self.overrides.get(key)
 
-    def _built(self, monkeypatch: pytest.MonkeyPatch, **overrides: str) -> afcBambuAMS:
+    @staticmethod
+    def _built(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> afcBambuAMS:
         """
         :param monkeypatch: pytest's monkeypatch fixture
         :param overrides: what its AFC_BridgeBox overrides set
@@ -32796,61 +34685,22 @@ class TestAfcBambuAMSBmcu:
         """
         unit = _p6_unit(monkeypatch, lanes=(), model="ams1",
                         values={"measure_on_insert": True})
-        unit._master = self._Master(**overrides)
+        unit._master = _Bmcu._Master(**overrides)
         return unit
 
-    def _bmcu(self, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> afcBambuAMS:
+    @staticmethod
+    def _bmcu(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> afcBambuAMS:
         """
         :param monkeypatch: pytest's monkeypatch fixture
         :param kwargs: further _p6_unit arguments
         :return afcBambuAMS: an AMS 1 whose firmware was read as a BMCU's
         """
         unit = _p6_unit(monkeypatch, model="ams1", **kwargs)
-        unit.fw_version, unit.fw_model = self.BMCU
+        unit.fw_version, unit.fw_model = _Bmcu.BMCU
         return unit
 
-    def test_a_bmcu_turns_both_off_and_tells_the_bridge(self, monkeypatch):
-        unit = self._built(monkeypatch)
-        unit.take_firmware(*self.BMCU)
-        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
-        assert unit._bridge.sent == [{"cmd": "capen", "unit": 0, "on": 0}]
-        assert unit.logger.messages == [self.OFF_BOTH]
-
-    def test_the_overrides_keep_what_they_set(self, monkeypatch):
-        unit = self._built(monkeypatch, measure_on_insert="True", auto_scan="True")
-        unit.take_firmware(*self.BMCU)
-        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
-        assert unit._bridge.sent == []
-        assert unit.logger.messages == []
-
-    def test_a_section_of_its_own_keeps_what_it_sets(self, monkeypatch):
-        unit = _p6_unit(monkeypatch, lanes=(), model="ams1",
-                        values={"measure_on_insert": True})
-        unit.take_firmware(*self.BMCU)
-        assert (unit.measure_on_insert, unit.auto_scan) == (True, False)
-        assert unit._bridge.sent == []
-        assert unit.logger.messages == [self.OFF_SCAN]
-
-    @pytest.mark.parametrize("version, model", [("00.00.06.49", "AMS08"),
-                                                ("11.00.00.01", "N3F05")])
-    def test_any_other_unit_keeps_them(self, monkeypatch, version, model):
-        unit = self._built(monkeypatch)
-        unit.take_firmware(version, model)
-        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
-        assert unit._bridge.sent == []
-        assert unit.logger.messages == []
-
-    def test_a_unit_read_after_a_bmcu_gets_them_back(self, monkeypatch):
-        unit = self._built(monkeypatch)
-        unit.take_firmware(*self.BMCU)
-        unit._bridge.sent.clear()
-        unit.logger.messages.clear()
-        unit.take_firmware("00.00.06.49", "AMS08")
-        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
-        assert unit._bridge.sent == [{"cmd": "capen", "unit": 0, "on": 1}]
-        assert unit.logger.messages == []
-
-    def _claimed(self, uid: str) -> List[LogLine]:
+    @staticmethod
+    def _claimed(uid: str) -> List[LogLine]:
         """
         :param uid: the uid claimed
         :return list: the lines a claim of uid onto Bambu_AMS_1 logs
@@ -32861,7 +34711,8 @@ class TestAfcBambuAMSBmcu:
             ("debug", f"Bambu_AMS_1: claimed UID {uid} as ams1 and brought online live "
                       f"(ams_index=0).")]
 
-    def _pool(self, monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
+    @staticmethod
+    def _pool(monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
         """
         :param monkeypatch: pytest's monkeypatch fixture
         :return afcBambuAMS: a pool spare claimed as UID, then read as a BMCU and released
@@ -32869,110 +34720,17 @@ class TestAfcBambuAMSBmcu:
         printer = make_printer(monkeypatch=monkeypatch)
         unit = make_bambu_unit("Bambu_AMS_1", printer=printer, model="ams1",
                                lanes=["lane15"], values={"pool": True}, id_resolved=False)
-        unit._master = self._Master()
+        unit._master = _Bmcu._Master()
         unit.measure_on_insert = True                 # as AFC_BridgeBox claims a unit
-        assert unit.claim(self.UID, "ams1", "callback") is True
-        unit.take_firmware(*self.BMCU)
+        assert unit.claim(_Bmcu.UID, "ams1", "callback") is True
+        unit.take_firmware(*_Bmcu.BMCU)
         unit.release()
         unit.measure_on_insert = True
         unit.logger.messages.clear()
         return unit
 
-    def test_the_same_bmcu_claimed_again_keeps_them_off(self, monkeypatch):
-        unit = self._pool(monkeypatch)
-        assert unit.claim(self.UID, "ams1", "callback") is True
-        assert (unit.fw_version, unit.fw_model) == self.BMCU
-        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: a BMCU, so measure_on_insert is off"),
-            *self._claimed(self.UID)]
-
-    def test_another_unit_claiming_the_bay_gets_them_back(self, monkeypatch):
-        unit = self._pool(monkeypatch)
-        other = "AAAA00000000000000000002"
-        assert unit.claim(other, "ams1", "callback") is True
-        assert (unit.fw_version, unit.fw_model) == (None, None)
-        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
-        assert unit.logger.messages == self._claimed(other)
-
-    @pytest.mark.parametrize("start", [2500.0, 48000.0])
-    def test_its_path_is_the_odometer_less_its_start(self, monkeypatch, start):
-        # 48 m in is a lane that has printed most of a spool since power on.
-        unit = self._bmcu(monkeypatch, lanes=())
-        unit._load_odom_start, unit._load_odom_at_sensor = start, start + 1500.0
-        assert unit._measure_path_from_odom() == 1500.0
-        assert unit.logger.messages == []
-
-    def test_a_reading_the_bridge_may_have_stopped_measures_nothing(self, monkeypatch):
-        # The bridge keeps its last reading once one reaches 10 km.
-        unit = self._bmcu(monkeypatch, lanes=())
-        unit._load_odom_start, unit._load_odom_at_sensor = 9998000.0, 9999500.0
-        assert unit._measure_path_from_odom() is None
-        assert unit.logger.messages == []
-
-    def test_it_reads_only_the_lane_it_has_selected(self, monkeypatch):
-        bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
-        unit = self._bmcu(monkeypatch, bridge=bridge)
-        lane = unit.lanes["lane1"]
-        assert unit._feed_odom_mm(lane) is None
-        bridge.status = _p6_frame(odom=2500, seltray=1)
-        assert unit._feed_odom_mm(lane) is None
-        bridge.status = _p6_frame(odom=2500, seltray=0)
-        assert unit._feed_odom_mm(lane) == 2500.0
-        assert unit.logger.messages == []
-
-    def test_a_reading_kept_from_before_a_restart_is_not_the_start(self, monkeypatch):
-        # The bridge still holds the lane's last reading from before the BMCU restarted.
-        bridge = FakeBridge(status=_p6_frame(odom=6900, seltray=0))
-        unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
-        lane = unit.lanes["lane1"]
-        unit._hold_odom_start(lane)
-        assert (unit._load_odom_held, unit._load_odom_start) == (6900.0, None)
-        _p6_at(unit, 100.2, lambda: setattr(
-            bridge, "status", _p6_frame(odom=1132, seltray=0)))
-        _p6_at(unit, 100.6, lambda: setattr(
-            bridge, "status", _p6_frame(odom=2813, seltray=0)))
-        assert unit._feed_until_sensor(lane, 5.0) is True
-        assert (unit._load_odom_start, unit._load_odom_at_sensor) == (1132.0, 2813.0)
-        assert unit._path_measurement() == (1681.0, "odometer")
-
-    def test_another_unit_starts_from_its_reading_at_the_start(self, monkeypatch):
-        unit = _p6_unit(monkeypatch, model="ams1",
-                        bridge=FakeBridge(status=_p6_frame(odom=40, seltray=0)))
-        unit._hold_odom_start(unit.lanes["lane1"])
-        assert (unit._load_odom_held, unit._load_odom_start) == (None, 40.0)
-
-    def test_it_presses_on_past_the_sensor_until_its_own_buffer_stops_it(self, monkeypatch):
-        bridge = FakeBridge(status=_p6_frame(odom=2000, seltray=0))
-        unit = self._bmcu(monkeypatch, bridge=bridge)
-        t0 = unit.reactor.now
-        _p6_at(unit, t0 + 0.15, lambda: setattr(
-            bridge, "status", _p6_frame(odom=2030, seltray=0)))
-        _p6_at(unit, t0 + 0.35, lambda: setattr(
-            bridge, "status", _p6_frame(odom=2060, seltray=0)))
-        assert unit._press_to_gears(unit.lanes["lane1"]) == 60.0
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: lane1 pressed 60mm past the toolhead sensor, stopped on its "
-                      "own buffer")]
-
-    def test_its_press_stops_at_the_limit(self, monkeypatch):
-        bridge = FakeBridge(status=_p6_frame(odom=2000, seltray=0))
-        unit = self._bmcu(monkeypatch, bridge=bridge)
-        t0 = unit.reactor.now
-        for i in range(1, 8):
-            _p6_at(unit, t0 + 0.15 * i, lambda mm=2000 + 25 * i: setattr(
-                bridge, "status", _p6_frame(odom=mm, seltray=0)))
-        assert unit._press_to_gears(unit.lanes["lane1"]) == 100.0
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: lane1 pressed 100mm past the toolhead sensor, stopped at the "
-                      "100mm limit")]
-
-    def test_no_odometer_means_no_press(self, monkeypatch):
-        unit = self._bmcu(monkeypatch, bridge=FakeBridge(status=_p6_frame(odom=2000, seltray=255)))
-        assert unit._press_to_gears(unit.lanes["lane1"]) is None
-        assert unit.logger.messages == []
-
-    def _stepping(self, monkeypatch: pytest.MonkeyPatch, steps: Sequence[float],
+    @staticmethod
+    def _stepping(monkeypatch: pytest.MonkeyPatch, steps: Sequence[float],
                   forward: float = 0.0) -> Tuple[afcBambuAMS, Any, FakeBridge]:
         """
         :param steps: how far each pull back the unit is sent moves it back, in order
@@ -32980,7 +34738,7 @@ class TestAfcBambuAMSBmcu:
         :return tuple: (unit, lane1, bridge), the odometer at 2800mm
         """
         bridge = FakeBridge(status=_p6_frame(odom=2800, seltray=0))
-        unit = self._bmcu(monkeypatch, bridge=bridge)
+        unit = _Bmcu._bmcu(monkeypatch, bridge=bridge)
         moves = list(steps)
         pos = [2800.0]
 
@@ -33002,8 +34760,649 @@ class TestAfcBambuAMSBmcu:
         bridge.on_send = on_send
         return unit, unit.lanes["lane1"], bridge
 
+
+# Module-level functions and the buffer chip's own methods with no class above.
+
+def _uf2_block(addr: int, payload: bytes = b"\xAA" * 4, *, flags: int = 0,
+               fam: int = 0, blkno: int = 0, size: Optional[int] = None,
+               magic0: int = bambu_mod.UF2_MAGIC0, magic1: int = bambu_mod.UF2_MAGIC1,
+               magic_end: int = bambu_mod.UF2_MAGIC_END) -> bytes:
+    """
+    :param addr: the flash address the block targets
+    :param payload: its payload bytes
+    :param flags: the UF2 flags word
+    :param fam: the family id word
+    :param blkno: its block number
+    :param size: the payload size it claims; len(payload) when None
+    :param magic0: the first magic word
+    :param magic1: the second magic word
+    :param magic_end: the closing magic word
+    :return bytes: one 512-byte UF2 block
+    """
+    claimed = len(payload) if size is None else size
+    head = struct.pack("<8I", magic0, magic1, flags, addr, claimed, blkno, 1, fam)
+    body = payload + b"\x00" * (476 - len(payload))
+    return head + body + struct.pack("<I", magic_end)
+
+
+class TestFirmwareImage:
+    def test_an_esp_image_passes_through_with_its_chip(self):
+        blob = bytes([0xE9]) + b"\x00" * 11 + struct.pack("<H", 9) + b"\x00" * 10
+        assert bambu_mod.firmware_image(blob) == (blob, "ESP32S3")
+
+    def test_an_esp_image_for_an_unknown_chip_is_refused(self):
+        blob = bytes([0xE9]) + b"\x00" * 11 + struct.pack("<H", 7) + b"\x00" * 10
+        with pytest.raises(ValueError) as exc:
+            bambu_mod.firmware_image(blob)
+        assert str(exc.value) == "an ESP image for chip id 7, which no bridge uses"
+
+    def test_a_short_blob_with_the_esp_magic_goes_to_the_uf2_reader(self):
+        with pytest.raises(ValueError) as exc:
+            bambu_mod.firmware_image(bytes([0xE9]) * 23)
+        assert str(exc.value) == "not a UF2: 23 bytes is not whole 512-byte blocks"
+
+    def test_a_uf2_is_flattened(self):
+        blob = _uf2_block(0x10000000, b"\x01\x02")
+        assert bambu_mod.firmware_image(blob) == (b"\x01\x02", None)
+
+
+class TestUf2ToImage:
+    BASE = 0x10000000
+
+    @staticmethod
+    def _refused(blob: bytes) -> str:
+        """:return str: the ValueError uf2_to_image raised for ``blob``"""
+        with pytest.raises(ValueError) as exc:
+            bambu_mod.uf2_to_image(blob)
+        return str(exc.value)
+
+    @pytest.mark.parametrize("size", [0, 511, 513])
+    def test_a_file_not_in_whole_blocks_is_refused(self, size):
+        assert self._refused(b"\x00" * size) == (
+            f"not a UF2: {size} bytes is not whole 512-byte blocks")
+
+    @pytest.mark.parametrize("which", ["magic0", "magic1", "magic_end"])
+    def test_a_block_without_each_magic_word_is_refused(self, which):
+        blob = (_uf2_block(self.BASE)
+                + _uf2_block(self.BASE + 4, **{which: 0x12345678}))
+        assert self._refused(blob) == (
+            "block 1 has no UF2 magic -- is this really a .uf2?")
+
+    def test_contiguous_blocks_are_joined(self):
+        blob = _uf2_block(self.BASE, b"\x01\x02") + _uf2_block(self.BASE + 2, b"\x03")
+        assert bambu_mod.uf2_to_image(blob) == (b"\x01\x02\x03", None)
+
+    def test_a_not_main_flash_block_is_skipped(self):
+        blob = (_uf2_block(self.BASE, b"\x01")
+                + _uf2_block(0x0, b"\x09", flags=bambu_mod.UF2_FLAG_NOT_MAIN)
+                + _uf2_block(self.BASE + 1, b"\x02"))
+        assert bambu_mod.uf2_to_image(blob) == (b"\x01\x02", None)
+
+    def test_an_unknown_family_is_refused(self):
+        blob = _uf2_block(self.BASE, flags=bambu_mod.UF2_FLAG_FAMILY, fam=0xDEADBEEF,
+                          blkno=3)
+        assert self._refused(blob) == "block 3 has unknown chip family 0xDEADBEEF"
+
+    @pytest.mark.parametrize("fam", [bambu_mod.UF2_FAMILY_ABSOLUTE,
+                                     bambu_mod.UF2_FAMILY_DATA],
+                             ids=["absolute", "data"])
+    def test_an_absolute_or_data_marker_block_is_skipped(self, fam):
+        blob = (_uf2_block(0x0, b"\x09", flags=bambu_mod.UF2_FLAG_FAMILY, fam=fam)
+                + _uf2_block(self.BASE, b"\x01"))
+        assert bambu_mod.uf2_to_image(blob) == (b"\x01", None)
+
+    def test_a_family_names_the_chip(self):
+        fam = bambu_mod.UF2_FAMILY_RP2350_S
+        blob = (_uf2_block(self.BASE, b"\x01", flags=bambu_mod.UF2_FLAG_FAMILY, fam=fam)
+                + _uf2_block(self.BASE + 1, b"\x02", flags=bambu_mod.UF2_FLAG_FAMILY,
+                             fam=bambu_mod.UF2_FAMILY_RP2350_NS))
+        assert bambu_mod.uf2_to_image(blob) == (b"\x01\x02", "RP2350")
+
+    def test_an_image_mixing_chips_is_refused(self):
+        blob = (_uf2_block(self.BASE, flags=bambu_mod.UF2_FLAG_FAMILY,
+                           fam=bambu_mod.UF2_FAMILY_RP2350_S)
+                + _uf2_block(self.BASE + 4, flags=bambu_mod.UF2_FLAG_FAMILY,
+                             fam=bambu_mod.UF2_FAMILY_RP2040))
+        assert self._refused(blob) == "image mixes chips: RP2350 and RP2040"
+
+    def test_a_block_claiming_more_than_it_holds_is_refused(self):
+        blob = _uf2_block(self.BASE, size=477, blkno=2)
+        assert self._refused(blob) == (
+            "block 2 claims 477 payload bytes, more than a block holds")
+
+    def test_a_block_claiming_all_it_holds_is_taken(self):
+        image, chip = bambu_mod.uf2_to_image(_uf2_block(self.BASE, b"\x05" * 476))
+        assert (image, chip) == (b"\x05" * 476, None)
+
+    def test_a_ram_only_image_is_refused(self):
+        assert self._refused(_uf2_block(0x20000000)) == (
+            "starts at SRAM, not the start of flash (0x10000000) -- this is a RAM-only "
+            "(no_flash) image and cannot be flashed over the link")
+
+    def test_an_image_starting_past_flash_start_is_refused(self):
+        assert self._refused(_uf2_block(0x10001000)) == (
+            "starts at 0x10001000, not the start of flash (0x10000000) -- this is not a "
+            "whole firmware image")
+
+    def test_a_block_going_backwards_is_refused(self):
+        blob = _uf2_block(self.BASE, b"\x01\x02") + _uf2_block(self.BASE + 1, blkno=1)
+        assert self._refused(blob) == (
+            "block 1 targets 0x10000001, behind 0x10000002 which comes next; blocks overlap")
+
+    def test_a_small_forward_gap_is_filled_with_erased_flash(self):
+        blob = _uf2_block(self.BASE, b"\x01") + _uf2_block(self.BASE + 4, b"\x02")
+        assert bambu_mod.uf2_to_image(blob) == (b"\x01\xFF\xFF\xFF\x02", None)
+
+    def test_a_gap_of_exactly_the_limit_is_filled(self):
+        blob = _uf2_block(self.BASE, b"") + _uf2_block(self.BASE + 0x10000, b"\x02")
+        image, _chip = bambu_mod.uf2_to_image(blob)
+        assert image == b"\xFF" * 0x10000 + b"\x02"
+
+    def test_a_gap_past_the_limit_is_two_images(self):
+        blob = _uf2_block(self.BASE, b"") + _uf2_block(self.BASE + 0x10001, blkno=1)
+        assert self._refused(blob) == (
+            "block 1 jumps 0x10001 bytes to 0x10010001; that is not a hole in one image, "
+            "it is two images in one file")
+
+    def test_a_file_of_only_skipped_blocks_is_refused(self):
+        blob = _uf2_block(self.BASE, flags=bambu_mod.UF2_FLAG_NOT_MAIN)
+        assert self._refused(blob) == "no flashable blocks in the file"
+
+
+class TestMcIdForIndex:
+    @pytest.mark.parametrize("idx,want", [
+        (-1, 0x00), (0, 0x00), (3, 0x03), (4, 0x80), (5, 0x81), ("6", 0x82), (132, 0x00)])
+    def test_the_id_byte(self, idx, want):
+        assert bambu_mod.mc_id_for_index(idx) == want
+
+
+class TestColourKey:
+    @pytest.mark.parametrize("colour,want", [
+        (None, ""), ("", ""), (" #ff00aa ", "FF00AA"), ("ff00aa80", "FF00AA"), (0, "")])
+    def test_the_colour_as_rrggbb(self, colour, want):
+        assert bambu_mod._colour_key(colour) == want
+
+
+class TestLaneColourIsRecords:
+    @staticmethod
+    def _says(lane_colour: str, info: dict, sub_type: str = "") -> bool:
+        """:return bool: whether a lane of that colour and sub type takes ``info`` as its own"""
+        lane = SimpleNamespace(color=lane_colour, sub_type=sub_type)
+        return bambu_mod._lane_colour_is_records(lane, info)
+
+    def test_matching_colours_say_yes(self):
+        assert self._says("#FF0000", {"color": "ff0000ff"}) is True
+
+    def test_different_colours_say_no(self):
+        assert self._says("#00FF00", {"color": "ff0000ff"}) is False
+
+    def test_a_lane_with_no_colour_against_a_coloured_record_says_no(self):
+        assert self._says("", {"color": "ff0000ff"}) is False
+
+    def test_a_record_not_flagged_black_says_no(self):
+        assert self._says("", {"material": "PLA Matte"}) is False
+
+    def test_a_coloured_lane_against_a_black_record_says_no(self):
+        assert self._says("#00FF00", {"color_black": True, "material": "PLA"}) is False
+
+    def test_a_black_record_with_no_material_says_no(self):
+        assert self._says("#000000", {"color_black": True}) is False
+
+    def test_a_black_lane_against_a_black_record_says_yes(self):
+        assert self._says("#000000", {"color_black": True, "material": "PLA"}) is True
+
+    def test_a_blank_lane_matching_the_records_sub_type_says_yes(self):
+        info = {"color_black": True, "material": "PLA Matte"}
+        assert self._says("", info, sub_type=" matte ") is True
+
+    def test_a_blank_lane_with_another_sub_type_says_no(self):
+        info = {"color_black": True, "material": "PLA Matte"}
+        assert self._says("", info, sub_type="Silk") is False
+
+    def test_a_record_with_no_sub_type_says_no(self):
+        assert self._says("", {"color_black": True, "material": "PLA"}) is False
+
+
+class TestUnitToolLoaded:
+    def test_a_slot_mapped_lane_in_the_toolhead_is_loaded(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.lanes["lane2"].tool_loaded = True
+        assert bambu_mod._unit_tool_loaded(unit) is True
+
+    def test_no_lane_in_the_toolhead_is_not_loaded(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert bambu_mod._unit_tool_loaded(unit) is False
+
+    def test_a_loaded_lane_with_no_slot_does_not_count(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].tool_loaded = True
+        monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        assert bambu_mod._unit_tool_loaded(unit) is False
+
+    def test_a_failing_lookup_is_not_loaded(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].tool_loaded = True
+
+        def _broken(lane: Any) -> int:
+            raise RuntimeError("slot map rebuilding")
+        monkeypatch.setattr(unit, "_slot_of", _broken)
+        assert bambu_mod._unit_tool_loaded(unit) is False
+
+
+class TestLaneInToolhead:
+    def test_a_tool_loaded_lane_is_returned(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.lanes["lane2"].tool_loaded = True
+        assert bambu_mod._lane_in_toolhead(unit) is unit.lanes["lane2"]
+
+    @pytest.mark.parametrize("status", [AFCLaneState.TOOL_LOADED, AFCLaneState.TOOL_LOADING,
+                                        AFCLaneState.TOOL_UNLOADING])
+    def test_a_lane_by_its_status_is_returned(self, status):
+        unit = SimpleNamespace(lanes={"lane1": SimpleNamespace(tool_loaded=False,
+                                                               status=status)})
+        assert bambu_mod._lane_in_toolhead(unit) is unit.lanes["lane1"]
+
+    def test_a_lane_only_loaded_to_its_hub_is_not_in_a_toolhead(self):
+        unit = SimpleNamespace(lanes={"lane1": SimpleNamespace(
+            tool_loaded=False, status=AFCLaneState.LOADED)})
+        assert bambu_mod._lane_in_toolhead(unit) is None
+
+    def test_an_unreadable_lane_list_is_none(self):
+        unit = SimpleNamespace(lanes=None)
+        assert bambu_mod._lane_in_toolhead(unit) is None
+
+
+class TestMono:
+    def test_the_reactors_time(self):
+        assert bambu_mod._mono(SimpleNamespace(reactor=FakeReactor(now=42.5))) == 42.5
+
+    def test_no_reactor_is_zero(self):
+        assert bambu_mod._mono(object()) == 0.0
+
+    def test_a_reactor_without_a_clock_is_zero(self):
+        assert bambu_mod._mono(SimpleNamespace(reactor=SimpleNamespace(monotonic=5.0))) == 0.0
+
+
+class TestRefuseWhilePrinting:
+    @pytest.mark.parametrize("state", ["printing", "paused"])
+    def test_an_active_print_refuses(self, state):
+        printer = make_printer(print_state=state)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            bambu_mod._refuse_while_printing(printer, printer.reactor, FakeGcmd(), "AFC_X")
+        assert str(exc.value) == (
+            f"AFC_X: not while a print is active (print_stats state={state})")
+
+    def test_an_idle_printer_does_not_refuse(self):
+        printer = make_printer(print_state="standby")
+        assert bambu_mod._refuse_while_printing(
+            printer, printer.reactor, FakeGcmd(), "AFC_X") is None
+
+    def test_no_print_stats_does_not_refuse(self):
+        printer = make_printer()
+        del printer._objects["print_stats"]
+        assert bambu_mod._refuse_while_printing(
+            printer, printer.reactor, FakeGcmd(), "AFC_X") is None
+
+    def test_an_unreadable_print_stats_does_not_refuse(self):
+        printer = make_printer(print_state="printing")
+        assert bambu_mod._refuse_while_printing(
+            printer, None, FakeGcmd(), "AFC_X") is None
+
+
+class TestBambuBufferADCInit:
+    def test_the_pin_is_bound_with_no_consumer(self):
+        chip = _bambu_chip_of(make_bambu_unit())
+        adc = _BambuBufferADC(chip)
+        assert (adc._chip, adc._callback) == (chip, None)
+
+
+class TestBambuBufferADCSetupAdcSample:
+    def test_any_timing_is_accepted_and_ignored(self):
+        adc = _BambuBufferADC(_bambu_chip_of(make_bambu_unit()))
+        assert adc.setup_adc_sample(0.1, 8, sample_time=0.001) is None
+        assert adc._callback is None
+
+
+class TestBambuBufferADCSetupMinmax:
+    def test_any_range_is_accepted_and_ignored(self):
+        adc = _BambuBufferADC(_bambu_chip_of(make_bambu_unit()))
+        assert adc.setup_minmax(0.001, 8, minval=0.0, maxval=1.0) is None
+        assert adc._callback is None
+
+
+class TestBambuBufferADCGetMcu:
+    def test_the_pin_lives_on_the_primary_mcu(self):
+        unit = make_bambu_unit()
+        adc = _BambuBufferADC(_bambu_chip_of(unit))
+        assert adc.get_mcu() is unit.printer.mcu
+
+
+class TestBambuBufferADCPush:
+    def test_a_sample_reaches_the_consumer(self):
+        got: List[float] = []
+        adc = _BambuBufferADC(_bambu_chip_of(make_bambu_unit()))
+        adc.setup_adc_callback(0.1, got.append)
+        adc.push(0.25)
+        assert got == [0.25]
+
+    def test_push_with_no_consumer_delivers_nothing(self):
+        adc = _BambuBufferADC(_bambu_chip_of(make_bambu_unit()))
+        adc.push(0.5)
+        # Nothing is buffered: a consumer added later sees only later pushes.
+        got: List[float] = []
+        adc.setup_adc_callback(0.1, got.append)
+        adc.push(0.9)
+        assert got == [0.9]
+
+
+class TestBambuBufferChipInit:
+    def test_the_chip_registers_and_waits_for_ready(self):
+        printer = make_printer()
+        stub = SimpleNamespace(printer=printer, scout_stub=True)
+        chip = _BambuBufferChip(stub, "buf_a", report_time=0.25)
+        assert (chip.printer, chip._unit, chip._units) == (printer, stub, [])
+        assert (chip._name, chip._report_time, chip._pins, chip._timer) == (
+            "buf_a", 0.25, [], None)
+        assert printer.lookup_object("pins").register_chip.call_args.args == ("buf_a", chip)
+        assert printer._event_handlers["klippy:ready"][-1] == chip._start
+
+
+class TestBambuBufferChipStart:
+    def test_the_timer_starts_once(self):
+        unit = make_bambu_unit()
+        chip = _bambu_chip_of(unit)
+        reactor = unit.printer.reactor
+        before = list(reactor.timers)
+        chip._start()
+        timer = chip._timer
+        assert reactor.timers == before + [timer]
+        assert (timer.callback, timer.waketime) == (chip._update, reactor.NOW)
+        chip._start("again")
+        assert chip._timer is timer
+        assert reactor.timers == before + [timer]
+
+
+class TestBridgeLogTag:
+    def test_the_first_master_has_no_tag(self, monkeypatch):
+        monkeypatch.setattr(bambu_bridge_mod, "_BRIDGES", {})
+        assert bambu_mod._bridge_log_tag("/dev/ttyACM0") == ""
+
+    @pytest.mark.parametrize("port,tag", [
+        ("/dev/serial/by-id/usb-Bambu_Bridge-if00", "usb-Bambu_Bridge-if00"),
+        ("tcp://bridge.local:3333", "bridge_local_3333"),
+        ("/dev/serial/by-id/usb-a-very-long-bridge-name-if00", "ry-long-bridge-name-if00"),
+        ("/dev/...", "alt"),
+    ])
+    def test_a_later_master_is_named_by_its_port(self, monkeypatch, port, tag):
+        monkeypatch.setattr(bambu_bridge_mod, "_BRIDGES", {"first": object()})
+        assert bambu_mod._bridge_log_tag(port) == tag
+
+
+class TestLoadConfigPrefix:
+    def test_the_section_builds_a_unit(self):
+        cfg = unit_config("Bambu_AMS_7")
+        unit = bambu_mod.load_config_prefix(cfg)
+        assert isinstance(unit, afcBambuAMS)
+        assert unit.name == "Bambu_AMS_7"
+
+
+
+class TestAfcBambuAMSSyncPathload:
+    def test_pathload_is_sent_on_change_only(self, monkeypatch):
+        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
+        lane = next(iter(unit.lanes.values()))
+        unit._pathload_sent = 0
+        afcBambuAMS._sync_pathload(unit)
+        assert unit._bridge.sent == []
+        lane.tool_loaded = True
+        afcBambuAMS._sync_pathload(unit)
+        afcBambuAMS._sync_pathload(unit)
+        assert unit._bridge.sent == [{"cmd": "pathload", "unit": 0, "on": 1}]
+        lane.tool_loaded = False
+        afcBambuAMS._sync_pathload(unit)
+        assert unit._bridge.sent[-1] == {"cmd": "pathload", "unit": 0, "on": 0}
+        assert len(unit._bridge.sent) == 2
+
+    def test_pathload_waits_for_the_bindings(self, monkeypatch):
+        # Before the connect bindings carry it, nothing is known to be sent.
+        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
+        next(iter(unit.lanes.values())).tool_loaded = True
+        afcBambuAMS._sync_pathload(unit)
+        assert unit._bridge.sent == []
+
+    def test_a_failed_pathload_send_is_retried(self, monkeypatch):
+        unit = TestAfcBambuAMSMaybeAutoScan._unit(monkeypatch)
+        next(iter(unit.lanes.values())).tool_loaded = True
+        unit._pathload_sent = 0
+        unit._bridge.raising["send"] = RuntimeError("port closed")
+        afcBambuAMS._sync_pathload(unit)
+        assert unit._pathload_sent == 0
+        del unit._bridge.raising["send"]
+        afcBambuAMS._sync_pathload(unit)
+        assert unit._bridge.sent == [{"cmd": "pathload", "unit": 0, "on": 1}]
+        assert unit._pathload_sent == 1
+
+
+class TestAfcBambuAMSGripBackOff:
+    def test_a_bmcu_is_told_the_back_off_length_first(self, monkeypatch):
+        # It keeps the last length it was sent, an unload's whole path for one.
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        _as_bmcu(unit, bridge)
+        unit._grip_back_off(lane, lane.extruder_obj, "callback")
+        told = {"cmd": "raw", "hex": _bmcu_pull_back_hex(50), "us": 100000}
+        assert bridge.sent.index(told) < bridge.sent.index(_Grip.BACK)
+
+    def test_a_toolhead_that_cannot_wait_is_swallowed(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        unit.afc.toolhead.wait_moves = Recorder(raises=RuntimeError("shutdown"))
+        unit._grip_back_off(lane, lane.extruder_obj, "callback")
+        assert unit.afc.toolhead.wait_moves.call_count == 1
+        assert bridge.sent[-1] == {"cmd": "stop"}
+
+
+class TestAfcBambuAMSBoxedGripCheck:
+    def test_a_drop_during_the_push_is_a_grip(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        _p6_at(unit, 100.5, lambda: setattr(bridge, "status",
+                                            _Grip._frame(70)))
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.92, 0)) is None
+        assert unit.reactor.now == pytest.approx(100.5, abs=0.06)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: the extruder took lane1: the "
+                      "buffer dropped 0.22 from 0.92 0.5s into the push")]
+
+    def test_the_buffer_need_not_drain(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        _p6_at(unit, 101.0, lambda: setattr(bridge, "status",
+                                            _Grip._frame(76)))
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.92, 0)) is None
+
+    def test_the_drop_counts_from_the_highest_reading(self, monkeypatch):
+        # The unit's own push can compress it further after the arrival.
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        bridge.status = _Grip._frame(80)
+        _p6_at(unit, 100.3, lambda: setattr(bridge, "status",
+                                            _Grip._frame(96)))
+        _p6_at(unit, 100.6, lambda: setattr(bridge, "status",
+                                            _Grip._frame(79)))
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.80, 0)) is None
+        assert unit.reactor.now == pytest.approx(100.6, abs=0.06)
+
+    def test_a_refill_is_a_grip(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+
+        def refill() -> None:
+            bridge.refill_seq = 4
+            bridge.refill = (0.10, 0.73, 49.0)
+        bridge.refill_seq = 3
+        _p6_at(unit, 100.4, refill)
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.92, 3)) is None
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: the extruder took lane1: the "
+                      "AMS refilled its buffer (49mm) 0.4s into the push")]
+
+    def test_a_buffer_that_never_drops_fails(self, monkeypatch):
+        # A wobble is not a pull.
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        _p6_at(unit, 101.0, lambda: setattr(bridge, "status",
+                                            _Grip._frame(85)))
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.92, 0)) == _Grip.UNFELT
+        # 72mm at 25mm/s, plus GRIP_WAIT_S.
+        assert unit.reactor.now == pytest.approx(105.88, abs=0.06)
+        assert unit.logger.messages == []
+
+    def test_no_reading_at_the_arrival_is_not_judged(self, monkeypatch):
+        unit, lane, _ = _Grip._unit(monkeypatch)
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (None, 0)) is None
+        assert unit.reactor.now == 100.0
+
+    def test_with_fault_detect_off_it_is_not_judged(self, monkeypatch):
+        unit, lane, _ = _Grip._unit(monkeypatch)
+        unit.fault_detect = False
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.92, 0)) is None
+        assert unit.reactor.now == 100.0
+
+    def test_a_short_advance_is_not_judged(self, monkeypatch):
+        unit, lane, _ = _Grip._unit(monkeypatch)
+        lane.extruder_obj.tool_stn = 8.0
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.92, 0)) is None
+
+    def test_a_dead_link_is_not_judged(self, monkeypatch):
+        # Its last frame is frozen, not a buffer that held still.
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        bridge.connected = False
+        assert unit._boxed_grip_check(lane, lane.extruder_obj,
+                                      (0.92, 0)) is None
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: no grip check for lane1: the "
+                      "link to the bridge is down")]
+
+    def test_a_link_that_cannot_be_read_is_not_judged(self, monkeypatch):
+        unit, lane, bridge = _Grip._unit(monkeypatch)
+        bridge.is_connected = Recorder(raises=RuntimeError("torn"))
+        assert unit._boxed_grip_check(lane, lane.extruder_obj, (0.92, 0)) is None
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: no grip check for lane1: the link to the bridge is down")]
+
+    def test_a_buffer_that_cannot_be_read_never_drops(self, monkeypatch):
+        unit, lane, _bridge = _Grip._unit(monkeypatch)
+        monkeypatch.setattr(unit, "fps_buffer_value", lambda: None)
+        assert unit._boxed_grip_check(lane, lane.extruder_obj, (0.92, 0)) == _Grip.UNFELT
+
+
+class TestAfcBambuAMSTakeFirmware:
+    def test_a_bmcu_turns_both_off_and_tells_the_bridge(self, monkeypatch):
+        unit = _Bmcu._built(monkeypatch)
+        unit.take_firmware(*_Bmcu.BMCU)
+        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
+        assert unit._bridge.sent == [{"cmd": "capen", "unit": 0, "on": 0}]
+        assert unit.logger.messages == [_Bmcu.OFF_BOTH]
+
+    def test_the_overrides_keep_what_they_set(self, monkeypatch):
+        unit = _Bmcu._built(monkeypatch, measure_on_insert="True", auto_scan="True")
+        unit.take_firmware(*_Bmcu.BMCU)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_a_section_of_its_own_keeps_what_it_sets(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, lanes=(), model="ams1",
+                        values={"measure_on_insert": True})
+        unit.take_firmware(*_Bmcu.BMCU)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, False)
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [_Bmcu.OFF_SCAN]
+
+    @pytest.mark.parametrize("version, model", [("00.00.06.49", "AMS08"),
+                                                ("11.00.00.01", "N3F05")])
+    def test_any_other_unit_keeps_them(self, monkeypatch, version, model):
+        unit = _Bmcu._built(monkeypatch)
+        unit.take_firmware(version, model)
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_a_unit_read_after_a_bmcu_gets_them_back(self, monkeypatch):
+        unit = _Bmcu._built(monkeypatch)
+        unit.take_firmware(*_Bmcu.BMCU)
+        unit._bridge.sent.clear()
+        unit.logger.messages.clear()
+        unit.take_firmware("00.00.06.49", "AMS08")
+        assert (unit.measure_on_insert, unit.auto_scan) == (True, True)
+        assert unit._bridge.sent == [{"cmd": "capen", "unit": 0, "on": 1}]
+        assert unit.logger.messages == []
+
+    def test_a_bridge_that_refuses_the_setting_is_logged(self, monkeypatch):
+        unit = _Bmcu._built(monkeypatch)
+        unit._bridge.raising["send"] = RuntimeError("closed")
+        unit.take_firmware(*_Bmcu.BMCU)
+        assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
+        assert unit.logger.messages == [
+            _Bmcu.OFF_BOTH,
+            ("debug", "Bambu_AMS_1: measure_on_insert not sent: RuntimeError('closed')")]
+
+
+class TestAfcBambuAMSHoldOdomStart:
+    def test_another_unit_starts_from_its_reading_at_the_start(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, model="ams1",
+                        bridge=FakeBridge(status=_p6_frame(odom=40, seltray=0)))
+        unit._hold_odom_start(unit.lanes["lane1"])
+        assert (unit._load_odom_held, unit._load_odom_start) == (None, 40.0)
+
+
+class TestAfcBambuAMSPressToGears:
+    def test_it_presses_on_past_the_sensor_until_its_own_buffer_stops_it(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=2000, seltray=0))
+        unit = _Bmcu._bmcu(monkeypatch, bridge=bridge)
+        t0 = unit.reactor.now
+        _p6_at(unit, t0 + 0.15, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2030, seltray=0)))
+        _p6_at(unit, t0 + 0.35, lambda: setattr(
+            bridge, "status", _p6_frame(odom=2060, seltray=0)))
+        assert unit._press_to_gears(unit.lanes["lane1"]) == 60.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1 pressed 60mm past the toolhead sensor, stopped on its "
+                      "own buffer")]
+
+    def test_its_press_stops_at_the_limit(self, monkeypatch):
+        bridge = FakeBridge(status=_p6_frame(odom=2000, seltray=0))
+        unit = _Bmcu._bmcu(monkeypatch, bridge=bridge)
+        t0 = unit.reactor.now
+        for i in range(1, 8):
+            _p6_at(unit, t0 + 0.15 * i, lambda mm=2000 + 25 * i: setattr(
+                bridge, "status", _p6_frame(odom=mm, seltray=0)))
+        assert unit._press_to_gears(unit.lanes["lane1"]) == 100.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1 pressed 100mm past the toolhead sensor, stopped at the "
+                      "100mm limit")]
+
+    def test_no_odometer_means_no_press(self, monkeypatch):
+        unit = _Bmcu._bmcu(monkeypatch, bridge=FakeBridge(status=_p6_frame(odom=2000, seltray=255)))
+        assert unit._press_to_gears(unit.lanes["lane1"]) is None
+        assert unit.logger.messages == []
+
+    def test_a_feed_still_moving_at_the_cap_stops_there(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        reads = iter([0.0, None, 10.0, 20.0])
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: next(reads))
+        monkeypatch.setattr(bambu_mod, "BMCU_PRESS_MAX_S", 0.25)
+        assert unit._press_to_gears(unit.lanes["lane1"]) == 20.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1 pressed 20mm past the toolhead sensor, stopped "
+                      "after 0s")]
+
+
+class TestAfcBambuAMSWaitBmcuPullBack:
     def test_a_pull_back_of_the_whole_length_ends_when_its_odometer_stops(self, monkeypatch):
-        unit, lane, bridge = self._stepping(monkeypatch, [1611.0])
+        unit, lane, bridge = _Bmcu._stepping(monkeypatch, [1611.0])
         unit.retract(lane, 1611)
         t0 = unit.reactor.now
         unit._wait_bmcu_pull_back(lane, 2800.0, 42.0)
@@ -33014,15 +35413,26 @@ class TestAfcBambuAMSBmcu:
 
     def test_a_pull_back_that_turns_into_a_feed_ends_the_wait(self, monkeypatch):
         # Pulled past its own lane switch, a BMCU feeds forward to find the filament again.
-        unit, lane, bridge = self._stepping(monkeypatch, [88.0], forward=2000.0)
+        unit, lane, bridge = _Bmcu._stepping(monkeypatch, [88.0], forward=2000.0)
         unit.retract(lane, 1611)
         t0 = unit.reactor.now
         unit._wait_bmcu_pull_back(lane, 2800.0, 42.0)
         assert unit.reactor.now - t0 < 1.5
         assert unit.logger.messages == [("debug", "Bambu_AMS_1: lane1 pulled back 88mm")]
 
+    def test_an_odometer_that_cannot_be_read_says_nothing(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        lane = unit.lanes["lane1"]
+        step = Recorder(result=(None, None))
+        monkeypatch.setattr(unit, "_wait_pull_back_step", step)
+        unit._wait_bmcu_pull_back(lane, 2800.0, 42.0)
+        assert step.calls == [((lane,), {"max_s": 42.0, "start_s": 10.0})]
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSPullBackInSteps:
     def test_it_is_asked_again_until_the_whole_length_is_back(self, monkeypatch):
-        unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 10)
+        unit, lane, bridge = _Bmcu._stepping(monkeypatch, [200.0] * 10)
         unit.retract(lane, 1611)
         assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 1600.0
         assert [f["mm"] for f in bridge.sent if f["cmd"] == "retract"] == [
@@ -33031,7 +35441,7 @@ class TestAfcBambuAMSBmcu:
             "debug", "Bambu_AMS_1: lane1 pulled back 1600 of 1611mm in 8 pull back(s)")
 
     def test_it_stops_at_its_own_lane_sensor(self, monkeypatch):
-        unit, lane, bridge = self._stepping(monkeypatch, [200.0, 200.0, 5.0, 200.0])
+        unit, lane, bridge = _Bmcu._stepping(monkeypatch, [200.0, 200.0, 5.0, 200.0])
         unit.retract(lane, 1611)
         assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 405.0
         assert len([f for f in bridge.sent if f["cmd"] == "retract"]) == 3
@@ -33039,7 +35449,7 @@ class TestAfcBambuAMSBmcu:
             "debug", "Bambu_AMS_1: lane1 pulled back 405mm, to the BMCU's own lane sensor")
 
     def test_a_unit_fed_forward_again_is_not_asked_again(self, monkeypatch):
-        unit, lane, bridge = self._stepping(monkeypatch, [200.0] * 3, forward=200.0)
+        unit, lane, bridge = _Bmcu._stepping(monkeypatch, [200.0] * 3, forward=200.0)
         unit.retract(lane, 1611)
         assert unit._pull_back_in_steps(lane, 1611, 2800.0, "callback") == 200.0
         assert len([f for f in bridge.sent if f["cmd"] == "retract"]) == 1
@@ -33047,21 +35457,5200 @@ class TestAfcBambuAMSBmcu:
             ("warning", "Bambu_AMS_1: the BMCU fed lane1 forward again after pulling it back "
                         "200mm. Bridge firmware AFC-3.05 or later stops that.")]
 
-    def test_a_load_starts_where_it_first_reads_the_lane(self, monkeypatch):
-        bridge = FakeBridge(status=_p6_frame(odom=0, seltray=255))
-        unit = self._bmcu(monkeypatch, bridge=bridge, sensor=[False] * 20 + [True])
-        lane = unit.lanes["lane1"]
-        unit._load_odom_start = unit._feed_odom_mm(lane)      # as the load takes it
-        _p6_at(unit, 100.2, lambda: setattr(
-            bridge, "status", _p6_frame(odom=2500, seltray=0)))
-        _p6_at(unit, 100.6, lambda: setattr(
-            bridge, "status", _p6_frame(odom=4000, seltray=0)))
-        assert unit._feed_until_sensor(lane, 5.0) is True
-        assert (unit._load_odom_start, unit._load_odom_at_sensor) == (2500.0, 4000.0)
-        assert unit._path_measurement() == (1500.0, "odometer")
+    @staticmethod
+    def _steps(monkeypatch: pytest.MonkeyPatch, steps: Sequence[Tuple[Any, Any]]
+               ) -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: a unit whose pull backs end as ``steps`` say, and lane1"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        ends = iter(steps)
+        monkeypatch.setattr(unit, "_wait_pull_back_step", lambda _lane: next(ends))
+        monkeypatch.setattr(unit, "select_lane", Recorder())
+        monkeypatch.setattr(unit, "retract", Recorder())
+        return unit, unit.lanes["lane1"]
+
+    def test_an_odometer_that_cannot_be_read_pulls_back_nothing(self, monkeypatch):
+        unit, lane = self._steps(monkeypatch, [(None, None)])
+        assert unit._pull_back_in_steps(lane, 1611, 0.0, "callback") == 0.0
+        assert unit.retract.calls == []
+        assert unit.logger.messages == []
+
+    def test_it_stops_asking_after_the_most_pull_backs(self, monkeypatch):
+        # 100mm a pull back: after 12 the unit has given 1200 of 10000mm.
+        steps = [(-100.0 * k, -100.0 * k) for k in range(1, 13)]
+        unit, lane = self._steps(monkeypatch, steps)
+        assert unit._pull_back_in_steps(lane, 10000, 0.0, "callback") == 1200.0
+        assert unit.select_lane.calls == [((lane,), {"gcmd": "callback"})] * 11
+        assert unit.retract.calls == [((lane, 10000 - 100.0 * k), {}) for k in range(1, 12)]
         assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: feeding lane1 to sensor (kick 1); letting the AMS run its "
-                      "own retry"),
-            ("debug", "Bambu_AMS_1: lane1 pressed 0mm past the toolhead sensor, stopped on its "
-                      "own buffer"),
-            ("debug", "Bambu_AMS_1: lane1 reached the toolhead sensor after 1 feed kick(s)")]
+            ("debug", f"Bambu_AMS_1: lane1 pulled back {100 * k} of 10000mm; asking the BMCU "
+                      f"for the rest (pull back {k + 1})") for k in range(1, 12)] + [
+            ("debug", "Bambu_AMS_1: lane1 pulled back 1200 of 10000mm in 12 pull back(s)")]
+
+class TestAfcBambuAMSGcmdLaneSlot:
+    def test_a_mapped_lane_gives_its_slot(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit._gcmd_lane_slot("AFC_X", FakeGcmd(), "lane2") == (unit.lanes["lane2"], 1)
+
+    def test_a_lane_not_on_the_unit_is_refused_with_its_lanes(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit._gcmd_lane_slot("AFC_X", FakeGcmd(), "lane9")
+        assert str(exc.value) == (
+            "AFC_X: lane 'lane9' not on unit Bambu_AMS_1 (lanes: lane1, lane2)")
+
+    def test_a_unit_with_no_lanes_says_none(self):
+        unit = make_bambu_unit()
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit._gcmd_lane_slot("AFC_X", FakeGcmd(), "lane9")
+        assert str(exc.value) == "AFC_X: lane 'lane9' not on unit Bambu_AMS_1 (lanes: none)"
+
+    def test_no_bridge_is_refused(self):
+        unit = make_bambu_unit(lanes=["lane1"], offline=True)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit._gcmd_lane_slot("AFC_X", FakeGcmd(), "lane1")
+        assert str(exc.value) == "AFC_X: bridge not connected for Bambu_AMS_1"
+
+    def test_an_unmapped_lane_is_refused(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit._gcmd_lane_slot("AFC_X", FakeGcmd(), "lane1")
+        assert str(exc.value) == "AFC_X: lane1 is not mapped to an AMS slot"
+
+
+class TestAfcBambuAMSCmdAFCBambuPrime:
+    def test_the_prime_is_sent_for_the_lanes_bay(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        gcmd = FakeGcmd({"LANE": "lane2"})
+        unit.cmd_AFC_BAMBU_PRIME(gcmd)
+        assert unit._bridge.sent == [{"cmd": "prime", "unit": 0, "slot": 1}]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_PRIME: sent feeder-only prime (~2s, reader dormant) to "
+                             "lane2 (slot 1) on Bambu_AMS_1")]
+
+    def test_an_unknown_lane_sends_nothing(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        with pytest.raises(BambuPrinter.command_error):
+            unit.cmd_AFC_BAMBU_PRIME(FakeGcmd({"LANE": "lane9"}))
+        assert unit._bridge.sent == []
+
+
+class TestAfcBambuAMSCmdAFCBambuFollower:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch) -> Tuple[afcBambuAMS, Recorder]:
+        """:return tuple: a unit with lane1, every follower latch set, and its engage recorder"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        engage = Recorder()
+        monkeypatch.setattr(unit, "_engage_follower", engage)
+        unit._follow_manual_off = True
+        unit._follow_fault_hold = True
+        unit._auto_recover_armed = True
+        unit._follow_fault_saw_pause = True
+        return unit, engage
+
+    def test_enable_clears_the_latches_and_engages(self, monkeypatch):
+        unit, engage = self._unit(monkeypatch)
+        gcmd = FakeGcmd({"LANE": "lane1"})
+        unit.cmd_AFC_BAMBU_FOLLOWER(gcmd)
+        assert (unit._follow_manual_off, unit._follow_fault_hold, unit._auto_recover_armed,
+                unit._follow_fault_saw_pause) == (False, False, False, False)
+        assert engage.calls == [((unit.lanes["lane1"], gcmd), {})]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_FOLLOWER: engaged follower (mode:4) for lane1 on "
+                             "Bambu_AMS_1; LED should flash. If it stays solid, the tray did "
+                             "not reach mode:4.")]
+
+    def test_disable_latches_it_off_and_drops_the_assist(self, monkeypatch):
+        unit, engage = self._unit(monkeypatch)
+        unit._follow_manual_off = False
+        gcmd = FakeGcmd({"LANE": "lane1", "ENABLE": 0})
+        unit.cmd_AFC_BAMBU_FOLLOWER(gcmd)
+        assert unit._follow_manual_off is True
+        assert unit._follow_fault_hold is True
+        assert engage.calls == []
+        assert unit._bridge.sent == [{"cmd": "assist", "unit": 0, "slot": 0, "on": False}]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_FOLLOWER: stopped follower for lane1 on Bambu_AMS_1; "
+                             "LED should go solid. Stays off until AFC_BAMBU_FOLLOWER "
+                             "LANE=lane1 ENABLE=1 or the next load.")]
+
+
+class TestAfcBambuAMSCmdAFCBambuArrival:
+    @staticmethod
+    def _unit() -> afcBambuAMS:
+        """:return afcBambuAMS: a unit at a 1s assist delay, stop handoff, 0.5 buffer"""
+        unit = make_bambu_unit()
+        unit.arrival_assist_delay_s = 1.0
+        unit.arrival_handoff = "stop"
+        unit.arrival_buffer = 0.5
+        return unit
+
+    def test_no_parameters_reports(self):
+        unit = self._unit()
+        gcmd = FakeGcmd()
+        unit.cmd_AFC_BAMBU_ARRIVAL(gcmd)
+        assert (unit.arrival_assist_delay_s, unit.arrival_handoff, unit.arrival_buffer) == (
+            1.0, "stop", 0.5)
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_ARRIVAL Bambu_AMS_1: assist-delay=1.00s (the printer "
+                             "waits ~4s), handoff=stop, buffer=0.50")]
+
+    @pytest.mark.parametrize("params,want", [
+        ({"ASSIST": 2.5}, (2.5, "stop", 0.5)),
+        ({"MODE": " Printer "}, (1.0, "printer", 0.5)),
+        ({"BUFFER": 0.75}, (1.0, "stop", 0.75)),
+    ], ids=["assist", "mode", "buffer"])
+    def test_each_parameter_alone_changes_its_value(self, params, want):
+        unit = self._unit()
+        gcmd = FakeGcmd(params)
+        unit.cmd_AFC_BAMBU_ARRIVAL(gcmd)
+        assert (unit.arrival_assist_delay_s, unit.arrival_handoff, unit.arrival_buffer) == want
+        assert gcmd.messages == [
+            ("respond_info", f"AFC_BAMBU_ARRIVAL Bambu_AMS_1: assist-delay={want[0]:.2f}s (the "
+                             f"printer waits ~4s), handoff={want[1]}, buffer={want[2]:.2f}  "
+                             f"(runtime only)")]
+
+    def test_an_unknown_mode_is_refused(self):
+        unit = self._unit()
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_ARRIVAL(FakeGcmd({"MODE": "Later"}))
+        assert str(exc.value) == "MODE=later is not stop or printer"
+        assert unit.arrival_handoff == "stop"
+
+
+class TestAfcBambuAMSCmdAFCBambuRecover:
+    def test_the_lane_is_reeled_back_and_reset(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        recover = Recorder()
+        monkeypatch.setattr(unit, "_recover_to_bay", recover)
+        gcmd = FakeGcmd({"LANE": "lane1"})
+        unit.cmd_AFC_BAMBU_RECOVER(gcmd)
+        assert recover.calls == [((unit.lanes["lane1"], gcmd), {})]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_RECOVER: stopping and reeling lane1 back to the bay..."),
+            ("respond_info", "AFC_BAMBU_RECOVER: lane1 reset. If a load still stalls the "
+                             "feeder, the bay filament tip is jammed -- open the AMS, trim the "
+                             "tip, and reinsert.")]
+
+
+class TestAfcBambuAMSCmdAFCBambuSaveids:
+    @staticmethod
+    def _unit(answer: Optional[tuple] = ("written", 2), *, printing: bool = False,
+              bridge: Optional[FakeBridge] = None) -> afcBambuAMS:
+        """
+        :param answer: the idsave answer the bridge records once it is sent anything
+        :param printing: a print is running
+        :param bridge: the bridge to use; a new FakeBridge when None
+        :return afcBambuAMS: the unit
+        """
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            if frame["cmd"] in ("idwipe", "idsave"):
+                br._last_idsave = answer
+        bridge = bridge or FakeBridge(on_send=on_send)
+        printer = make_printer(print_state="printing" if printing else None)
+        return make_bambu_unit(printer=printer, bridge=bridge,
+                               values={"unit_uid": "0123456789ABCDEF01234567"})
+
+    def test_a_print_refuses(self):
+        unit = self._unit(printing=True)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd())
+        assert str(exc.value) == (
+            "AFC_BAMBU_SAVEIDS: not while a print is active (print_stats state=printing)")
+        assert unit._bridge.sent == []
+
+    def test_no_bridge_refuses(self):
+        unit = make_bambu_unit(offline=True)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd())
+        assert str(exc.value) == "AFC_BAMBU_SAVEIDS: bridge not connected"
+
+    def test_the_ids_are_stored_and_klipper_restarts(self):
+        unit = self._unit()
+        unit._bridge._last_idsave = ("stale", 9)
+        gcmd = FakeGcmd()
+        unit.cmd_AFC_BAMBU_SAVEIDS(gcmd)
+        assert unit._bridge.sent == [
+            {"cmd": "bind", "uid": "0123456789ABCDEF01234567", "idx": 0, "m": 1},
+            {"cmd": "idsave"}, {"cmd": "reset"}]
+        assert unit.gcode.messages == [
+            ("respond_info", "AFC_BAMBU_SAVEIDS: 2 unit identities stored"),
+            ("respond_info", "AFC_BAMBU_SAVEIDS: Pico rebooting onto the stored identities; "
+                             "restarting Klipper onto the result.")]
+        assert unit.gcode.scripts == ["FIRMWARE_RESTART"]
+
+    def test_wipe_erases_them(self):
+        unit = self._unit(("wiped", 0))
+        unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd({"WIPE": 1, "RESET": 0}))
+        assert unit._bridge.sent == [{"cmd": "idwipe"}]
+        assert unit.gcode.messages == [
+            ("respond_info", "AFC_BAMBU_SAVEIDS: 0 unit identities ERASED"),
+            ("respond_info", "AFC_BAMBU_SAVEIDS: RESET=0 -- they take effect at the next "
+                             "power-up.")]
+        assert unit.gcode.scripts == []
+
+    def test_an_unchanged_record_is_already_stored(self):
+        unit = self._unit(("same", 1))
+        unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd({"RESTART": 0}))
+        assert unit._bridge.sent[-1] == {"cmd": "reset"}
+        assert unit.gcode.messages == [
+            ("respond_info", "AFC_BAMBU_SAVEIDS: 1 unit identities already stored"),
+            ("respond_info", "AFC_BAMBU_SAVEIDS: Pico rebooting; RESTART=0, so the bridge "
+                             "stays offline until you restart Klipper.")]
+        assert unit.gcode.scripts == []
+
+    def test_no_answer_in_5s_changes_nothing(self):
+        unit = self._unit(None)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd({"WIPE": 1}))
+        assert str(exc.value) == ("AFC_BAMBU_SAVEIDS: the bridge never answered; nothing was "
+                                  "changed and the Pico was NOT rebooted")
+        assert unit.reactor.now >= 105.0
+        assert unit._bridge.sent == [{"cmd": "idwipe"}]
+
+    def test_a_bridge_without_a_lock_is_never_heard(self):
+        bridge = FakeBridge()
+        bridge._lock = None
+        bridge._last_idsave = ("written", 1)
+        unit = self._unit(bridge=bridge)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd({"WIPE": 1}))
+        assert str(exc.value) == ("AFC_BAMBU_SAVEIDS: the bridge never answered; nothing was "
+                                  "changed and the Pico was NOT rebooted")
+
+    def test_a_failed_store_is_refused(self):
+        unit = self._unit(("failed", 0))
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd())
+        assert str(exc.value) == (
+            "AFC_BAMBU_SAVEIDS: the bridge could not store the identities; the Pico was NOT "
+            "rebooted. The chain will keep enrolling from announce order.")
+        assert {"cmd": "reset"} not in unit._bridge.sent
+
+    def test_a_failed_reset_is_refused(self):
+        unit = self._unit()
+        sent = unit._bridge.on_send
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            sent(br, frame)
+            if frame["cmd"] == "idsave":
+                br.raising["send"] = RuntimeError("port closed")
+        unit._bridge.on_send = on_send
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_SAVEIDS(FakeGcmd())
+        assert str(exc.value) == "AFC_BAMBU_SAVEIDS: reset failed: port closed"
+        assert unit.gcode.scripts == []
+
+
+class TestAfcBambuAMSResolveUf2:
+    def test_an_absolute_path_is_kept(self):
+        unit = make_bambu_unit()
+        assert unit._resolve_uf2("/opt/fw/bridge.uf2") == "/opt/fw/bridge.uf2"
+
+    def test_a_relative_path_is_inside_the_config_directory(self):
+        unit = make_bambu_unit()
+        unit.printer.start_args = {"config_file": "/home/pi/cfg/printer.cfg"}
+        assert unit._resolve_uf2("fw/./bridge.uf2") == "/home/pi/cfg/fw/bridge.uf2"
+
+    def test_a_path_leaving_the_config_directory_is_refused(self):
+        unit = make_bambu_unit()
+        unit.printer.start_args = {"config_file": "/home/pi/cfg/printer.cfg"}
+        with pytest.raises(ValueError) as exc:
+            unit._resolve_uf2("../secret.uf2")
+        assert str(exc.value) == "../secret.uf2 is outside the config directory"
+
+    @pytest.mark.parametrize("start_args", [{}, None], ids=["no-config-file", "unreadable"])
+    def test_without_a_config_file_the_default_directory_is_used(self, monkeypatch,
+                                                                 start_args):
+        monkeypatch.setenv("HOME", "/home/klipper")
+        unit = make_bambu_unit()
+        unit.printer.start_args = start_args
+        assert unit._resolve_uf2("bridge.uf2") == "/home/klipper/printer_data/config/bridge.uf2"
+
+
+class TestAfcBambuAMSWaitFw:
+    def test_a_wanted_state_is_returned(self):
+        unit = make_bambu_unit()
+        bridge = unit._bridge
+        bridge._last_fw = ("ready", "ok")
+        assert unit._wait_fw(bridge, ("ready",), 5.0) == ("ready", "ok")
+        assert unit.reactor.now == 100.0
+
+    def test_any_other_state_is_returned_too(self):
+        unit = make_bambu_unit()
+        bridge = unit._bridge
+        bridge._last_fw = ("busy", "flash locked")
+        assert unit._wait_fw(bridge, ("ready",), 5.0) == ("busy", "flash locked")
+
+    def test_an_empty_state_is_waited_through(self):
+        unit = make_bambu_unit()
+        bridge = unit._bridge
+        bridge._last_fw = ("", "")
+        assert unit._wait_fw(bridge, ("ready",), 1.0) == ("", "no answer")
+        assert unit.reactor.now >= 101.0
+
+    def test_a_skipped_state_is_consumed_and_the_next_one_read(self):
+        unit = make_bambu_unit()
+        bridge = unit._bridge
+        bridge._last_fw = ("sha_ok", "")
+        _p6_at(unit, 100.1, lambda: setattr(bridge, "_last_fw", ("sig_ok", "v3")))
+        assert unit._wait_fw(bridge, ("sig_ok",), 5.0, skip=("sha_ok",)) == ("sig_ok", "v3")
+
+    def test_a_skipped_state_replaced_meanwhile_is_kept(self, monkeypatch):
+        unit = make_bambu_unit()
+        bridge = unit._bridge
+        bridge._last_fw = ("sha_ok", "")
+        reads = []
+
+        class _Lock:
+            """A lock whose second hold sees the answer replaced."""
+
+            def __enter__(self) -> None:
+                reads.append(1)
+                if len(reads) == 2:
+                    bridge._last_fw = ("sig_ok", "late")
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+        bridge._lock = _Lock()
+        assert unit._wait_fw(bridge, ("sig_ok",), 5.0, skip=("sha_ok",)) == ("sig_ok", "late")
+
+    def test_silence_until_the_timeout_is_no_answer(self):
+        unit = make_bambu_unit()
+        assert unit._wait_fw(unit._bridge, ("ready",), 2.0) == ("", "no answer")
+        assert 102.0 <= unit.reactor.now < 102.1
+
+
+class TestAfcBambuAMSCmdAFCBambuFlash:
+    #: The test image: three bytes at the start of flash.
+    IMAGE = _uf2_block(0x10000000, b"\x01\x02\x03")
+    SIZE = ("respond_info", "AFC_BAMBU_FLASH: fw.uf2 -> 3 bytes, crc 0x55BC801D")
+    UNSIGNED = ("respond_info", "AFC_BAMBU_FLASH: no .manifest.json beside the image -- a "
+                                "signed-update bridge (>= AFC-1.20) will refuse APPLY. Use the "
+                                "published image together with its .manifest.json")
+    APPLIED = ("respond_info", "AFC_BAMBU_FLASH: the bridge is writing its own flash and will "
+                               "reboot. The link drops for a few seconds; AFC_BAMBU_UIDS shows "
+                               "the new build once it is back.")
+
+    @staticmethod
+    def _rig(tmp_path: Any, *, answers: Optional[Dict[str, Any]] = None,
+             chip: Optional[str] = None, manifest: Any = None, image: Optional[bytes] = None,
+             printing: bool = False, offline: bool = False) -> Tuple[afcBambuAMS, str]:
+        """
+        :param tmp_path: pytest's tmp_path
+        :param answers: command (or "crc" for the image) -> the fw answer it draws
+        :param chip: the chip the bridge reports
+        :param manifest: the manifest beside the image: a dict as JSON, a str as is
+        :param image: the image file's bytes
+        :param printing: a print is running
+        :param offline: the unit has no bridge
+        :return tuple: the unit and the image's path
+        """
+        path = tmp_path / "fw.uf2"
+        path.write_bytes(TestAfcBambuAMSCmdAFCBambuFlash.IMAGE if image is None else image)
+        if manifest is not None:
+            text = manifest if isinstance(manifest, str) else json.dumps(manifest)
+            (tmp_path / "fw.uf2.manifest.json").write_text(text)
+        replies = {"fwsha": ("sha_ok", ""), "fwsig": ("sig_ok", ""),
+                   "fwbegin": ("ready", ""), "crc": ("crc_ok", ""),
+                   "fwapply": ("applying", "")}
+        replies.update(answers or {})
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            if replies.get(frame["cmd"]) is not None:
+                br._last_fw = replies[frame["cmd"]]
+        bridge = FakeBridge(on_send=on_send, info={"chip": chip})
+        written = bridge.write_raw
+
+        def write_raw(data: bytes) -> bool:
+            ok = written(data)
+            bridge._last_fw = replies["crc"]
+            return ok
+        bridge.write_raw = write_raw
+        printer = make_printer(print_state="printing" if printing else None)
+        unit = make_bambu_unit(printer=printer, bridge=bridge, offline=offline)
+        return unit, str(path)
+
+    def _flash(self, unit: afcBambuAMS, path: str, **params: Any) -> FakeGcmd:
+        """:return FakeGcmd: the command, run with FILE=path and ``params``"""
+        gcmd = FakeGcmd({"FILE": path, **params})
+        unit.cmd_AFC_BAMBU_FLASH(gcmd)
+        return gcmd
+
+    def _refused(self, unit: afcBambuAMS, path: str, **params: Any) -> str:
+        """:return str: the error the command raised"""
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            self._flash(unit, path, **params)
+        return str(exc.value)
+
+    def test_abort_drops_a_staged_transfer(self, tmp_path):
+        unit, path = self._rig(tmp_path, printing=True)
+        gcmd = self._flash(unit, path, ABORT=1)
+        assert unit._bridge.sent == [{"cmd": "fwabort"}]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_FLASH: sent fwabort; any staged transfer is dropped")]
+
+    @pytest.mark.parametrize("params", [{"ABORT": 1}, {}], ids=["abort", "flash"])
+    def test_no_bridge_is_refused(self, tmp_path, params):
+        unit, path = self._rig(tmp_path, offline=True)
+        assert self._refused(unit, path, **params) == "AFC_BAMBU_FLASH: bridge not connected"
+
+    def test_a_print_refuses(self, tmp_path):
+        unit, path = self._rig(tmp_path, printing=True)
+        assert self._refused(unit, path) == (
+            "AFC_BAMBU_FLASH: not while a print is active (print_stats state=printing)")
+        assert unit._bridge.sent == []
+
+    def test_a_missing_file_is_refused(self, tmp_path):
+        unit, _path = self._rig(tmp_path)
+        missing = str(tmp_path / "none.uf2")
+        assert self._refused(unit, missing) == (
+            f"AFC_BAMBU_FLASH: [Errno 2] No such file or directory: '{missing}'")
+
+    def test_a_file_that_is_no_image_is_refused(self, tmp_path):
+        unit, path = self._rig(tmp_path, image=b"\x00" * 10)
+        assert self._refused(unit, path) == (
+            "AFC_BAMBU_FLASH: not a UF2: 10 bytes is not whole 512-byte blocks")
+
+    def test_an_image_for_another_chip_is_refused(self, tmp_path):
+        image = _uf2_block(0x10000000, b"\x01", flags=bambu_mod.UF2_FLAG_FAMILY,
+                           fam=bambu_mod.UF2_FAMILY_RP2040)
+        unit, path = self._rig(tmp_path, image=image, chip="RP2350")
+        assert self._refused(unit, path) == (
+            "AFC_BAMBU_FLASH: image is for RP2040, the bridge is RP2350")
+        assert unit._bridge.sent == []
+
+    def test_an_image_for_its_chip_goes_through_unremarked(self, tmp_path):
+        image = _uf2_block(0x10000000, b"\x01\x02\x03", flags=bambu_mod.UF2_FLAG_FAMILY,
+                           fam=bambu_mod.UF2_FAMILY_RP2040)
+        unit, path = self._rig(tmp_path, image=image, chip="RP2040")
+        self._flash(unit, path)
+        assert unit.gcode.messages == [self.SIZE, self.UNSIGNED, self.APPLIED]
+
+    @pytest.mark.parametrize("chipless", ["silent", "no-method"])
+    def test_a_bridge_not_naming_its_chip_gets_the_image_unchecked(self, tmp_path, chipless):
+        image = _uf2_block(0x10000000, b"\x01\x02\x03", flags=bambu_mod.UF2_FLAG_FAMILY,
+                           fam=bambu_mod.UF2_FAMILY_RP2040)
+        unit, path = self._rig(tmp_path, image=image)
+        if chipless == "no-method":
+            def _no_chip() -> str:
+                raise AttributeError("chip")
+            unit._bridge.chip = _no_chip
+        self._flash(unit, path)
+        assert unit.gcode.messages == [
+            ("respond_info", "AFC_BAMBU_FLASH: bridge does not report its chip (older "
+                             "firmware); sending a RP2040 image unchecked"),
+            self.SIZE, self.UNSIGNED, self.APPLIED]
+
+    def test_an_unsigned_image_is_flashed_and_applied(self, tmp_path):
+        unit, path = self._rig(tmp_path)
+        self._flash(unit, path)
+        assert unit._bridge.sent == [{"cmd": "fwbegin", "len": 3, "crc": 0x55BC801D},
+                                     {"cmd": "fwapply"}]
+        assert unit._bridge.raw_writes == [b"\x01\x02\x03"]
+        assert unit._bridge._fw_raw is False
+        assert unit.gcode.messages == [self.SIZE, self.UNSIGNED, self.APPLIED]
+
+    @pytest.mark.parametrize("manifest", ["{not json", {"format": "OTHER"}],
+                             ids=["unreadable", "unknown-format"])
+    def test_a_manifest_it_cannot_use_is_no_manifest(self, tmp_path, manifest):
+        unit, path = self._rig(tmp_path, manifest=manifest)
+        self._flash(unit, path)
+        assert unit._bridge.sent[0]["cmd"] == "fwbegin"
+        assert unit.gcode.messages == [self.SIZE, self.UNSIGNED, self.APPLIED]
+
+    def test_a_signed_manifest_goes_first(self, tmp_path):
+        man = {"format": "BBFW2", "sha512": "ab12", "ver": "7", "sig": "cd34", "flags": "3"}
+        unit, path = self._rig(tmp_path, manifest=man)
+        self._flash(unit, path)
+        assert unit._bridge.sent[:3] == [
+            {"cmd": "fwsha", "hex": "ab12"},
+            {"cmd": "fwsig", "ver": 7, "hex": "cd34", "flags": 3},
+            {"cmd": "fwbegin", "len": 3, "crc": 0x55BC801D}]
+        assert unit.gcode.messages == [
+            self.SIZE, ("respond_info", "AFC_BAMBU_FLASH: signed manifest v7 accepted"),
+            self.APPLIED]
+
+    def test_a_manifest_without_flags_sends_none(self, tmp_path):
+        man = {"format": "BBFW1", "sha512": "ab12", "ver": 2, "sig": "cd34"}
+        unit, path = self._rig(tmp_path, manifest=man)
+        self._flash(unit, path)
+        assert unit._bridge.sent[1] == {"cmd": "fwsig", "ver": 2, "hex": "cd34"}
+
+    @pytest.mark.parametrize("answer,said", [(("sig_bad", "key"), "sig_bad: key"),
+                                             (None, "silence: no answer")])
+    def test_a_rejected_manifest_is_refused(self, tmp_path, answer, said):
+        man = {"format": "BBFW1", "sha512": "ab12", "ver": 2, "sig": "cd34"}
+        unit, path = self._rig(tmp_path, manifest=man,
+                               answers={"fwsig": answer, "fwsha": None})
+        assert self._refused(unit, path) == (
+            f"AFC_BAMBU_FLASH: the bridge rejected the manifest ({said})")
+        assert [f["cmd"] for f in unit._bridge.sent] == ["fwsha", "fwsig"]
+
+    @pytest.mark.parametrize("answer,said", [(("busy", "staged"), "busy: staged"),
+                                             (None, "silence: no answer")])
+    def test_a_bridge_that_will_not_start_changes_nothing(self, tmp_path, answer, said):
+        unit, path = self._rig(tmp_path, answers={"fwbegin": answer})
+        assert self._refused(unit, path) == (
+            f"AFC_BAMBU_FLASH: the bridge would not start ({said}); nothing was changed")
+        assert unit._bridge.raw_writes == []
+        assert unit._bridge._fw_raw is False
+
+    def test_a_link_that_dies_mid_transfer_changes_nothing(self, tmp_path):
+        unit, path = self._rig(tmp_path)
+        unit._bridge.write_raw = lambda data: False
+        assert self._refused(unit, path) == (
+            "AFC_BAMBU_FLASH: the link died mid-transfer; the bridge discards a partial image, "
+            "so nothing was changed")
+        assert unit._bridge._fw_raw is False
+
+    def test_an_image_that_does_not_verify_changes_nothing(self, tmp_path):
+        unit, path = self._rig(tmp_path, answers={"crc": ("crc_bad", "0x1")})
+        assert self._refused(unit, path) == (
+            "AFC_BAMBU_FLASH: the image did not verify (crc_bad: 0x1); nothing was changed")
+        assert {"cmd": "fwapply"} not in unit._bridge.sent
+
+    def test_apply_off_discards_the_verified_image(self, tmp_path):
+        unit, path = self._rig(tmp_path)
+        self._flash(unit, path, APPLY=0)
+        assert unit._bridge.sent[-1] == {"cmd": "fwabort"}
+        assert unit.gcode.messages == [
+            self.SIZE, self.UNSIGNED,
+            ("respond_info", "AFC_BAMBU_FLASH: APPLY=0 -- the image transferred and verified, "
+                             "and was then discarded. The bridge is still running what it was "
+                             "running.")]
+
+    def test_a_refused_apply_is_refused(self, tmp_path):
+        unit, path = self._rig(tmp_path, answers={"fwapply": ("unsigned", "no manifest")})
+        assert self._refused(unit, path) == (
+            "AFC_BAMBU_FLASH: the bridge refused the image (unsigned: no manifest); nothing "
+            "was changed")
+
+    def test_silence_after_the_apply_is_the_normal_reboot(self, tmp_path):
+        unit, path = self._rig(tmp_path, answers={"fwapply": None})
+        self._flash(unit, path)
+        assert unit.gcode.messages == [
+            self.SIZE, self.UNSIGNED,
+            ("respond_info", "AFC_BAMBU_FLASH: apply sent; the bridge stopped answering "
+                             "without confirming. That is the NORMAL outcome -- it reboots into "
+                             "the new image before its reply can land. NOT confirmed either way "
+                             "here: check the firmware line once the link is back "
+                             "(AFC_BAMBU_UIDS, or the info REPLY in the log).")]
+
+
+class TestAfcBambuAMSCmdAFCBambuRelink:
+    def test_the_relink_is_sent(self):
+        unit = make_bambu_unit()
+        gcmd = FakeGcmd()
+        unit.cmd_AFC_BAMBU_RELINK(gcmd)
+        assert unit._bridge.sent == [{"cmd": "relink"}]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_RELINK: sent AMS relink/reset for Bambu_AMS_1.")]
+
+    def test_no_bridge_is_refused(self):
+        unit = make_bambu_unit(offline=True)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_RELINK(FakeGcmd())
+        assert str(exc.value) == "AFC_BAMBU_RELINK: bridge not connected for Bambu_AMS_1"
+
+
+class TestAfcBambuAMSCmdAFCBambuFeed:
+    def test_a_default_feed_at_the_nominal_speed(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        gcmd = FakeGcmd({"LANE": "lane1"})
+        unit.cmd_AFC_BAMBU_FEED(gcmd)
+        assert unit._bridge.sent == [{"cmd": "feed", "unit": 0, "slot": 0, "mm": 20.0,
+                                      "mmps": 20.0}]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_FEED: issued 20mm on lane1 (Bambu_AMS_1).")]
+
+    def test_a_speed_is_passed_on(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.cmd_AFC_BAMBU_FEED(FakeGcmd({"LANE": "lane1", "MM": 50.0, "SPEED": 12.0}))
+        assert unit._bridge.sent == [{"cmd": "feed", "unit": 0, "slot": 0, "mm": 50.0,
+                                      "mmps": 12.0}]
+
+    def test_a_feed_that_could_not_be_sent_says_so(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        feed = Recorder(result=False)
+        monkeypatch.setattr(unit, "feed", feed)
+        gcmd = FakeGcmd({"LANE": "lane1"})
+        unit.cmd_AFC_BAMBU_FEED(gcmd)
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_FEED: FAILED to issue 20mm on lane1 (Bambu_AMS_1).")]
+        assert feed.calls == [((unit.lanes["lane1"], 20.0, None), {})]
+
+
+class TestAfcBambuAMSCmdAFCBambuAutoscan:
+    def test_on_by_default(self):
+        unit = make_bambu_unit()
+        unit.auto_scan = False
+        gcmd = FakeGcmd()
+        unit.cmd_AFC_BAMBU_AUTOSCAN(gcmd)
+        assert unit.auto_scan is True
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_AUTOSCAN: Bambu_AMS_1 insert-edge scan ON")]
+
+    def test_off(self):
+        unit = make_bambu_unit()
+        gcmd = FakeGcmd({"ON": 0})
+        unit.cmd_AFC_BAMBU_AUTOSCAN(gcmd)
+        assert unit.auto_scan is False
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_AUTOSCAN: Bambu_AMS_1 insert-edge scan OFF -- the AMS "
+                             "is left to run its own sequence")]
+
+
+def _two_unit_printer() -> Tuple[afcBambuAMS, afcBambuAMS]:
+    """:return tuple: Bambu_AMS_1 (lane1, lane2) and Bambu_AMS_2 (lane5) on one printer"""
+    printer = make_printer()
+    first = make_bambu_unit("Bambu_AMS_1", printer=printer, lanes=["lane1", "lane2"])
+    second = make_bambu_unit("Bambu_AMS_2", printer=printer, ams_index=1, lanes=["lane5"])
+    return first, second
+
+
+class TestAfcBambuAMSResumeReloadTarget:
+    def test_nothing_owed_is_none(self):
+        first, _second = _two_unit_printer()
+        assert first._resume_reload_target() == (None, None)
+
+    def test_the_owing_units_fault_lane(self):
+        first, second = _two_unit_printer()
+        second._resume_needs_reload = True
+        second._fault_lane = second.lanes["lane5"]
+        assert first._resume_reload_target() == (second, second.lanes["lane5"])
+
+    def test_without_a_fault_lane_the_current_lane_of_that_unit(self):
+        first, second = _two_unit_printer()
+        second._resume_needs_reload = True
+        second._fault_lane = None
+        first.afc.function.get_current_lane = lambda: "lane5"
+        assert first._resume_reload_target() == (second, second.lanes["lane5"])
+
+    def test_a_current_lane_on_another_unit_is_not_its_reload(self):
+        first, second = _two_unit_printer()
+        second._resume_needs_reload = True
+        second._fault_lane = None
+        first.afc.function.get_current_lane = lambda: "lane1"
+        assert first._resume_reload_target() == (None, None)
+
+    def test_no_current_lane_is_none(self):
+        first, second = _two_unit_printer()
+        second._resume_needs_reload = True
+        second._fault_lane = None
+        first.afc.function.get_current_lane = lambda: None
+        assert first._resume_reload_target() == (None, None)
+
+    def test_an_unreadable_current_lane_is_none(self):
+        first, second = _two_unit_printer()
+        second._resume_needs_reload = True
+        second._fault_lane = None
+
+        def _broken() -> str:
+            raise RuntimeError("no toolhead")
+        first.afc.function.get_current_lane = _broken
+        assert first._resume_reload_target() == (None, None)
+
+
+class TestAfcBambuAMSBambuUnits:
+    def test_self_first_then_each_other_unit_once(self):
+        first, second = _two_unit_printer()
+        assert second._bambu_units() == [second, first]
+        assert first._bambu_units() == [first, second]
+
+    def test_a_lane_of_another_kind_of_unit_is_left_out(self):
+        first, _second = _two_unit_printer()
+        first.afc.lanes = {"lane9": SimpleNamespace(unit_obj=object())}
+        assert first._bambu_units() == [first]
+
+    def test_an_unreadable_lane_list_is_self_alone(self):
+        first, _second = _two_unit_printer()
+        first.afc.lanes = None
+        assert first._bambu_units() == [first]
+
+
+class TestAfcBambuAMSFirmwareDefaults:
+    BMCU = ("11.00.00.01", "AMS08")
+
+    @staticmethod
+    def _unit(*, measure: bool = True, scan: bool = True,
+              options: Sequence[str] = ()) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit with the two options as given, ``options`` set in config"""
+        unit = make_bambu_unit(model="ams1")
+        unit.measure_on_insert, unit.auto_scan = measure, scan
+        unit._options_set = set(options)
+        return unit
+
+    def test_a_bmcu_turns_both_off(self):
+        unit = self._unit()
+        unit.fw_version, unit.fw_model = self.BMCU
+        assert unit._firmware_defaults() is True
+        assert (unit.measure_on_insert, unit.auto_scan, unit._bmcu_off) == (
+            False, False, {"measure_on_insert", "auto_scan"})
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: a BMCU, so measure_on_insert and auto_scan are off")]
+
+    def test_a_bmcu_turns_off_one_left_on(self):
+        unit = self._unit(measure=False)
+        unit.fw_version, unit.fw_model = self.BMCU
+        assert unit._firmware_defaults() is False
+        assert (unit.measure_on_insert, unit.auto_scan, unit._bmcu_off) == (
+            False, False, {"auto_scan"})
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: a BMCU, so auto_scan is off")]
+
+    def test_a_bmcu_leaves_an_option_the_config_sets(self):
+        unit = self._unit(scan=False, options=["measure_on_insert"])
+        unit.fw_version, unit.fw_model = self.BMCU
+        assert unit._firmware_defaults() is False
+        assert (unit.measure_on_insert, unit.auto_scan, unit._bmcu_off) == (True, False, set())
+        assert unit.logger.messages == []
+
+    def test_another_unit_gets_back_what_a_bmcu_turned_off(self):
+        unit = self._unit(measure=False, scan=False, options=["auto_scan"])
+        unit._bmcu_off = {"measure_on_insert", "auto_scan"}
+        unit.fw_version, unit.fw_model = "00.00.06.49", "AMS08"
+        assert unit._firmware_defaults() is True
+        assert (unit.measure_on_insert, unit.auto_scan, unit._bmcu_off) == (True, False, set())
+        assert unit.logger.messages == []
+
+    def test_a_unit_without_the_record_starts_one(self):
+        unit = self._unit()
+        unit._bmcu_off = None
+        unit.fw_version, unit.fw_model = self.BMCU
+        assert unit._firmware_defaults() is True
+        assert unit._bmcu_off == {"measure_on_insert", "auto_scan"}
+
+
+class TestAfcBambuAMSOptionSet:
+    def test_a_section_of_its_own_says_what_it_sets(self):
+        unit = make_bambu_unit()
+        unit._options_set = {"auto_scan"}
+        assert (unit._option_set("auto_scan"), unit._option_set("measure_on_insert")) == (
+            True, False)
+
+    def test_a_bridgebox_unit_asks_its_overrides(self):
+        unit = make_bambu_unit()
+        unit._options_set = {"auto_scan"}
+        asked = []
+
+        def override(obj: Any, model: str, key: str) -> Optional[str]:
+            asked.append((obj, model, key))
+            return "True" if key == "measure_on_insert" else None
+        unit._master = SimpleNamespace(_unit_override=override)
+        assert (unit._option_set("auto_scan"), unit._option_set("measure_on_insert")) == (
+            False, True)
+        assert asked == [(unit, "ams2", "auto_scan"), (unit, "ams2", "measure_on_insert")]
+
+
+class TestAfcBambuAMSIsBmcu:
+    @pytest.mark.parametrize("version,model,want", [
+        ("11.00.00.01", "AMS08", True), ("00.00.06.49", "AMS08", False), (None, None, False)])
+    def test_by_its_version_answer(self, version, model, want):
+        unit = make_bambu_unit(model="ams1")
+        unit.fw_version, unit.fw_model = version, model
+        assert unit._is_bmcu() is want
+
+
+class TestAfcBambuAMSBridgeCallArg:
+    def test_the_accessors_value(self):
+        unit = make_bambu_unit()
+        unit._bridge.mcaddr_acks[0] = 0x0700
+        assert unit._bridge_call_arg("mcaddr_ack", 0) == 0x0700
+
+    def test_a_missing_accessor_is_none(self):
+        unit = make_bambu_unit()
+        assert unit._bridge_call_arg("no_such_accessor", 0) is None
+
+    def test_a_raising_accessor_is_none(self):
+        unit = make_bambu_unit()
+        unit._bridge.mcaddr_ack = lambda arg: 1 // 0
+        assert unit._bridge_call_arg("mcaddr_ack", 0) is None
+
+
+class TestAfcBambuAMSBridgeCall:
+    def test_the_accessors_value(self):
+        unit = make_bambu_unit()
+        unit._bridge.claimed_bus = "Bambu_AMS_2"
+        assert unit._bridge_call("bus_owner") == "Bambu_AMS_2"
+
+    def test_a_missing_accessor_is_none(self):
+        unit = make_bambu_unit()
+        assert unit._bridge_call("no_such_accessor") is None
+
+    def test_a_raising_accessor_is_none(self):
+        unit = make_bambu_unit()
+        unit._bridge.raising["held"] = RuntimeError("closed")
+        assert unit._bridge_call("held") is None
+
+
+class TestAfcBambuAMSScanBlockedBy:
+    @pytest.mark.parametrize("status", [AFCLaneState.TOOL_LOADED, AFCLaneState.TOOL_LOADING,
+                                        AFCLaneState.TOOL_UNLOADING])
+    def test_the_lane_itself_in_a_toolhead_blocks(self, status):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.lanes["lane1"].status = status
+        assert unit._scan_blocked_by(unit.lanes["lane1"]) is unit.lanes["lane1"]
+
+    def test_the_lane_itself_tool_loaded_blocks(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.lanes["lane1"].tool_loaded = True
+        assert unit._scan_blocked_by(unit.lanes["lane1"]) is unit.lanes["lane1"]
+
+    def test_another_lane_of_the_unit_in_a_toolhead_blocks(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.lanes["lane2"].tool_loaded = True
+        assert unit._scan_blocked_by(unit.lanes["lane1"]) is unit.lanes["lane2"]
+
+    def test_no_lane_in_a_toolhead_does_not_block(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit._scan_blocked_by(unit.lanes["lane1"]) is None
+
+    @pytest.mark.parametrize("model", ["ht", "lite"])
+    def test_another_lane_does_not_block_an_ht_or_a_lite(self, model):
+        unit = make_bambu_unit(model=model, lanes=["lane1", "lane2"])
+        unit.lanes["lane2"].tool_loaded = True
+        assert unit._scan_blocked_by(unit.lanes["lane1"]) is None
+
+
+class TestAfcBambuAMSRfidScanCommand:
+    def test_a_free_lane_can_be_scanned_now(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit.rfid_scan_command(unit.lanes["lane2"]) == (
+            "AFC_BAMBU_SCAN UNIT=Bambu_AMS_1 LANE=lane2", True)
+
+    def test_a_blocked_lane_cannot_be_scanned_now(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.lanes["lane1"].tool_loaded = True
+        assert unit.rfid_scan_command(unit.lanes["lane2"]) == (
+            "AFC_BAMBU_SCAN UNIT=Bambu_AMS_1 LANE=lane2", False)
+
+
+class TestAfcBambuAMSRunCalibrate:
+    @staticmethod
+    def _unit(present: bool = True) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit with lane1 on bay 0, its spool present or not"""
+        return make_bambu_unit(lanes=["lane1"], slots=[slot_info(0, present=present)])
+
+    def test_no_bridge(self):
+        unit = make_bambu_unit(lanes=["lane1"], offline=True)
+        assert unit._run_calibrate(unit.lanes["lane1"], 0) == "the bridge is not connected"
+
+    @pytest.mark.parametrize("slot", [-1, 4])
+    def test_a_slot_off_the_unit(self, slot):
+        unit = self._unit()
+        assert unit._run_calibrate(unit.lanes["lane1"], slot) == (
+            f"slot {slot} is not on this unit")
+
+    def test_an_empty_bay(self):
+        unit = self._unit(present=False)
+        assert unit._run_calibrate(unit.lanes["lane1"], 0) == (
+            "no spool present in slot 0 (AMS bay 1)")
+
+    def test_a_lane_in_motion(self):
+        unit = self._unit()
+        unit.lanes["lane1"].status = AFCLaneState.TOOL_LOADING
+        assert unit._run_calibrate(unit.lanes["lane1"], 0) == "a lane is loading/unloading"
+        assert unit._bridge.sent == []
+
+    def test_a_unit_already_measuring(self):
+        unit = self._unit()
+        unit._bridge.calibrating[0x0700] = True
+        assert unit._run_calibrate(unit.lanes["lane1"], 0) == "the unit is already measuring"
+        assert unit._bridge.sent == []
+
+    def test_a_bus_owned_by_another_operation(self):
+        unit = self._unit()
+        unit._bridge.claimed_bus = "Bambu_AMS_2"
+        unit._auto_scanned[0] = True
+        assert unit._run_calibrate(unit.lanes["lane1"], 0) == (
+            "another spool operation owns the bus")
+        assert unit._auto_scanned[0] is False
+
+    def test_the_measure_starts(self):
+        unit = self._unit()
+        unit._bridge.cap_calibrating = lambda addr: 1 // 0
+        unit._auto_scanned[0] = True
+        assert unit._run_calibrate(unit.lanes["lane1"], 0) is None
+        assert unit._auto_scanned[0] is False
+        assert unit._bridge.sent == [{"cmd": "cali", "auto": 0, "unit": 0, "slot": 0}]
+        assert unit._cali_epoch == 100.0
+
+    def test_a_slot_past_the_scan_marks_still_measures(self):
+        unit = self._unit()
+        unit._auto_scanned = []
+        assert unit._run_calibrate(unit.lanes["lane1"], 0) is None
+        assert unit._auto_scanned == []
+        assert unit._bridge.sent == [{"cmd": "cali", "auto": 0, "unit": 0, "slot": 0}]
+
+
+class TestAfcBambuAMSCapClosePending:
+    @staticmethod
+    def _unit() -> afcBambuAMS:
+        """:return afcBambuAMS: bays 0 (at 100) and 2 (at 101) waiting, bay 2 the newest"""
+        unit = make_bambu_unit()
+        unit._cap_pending = {0: 100.0, 2: 101.0}
+        unit._cap_pending_slot, unit._cap_pending_t0 = 2, 101.0
+        unit._cap_pending_asked = {0, 2}
+        unit._cap_answered = {0, 2}
+        return unit
+
+    def test_the_newest_closing_hands_the_marker_to_the_next(self):
+        unit = self._unit()
+        unit._cap_close_pending(2)
+        assert unit._cap_pending == {0: 100.0}
+        assert (unit._cap_pending_slot, unit._cap_pending_t0) == (0, 100.0)
+        assert (unit._cap_pending_asked, unit._cap_answered) == ({0}, {0})
+
+    def test_an_older_one_closing_keeps_the_marker(self):
+        unit = self._unit()
+        unit._cap_close_pending(0)
+        assert unit._cap_pending == {2: 101.0}
+        assert (unit._cap_pending_slot, unit._cap_pending_t0) == (2, 101.0)
+
+    def test_the_last_one_closing_clears_the_marker(self):
+        unit = self._unit()
+        unit._cap_close_pending(0)
+        unit._cap_close_pending(2)
+        assert unit._cap_pending == {}
+        assert unit._cap_pending_slot is None
+
+    def test_none_only_moves_the_marker(self):
+        unit = self._unit()
+        unit._cap_pending_slot = 3
+        unit._cap_close_pending(None)
+        assert unit._cap_pending == {0: 100.0, 2: 101.0}
+        assert (unit._cap_pending_slot, unit._cap_pending_t0) == (2, 101.0)
+        assert unit._cap_answered == {0, 2}
+
+    def test_none_with_nothing_waiting_clears_the_marker(self):
+        unit = make_bambu_unit()
+        unit._cap_pending_slot = 1
+        unit._cap_close_pending(None)
+        assert unit._cap_pending_slot is None
+
+
+class TestAfcBambuAMSCapExpirePending:
+    @staticmethod
+    def _unit() -> afcBambuAMS:
+        """:return afcBambuAMS: a unit with lane1 on bay 0 and no lane on bay 3"""
+        return make_bambu_unit(lanes=["lane1"])
+
+    def test_a_fresh_wait_is_kept(self):
+        unit = self._unit()
+        pend = {0: 100.0}
+        unit._cap_expire_pending(pend, 280.0)
+        assert pend == {0: 100.0}
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("now,t0", [(0.0, 1.0), (500.0, 0.0)], ids=["no-now", "no-start"])
+    def test_an_unknown_time_is_kept(self, now, t0):
+        unit = self._unit()
+        pend = {0: t0}
+        unit._cap_expire_pending(pend, now)
+        assert pend == {0: t0}
+
+    def test_an_asked_wait_past_the_limit_is_dropped_out_loud(self):
+        unit = self._unit()
+        unit._cap_pending_asked = {0}
+        pend = {0: 100.0}
+        unit._cap_expire_pending(pend, 280.5)
+        assert pend == {}
+        assert unit._cap_pending_asked == set()
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane1 (slot 0) capscan ended without a measurement (no "
+                     "reading within 180 s); it is no longer waiting for one")]
+
+    def test_an_insert_wait_past_the_limit_is_dropped_quietly(self):
+        unit = self._unit()
+        pend = {3: 100.0}
+        unit._cap_expire_pending(pend, 280.5)
+        assert pend == {}
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: slot 3 capscan ended without a measurement (no reading "
+                      "within 180 s); it is no longer waiting for one")]
+
+    def test_an_answered_wait_is_dropped_silently(self):
+        unit = self._unit()
+        unit._cap_answered = {0}
+        pend = {0: 100.0}
+        unit._cap_expire_pending(pend, 280.5)
+        assert (pend, unit._cap_answered) == ({}, set())
+        assert unit.logger.messages == []
+
+    def test_a_failing_lane_lookup_is_dropped_silently(self, monkeypatch):
+        unit = self._unit()
+        monkeypatch.setattr(unit, "_lane_for_slot", lambda slot: 1 // 0)
+        pend = {0: 100.0}
+        unit._cap_expire_pending(pend, 280.5)
+        assert pend == {}
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSCapOwnerOf:
+    @staticmethod
+    def _unit(*slots: int) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit with ``slots`` waiting since now"""
+        unit = make_bambu_unit()
+        unit._cap_pending = {s: 100.0 for s in slots}
+        return unit
+
+    def test_nothing_waiting_owns_nothing(self):
+        assert self._unit()._cap_owner_of({"save_tray": 0}) is None
+
+    def test_the_tray_it_names_when_that_bay_waits(self):
+        assert self._unit(0, 2)._cap_owner_of({"save_tray": 2}) == 2
+
+    def test_a_tray_not_waiting_owns_nothing(self):
+        assert self._unit(0, 2)._cap_owner_of({"save_tray": 1}) is None
+
+    def test_no_tray_and_one_bay_waiting_is_that_bay(self):
+        assert self._unit(3)._cap_owner_of(None) == 3
+
+    def test_no_tray_and_two_bays_waiting_owns_nothing(self):
+        assert self._unit(0, 2)._cap_owner_of({}) is None
+
+
+class TestAfcBambuAMSMeasureEndedByNarration:
+    def test_a_terminal_after_the_start_ends_it(self):
+        unit = make_bambu_unit()
+        unit._bridge.terminal[0x0700] = 120.0
+        assert unit._measure_ended_by_narration(110.0) is True
+
+    def test_a_terminal_before_the_start_does_not(self):
+        unit = make_bambu_unit()
+        unit._bridge.terminal[0x0700] = 110.0
+        assert unit._measure_ended_by_narration(110.0) is False
+
+    def test_no_terminal_does_not(self):
+        unit = make_bambu_unit()
+        assert unit._measure_ended_by_narration(110.0) is False
+
+    def test_no_start_does_not(self):
+        unit = make_bambu_unit()
+        unit._bridge.terminal[0x0700] = 120.0
+        assert unit._measure_ended_by_narration(0.0) is False
+
+    def test_no_bridge_does_not(self):
+        unit = make_bambu_unit(offline=True)
+        assert unit._measure_ended_by_narration(110.0) is False
+
+    def test_the_bus_held_by_another_unit_does_not(self):
+        unit = make_bambu_unit()
+        unit._bridge.terminal[0x0700] = 120.0
+        unit._bridge.claimed_bus = "Bambu_AMS_2"
+        assert unit._measure_ended_by_narration(110.0) is False
+
+    def test_the_bus_held_by_this_unit_does(self):
+        unit = make_bambu_unit()
+        unit._bridge.terminal[0x0700] = 120.0
+        unit._bridge.claimed_bus = "Bambu_AMS_1"
+        assert unit._measure_ended_by_narration(110.0) is True
+
+    def test_an_unreadable_bridge_does_not(self):
+        unit = make_bambu_unit()
+        unit._bridge.last_terminal = lambda addr: 1 // 0
+        assert unit._measure_ended_by_narration(110.0) is False
+
+
+class TestAfcBambuAMSBayMidCycle:
+    @staticmethod
+    def _unit(model: str = "ams2") -> afcBambuAMS:
+        """:return afcBambuAMS: a unit with spools in bays 0, 1 and 2, bay 3 empty"""
+        slots = [slot_info(i, present=i < 3) for i in range(4)]
+        return make_bambu_unit(model=model, slots=slots)
+
+    def test_a_free_unit_is_none(self):
+        assert self._unit()._bay_mid_cycle(0) is None
+
+    @pytest.mark.parametrize("model", ["ht", "lite"])
+    def test_an_ht_or_a_lite_never_waits(self, model):
+        unit = self._unit(model)
+        unit._scan_t0[1] = 100.0
+        assert unit._bay_mid_cycle(0) is None
+
+    def test_another_bay_still_reading(self):
+        unit = self._unit()
+        unit._scan_t0[1] = 100.0
+        assert unit._bay_mid_cycle(0) == 1
+
+    def test_the_bay_itself_reading_is_not_another(self):
+        unit = self._unit()
+        unit._scan_t0[0] = 100.0
+        assert unit._bay_mid_cycle(0) is None
+
+    def test_an_empty_bay_reading_is_skipped(self):
+        unit = self._unit()
+        unit._scan_t0[3] = 100.0
+        assert unit._bay_mid_cycle(0) is None
+
+    def test_another_bay_owed_its_measurement(self):
+        unit = self._unit()
+        unit._cap_pending = {2: 100.0}
+        assert unit._bay_mid_cycle(0) == 2
+
+    def test_a_measurement_already_answered_is_not_owed(self):
+        unit = self._unit()
+        unit._cap_pending = {2: 100.0}
+        unit._cap_answered = {2}
+        assert unit._bay_mid_cycle(0) is None
+
+    def test_an_unreadable_pending_list_owes_nothing(self, monkeypatch):
+        unit = self._unit()
+        monkeypatch.setattr(afcBambuAMS, "_cap_live_pending", lambda self: 1 // 0)
+        assert unit._bay_mid_cycle(0) is None
+
+    @staticmethod
+    def _open(unit: afcBambuAMS, slot: int = 1) -> afcBambuAMS:
+        """Leave ``slot``'s cycle open, owed its end, since 100."""
+        unit._cycle_open_slot = slot
+        unit._cycle_open_t0 = 100.0
+        unit._cycle_owes_end = {slot}
+        return unit
+
+    def test_an_ams_2_waits_for_the_end_of_an_open_cycle(self):
+        unit = self._open(self._unit())
+        assert unit._bay_mid_cycle(0) == 1
+
+    def test_an_end_after_the_open_frees_it(self):
+        unit = self._open(self._unit())
+        unit._bridge.cali_by_unit[0] = {"t": 101.0}
+        assert unit._bay_mid_cycle(0) is None
+
+    def test_an_end_from_before_the_open_does_not(self):
+        unit = self._open(self._unit())
+        unit._bridge.cali_by_unit[0] = {"t": 99.0}
+        assert unit._bay_mid_cycle(0) == 1
+
+    def test_an_unreadable_end_still_waits(self):
+        unit = self._open(self._unit())
+        unit._bridge.last_ht_cali = lambda unit: 1 // 0
+        assert unit._bay_mid_cycle(0) == 1
+
+    def test_a_bridge_that_reports_no_ends_still_waits(self):
+        unit = self._open(self._unit())
+        unit._bridge.last_ht_cali = None
+        assert unit._bay_mid_cycle(0) == 1
+
+    def test_an_ams_1_does_not_wait_for_the_end(self):
+        unit = self._open(self._unit("ams1"))
+        assert unit._bay_mid_cycle(0) is None
+
+    def test_a_cycle_not_owed_its_end_does_not_wait(self):
+        unit = self._open(self._unit())
+        unit._cycle_owes_end = set()
+        assert unit._bay_mid_cycle(0) is None
+
+    def test_an_open_cycle_on_the_bay_itself_does_not_wait(self):
+        unit = self._open(self._unit())
+        assert unit._bay_mid_cycle(1) is None
+
+    @pytest.mark.parametrize("slot", [3, 7], ids=["empty", "off-unit"])
+    def test_an_open_cycle_on_an_empty_or_unknown_bay_does_not_wait(self, slot):
+        unit = self._open(self._unit(), slot)
+        assert unit._bay_mid_cycle(0) is None
+
+
+class TestAfcBambuAMSScanUnanswered:
+    @staticmethod
+    def _unit(seq: Any = 5, base: Any = 5) -> afcBambuAMS:
+        """:return afcBambuAMS: bay 1's scan open, its record at ``seq``, opened at ``base``"""
+        unit = make_bambu_unit(slots=[slot_info(0), dict(slot_info(1), scan_seq=seq)])
+        unit._scan_t0[1] = 100.0
+        unit._scan_seq0 = {1: base}
+        return unit
+
+    def test_an_open_scan_with_no_report_is_unanswered(self):
+        assert self._unit()._scan_unanswered(1) is True
+
+    def test_a_reported_scan_is_answered(self):
+        assert self._unit(seq=6)._scan_unanswered(1) is False
+
+    def test_a_record_with_no_sequence_is_answered(self):
+        assert self._unit(seq=None, base=None)._scan_unanswered(1) is False
+
+    def test_a_bay_with_no_open_scan_is_answered(self):
+        assert self._unit()._scan_unanswered(0) is False
+
+    @pytest.mark.parametrize("slot", [-1, 9])
+    def test_a_bay_off_the_unit_is_answered(self, slot):
+        assert self._unit()._scan_unanswered(slot) is False
+
+    def test_a_bay_with_no_record_is_answered(self):
+        unit = self._unit()
+        unit._slots[1] = None
+        assert unit._scan_unanswered(1) is False
+
+    def test_an_unreadable_baseline_is_answered(self):
+        unit = self._unit()
+        unit._scan_seq0 = [5, 5]
+        assert unit._scan_unanswered(1) is False
+
+
+class TestAfcBambuAMSCycleMeasured:
+    def test_the_open_bay_now_owes_its_end(self):
+        unit = make_bambu_unit()
+        unit._cycle_open_slot = 2
+        unit._cycle_owes_end = None
+        unit._cycle_measured(2)
+        assert unit._cycle_owes_end == {2}
+
+    def test_another_bay_owes_nothing(self):
+        unit = make_bambu_unit()
+        unit._cycle_open_slot = 2
+        unit._cycle_owes_end = {0}
+        unit._cycle_measured(1)
+        assert unit._cycle_owes_end == {0}
+
+
+class TestAfcBambuAMSCmdAFCBambuReid:
+    def test_the_reidentify_is_sent_to_the_bay(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        gcmd = FakeGcmd({"LANE": "lane2"})
+        unit.cmd_AFC_BAMBU_REID(gcmd)
+        assert unit._bridge.sent == [{"cmd": "reid", "unit": 0, "slot": 1}]
+        assert gcmd.messages == [
+            ("respond_info", "AFC_BAMBU_REID: sent re-identify to Bambu_AMS_1 bay 1 (lane2). "
+                             "Watch for 'second detected' and a measurement.")]
+
+
+class TestAfcBambuAMSWarnBoundWithoutSpoolman:
+    WARNED = ("warning", "Bambu_AMS_1: lane1 is bound to Spoolman spool 136, and with RFID off "
+                         "(no rfid: True on its chain) this measurement stays on the lane and is "
+                         "not written to that spool. AFC reloads a bound lane's weight from "
+                         "Spoolman at restart, so lane1 and spool 136 can disagree.")
+
+    @staticmethod
+    def _unit(spool_id: Any = 136, spoolman: Any = "http://spoolman:7912") -> afcBambuAMS:
+        """:return afcBambuAMS: lane1 bound to ``spool_id``, AFC's Spoolman as given"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].spool_id = spool_id
+        unit.afc.spoolman = spoolman
+        return unit
+
+    def test_a_bound_lane_with_rfid_off_is_warned(self):
+        unit = self._unit()
+        unit._warn_bound_without_spoolman(unit.lanes["lane1"])
+        assert unit.logger.messages == [self.WARNED]
+
+    @pytest.mark.parametrize("spool_id", [None, "", 0])
+    def test_an_unbound_lane_is_not_warned(self, spool_id):
+        unit = self._unit(spool_id=spool_id)
+        unit._warn_bound_without_spoolman(unit.lanes["lane1"])
+        assert unit.logger.messages == []
+
+    def test_no_spoolman_is_not_warned(self):
+        unit = self._unit(spoolman=None)
+        unit._warn_bound_without_spoolman(unit.lanes["lane1"])
+        assert unit.logger.messages == []
+
+    def test_rfid_on_is_not_warned(self):
+        unit = self._unit()
+        unit._spool_looked_up, unit._spool_obj = True, object()
+        unit._warn_bound_without_spoolman(unit.lanes["lane1"])
+        assert unit.logger.messages == []
+
+    def test_a_failure_is_swallowed(self):
+        unit = self._unit()
+
+        class _Lane:
+            """A lane whose spool id cannot be read."""
+
+            @property
+            def spool_id(self) -> int:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("lane rebuilt")
+        unit._warn_bound_without_spoolman(_Lane())
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSSupplyReading:
+    @staticmethod
+    def _unit(rec: Optional[dict]) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit whose chamber record is ``rec``"""
+        unit = make_bambu_unit()
+        if rec is not None:
+            unit._bridge._chmb_by_unit[0] = rec
+        return unit
+
+    def test_a_recent_reading(self):
+        unit = self._unit({"ad_v": 23.6, "seen": 80.0})
+        assert unit._supply_reading() == (23.6, True)
+
+    def test_a_reading_past_the_age_limit_is_stale(self):
+        unit = self._unit({"ad_v": 23.6, "seen": 55.0})
+        assert unit._supply_reading() == (23.6, False)
+
+    def test_a_reading_just_inside_the_age_limit_is_fresh(self):
+        unit = self._unit({"ad_v": 0.5, "seen": 55.1})
+        assert unit._supply_reading() == (0.5, True)
+
+    def test_without_a_clock_any_reading_is_fresh(self):
+        unit = self._unit({"ad_v": 23.6, "seen": 0.0})
+        unit.reactor = SimpleNamespace()
+        assert unit._supply_reading() == (23.6, True)
+
+    def test_a_clock_at_zero_reads_any_reading_as_fresh(self):
+        unit = self._unit({"ad_v": 23.6, "seen": -100.0})
+        unit.reactor.now = 0.0
+        assert unit._supply_reading() == (23.6, True)
+
+    def test_a_record_without_a_voltage_is_none(self):
+        assert self._unit({"temp": 40.0, "seen": 100.0})._supply_reading() == (None, False)
+
+    def test_no_record_is_none(self):
+        assert self._unit(None)._supply_reading() == (None, False)
+
+    def test_no_bridge_is_none(self):
+        unit = make_bambu_unit(offline=True)
+        assert unit._supply_reading() == (None, False)
+
+
+class TestAfcBambuAMSHeatingNow:
+    def test_a_unit_drying_is_heating(self):
+        unit = make_bambu_unit(drying=True, offline=True)
+        assert unit._heating_now() is True
+
+    def test_no_bridge_is_not_heating(self):
+        assert make_bambu_unit(offline=True)._heating_now() is False
+
+    def test_no_record_is_not_heating(self):
+        assert make_bambu_unit()._heating_now() is False
+
+    def test_a_fresh_record_after_the_adopt_mark_is_heating(self):
+        unit = make_bambu_unit()
+        unit._bridge._chmb_by_unit[0] = {"seen": 90.0}
+        unit._dry_adopt_after = 80.0
+        assert unit._heating_now() is True
+
+    def test_a_record_from_before_the_adopt_mark_is_not_heating(self):
+        unit = make_bambu_unit()
+        unit._bridge._chmb_by_unit[0] = {"seen": 90.0}
+        unit._dry_adopt_after = 95.0
+        assert unit._heating_now() is False
+
+    def test_a_stale_record_is_not_heating(self):
+        unit = make_bambu_unit()
+        unit.reactor.now = 300.0
+        unit._bridge._chmb_by_unit[0] = {"seen": 90.0}
+        assert unit._heating_now() is False
+
+
+class TestAfcBambuAMSCmdAFCBambuUids:
+    def test_the_chain_is_asked_and_reported_later(self):
+        unit = make_bambu_unit()
+        unit.cmd_AFC_BAMBU_UIDS(FakeGcmd())
+        assert unit._bridge.sent == [{"cmd": "chain"}]
+        assert unit.reactor.callbacks == [(unit._report_uids, 100.5)]
+
+    def test_without_a_reactor_it_reports_now(self, monkeypatch):
+        unit = make_bambu_unit()
+        report = Recorder()
+        monkeypatch.setattr(unit, "_report_uids", report)
+        unit.afc.reactor = None
+        unit.cmd_AFC_BAMBU_UIDS(FakeGcmd())
+        assert report.calls == [((0,), {})]
+
+    def test_no_bridge_is_refused(self):
+        unit = make_bambu_unit(offline=True)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_UIDS(FakeGcmd())
+        assert str(exc.value) == "AFC_BAMBU_UIDS: bridge not connected"
+
+    @staticmethod
+    def _chain(printer: BambuPrinter, port: Optional[str]) -> None:
+        """Add an AFC_BridgeBox chain1 on ``port``."""
+        printer.add_object("AFC_BridgeBox chain1", SimpleNamespace(serial_port=port))
+
+    def test_a_chain_goes_to_the_unit_on_it(self):
+        printer = make_printer()
+        first = make_bambu_unit("Bambu_AMS_1", printer=printer)
+        other = make_bambu_unit("Bambu_AMS_2", printer=printer, ams_index=1,
+                                values={"serial_port": "/dev/ttyACM7"})
+        self._chain(printer, "/dev/ttyACM7")
+        first.cmd_AFC_BAMBU_UIDS(FakeGcmd({"CHAIN": "chain1"}))
+        assert first._bridge.sent == []
+        assert other._bridge.sent == [{"cmd": "chain"}]
+
+    def test_a_chain_this_unit_is_on_is_asked_here(self):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer)
+        self._chain(printer, unit.serial_port)
+        unit.cmd_AFC_BAMBU_UIDS(FakeGcmd({"CHAIN": "chain1"}))
+        assert unit._bridge.sent == [{"cmd": "chain"}]
+
+    @pytest.mark.parametrize("port", [None, "/dev/ttyACM9"], ids=["no-port", "no-unit"])
+    def test_a_chain_with_no_unit_is_refused(self, port):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer)
+        self._chain(printer, port)
+        with pytest.raises(BambuPrinter.command_error) as exc:
+            unit.cmd_AFC_BAMBU_UIDS(FakeGcmd({"CHAIN": "chain1"}))
+        assert str(exc.value) == "AFC_BAMBU_UIDS: no BridgeBox chain named chain1"
+        assert unit._bridge.sent == []
+
+
+class TestAfcBambuAMSResetConnectionState:
+    def test_the_presence_history_is_forgotten(self):
+        unit = make_bambu_unit()
+        unit._present_seen, unit._removed_bays = {0, 1}, {2}
+        unit._defaults_due, unit._defaults_quiet = {0: 5.0}, {0}
+        unit._meas_departed = {1: 3.0}
+        unit._presence_ok, unit._presence_wait_said = True, True
+        unit._reset_connection_state()
+        assert (unit._present_seen, unit._removed_bays, unit._defaults_due,
+                unit._defaults_quiet, unit._meas_departed) == (set(), set(), {}, set(), {})
+        assert (unit._presence_ok, unit._presence_wait_said) == (False, False)
+
+
+class TestAfcBambuAMSToolheadRecordIsMine:
+    def test_no_claim_records_means_any_record_is_mine(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._toolhead_records = None
+        assert unit._toolhead_record_is_mine("lane1") is True
+
+    def test_a_lane_the_claim_saved_loaded_is_mine(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._toolhead_records = {"lane1"}
+        assert unit._toolhead_record_is_mine("lane1") is True
+
+    def test_a_lane_the_claim_did_not_save_loaded_is_not(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._toolhead_records = {"lane2"}
+        assert unit._toolhead_record_is_mine("lane1") is False
+
+    def test_a_lane_its_master_moved_is_not(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._toolhead_records = None
+        unit._master = SimpleNamespace(loaded_lane_moved=lambda name: name == "lane1")
+        assert unit._toolhead_record_is_mine("lane1") is False
+
+    def test_a_master_that_moved_another_lane_leaves_it_mine(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._toolhead_records = None
+        unit._master = SimpleNamespace(loaded_lane_moved=lambda name: name == "lane2")
+        assert unit._toolhead_record_is_mine("lane1") is True
+
+
+class TestAfcBambuAMSNotMineText:
+    UID = "0123456789ABCDEF01234567"
+
+    def _unit(self, master: Any = None, held: Optional[dict] = None) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit claimed as UID, with ``master`` and held records"""
+        unit = make_bambu_unit(lanes=["lane1"], values={"unit_uid": self.UID})
+        unit._master = master
+        unit._held_lanes = held
+        return unit
+
+    def _not_saved(self, hint: str = "UNSET_LANE_LOADED") -> str:
+        """:return str: the text for a lane saved under another unit"""
+        return (f"Bambu_AMS_1: extruder records lane1 as loaded, but lane1 was not saved "
+                f"loaded under this unit ({self.UID}), so the filament in extruder is not "
+                f"from this unit and lane1 is left unloaded. Unload that filament by hand and "
+                f"run {hint} to clear the record.")
+
+    def _unknown(self, hint: str = "UNSET_LANE_LOADED") -> str:
+        """:return str: the text for a lane no record attributes"""
+        return (f"Bambu_AMS_1: extruder records lane1 as loaded, but no saved record of lane1 "
+                f"is attributed to this unit ({self.UID}), so AFC cannot tell which unit the "
+                f"filament in extruder is from, and lane1 is left unloaded. Unload that "
+                f"filament by hand and run {hint} to clear the record.")
+
+    def test_no_master_and_no_record_cannot_tell(self):
+        assert self._unit()._not_mine_text("extruder", "lane1") == self._unknown()
+
+    def test_a_held_record_says_it_was_not_saved_here(self):
+        unit = self._unit(held={"lane1": {"material": "PLA"}})
+        assert unit._not_mine_text("extruder", "lane1") == self._not_saved()
+
+    def test_bays_recorded_under_another_unit_say_it_was_not_saved_here(self):
+        master = SimpleNamespace(bay_records_uid=lambda name: "fedcba9876543210fedcba98")
+        assert self._unit(master)._not_mine_text("extruder", "lane1") == self._not_saved()
+
+    def test_bays_recorded_under_this_unit_cannot_tell(self):
+        master = SimpleNamespace(bay_records_uid=lambda name: self.UID.lower())
+        assert self._unit(master)._not_mine_text("extruder", "lane1") == self._unknown()
+
+    def test_an_unreadable_owner_cannot_tell(self):
+        master = SimpleNamespace(bay_records_uid=lambda name: 1 // 0)
+        assert self._unit(master)._not_mine_text("extruder", "lane1") == self._unknown()
+
+    def test_the_master_names_the_clear_command(self):
+        master = SimpleNamespace(_unset_hint=lambda lanes: f"UNSET_LANE_LOADED LANE={lanes[0]}")
+        assert self._unit(master)._not_mine_text("extruder", "lane1") == self._unknown(
+            "UNSET_LANE_LOADED LANE=lane1")
+
+    @pytest.mark.parametrize("hint", [lambda lanes: "", lambda lanes: 1 // 0],
+                             ids=["empty", "raises"])
+    def test_a_master_with_no_hint_keeps_the_default(self, hint):
+        master = SimpleNamespace(_unset_hint=hint)
+        assert self._unit(master)._not_mine_text("extruder", "lane1") == self._unknown()
+
+
+class TestAfcBambuAMSRestoreToolheadLane:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, current: Any = "lane1",
+              loaded: Optional[str] = "lane1") -> Tuple[afcBambuAMS, Any, Recorder]:
+        """
+        :return tuple: the unit, its lane1 (a stand-in), and its _prep_tooled_lane recorder; the
+        extruder records ``loaded``, AFC's current lane is ``current``
+        """
+        unit = make_bambu_unit()
+        lane = SimpleNamespace(name="lane1", tool_loaded=False, sync_to_extruder=Recorder())
+        unit.lanes = {"lane1": lane}
+        unit._toolhead_records = None
+        unit.afc.tools = {"extruder": SimpleNamespace(lane_loaded=loaded),
+                          "extruder1": SimpleNamespace(lane_loaded=None)}
+        unit.afc.function.get_current_lane = lambda: current
+        prep = Recorder()
+        monkeypatch.setattr(unit, "_prep_tooled_lane", prep)
+        return unit, lane, prep
+
+    def test_the_current_lane_is_tooled_and_synced(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch)
+        unit._restore_toolhead_lane("callback")
+        assert lane.tool_loaded is True
+        assert lane.sync_to_extruder.calls == [((), {"gcmd": "callback"})]
+        assert prep.calls == [((lane, "lane1", "callback"), {})]
+        assert unit.afc.spool.calls == [("set_snapmaker_filament_params", (lane,), {})]
+        assert unit.logger.messages == []
+
+    def test_a_docked_lane_is_tooled_without_a_sync(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch, current="lane7")
+        unit._restore_toolhead_lane("callback")
+        assert lane.tool_loaded is True
+        assert lane.sync_to_extruder.calls == []
+        assert prep.calls == [((lane, "lane7", "callback"), {})]
+
+    def test_an_unreadable_current_lane_is_treated_as_docked(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch)
+        unit.afc.function.get_current_lane = lambda: 1 // 0
+        unit._restore_toolhead_lane("callback")
+        assert lane.sync_to_extruder.calls == []
+        assert prep.calls == [((lane, None, "callback"), {})]
+
+    def test_a_lane_of_another_unit_is_left_alone(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch, loaded="lane9")
+        unit._restore_toolhead_lane("callback")
+        assert lane.tool_loaded is False
+        assert prep.calls == []
+
+    def test_a_record_not_mine_is_warned_and_left_unloaded(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch)
+        unit._toolhead_records = set()
+        monkeypatch.setattr(afcBambuAMS, "_not_mine_text",
+                            lambda self, ext, name: f"not mine: {ext} {name}")
+        unit._restore_toolhead_lane("callback")
+        assert lane.tool_loaded is False
+        assert prep.calls == []
+        assert unit.logger.messages == [("warning", "not mine: extruder lane1")]
+
+    def test_a_record_its_master_moved_is_left_unloaded_quietly(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch)
+        unit._master = SimpleNamespace(loaded_lane_moved=lambda name: True)
+        unit._restore_toolhead_lane("callback")
+        assert lane.tool_loaded is False
+        assert unit.logger.messages == []
+
+    def test_failures_are_logged_and_passed_over(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch)
+        lane.sync_to_extruder = Recorder(raises=RuntimeError("no stepper"))
+        monkeypatch.setattr(unit, "_prep_tooled_lane", Recorder(raises=RuntimeError("no led")))
+        unit.afc.spool.set_snapmaker_filament_params = Recorder(raises=RuntimeError("no task"))
+        unit._restore_toolhead_lane("callback")
+        assert lane.tool_loaded is True
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: claim tooled lane1: no led"),
+            ("debug", "Bambu_AMS_1: print task config for lane1: no task")]
+
+    def test_an_afc_without_the_params_hook_skips_it(self, monkeypatch):
+        unit, lane, prep = self._unit(monkeypatch)
+        unit.afc.spool = SimpleNamespace()
+        unit._restore_toolhead_lane("callback")
+        assert prep.calls == [((lane, "lane1", "callback"), {})]
+
+
+class TestAfcBambuAMSPrepTooledLane:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch) -> Tuple[afcBambuAMS, Any, Recorder, Recorder]:
+        """:return tuple: the unit, lane1, and its loaded and idle LED recorders"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        lane = unit.lanes["lane1"]
+        lane.spool_id = 136
+        loaded, idle = GcmdRecorder(), GcmdRecorder()
+        monkeypatch.setattr(unit, "lane_tool_loaded", loaded)
+        monkeypatch.setattr(unit, "lane_tool_loaded_idle", idle)
+        return unit, lane, loaded, idle
+
+    def test_the_current_lane_is_active_and_lit_loaded(self, monkeypatch):
+        unit, lane, loaded, idle = self._unit(monkeypatch)
+        unit._prep_tooled_lane(lane, "lane1", "callback")
+        assert unit.afc.spool.calls == [("set_active_spool", (136,), {})]
+        assert loaded.calls == [((lane,), {"gcmd": "callback"})]
+        assert idle.calls == []
+        assert lane.status == AFCLaneState.TOOLED
+
+    def test_a_docked_lane_is_lit_idle(self, monkeypatch):
+        unit, lane, loaded, idle = self._unit(monkeypatch)
+        unit._prep_tooled_lane(lane, "lane2", "callback")
+        assert unit.afc.spool.calls == []
+        assert loaded.calls == []
+        assert idle.calls == [((lane,), {"gcmd": "callback"})]
+        assert lane.status == AFCLaneState.TOOLED
+
+
+class TestAfcBambuAMSLaneOnDefaults:
+    @staticmethod
+    def _says(default_material: Any = "PLA", **lane: Any) -> bool:
+        """:return bool: whether a lane with ``lane``'s fields is on AFC's PLA/white defaults"""
+        unit = make_bambu_unit()
+        unit.afc.default_material_type = default_material
+        unit.afc.default_color = "#FFFFFF"
+        fields = {"spool_id": None, "sub_type": "", "material": "PLA", "color": "#ffffff",
+                  "extruder_temp": None, "weight": 1000.0, "bed_temp": None}
+        fields.update(lane)
+        return unit._lane_on_defaults(SimpleNamespace(**fields))
+
+    def test_the_defaults_alone(self):
+        assert self._says() is True
+
+    @pytest.mark.parametrize("fields", [
+        {"color": ""}, {"weight": 0}, {"weight": 1000.04}, {"bed_temp": "55"},
+        {"bed_temp": 60.0}, {"material": "pla"}, {"spool_id": 0}],
+        ids=["no-colour", "no-weight", "seeded-weight", "derived-bed", "default-bed",
+             "material-case", "spool-zero"])
+    def test_what_the_defaults_leave_is_still_the_defaults(self, fields):
+        assert self._says(**fields) is True
+
+    @pytest.mark.parametrize("default_material", ["", None])
+    def test_no_default_material_is_never_the_defaults(self, default_material):
+        assert self._says(default_material) is False
+
+    @pytest.mark.parametrize("fields", [
+        {"spool_id": 136}, {"sub_type": "Matte"}, {"material": "PETG"}, {"color": "#FF0000"},
+        {"extruder_temp": 220}, {"weight": 750.0}, {"bed_temp": 70.0}, {"weight": "heavy"},
+        {"bed_temp": "warm"}],
+        ids=["spool", "sub-type", "material", "colour", "extruder-temp", "weight", "bed",
+             "bad-weight", "bad-bed"])
+    def test_anything_more_is_not_the_defaults(self, fields):
+        assert self._says(**fields) is False
+
+    def test_a_material_with_no_derived_bed_takes_only_none(self):
+        assert self._says("Unknown", material="Unknown", bed_temp=None) is True
+        assert self._says("Unknown", material="Unknown", bed_temp=55.0) is False
+
+
+class TestAfcBambuAMSOtherSpool:
+    @staticmethod
+    def _other(info: dict, **lane: Any) -> bool:
+        """:return bool: whether ``info``'s tag is another spool than the lane's record"""
+        fields = {"material": "PLA", "color": "", "sub_type": ""}
+        fields.update(lane)
+        return afcBambuAMS._other_spool(SimpleNamespace(**fields), info)
+
+    @pytest.mark.parametrize("tag", [None, "", "Unknown"])
+    def test_no_tag_material_is_not_another_spool(self, tag):
+        assert self._other({"material": tag, "color": "ff0000ff"}, color="#00FF00") is False
+
+    def test_another_sub_type_is_another_spool(self):
+        assert self._other({"material": "PLA Matte"}, sub_type="Silk") is True
+
+    def test_the_same_sub_type_is_not(self):
+        assert self._other({"material": "PLA Matte"}, sub_type="matte") is False
+
+    def test_another_colour_is_another_spool(self):
+        assert self._other({"material": "PLA", "color": "ff0000ff"}, color="#00FF00") is True
+
+    def test_the_same_colour_is_not(self):
+        assert self._other({"material": "PLA", "color": "00ff00ff"}, color="#00FF00") is False
+
+    def test_a_black_tag_under_a_coloured_lane_is_another_spool(self):
+        assert self._other({"material": "PLA", "color_black": True}, color="#00FF00") is True
+
+    def test_a_black_tag_under_a_black_lane_is_not(self):
+        assert self._other({"material": "PLA", "color_black": True}, color="#000000") is False
+
+    def test_a_coloured_tag_under_a_blank_lane_with_a_sub_type_is_another_spool(self):
+        assert self._other({"material": "PLA", "color": "ff0000ff"}, sub_type="Matte") is True
+
+    def test_a_coloured_tag_under_a_blank_lane_without_a_sub_type_is_not(self):
+        assert self._other({"material": "PLA", "color": "ff0000ff"}) is False
+
+    def test_another_material_with_a_colour_not_the_records_is_another_spool(self):
+        assert self._other({"material": "PETG"}, color="#00FF00") is True
+
+    def test_another_material_the_colour_says_is_the_records_is_not(self):
+        info = {"material": "PETG Matte", "color_black": True}
+        assert self._other(info, material="PLA", sub_type="Matte") is False
+
+
+class TestAfcBambuAMSHeldVerdict:
+    @staticmethod
+    def _unit() -> afcBambuAMS:
+        """:return afcBambuAMS: a unit with PLA/white defaults"""
+        unit = make_bambu_unit()
+        unit.afc.default_material_type = "PLA"
+        unit.afc.default_color = "#FFFFFF"
+        return unit
+
+    def test_a_spoolman_link_keeps(self):
+        lane = SimpleNamespace(spool_id=136, material="PETG", color="#FF0000")
+        assert self._unit()._held_verdict(lane, {"material": "PLA"}) == "keep"
+
+    def test_a_lane_on_defaults_takes_the_defaults_verdict(self):
+        lane = SimpleNamespace(spool_id=None, sub_type="", material="PLA", color="",
+                               extruder_temp=None, weight=0, bed_temp=None)
+        assert self._unit()._held_verdict(lane, {"material": "PETG"}) == "defaults"
+
+    def test_another_spools_tag_is_other(self):
+        lane = SimpleNamespace(spool_id=None, sub_type="", material="PETG", color="#00FF00")
+        assert self._unit()._held_verdict(lane, {"material": "PETG",
+                                                 "color": "ff0000ff"}) == "other"
+
+    def test_the_same_spools_tag_keeps(self):
+        lane = SimpleNamespace(spool_id=None, sub_type="", material="PETG", color="#00FF00")
+        assert self._unit()._held_verdict(lane, {"material": "PETG",
+                                                 "color": "00ff00ff"}) == "keep"
+
+
+class TestAfcBambuAMSTakeTagIdentity:
+    @staticmethod
+    def _lane(**fields: Any) -> Any:
+        """:return Any: a lane stand-in recording its send_lane_data"""
+        base = {"material": "", "color": "", "filament_density": 1.24,
+                "send_lane_data": Recorder()}
+        base.update(fields)
+        return SimpleNamespace(**base)
+
+    def test_a_blank_lane_takes_the_tags_material_and_colour(self):
+        lane = self._lane()
+        unit = make_bambu_unit()
+        assert unit._take_tag_identity(lane, {"material": "PETG Basic",
+                                              "color": "ff0000ff"}) is True
+        assert (lane.material, lane.color) == ("PETG", "#ff0000ff")
+        assert lane.send_lane_data.call_count == 1
+
+    def test_a_material_change_keeps_the_lanes_density(self):
+        lane = self._lane(material="PLA", filament_density=1.31)
+        unit = make_bambu_unit()
+        assert unit._take_tag_identity(lane, {"material": "PETG"}) is True
+        assert (lane.material, lane.filament_density) == ("PETG", 1.31)
+
+    def test_a_lane_with_no_density_keeps_none(self):
+        lane = self._lane(material="PLA", filament_density=None)
+        assert make_bambu_unit()._take_tag_identity(lane, {"material": "PETG"}) is True
+        assert lane.filament_density is None
+
+    def test_a_hash_colour_is_taken_as_written(self):
+        lane = self._lane(material="PLA", color="#00FF00")
+        assert make_bambu_unit()._take_tag_identity(lane, {"color": "#FF0000"}) is True
+        assert lane.color == "#FF0000"
+
+    def test_the_same_identity_changes_nothing(self):
+        lane = self._lane(material="PLA", color="#FF0000")
+        unit = make_bambu_unit()
+        assert unit._take_tag_identity(lane, {"material": "PLA",
+                                              "color": "ff0000ff"}) is False
+        assert (lane.material, lane.color) == ("PLA", "#FF0000")
+        assert lane.send_lane_data.call_count == 0
+
+    def test_a_failed_lane_update_still_counts_as_a_change(self):
+        lane = self._lane(send_lane_data=Recorder(raises=RuntimeError("no webhooks")))
+        assert make_bambu_unit()._take_tag_identity(lane, {"material": "ABS"}) is True
+        assert lane.material == "ABS"
+
+
+class TestAfcBambuAMSKeepHeldRecord:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, changed: bool
+              ) -> Tuple[afcBambuAMS, Recorder, Recorder]:
+        """:return tuple: the unit and its save and kept-link recorders"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        monkeypatch.setattr(afcBambuAMS, "_take_tag_identity",
+                            lambda self, lane, info: changed)
+        save, check = Recorder(), Recorder()
+        monkeypatch.setattr(unit, "_save_lane_vars", save)
+        monkeypatch.setattr(afcBambuAMS, "_check_kept_link", check)
+        return unit, save, check
+
+    def test_a_changed_lane_is_saved_and_its_bay_held(self, monkeypatch):
+        unit, save, check = self._unit(monkeypatch, True)
+        unit._afc_owned = None
+        info = {"index": 2}
+        unit._keep_held_record(unit.lanes["lane1"], info)
+        assert save.call_count == 1
+        assert unit._afc_owned == {2}
+        assert check.calls == [((unit, unit.lanes["lane1"], info), {})]
+
+    def test_an_unchanged_lane_is_held_without_a_save(self, monkeypatch):
+        unit, save, check = self._unit(monkeypatch, False)
+        unit._afc_owned = {0}
+        unit._keep_held_record(unit.lanes["lane1"], {"index": 1})
+        assert save.call_count == 0
+        assert unit._afc_owned == {0, 1}
+
+
+class TestAfcBambuAMSForgetLaneExtras:
+    def test_the_departed_spools_extras_are_cleared(self):
+        lane = SimpleNamespace(extruder_temp=220, bed_temp=60, td1_data={"td": 1.2},
+                               need_purge=True, material="PLA")
+        afcBambuAMS._forget_lane_extras(lane)
+        assert (lane.extruder_temp, lane.bed_temp, lane.td1_data, lane.need_purge,
+                lane.material) == (None, None, {}, False, "PLA")
+
+    def test_a_field_that_cannot_be_set_is_passed_over(self):
+        class _Lane:
+            """A lane whose bed temperature is read-only."""
+            extruder_temp = 220
+            td1_data = None
+            need_purge = True
+
+            @property
+            def bed_temp(self) -> int:
+                """:return int: always 60"""
+                return 60
+        lane = _Lane()
+        afcBambuAMS._forget_lane_extras(lane)
+        assert (lane.extruder_temp, lane.bed_temp, lane.td1_data, lane.need_purge) == (
+            None, 60, {}, False)
+
+
+class TestAfcBambuAMSNoteDroppedLink:
+    def test_a_tagged_drop_is_remembered_and_its_bay_matched_only(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit._dropped_links = None
+        unit._match_only_bays = None
+        unit._note_dropped_link(unit.lanes["lane2"], 136)
+        assert unit._dropped_links == {"lane2": "136"}
+        assert unit._match_only_bays == {1}
+
+    def test_an_empty_bay_drop_is_remembered_alone(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._match_only_bays = {3}
+        unit._note_dropped_link(unit.lanes["lane1"], "136", tagged=False)
+        assert unit._dropped_links == {"lane1": "136"}
+        assert unit._match_only_bays == {3}
+
+    def test_an_unmapped_lane_is_remembered_alone(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._match_only_bays = set()
+        unit._note_dropped_link(SimpleNamespace(name="lane9"), 7)
+        assert unit._dropped_links == {"lane9": "7"}
+        assert unit._match_only_bays == set()
+
+    @pytest.mark.parametrize("spool_id", [None, "", 0])
+    def test_no_link_is_nothing(self, spool_id):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._dropped_links = {}
+        unit._note_dropped_link(unit.lanes["lane1"], spool_id)
+        assert unit._dropped_links == {}
+
+
+class TestAfcBambuAMSCheckKeptLink:
+    INFO = {"index": 0, "rfid_uid": "0BADF00D", "tray_uid": "00AB 12CD"}
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, spool_id: Any = 136,
+              spoolman: Any = "http://spoolman:7912", proof: Any = "another reel",
+              delegate: Any = "full") -> Tuple[afcBambuAMS, List[tuple], Recorder]:
+        """
+        :return tuple: the unit, what its proof was asked, and its contradiction recorder
+        """
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].spool_id = spool_id
+        unit.afc.spoolman = spoolman
+        check = Recorder()
+        if delegate == "full":
+            sp = SimpleNamespace(_binding_contradicted=check, _spoolman_bg=lambda job: job())
+        elif delegate == "no-runner":
+            sp = SimpleNamespace(_binding_contradicted=check)
+        else:
+            sp = None
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        asked: List[tuple] = []
+
+        def _proof(self: afcBambuAMS, sid: Any, uid: str, tray: str, chk: Any) -> Any:
+            asked.append((sid, uid, tray, chk is check))
+            if isinstance(proof, BaseException):
+                raise proof
+            return proof
+        monkeypatch.setattr(afcBambuAMS, "_kept_link_proof", _proof)
+        said = Recorder()
+        monkeypatch.setattr(afcBambuAMS, "_kept_link_contradicted", said)
+        return unit, asked, said
+
+    def test_a_contradicting_proof_is_answered_on_the_reactor(self, monkeypatch):
+        unit, asked, said = self._unit(monkeypatch)
+        unit._check_kept_link(unit.lanes["lane1"], self.INFO)
+        assert asked == [(136, "0BADF00D", "00ab12cd", True)]
+        assert said.calls == []
+        unit.reactor.run_callbacks()
+        assert said.calls == [((unit, 0, 136, "0BADF00D", "another reel"),
+                               {"gcmd": "callback"})]
+
+    @pytest.mark.parametrize("proof", [None, RuntimeError("spoolman down")],
+                             ids=["agrees", "raises"])
+    def test_no_proof_answers_nothing(self, monkeypatch, proof):
+        unit, asked, said = self._unit(monkeypatch, proof=proof)
+        unit._check_kept_link(unit.lanes["lane1"], self.INFO)
+        unit.reactor.run_callbacks()
+        assert len(asked) == 1
+        assert said.calls == []
+
+    @pytest.mark.parametrize("change", [
+        {"spool_id": None}, {"spool_id": ""}, {"spool_id": 0}, {"spoolman": None},
+        {"delegate": None}, {"delegate": "no-runner"}],
+        ids=["no-link", "blank-link", "zero-link", "no-spoolman", "no-delegate", "no-runner"])
+    def test_nothing_to_check_asks_nothing(self, monkeypatch, change):
+        unit, asked, _said = self._unit(monkeypatch, **change)
+        unit._check_kept_link(unit.lanes["lane1"], self.INFO)
+        assert asked == []
+
+    @pytest.mark.parametrize("info", [{"index": 0}, {"rfid_uid": "0BADF00D"}],
+                             ids=["no-uid", "no-slot"])
+    def test_a_record_missing_its_tag_or_bay_asks_nothing(self, monkeypatch, info):
+        unit, asked, _said = self._unit(monkeypatch)
+        unit._check_kept_link(unit.lanes["lane1"], info)
+        assert asked == []
+
+
+class TestAfcBambuAMSNormTray:
+    @pytest.mark.parametrize("tray,want", [
+        ("00AB 12CD", "00ab12cd"), ("0000", ""), ("", ""), (None, "")])
+    def test_normalized_as_spoolman_keeps_it(self, tray, want):
+        assert afcBambuAMS._norm_tray(tray) == want
+
+    def test_without_the_normalizer_it_is_blank(self, monkeypatch):
+        monkeypatch.delattr(rfid_mod, "_norm_tray_uid")
+        assert afcBambuAMS._norm_tray("00AB12CD") == ""
+
+
+class TestAfcBambuAMSLinkedSpool:
+    def test_spoolmans_record_of_the_spool(self, monkeypatch):
+        client = _HeldSpoolmanClient([_held_spool(136, chips="0BADF00D")])
+        use_spoolman_client(monkeypatch, client)
+        unit = make_bambu_unit()
+        rfid, got_client, spool = unit._linked_spool("136")
+        assert (rfid, got_client) == (rfid_mod, client)
+        assert spool == _held_spool(136, chips="0BADF00D")
+        assert client.asked == [("get_spool", 136)]
+
+    def test_an_unknown_spool_is_none(self, monkeypatch):
+        client = _HeldSpoolmanClient([])
+        use_spoolman_client(monkeypatch, client)
+        assert make_bambu_unit()._linked_spool(5) == (rfid_mod, client, None)
+
+    def test_no_client_is_none(self, monkeypatch):
+        use_spoolman_client(monkeypatch, None)
+        assert make_bambu_unit()._linked_spool(5) == (rfid_mod, None, None)
+
+    def test_without_the_client_builder_it_is_none(self, monkeypatch):
+        monkeypatch.delattr(rfid_mod, "_bambu_spoolman_client")
+        assert make_bambu_unit()._linked_spool(5) == (rfid_mod, None, None)
+
+
+class TestAfcBambuAMSKeptLinkProof:
+    @staticmethod
+    def _proof(monkeypatch: pytest.MonkeyPatch, spools: Sequence[dict], tray: str = "",
+               contradicted: bool = False, uid: str = "0BADF00D") -> Optional[str]:
+        """:return Optional[str]: the proof for spool 136 with ``spools`` in Spoolman"""
+        use_spoolman_client(monkeypatch, _HeldSpoolmanClient(spools))
+        unit = make_bambu_unit()
+        return unit._kept_link_proof(136, uid, tray, lambda sid, u: contradicted)
+
+    def test_other_tags_on_the_spool_with_no_reel_id(self, monkeypatch):
+        assert self._proof(monkeypatch, [], contradicted=True) == (
+            "Spoolman records other tags for spool 136")
+
+    def test_a_spool_spoolman_does_not_know_proves_nothing(self, monkeypatch):
+        assert self._proof(monkeypatch, [], tray="00ab") is None
+
+    def test_the_same_reel_proves_nothing(self, monkeypatch):
+        spools = [_held_spool(136, tray="00ab")]
+        assert self._proof(monkeypatch, spools, tray="00ab", contradicted=True) is None
+
+    def test_another_reel_on_the_spool(self, monkeypatch):
+        spools = [_held_spool(136, tray="00cd")]
+        assert self._proof(monkeypatch, spools, tray="00ab") == (
+            "Spoolman records another reel for spool 136")
+
+    def test_the_tag_on_the_spool_proves_nothing(self, monkeypatch):
+        spools = [_held_spool(136, chips="0BADF00D")]
+        assert self._proof(monkeypatch, spools) is None
+
+    def test_the_reel_on_another_spool(self, monkeypatch):
+        spools = [_held_spool(136), _held_spool(140, tray="00ab")]
+        assert self._proof(monkeypatch, spools, tray="00ab") == (
+            "Spoolman records this reel on spool 140")
+
+    def test_the_tag_on_another_spool(self, monkeypatch):
+        spools = [_held_spool(136), _held_spool(140, chips="0BADF00D")]
+        assert self._proof(monkeypatch, spools) == "Spoolman records this tag on spool 140"
+
+    def test_the_tag_nowhere_proves_nothing(self, monkeypatch):
+        assert self._proof(monkeypatch, [_held_spool(136)]) is None
+
+    def test_without_the_matcher_it_proves_nothing(self, monkeypatch):
+        monkeypatch.delattr(rfid_mod, "match_spool_for_tag")
+        spools = [_held_spool(136), _held_spool(140, chips="0BADF00D")]
+        assert self._proof(monkeypatch, spools) is None
+
+
+class TestAfcBambuAMSAnswerBindingCheck:
+    INFO = {"index": 0, "rfid_uid": "0BADF00D", "tray_uid": "00ab", "present": True}
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, *, spools: Sequence[dict] = (),
+             info: Optional[dict] = None, spool_id: Any = 136, memo: Any = None,
+             bound: Optional[dict] = None) -> Tuple[Any, _HeldSpoolmanClient]:
+        """:return tuple: the delegate stand-in after the answer, and the Spoolman client"""
+        client = _HeldSpoolmanClient(spools)
+        use_spoolman_client(monkeypatch, client)
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].spool_id = spool_id
+        sp = SimpleNamespace(_binding_check={} if memo is None else memo,
+                             _bound_uid=bound or {})
+        record = TestAfcBambuAMSAnswerBindingCheck.INFO if info is None else info
+        unit._answer_binding_check(sp, unit.lanes["lane1"], record)
+        return sp, client
+
+    def test_another_reel_on_the_spool_is_a_contradiction(self, monkeypatch):
+        sp, _client = self._run(monkeypatch, spools=[_held_spool(136, tray="00cd")])
+        assert sp._binding_check == {("136", "0BADF00D"): True}
+
+    def test_the_same_reel_is_none(self, monkeypatch):
+        sp, _client = self._run(monkeypatch, spools=[_held_spool(136, tray="00ab")])
+        assert sp._binding_check == {("136", "0BADF00D"): False}
+
+    def test_a_spool_with_no_reel_is_none(self, monkeypatch):
+        sp, _client = self._run(monkeypatch, spools=[_held_spool(136)])
+        assert sp._binding_check == {("136", "0BADF00D"): False}
+
+    def test_an_unknown_spool_is_left_unanswered(self, monkeypatch):
+        sp, client = self._run(monkeypatch)
+        assert sp._binding_check == {}
+        assert client.asked == [("get_spool", 136)]
+
+    def test_an_answer_already_given_is_not_asked_again(self, monkeypatch):
+        sp, client = self._run(monkeypatch, memo={("136", "0BADF00D"): True})
+        assert client.asked == []
+
+    @pytest.mark.parametrize("change", [
+        {"spool_id": None}, {"spool_id": 0},
+        {"info": {"index": 0, "tray_uid": "00ab", "present": True}},
+        {"info": {"rfid_uid": "0BADF00D", "tray_uid": "00ab", "present": True}},
+        {"info": {"index": 0, "rfid_uid": "0BADF00D", "tray_uid": "00ab"}},
+        {"info": {"index": 0, "rfid_uid": "0BADF00D", "present": True}},
+        {"bound": {0: "0BADF00D"}}],
+        ids=["unbound", "zero", "no-uid", "no-slot", "absent", "no-reel", "bound-here"])
+    def test_nothing_to_answer_asks_nothing(self, monkeypatch, change):
+        sp, client = self._run(monkeypatch, **change)
+        assert sp._binding_check == {}
+        assert client.asked == []
+
+    def test_a_delegate_with_no_memo_asks_nothing(self, monkeypatch):
+        use_spoolman_client(monkeypatch, _HeldSpoolmanClient([]))
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].spool_id = 136
+        sp = SimpleNamespace(_binding_check=None)
+        unit._answer_binding_check(sp, unit.lanes["lane1"], self.INFO)
+        assert sp._binding_check is None
+
+    def test_a_failure_is_swallowed(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.lanes["lane1"].spool_id = 136
+        monkeypatch.setattr(afcBambuAMS, "_linked_spool", lambda self, sid: 1 // 0)
+        sp = SimpleNamespace(_binding_check={}, _bound_uid={})
+        unit._answer_binding_check(sp, unit.lanes["lane1"], self.INFO)
+        assert sp._binding_check == {}
+
+
+class _BuiltBridge(FakeBridge):
+    """A FakeBridge standing in for the BambuBridge _handle_ready builds."""
+
+    #: Each bridge built, in order.
+    made: List["_BuiltBridge"] = []
+
+    def __init__(self, opener: Any, reactor: Any, logger: Any) -> None:
+        """:param opener: the serial factory it was given, kept with reactor and logger"""
+        super().__init__()
+        self.built_with = (opener, reactor, logger)
+        self.defer: List[bool] = []
+        _BuiltBridge.made.append(self)
+
+    def start(self, defer_open: bool = False) -> None:
+        """Record the start and whether the open was deferred."""
+        self._check("start")
+        self.defer.append(defer_open)
+        self.started = True
+
+    def set_narration_log(self, log_dir: str, tag: str = "",
+                          max_bytes: int = 10 * 1024 * 1024) -> bool:
+        """:return bool: True; the request is kept, or raised when ``raising`` says so"""
+        self._check("set_narration_log")
+        return super().set_narration_log(log_dir, tag, max_bytes)
+
+
+class _NoCallbackReactor(FakeReactor):
+    """A reactor that refuses callbacks and timers."""
+
+    def register_callback(self, callback: Callable[[float], Any],
+                          waketime: float = FakeReactor.NOW) -> None:
+        """:raises RuntimeError: always"""
+        raise RuntimeError("reactor stopping")
+
+    def register_timer(self, callback: Callable[[float], float],
+                       waketime: float = FakeReactor.NEVER) -> FakeTimer:
+        """:raises RuntimeError: always"""
+        raise RuntimeError("reactor stopping")
+
+
+class TestAfcBambuAMSHandleReady:
+    PORT = "/dev/serial/by-id/usb-bambu-if00"
+    ANNOUNCE = [{"cmd": "units", "n": 1}, {"cmd": "htunit", "unit": 0, "on": 0},
+                {"cmd": "capen", "unit": 0, "on": 0}, {"cmd": "pathload", "unit": 0, "on": 0},
+                {"cmd": "model", "unit": 0, "m": 1},
+                {"cmd": "mcaddr", "unit": 0, "addr": 0x0700, "pay": 0},
+                {"cmd": "armms", "ms": 600000}]
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, bridges: Optional[Dict[str, Any]] = None,
+              **kwargs: Any) -> Tuple[afcBambuAMS, Dict[str, Any]]:
+        """
+        :return tuple: an offline unit with lane1 not yet ready, and the live bridge table
+        """
+        table = use_bridges(monkeypatch, bridges or {})
+        _BuiltBridge.made = []
+        monkeypatch.setattr(bambu_mod, "BambuBridge", _BuiltBridge)
+        kwargs.setdefault("lanes", ["lane1"])
+        unit = make_bambu_unit(offline=True, **kwargs)
+        unit.logger.messages.clear()
+        return unit, table
+
+    def test_a_fresh_bridge_is_built_started_and_announced(self, monkeypatch):
+        unit, table = self._unit(monkeypatch)
+        unit._handle_ready()
+        (bridge,) = _BuiltBridge.made
+        assert table == {self.PORT: bridge}
+        assert unit._bridge is bridge
+        assert bridge.built_with == (unit._open_serial, unit.afc.reactor, unit.logger)
+        assert bridge.listeners == [unit._on_status]
+        assert bridge.reconnect_listeners == [unit._on_bridge_reconnect]
+        assert bridge.defer == [False]
+        assert bridge.sent == self.ANNOUNCE + [{"cmd": "status"}]
+        assert [when for _cb, when in unit.reactor.callbacks] == [105.0, 108.0]
+        assert unit._follow_timer.callback == unit._follow_tick
+        assert unit._uid_watch_timer is None
+        assert bridge.narration_log is None
+        assert unit.lanes["lane1"]._load_state is False
+        assert unit.logger.messages == [
+            ("debug", f"Bambu_AMS_1: bridge connected on {self.PORT} (variant=auto, "
+                      f"ams_index=0)")]
+
+    def test_a_fixed_variant_and_a_uid_are_sent_and_resolved(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, values={
+            "variant": "ams", "unit_uid": "0123456789ABCDEF01234567", "tcp_key": None})
+        resolve = Recorder()
+        monkeypatch.setattr(unit, "_resolve_uid_blocking", resolve)
+        unit._handle_ready()
+        (bridge,) = _BuiltBridge.made
+        assert bridge.sent[0] == {"cmd": "variant", "set": "ams"}
+        assert resolve.call_count == 1
+        assert unit._uid_watch_timer.callback == unit._uid_watch_tick
+        assert unit._uid_watch_timer.waketime == 130.0
+
+    def test_a_klippy_log_gets_a_narration_log_beside_it(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        unit.printer.start_args = {"log_file": "/home/pi/logs/klippy.log"}
+        unit._handle_ready()
+        assert _BuiltBridge.made[0].narration_log == ("/home/pi/logs", "")
+
+    def test_a_narration_log_that_fails_is_warned(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        unit.printer.start_args = {"log_file": "/home/pi/logs/klippy.log"}
+        monkeypatch.setattr(_BuiltBridge, "__init__", _with_raising(
+            _BuiltBridge.__init__, "set_narration_log", OSError("read-only")))
+        unit._handle_ready()
+        assert unit.logger.messages[0] == (
+            "warning", "Bambu_AMS_1: no narration log (read-only)")
+
+    def test_a_stored_key_is_given_to_the_bridge(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        unit._tcp_key_store, unit.tcp_key = True, "s3cr3t"
+        unit._handle_ready()
+        assert _BuiltBridge.made[0].store_key == "s3cr3t"
+
+    def test_units_over_the_bus_limits_are_warned(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        monkeypatch.setattr(bambu_mod, "check_ams_limits", lambda models: f"{models} too many")
+        unit._handle_ready()
+        assert unit.logger.messages[-1] == (
+            "warning", "BridgeBox: AMS bus over Bambu limits -- ['ams2'] too many. Extra units "
+                       "past the limit may not enroll.")
+
+    def test_a_failing_limit_check_is_passed_over(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        monkeypatch.setattr(bambu_mod, "check_ams_limits", lambda models: 1 // 0)
+        unit._handle_ready()
+        assert unit.logger.messages == [
+            ("debug", f"Bambu_AMS_1: bridge connected on {self.PORT} (variant=auto, "
+                      f"ams_index=0)")]
+
+    def test_a_bridge_that_will_not_start_is_warned(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        monkeypatch.setattr(_BuiltBridge, "__init__", _with_raising(
+            _BuiltBridge.__init__, "start", OSError("no such port")))
+        unit._handle_ready()
+        assert _BuiltBridge.made[0].sent == []
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: bridge connect failed: no such port")]
+
+    def test_a_shared_bridge_is_joined(self, monkeypatch):
+        shared = FakeBridge()
+        unit, table = self._unit(monkeypatch, {self.PORT: shared},
+                                 values={"unit_uid": "0123456789ABCDEF01234567"})
+        resolve = Recorder()
+        monkeypatch.setattr(unit, "_resolve_uid_blocking", resolve)
+        unit._handle_ready()
+        assert _BuiltBridge.made == []
+        assert table == {self.PORT: shared}
+        assert unit._bridge is shared
+        assert shared.started is False
+        assert resolve.call_count == 1
+        assert shared.sent == self.ANNOUNCE[:4] + [
+            {"cmd": "bind", "uid": "0123456789ABCDEF01234567", "idx": 0, "m": 1},
+            {"cmd": "idsave"}] + self.ANNOUNCE[4:]
+        assert unit.logger.messages == [
+            ("debug", f"Bambu_AMS_1: sharing bridge on {self.PORT} (ams_index=0)")]
+
+    def test_a_shared_bridge_without_a_uid_is_not_resolved(self, monkeypatch):
+        shared = FakeBridge()
+        unit, _table = self._unit(monkeypatch, {self.PORT: shared})
+        resolve = Recorder()
+        monkeypatch.setattr(unit, "_resolve_uid_blocking", resolve)
+        unit._handle_ready()
+        assert resolve.call_count == 0
+        assert shared.sent == self.ANNOUNCE
+
+    def test_a_pool_owner_brings_the_bridge_up_alone(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, values={"pool": True, "variant": "ams"})
+        unit._handle_ready()
+        (bridge,) = _BuiltBridge.made
+        assert bridge.sent == [{"cmd": "variant", "set": "ams"}, {"cmd": "status"}]
+        assert unit.reactor.callbacks == []
+        assert unit.logger.messages == [
+            ("debug", f"Bambu_AMS_1: brought the bridge up as the pool owner on {self.PORT} "
+                      f"(variant=ams); units claim onto it live.")]
+
+    def test_a_pool_owner_with_auto_variant_sends_only_status(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, values={"pool": True})
+        unit._handle_ready()
+        assert _BuiltBridge.made[0].sent == [{"cmd": "status"}]
+
+    def test_a_pool_owner_whose_bridge_fails_is_warned(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, values={"pool": True})
+        monkeypatch.setattr(_BuiltBridge, "__init__", _with_raising(
+            _BuiltBridge.__init__, "start", OSError("no such port")))
+        unit._handle_ready()
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: pool-owner bridge init failed: no such port")]
+
+    def test_a_pool_unit_on_a_shared_bridge_does_nothing_more(self, monkeypatch):
+        shared = FakeBridge()
+        unit, _table = self._unit(monkeypatch, {self.PORT: shared}, values={"pool": True})
+        unit._handle_ready()
+        assert unit._bridge is shared
+        assert shared.sent == []
+        assert unit.logger.messages == []
+
+    def test_no_serial_port_stays_offline(self, monkeypatch):
+        unit, table = self._unit(monkeypatch, values={"serial_port": None})
+        unit._handle_ready()
+        assert unit._bridge is None
+        assert table == {}
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: no serial_port configured -- unit stays offline. (A "
+                     "section with no serial_port is usually a leftover in AFC_auto_vars.cfg "
+                     "for a renamed or removed unit; it is safe to delete that section.)")]
+
+    def test_a_bad_lane_index_is_a_config_error(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        unit.lanes["lane1"].index = 9
+        with pytest.raises(configparser.Error) as exc:
+            unit._handle_ready()
+        assert str(exc.value) == (
+            "AFC_BambuAMS Bambu_AMS_1: lane 'lane1' has index 9, outside this unit's slots 1..4")
+
+    def test_without_callbacks_the_scan_baseline_is_primed_now(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, values={"unit_uid": "0123456789ABCDEF01234567"})
+        monkeypatch.setattr(unit, "_resolve_uid_blocking", Recorder())
+        unit._scan_primed = False
+        unit.afc.reactor = _NoCallbackReactor()
+        unit._handle_ready()
+        assert unit._scan_primed is True
+        assert unit._follow_timer is None
+        assert unit._uid_watch_timer is None
+
+    def test_a_unit_without_lanes_maps_nothing(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, lanes=[])
+        unit._slot_map = {"kept": 1}
+        unit._handle_ready()
+        assert unit._slot_map == {"kept": 1}
+        assert _BuiltBridge.made[0].sent == self.ANNOUNCE + [{"cmd": "status"}]
+
+    def test_a_lane_on_a_real_hub_keeps_its_load_state(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, virtual_hub=False)
+        unit.lanes["lane1"]._load_state = True
+        unit._handle_ready()
+        assert unit.lanes["lane1"]._load_state is True
+
+    def test_a_running_uid_watch_is_kept(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch, values={
+            "unit_uid": "0123456789ABCDEF01234567", "tcp_key": None})
+        monkeypatch.setattr(unit, "_resolve_uid_blocking", Recorder())
+        watch = FakeTimer(unit._uid_watch_tick, 50.0)
+        unit._uid_watch_timer = watch
+        unit._handle_ready()
+        assert unit._uid_watch_timer is watch
+
+    def test_a_unit_with_no_model_is_not_counted(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        unit.printer.add_object("AFC_BambuAMS Odd", SimpleNamespace(ams_model=None))
+        limits = Recorder(result="")
+        monkeypatch.setattr(bambu_mod, "check_ams_limits", limits)
+        unit._handle_ready()
+        assert limits.calls == [((["ams2"],), {})]
+
+    def test_a_running_follow_timer_is_kept(self, monkeypatch):
+        unit, _table = self._unit(monkeypatch)
+        follow = FakeTimer(unit._follow_tick, 50.0)
+        unit._follow_timer = follow
+        unit._handle_ready()
+        assert unit._follow_timer is follow
+
+
+def _with_raising(init: Callable, name: str, exc: BaseException) -> Callable:
+    """:return Callable: ``init`` followed by making ``name`` raise ``exc``"""
+    def wrapped(self: Any, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        self.raising[name] = exc
+    return wrapped
+
+
+class TestAfcBambuAMSSetMaster:
+    def test_the_master_is_kept(self):
+        unit = make_bambu_unit()
+        master = object()
+        unit.set_master(master)
+        assert unit._master is master
+
+
+class TestAfcBambuAMSMatchUidIndex:
+    UID = "0123456789ABCDEF01234567"
+
+    def _unit(self, monkeypatch: pytest.MonkeyPatch, uids: Sequence[str]
+              ) -> Tuple[afcBambuAMS, Recorder]:
+        """:return tuple: a unit pinned to UID on a chain of ``uids``, and its adopt recorder"""
+        unit = make_bambu_unit(bridge=FakeBridge(uids=uids), values={"unit_uid": self.UID})
+        adopt = Recorder()
+        monkeypatch.setattr(unit, "_adopt_index", adopt)
+        return unit, adopt
+
+    def test_the_uid_on_the_chain_is_adopted(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, ["AAAA", self.UID])
+        unit._match_uid_index(0)
+        assert adopt.calls == [((1,), {})]
+        assert unit.reactor.callbacks == []
+
+    def test_a_uid_not_there_yet_is_asked_again(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, ["AAAA"])
+        resolve = Recorder()
+        monkeypatch.setattr(unit, "_resolve_uid_index", resolve)
+        unit._match_uid_index(39)
+        assert adopt.calls == []
+        ((callback, when),) = unit.reactor.callbacks
+        assert when == 101.5
+        callback(101.5)
+        assert resolve.calls == [((40,), {})]
+        assert unit.logger.messages == []
+
+    def test_a_reactor_that_refuses_the_retry_is_passed_over(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, ["AAAA"])
+        unit.afc.reactor = _NoCallbackReactor()
+        unit._match_uid_index(0)
+        assert adopt.calls == []
+        assert unit.logger.messages == []
+
+    def test_a_uid_that_never_appears_is_warned(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, ["AAAA"])
+        unit._match_uid_index(40)
+        assert unit.reactor.callbacks == []
+        assert unit.logger.messages == [
+            ("warning", f"Bambu_AMS_1: unit_uid {self.UID} never appeared on the chain "
+                        f"(['AAAA']); check the unit_uid value against AFC_BAMBU_UIDS. "
+                        f"Holding chain index 0.")]
+
+    def test_no_uid_or_no_bridge_does_nothing(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, [self.UID])
+        unit.unit_uid = None
+        unit._match_uid_index(0)
+        unit.unit_uid = self.UID
+        unit._bridge = None
+        unit._match_uid_index(0)
+        assert adopt.calls == []
+
+
+class TestAfcBambuAMSUidWatchTick:
+    UID = "0123456789ABCDEF01234567"
+
+    def test_the_chain_is_asked_and_checked_after_it_lands(self, monkeypatch):
+        unit = make_bambu_unit(values={"unit_uid": self.UID})
+        check = Recorder()
+        monkeypatch.setattr(unit, "_uid_watch_check", check)
+        assert unit._uid_watch_tick(100.0) == 130.0
+        assert unit._bridge.sent == [{"cmd": "chain"}]
+        ((callback, when),) = unit.reactor.callbacks
+        assert when == 100.8
+        callback(when)
+        assert check.call_count == 1
+
+    def test_a_unit_without_a_uid_asks_nothing(self):
+        unit = make_bambu_unit()
+        assert unit._uid_watch_tick(100.0) == 130.0
+        assert unit._bridge.sent == []
+
+    def test_no_bridge_asks_nothing(self):
+        unit = make_bambu_unit(offline=True, values={"unit_uid": self.UID})
+        assert unit._uid_watch_tick(100.0) == 130.0
+        assert unit.reactor.callbacks == []
+
+    def test_a_failing_send_still_rearms(self):
+        unit = make_bambu_unit(values={"unit_uid": self.UID})
+        unit._bridge.raising["send"] = RuntimeError("port closed")
+        assert unit._uid_watch_tick(200.0) == 230.0
+        assert unit.reactor.callbacks == []
+
+
+class TestAfcBambuAMSUidWatchCheck:
+    UID = "0123456789ABCDEF01234567"
+
+    def _unit(self, monkeypatch: pytest.MonkeyPatch, uids: Sequence[str],
+              resolved: bool = True) -> Tuple[afcBambuAMS, Recorder]:
+        """:return tuple: the unit pinned at index 0, and its adopt recorder"""
+        unit = make_bambu_unit(bridge=FakeBridge(uids=uids), values={"unit_uid": self.UID},
+                               id_resolved=resolved)
+        adopt = Recorder()
+        monkeypatch.setattr(unit, "_adopt_index", adopt)
+        return unit, adopt
+
+    def test_a_moved_uid_is_repinned(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, ["AAAA", self.UID])
+        unit._uid_watch_check()
+        assert adopt.calls == [((1,), {})]
+        assert unit.logger.messages == [
+            ("warning", f"Bambu_AMS_1: chain moved mid-session -- UID {self.UID} now at index 1 "
+                        f"(was 0); re-pinning")]
+
+    def test_an_unmoved_resolved_uid_is_left(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, [self.UID])
+        unit._uid_watch_check()
+        assert adopt.calls == []
+        assert unit.logger.messages == []
+
+    def test_an_unmoved_unresolved_uid_is_adopted_quietly(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, [self.UID], resolved=False)
+        unit._uid_watch_check()
+        assert adopt.calls == [((0,), {})]
+        assert unit.logger.messages == []
+
+    def test_a_uid_off_the_chain_is_left(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, ["AAAA"])
+        unit._uid_watch_check()
+        assert adopt.calls == []
+
+    def test_no_bridge_is_left(self, monkeypatch):
+        unit, adopt = self._unit(monkeypatch, [self.UID], resolved=False)
+        unit._bridge = None
+        unit._uid_watch_check()
+        assert adopt.calls == []
+
+    def test_a_failing_adopt_is_swallowed(self, monkeypatch):
+        unit, _adopt = self._unit(monkeypatch, ["AAAA", self.UID])
+        monkeypatch.setattr(unit, "_adopt_index", Recorder(raises=RuntimeError("busy")))
+        unit._uid_watch_check()
+        assert len(unit.logger.messages) == 1
+
+
+class TestAfcBambuAMSMakeLogo:
+    def test_the_ok_logo_draws_each_bay(self):
+        unit = make_bambu_unit()
+        assert unit._make_logo(False) == _ams_box_logo("BambuAMS", 4, "Bambu_AMS_1")
+        assert unit._make_logo(False) != _ams_box_logo_error("BambuAMS", 4, "Bambu_AMS_1")
+
+    def test_the_error_logo_for_a_one_bay_ht(self):
+        unit = make_bambu_unit(model="ht")
+        assert unit._make_logo(True) == _ams_box_logo_error("BambuAMS", 1, "Bambu_AMS_1")
+        assert unit._make_logo(True) != _ams_box_logo("BambuAMS", 1, "Bambu_AMS_1")
+
+
+class TestAfcBambuAMSCloseScansTheBridgeLost:
+    @staticmethod
+    def _unit(seq: Any = 3, base: Any = 5) -> afcBambuAMS:
+        """:return afcBambuAMS: lane1's bay 0 mid-scan at sequence ``seq``, opened at ``base``"""
+        unit = make_bambu_unit(lanes=["lane1"],
+                               slots=[dict(slot_info(0), scan_seq=seq), slot_info(1)])
+        unit._scan_t0[0] = 100.0
+        unit._scan_seq0 = {0: base}
+        unit._cycle_end_seen = {0: 99.0}
+        unit._scan_motion_t0[0] = 100.0
+        return unit
+
+    ENDED = ("info", "Bambu_AMS_1: the bridge restarted during the tag scan of lane1, which "
+                     "ended the scan; lane1 is left as it is. Run AFC_BAMBU_SCAN LANE=lane1 to "
+                     "scan it again")
+
+    def test_a_counter_gone_backwards_ends_the_scan(self):
+        unit = self._unit()
+        unit._close_scans_the_bridge_lost(False)
+        assert unit._scan_t0[0] is None
+        assert (unit._scan_seq0, unit._cycle_end_seen) == ({}, {})
+        assert unit._scan_motion_t0[0] is None
+        assert unit.logger.messages == [self.ENDED]
+
+    def test_a_reboot_ends_the_scan_whatever_its_counter(self):
+        unit = self._unit(seq=9)
+        unit._close_scans_the_bridge_lost(True)
+        assert unit._scan_t0[0] is None
+        assert unit.logger.messages == [self.ENDED]
+
+    @pytest.mark.parametrize("seq,base", [(5, 5), (None, 5), (3, None), ("x", 5)],
+                             ids=["same", "no-seq", "no-base", "unreadable"])
+    def test_a_counter_not_gone_backwards_leaves_it(self, seq, base):
+        unit = self._unit(seq=seq, base=base)
+        unit._close_scans_the_bridge_lost(False)
+        assert unit._scan_t0[0] == 100.0
+        assert unit.logger.messages == []
+
+    def test_a_bay_with_no_lane_is_named_by_its_number(self):
+        unit = self._unit()
+        unit.lanes = {}
+        unit._scan_motion_t0 = None
+        unit._close_scans_the_bridge_lost(True)
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: the bridge restarted during the tag scan of bay 1, which "
+                     "ended the scan; bay 1 is left as it is. Run AFC_BAMBU_SCAN LANE=bay 1 to "
+                     "scan it again")]
+
+
+class TestAfcBambuAMSRereadsOwed:
+    @staticmethod
+    def _unit(pending: bool = True, present: bool = True) -> afcBambuAMS:
+        """:return afcBambuAMS: bay 1 flagged reread_pending or not"""
+        return make_bambu_unit(slots=[
+            slot_info(0), dict(slot_info(1, present=present), reread_pending=pending)])
+
+    def test_nothing_owed_clears_the_wait(self):
+        unit = self._unit(pending=False)
+        unit._reread_wait_t0 = 90.0
+        assert unit._rereads_owed() is False
+        assert unit._reread_wait_t0 is None
+
+    def test_an_empty_bay_owes_nothing(self):
+        assert self._unit(present=False)._rereads_owed() is False
+
+    def test_the_first_owed_look_starts_the_wait(self):
+        unit = self._unit()
+        assert unit._rereads_owed() is True
+        assert unit._reread_wait_t0 == 100.0
+
+    def test_the_wait_ends_after_its_limit(self):
+        unit = self._unit()
+        unit._reread_wait_t0 = 70.1
+        assert unit._rereads_owed() is True
+        unit._reread_wait_t0 = 70.0
+        assert unit._rereads_owed() is False
+
+    def test_no_clock_owes_nothing(self):
+        unit = self._unit()
+        unit.afc.reactor = None
+        assert unit._rereads_owed() is False
+
+
+class TestAfcBambuAMSUnitEntry:
+    def test_this_units_entry(self):
+        unit = make_bambu_unit(ams_index=1)
+        frame = {"units": [{"n": 0, "online": True}, "junk", {"n": 1, "online": False}]}
+        assert unit._unit_entry(frame) == {"n": 1, "online": False}
+
+    @pytest.mark.parametrize("frame", [{}, {"units": None}, {"units": [{"n": 0}]}])
+    def test_no_entry_is_none(self, frame):
+        assert make_bambu_unit(ams_index=1)._unit_entry(frame) is None
+
+
+class TestAfcBambuAMSUnitState:
+    def test_the_reported_state(self):
+        unit = make_bambu_unit()
+        assert unit._unit_state({"units": [{"n": 0, "ustate": 3}]}) == 3
+
+    @pytest.mark.parametrize("frame", [None, {}, {"units": [{"n": 1, "ustate": 3}]},
+                                       {"units": [{"n": 0}]}, {"units": [{"n": 0, "ustate": 255}]}],
+                             ids=["no-frame", "empty", "other-unit", "no-state", "unknown"])
+    def test_no_state_is_none(self, frame):
+        assert make_bambu_unit()._unit_state(frame) is None
+
+    def test_a_pool_unit_has_none(self):
+        unit = make_bambu_unit(values={"pool": True})
+        assert unit._unit_state({"units": [{"n": 0, "ustate": 3}]}) is None
+
+
+class TestAfcBambuAMSChainLaneInToolhead:
+    @staticmethod
+    def _chain(other_bridge: Any = None) -> Tuple[afcBambuAMS, afcBambuAMS]:
+        """:return tuple: two units, the second on ``other_bridge`` or the first's bridge"""
+        printer = make_printer()
+        bridge = FakeBridge()
+        first = make_bambu_unit("Bambu_AMS_1", printer=printer, bridge=bridge, lanes=["lane1"])
+        second = make_bambu_unit("Bambu_AMS_2", printer=printer, ams_index=1,
+                                 bridge=other_bridge or bridge, lanes=["lane5"])
+        return first, second
+
+    def test_another_units_lane_on_the_chain(self):
+        first, second = self._chain()
+        second.lanes["lane5"].tool_loaded = True
+        assert first._chain_lane_in_toolhead() is second.lanes["lane5"]
+
+    def test_its_own_lane_is_not_another_units(self):
+        first, _second = self._chain()
+        first.lanes["lane1"].tool_loaded = True
+        assert first._chain_lane_in_toolhead() is None
+
+    def test_a_unit_on_another_chain_is_not_on_this_one(self):
+        first, second = self._chain(FakeBridge())
+        second.lanes["lane5"].tool_loaded = True
+        assert first._chain_lane_in_toolhead() is None
+
+    def test_no_bridge_is_none(self):
+        first, second = self._chain()
+        second.lanes["lane5"].tool_loaded = True
+        first._bridge = None
+        assert first._chain_lane_in_toolhead() is None
+
+    def test_an_unreadable_unit_list_is_none(self, monkeypatch):
+        first, second = self._chain()
+        second.lanes["lane5"].tool_loaded = True
+        monkeypatch.setattr(first.printer, "lookup_objects", lambda name: 1 // 0)
+        assert first._chain_lane_in_toolhead() is None
+
+
+class TestAfcBambuAMSBaselineMeasStamp:
+    @staticmethod
+    def _unit() -> afcBambuAMS:
+        """:return afcBambuAMS: a unit that has looked at no bay yet"""
+        unit = make_bambu_unit()
+        unit._stamp_looked = None
+        unit._meas_seen = None
+        unit._meas_baselined = None
+        return unit
+
+    def test_a_stamped_bay_is_recorded_not_applied(self):
+        unit = self._unit()
+        unit._baseline_meas_stamp(1, {"meas_seq": 4, "meas_pct": 62})
+        assert unit._stamp_looked == {1}
+        assert unit._meas_seen == {1: (4, 62)}
+        assert unit._meas_baselined == {1}
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: slot 1 carries measurement 62% (seq 4) from before this "
+                      "connection; recorded, not applied -- the lane keeps what it had")]
+
+    def test_a_bay_already_looked_at_is_left(self):
+        unit = self._unit()
+        unit._stamp_looked = {1}
+        unit._baseline_meas_stamp(1, {"meas_seq": 4, "meas_pct": 62})
+        assert unit._meas_seen is None
+
+    def test_a_record_with_no_stamp_is_looked_at_again_later(self):
+        unit = self._unit()
+        unit._baseline_meas_stamp(1, {})
+        assert unit._stamp_looked == set()
+
+    @pytest.mark.parametrize("info", [{"meas_seq": 0, "meas_pct": 62}, {"meas_seq": 4}],
+                             ids=["zero-seq", "no-pct"])
+    def test_a_stamp_with_no_measurement_is_looked_at_only(self, info):
+        unit = self._unit()
+        unit._baseline_meas_stamp(1, info)
+        assert unit._stamp_looked == {1}
+        assert unit._meas_seen is None
+
+    def test_a_bay_waiting_for_its_measurement_is_left_to_it(self):
+        unit = self._unit()
+        unit._cap_pending = {1: 100.0}
+        unit._baseline_meas_stamp(1, {"meas_seq": 4, "meas_pct": 62})
+        assert unit._meas_seen is None
+
+    def test_an_unreadable_pending_list_still_records(self, monkeypatch):
+        unit = self._unit()
+        monkeypatch.setattr(afcBambuAMS, "_cap_live_pending", lambda self: 1 // 0)
+        unit._baseline_meas_stamp(1, {"meas_seq": 4, "meas_pct": 62})
+        assert unit._meas_seen == {1: (4, 62)}
+
+    def test_the_same_percent_again_is_recorded_quietly(self):
+        unit = self._unit()
+        unit._meas_seen = {1: (3, 62)}
+        unit._baseline_meas_stamp(1, {"meas_seq": 4, "meas_pct": 62})
+        assert unit._meas_seen == {1: (4, 62)}
+        assert unit.logger.messages == []
+
+    def test_a_new_percent_is_recorded_out_loud(self):
+        unit = self._unit()
+        unit._meas_seen = {1: (3, 70)}
+        unit._baseline_meas_stamp(1, {"meas_seq": 4, "meas_pct": 62})
+        assert unit._meas_seen == {1: (4, 62)}
+        assert len(unit.logger.messages) == 1
+
+
+class TestAfcBambuAMSSaveLaneVars:
+    def test_the_lane_state_is_saved(self):
+        unit = make_bambu_unit()
+        before = unit.afc.save_vars.call_count
+        unit._save_lane_vars()
+        assert unit.afc.save_vars.call_count == before + 1
+
+    def test_a_failed_save_is_swallowed(self):
+        unit = make_bambu_unit()
+        unit.afc.save_vars = Recorder(raises=OSError("disk full"))
+        unit._save_lane_vars()
+        assert unit.afc.save_vars.call_count == 1
+
+
+class TestAfcBambuAMSReleaseScanHold:
+    def test_the_open_scan_is_closed(self):
+        unit = make_bambu_unit()
+        unit._scan_t0[2] = 100.0
+        unit._release_scan_hold(2)
+        assert unit._scan_t0 == [None, None, None, None]
+
+    @pytest.mark.parametrize("slot", [-1, 4])
+    def test_a_slot_off_the_unit_changes_nothing(self, slot):
+        unit = make_bambu_unit()
+        unit._scan_t0[3] = 100.0
+        unit._release_scan_hold(slot)
+        assert unit._scan_t0 == [None, None, None, 100.0]
+
+    def test_no_scan_table_is_nothing(self):
+        unit = make_bambu_unit()
+        unit._scan_t0 = None
+        unit._release_scan_hold(0)
+        assert unit._scan_t0 is None
+
+
+class TestAfcBambuAMSScanTimeout:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, verdict: str) -> Tuple[afcBambuAMS, GcmdRecorder]:
+        """:return tuple: a unit whose bay 1 scan reads ``verdict``, and its finalize recorder"""
+        unit = make_bambu_unit()
+        unit._scan_t0[1] = 100.0
+        monkeypatch.setattr(unit, "_scan_verdict", lambda slot: verdict)
+        fin = GcmdRecorder()
+        monkeypatch.setattr(unit, "_finalize_scan", fin)
+        return unit, fin
+
+    def test_a_read_tag_releases_the_hold(self, monkeypatch):
+        unit, fin = self._unit(monkeypatch, "read")
+        unit._scan_timeout(1, "callback")
+        assert unit._scan_t0[1] is None
+        assert fin.calls == []
+
+    def test_no_tag_finalizes_once(self, monkeypatch):
+        unit, fin = self._unit(monkeypatch, "notag")
+        unit._scan_timeout(1, "callback")
+        unit._scan_timeout(1, "callback")
+        assert unit._scan_notag[1] is True
+        assert fin.calls == [((1,), {"gcmd": "callback"})]
+        assert unit._scan_t0[1] == 100.0
+
+    def test_no_answer_yet_does_nothing(self, monkeypatch):
+        unit, fin = self._unit(monkeypatch, "pending")
+        unit._scan_timeout(1, "callback")
+        assert unit._scan_t0[1] == 100.0
+        assert unit._scan_notag[1] is False
+        assert fin.calls == []
+
+
+class TestAfcBambuAMSInletRanOutAt:
+    @staticmethod
+    def _unit(switches: Any) -> Tuple[afcBambuAMS, List[tuple]]:
+        """:return tuple: a unit whose bridge reports ``switches``, and what it was asked"""
+        unit = make_bambu_unit()
+        asked: List[tuple] = []
+
+        def tray_switches(addr: Any, idx: Any, slot: int) -> Any:
+            asked.append((addr, idx, slot))
+            if isinstance(switches, BaseException):
+                raise switches
+            return switches
+        unit._bridge.tray_switches = tray_switches
+        return unit, asked
+
+    def test_a_cleared_switch_is_when_it_cleared(self):
+        unit, asked = self._unit((0b10, 97.5))
+        assert unit._inlet_ran_out_at(2) == 97.5
+        assert asked == [(0x0700, 0, 2)]
+
+    def test_a_switch_still_reading_filament_is_none(self):
+        unit, _asked = self._unit((0b11, 97.5))
+        assert unit._inlet_ran_out_at(2) is None
+
+    def test_a_clear_from_before_the_last_insert_is_none(self):
+        unit, _asked = self._unit((0, 97.5))
+        unit._inserted_at = {2: 97.5}
+        assert unit._inlet_ran_out_at(2) is None
+
+    def test_a_clear_after_the_last_insert_counts(self):
+        unit, _asked = self._unit((0, 97.5))
+        unit._inserted_at = {2: 97.0}
+        assert unit._inlet_ran_out_at(2) == 97.5
+
+    @pytest.mark.parametrize("switches", [None, RuntimeError("bus")], ids=["unknown", "raises"])
+    def test_no_reading_is_none(self, switches):
+        unit, _asked = self._unit(switches)
+        assert unit._inlet_ran_out_at(2) is None
+
+    def test_a_bridge_without_switches_is_none(self):
+        assert make_bambu_unit()._inlet_ran_out_at(2) is None
+
+
+class TestAfcBambuAMSHubEmptyMax:
+    @pytest.mark.parametrize("model,want", [("ams1", 0xCA), ("ams2", 0xE0), ("ht", 0xCA),
+                                            ("lite", 0xD0)])
+    def test_the_threshold_by_model(self, model, want):
+        assert make_bambu_unit(model=model)._hub_empty_max() == want
+
+
+class TestAfcBambuAMSStartRunoutDrain:
+    def test_the_lane_is_kept_pushing(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._runout_hub_clear_t = 90.0
+        unit._start_runout_drain(unit.lanes["lane1"])
+        assert unit._runout_drain is unit.lanes["lane1"]
+        assert unit._runout_hub_clear_t is None
+
+
+class TestAfcBambuAMSCheckRunout:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: the presence-runout unit and its printing lane6"""
+        unit = _p4_printing_unit(monkeypatch, "lane6", **kwargs)
+        return unit, unit.lanes["lane6"]
+
+    def test_the_printing_lane_running_out_is_a_runout(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        assert unit.check_runout(lane) is True
+
+    def test_no_lane_is_not(self, monkeypatch):
+        unit, _lane = self._unit(monkeypatch)
+        assert unit.check_runout(None) is False
+
+    def test_not_printing_is_not(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, printing=False)
+        assert unit.check_runout(lane) is False
+
+    def test_an_unreadable_print_state_is_not(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit.afc.function.is_printing = lambda: 1 // 0
+        assert unit.check_runout(lane) is False
+
+    def test_an_error_state_is_not(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit.afc.error_state = True
+        assert unit.check_runout(lane) is False
+
+    def test_a_lane_not_in_its_toolhead_is_not(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, loaded=False)
+        assert unit.check_runout(lane) is False
+
+    def test_a_lane_its_extruder_does_not_hold_is_not(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        lane.extruder_obj.lane_loaded = "lane4"
+        assert unit.check_runout(lane) is False
+
+    def test_a_lane_with_no_extruder_is_a_runout(self, monkeypatch):
+        unit, _lane = self._unit(monkeypatch)
+        lane = SimpleNamespace(name="lane6", tool_loaded=True, extruder_obj=None)
+        assert unit.check_runout(lane) is True
+
+
+class TestAfcBambuAMSHandleRunout:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch) -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: the presence-runout unit and its printing lane6"""
+        unit = _p4_printing_unit(monkeypatch, "lane6")
+        return unit, unit.lanes["lane6"]
+
+    @staticmethod
+    def _paused(why: str, where: str = "Bambu_AMS_1 bay 3") -> List[Tuple[str, str]]:
+        """:return list: the AFC_error a pausing runout of lane6 raises"""
+        return [("AFC_error",
+                 f"Runout on lane6 ({where}): the spool ran out, and the leftover filament is "
+                 f"past the AMS feeder, so it cannot be pulled back. Paused without unloading, "
+                 f"since {why}\nThe follower keeps pushing, so the leftover is not held in the "
+                 f"feeder: unload lane6 and pull the leftover out, load the next spool, then "
+                 f"resume.")]
+
+    def test_a_runout_lane_on_another_extruder_is_left_to_afc(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        other = SimpleNamespace(extruder_obj=object())
+        unit.afc.lanes = {"lane9": other}
+        lane.runout_lane = "lane9"
+        assert unit.handle_runout(lane, "callback") is False
+        assert "lane6" in unit._runout_empty
+        assert lane.status != AFCLaneState.NONE
+        assert unit.afc.error.messages == []
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane6 ran out, switching to its runout lane lane9 on "
+                     "another extruder (the AMS retract is skipped)")]
+
+    def test_no_runout_lane_pauses(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        assert unit.handle_runout(lane, "callback") is True
+        assert lane.status == AFCLaneState.NONE
+        assert "lane6" in unit._runout_empty
+        assert unit.afc.error.messages == self._paused("lane6 has no runout lane set.")
+
+    def test_a_runout_lane_not_found_pauses(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        lane.runout_lane = "lane99"
+        assert unit.handle_runout(lane, "callback") is True
+        assert unit.afc.error.messages == self._paused(
+            "its runout lane lane99 was not found.")
+
+    def test_a_runout_lane_on_the_same_extruder_pauses(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        lane.runout_lane = "lane4"
+        assert unit.handle_runout(lane, "callback") is True
+        assert unit.afc.error.messages == self._paused(
+            "its runout lane lane4 feeds the same extruder, and the leftover filament is in "
+            "the way.")
+
+    def test_a_runout_lane_with_no_extruder_pauses(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit.afc.lanes = {"lane9": SimpleNamespace(extruder_obj=None)}
+        lane.runout_lane = "lane9"
+        assert unit.handle_runout(lane, "callback") is True
+        assert unit.afc.error.messages == self._paused(
+            "its runout lane lane9 feeds the same extruder, and the leftover filament is in "
+            "the way.")
+
+    def test_an_unmapped_lane_names_only_the_unit(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        monkeypatch.setattr(afcBambuAMS, "_slot_of", lambda self, ln: None)
+        monkeypatch.setattr(unit, "lane_not_ready", Recorder(raises=RuntimeError("no led")))
+        assert unit.handle_runout(lane, "callback") is True
+        assert unit.afc.error.messages == self._paused("lane6 has no runout lane set.",
+                                                       where="Bambu_AMS_1")
+
+
+class TestAfcBambuAMSConfirmPresenceRunout:
+    CONFIRMED = ("info", "Bambu_AMS_1: RUNOUT on lane6: AMS bay 3 stayed empty while printing")
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> afcBambuAMS:
+        """:return afcBambuAMS: the presence-runout unit with bay 2 empty and armed at 100"""
+        unit = _p4_printing_unit(monkeypatch, "lane6", **kwargs)
+        unit._slots[2] = slot_info(2, present=False)
+        unit._runout_pending = {2: 100.0}
+        return unit
+
+    def test_a_stale_arm_does_nothing(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._confirm_presence_runout(2, 99.0, "callback")
+        assert unit._runout_pending == {2: 100.0}
+        assert unit.logger.messages == []
+
+    def test_a_bay_filled_again_is_no_runout(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._slots[2] = slot_info(2)
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit._runout_pending == {}
+        assert unit.afc.error.messages == []
+        assert unit.logger.messages == []
+
+    def test_a_full_bay_whose_inlet_cleared_is_a_runout(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._slots[2] = slot_info(2)
+        unit._bridge.tray_switches = lambda addr, idx, slot: (0, 99.0)
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit.logger.messages == [self.CONFIRMED]
+
+    def test_before_the_scans_are_primed_it_is_no_runout(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._scan_primed = False
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit.logger.messages == []
+        assert unit.afc.error.messages == []
+
+    @pytest.mark.parametrize("why", ["offline", "no-presence", "no-bridge"])
+    def test_a_bridge_that_cannot_vouch_is_no_runout(self, monkeypatch, why):
+        kwargs = {"offline": {"online": False}, "no-presence": {"preslen": 0}}.get(why, {})
+        unit = self._unit(monkeypatch, **kwargs)
+        if why == "no-bridge":
+            unit._bridge = None
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit.afc.error.messages == []
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: AMS bay 3 read empty mid-print, but the bridge cannot "
+                        "vouch for presence right now; not treating it as a runout")]
+
+    def test_a_bay_off_the_unit_with_no_lane_is_no_runout(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._runout_pending = {7: 100.0}
+        unit._confirm_presence_runout(7, 100.0, "callback")
+        assert unit.logger.messages == []
+
+    def test_a_lane_no_longer_printing_is_no_runout(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit.lanes["lane6"].tool_loaded = False
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit.logger.messages == []
+
+    def test_a_runout_paused_here_is_saved(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit.logger.messages == [self.CONFIRMED]
+        assert len(unit.afc.error.messages) == 1
+        assert unit.afc.save_vars.call_count == 1
+
+    @pytest.mark.parametrize("runout_lane,ran", [("lane9", "infinite"), (None, "pause")])
+    def test_a_runout_left_to_afc_runs_its_runout(self, monkeypatch, runout_lane, ran):
+        unit = self._unit(monkeypatch)
+        lane = unit.lanes["lane6"]
+        lane.runout_lane = runout_lane
+        monkeypatch.setattr(afcBambuAMS, "handle_runout", lambda self, ln, gcmd: False)
+        infinite, pause = Recorder(), Recorder()
+        monkeypatch.setattr(lane, "_perform_infinite_runout", infinite)
+        monkeypatch.setattr(lane, "_perform_pause_runout", pause)
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert (infinite.calls, pause.calls) == (
+            ([(("callback",), {})], []) if ran == "infinite" else ([], [(("callback",), {})]))
+
+    def test_a_failing_runout_pauses_with_why(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        monkeypatch.setattr(afcBambuAMS, "handle_runout",
+                            lambda self, ln, gcmd: 1 // 0)
+        unit.afc.save_vars = Recorder(raises=OSError("disk full"))
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit.logger.messages == [
+            self.CONFIRMED,
+            ("error", "Bambu_AMS_1: runout handling for lane6 failed: integer division or "
+                      "modulo by zero")]
+        assert unit.afc.error.messages == [
+            ("AFC_error", "Runout on lane6 (AMS bay 3) could not be handled: integer division "
+                          "or modulo by zero")]
+        assert unit.afc.save_vars.call_count == 1
+
+    def test_a_failing_pause_is_swallowed(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        monkeypatch.setattr(afcBambuAMS, "handle_runout",
+                            lambda self, ln, gcmd: 1 // 0)
+        unit.afc.error.AFC_error = Recorder(raises=RuntimeError("no pause"))
+        unit._confirm_presence_runout(2, 100.0, "callback")
+        assert unit.afc.error.AFC_error.call_count == 1
+
+
+class TestAfcBambuAMSLaneForSlot:
+    def test_the_lane_on_the_slot(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit._lane_for_slot(1) is unit.lanes["lane2"]
+
+    def test_an_unmapped_slot_is_none(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit._lane_for_slot(3) is None
+
+    def test_a_mapped_lane_no_longer_on_the_unit_is_none(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._slot_map = {"lane9": 0}
+        assert unit._lane_for_slot(0) is None
+
+
+class TestAfcBambuAMSSendUnitModel:
+    @pytest.mark.parametrize("model,m", [("ams1", 0), ("ams2", 1), ("ht", 2)])
+    def test_the_model_is_sent(self, model, m):
+        unit = make_bambu_unit(model=model, ams_index=2)
+        bridge = FakeBridge()
+        unit._send_unit_model(bridge)
+        assert bridge.sent == [{"cmd": "model", "unit": 2, "m": m}]
+
+    def test_no_model_is_sent_as_an_ams_2(self):
+        unit = make_bambu_unit()
+        unit.ams_model = ""
+        bridge = FakeBridge()
+        unit._send_unit_model(bridge)
+        assert bridge.sent == [{"cmd": "model", "unit": 0, "m": 1}]
+
+    def test_a_lite_has_no_model_to_send(self):
+        unit = make_bambu_unit(model="lite")
+        bridge = FakeBridge()
+        unit._send_unit_model(bridge)
+        assert bridge.sent == []
+
+    def test_no_bridge_is_nothing(self):
+        make_bambu_unit()._send_unit_model(None)
+
+
+class TestAfcBambuAMSMaySaveIds:
+    def test_a_unit_with_no_master_may_save(self):
+        assert make_bambu_unit()._may_save_ids() is True
+
+    @pytest.mark.parametrize("held,want", [(True, False), (False, True)])
+    def test_its_master_decides(self, held, want):
+        unit = make_bambu_unit()
+        asked = []
+        unit._master = SimpleNamespace(hold_id_save=lambda u: asked.append(u) or held)
+        assert unit._may_save_ids() is want
+        assert asked == [unit]
+
+    def test_a_failing_master_lets_it_save(self):
+        unit = make_bambu_unit()
+        unit._master = SimpleNamespace(hold_id_save=lambda u: 1 // 0)
+        assert unit._may_save_ids() is True
+
+
+class TestAfcBambuAMSSendRcSpan:
+    @pytest.mark.parametrize("boxed,ht,want", [(2, None, (2, 0)), (None, 3, (0, 3)),
+                                               (4, 1, (4, 1))])
+    def test_a_configured_span_is_sent(self, boxed, ht, want):
+        unit = make_bambu_unit()
+        unit.rollcall_span_boxed, unit.rollcall_span_ht = boxed, ht
+        bridge = FakeBridge()
+        unit._send_rc_span(bridge)
+        assert bridge.sent == [{"cmd": "rcspan", "boxed": want[0], "ht": want[1]}]
+
+    def test_no_span_sends_nothing(self):
+        unit = make_bambu_unit()
+        unit.rollcall_span_boxed = unit.rollcall_span_ht = None
+        bridge = FakeBridge()
+        unit._send_rc_span(bridge)
+        assert bridge.sent == []
+
+    def test_a_failing_send_is_swallowed(self):
+        unit = make_bambu_unit()
+        unit.rollcall_span_boxed, unit.rollcall_span_ht = 2, 0
+        bridge = FakeBridge(raising={"send": RuntimeError("closed")})
+        unit._send_rc_span(bridge)
+        assert bridge.sent == []
+
+    def test_no_bridge_is_nothing(self):
+        make_bambu_unit()._send_rc_span(None)
+
+
+class TestAfcBambuAMSGcodeRunning:
+    def test_a_held_mutex_is_running(self):
+        unit = make_bambu_unit()
+        unit.gcode.get_mutex = lambda: SimpleNamespace(test=lambda: True)
+        assert unit._gcode_running() is True
+
+    def test_a_free_mutex_is_not(self):
+        unit = make_bambu_unit()
+        unit.gcode.get_mutex = lambda: SimpleNamespace(test=lambda: False)
+        assert unit._gcode_running() is False
+
+    def test_an_unreadable_mutex_counts_as_running(self):
+        unit = make_bambu_unit()
+        unit.gcode.get_mutex = lambda: 1 // 0
+        assert unit._gcode_running() is True
+
+
+class TestAfcBambuAMSMaybeInsertPullin:
+    PULLIN = ("info", "Bambu_AMS_1: slot 1 inserted while a lane is loaded and idle -- "
+                       "dropping the follower, priming the bay in (motion only, no "
+                       "scan/measure), then re-engaging the loaded lane. Scan deferred.")
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, loaded: bool = True,
+              **kwargs: Any) -> Tuple[afcBambuAMS, Recorder]:
+        """:return tuple: a unit with lane1 loaded (or not), and its follower engage recorder"""
+        unit = _p4_unit(monkeypatch, lanes=[LaneSpec("lane1", 0, tool_loaded=loaded),
+                                            LaneSpec("lane2", 1)], **kwargs)
+        engage = Recorder()
+        monkeypatch.setattr(unit, "_engage_follower", engage)
+        return unit, engage
+
+    def test_the_bay_is_primed_and_the_follower_re_engaged(self, monkeypatch):
+        unit, engage = self._unit(monkeypatch)
+        unit._maybe_insert_pullin(1)
+        assert unit._bridge.sent == [{"cmd": "assist", "unit": 0, "slot": 0, "on": False}]
+        assert unit._pullin_until == 106.8
+        assert [when for _cb, when in unit.reactor.callbacks] == [101.5, 103.5, 106.0]
+        assert unit.logger.messages == [self.PULLIN]
+        unit.reactor.run_callbacks(until=106.0)
+        assert unit._bridge.sent[1:] == [{"cmd": "prime", "unit": 0, "slot": 1}] * 2
+        assert engage.calls == [((unit.lanes["lane1"], "callback"), {})]
+        assert unit._pullin_until == 0.0
+
+    def test_failures_along_the_way_are_passed_over(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch)
+        monkeypatch.setattr(unit, "set_feed_assist", Recorder(raises=RuntimeError("busy")))
+        monkeypatch.setattr(unit, "_engage_follower", Recorder(raises=RuntimeError("busy")))
+        unit._maybe_insert_pullin(1)
+        unit._bridge.raising["send"] = RuntimeError("closed")
+        unit.reactor.run_callbacks(until=106.0)
+        assert unit._pullin_until == 0.0
+
+    def test_one_sequence_at_a_time(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch)
+        unit._pullin_until = 100.5
+        unit._maybe_insert_pullin(1)
+        assert unit._bridge.sent == []
+        assert unit._pullin_until == 100.5
+
+    def test_no_loaded_lane_pulls_nothing(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch, loaded=False)
+        unit._maybe_insert_pullin(1)
+        assert unit._bridge.sent == []
+        assert unit.reactor.callbacks == []
+
+    def test_off_in_config_pulls_nothing(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch, values={"insert_pullin": False})
+        unit._maybe_insert_pullin(1)
+        assert unit._bridge.sent == []
+
+    def test_no_bridge_pulls_nothing(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch)
+        unit._bridge = None
+        unit._maybe_insert_pullin(1)
+        assert unit.reactor.callbacks == []
+
+    def test_an_ht_pulls_nothing(self, monkeypatch):
+        unit = _p4_unit(monkeypatch, model="ht", lanes=[LaneSpec("lane1", 0, tool_loaded=True)])
+        unit._maybe_insert_pullin(0)
+        assert unit._bridge.sent == []
+
+    def test_a_print_pulls_nothing(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch, print_state="printing")
+        unit._maybe_insert_pullin(1)
+        assert unit._bridge.sent == []
+
+    def test_afc_in_motion_pulls_nothing(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch)
+        unit.lanes["lane2"].status = AFCLaneState.TOOL_LOADING
+        unit._maybe_insert_pullin(1)
+        assert unit._bridge.sent == []
+
+    def test_unreadable_print_and_motion_states_do_not_stop_it(self, monkeypatch):
+        unit, _engage = self._unit(monkeypatch)
+        unit.afc.function.in_print = lambda: 1 // 0
+        monkeypatch.setattr(afcBambuAMS, "_afc_motion_busy", lambda self: 1 // 0)
+        unit._maybe_insert_pullin(1)
+        assert unit._bridge.sent == [{"cmd": "assist", "unit": 0, "slot": 0, "on": False}]
+
+
+class TestAfcBambuAMSDeferScanRetry:
+    def test_the_retry_is_armed_in_5s(self, monkeypatch):
+        unit = make_bambu_unit(slots=[slot_info(0)])
+        retry = Recorder()
+        monkeypatch.setattr(afcBambuAMS, "_retry_claimed_scan", retry)
+        info = slot_info(0)
+        assert unit._defer_scan_retry(0, info, "bus busy") is True
+        assert unit._scan_claim_tries == {0: 1}
+        ((callback, when),) = unit.reactor.callbacks
+        assert when == 105.0
+        callback(when)
+        assert retry.calls == [((unit, 0, info), {})]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: bus busy, deferring slot 0 tag scan (try 1)")]
+
+    def test_it_gives_up_after_24_tries(self):
+        unit = make_bambu_unit()
+        unit._scan_claim_tries = {0: 24}
+        assert unit._defer_scan_retry(0, {}, "bus busy") is False
+        assert unit._scan_claim_tries == {0: 25}
+        assert unit.reactor.callbacks == []
+
+    def test_a_reactor_that_refuses_it_is_not_armed(self):
+        unit = make_bambu_unit()
+        unit._scan_claim_tries = None
+        unit.afc.reactor = _NoCallbackReactor()
+        assert unit._defer_scan_retry(0, {}, "bus busy") is False
+        assert unit._scan_claim_tries == {0: 1}
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSRetryClaimedScan:
+    def test_a_spool_still_there_is_scanned(self, monkeypatch):
+        unit = make_bambu_unit(slots=[slot_info(0)])
+        start = Recorder()
+        monkeypatch.setattr(afcBambuAMS, "_start_tag_scan", start)
+        unit._retry_claimed_scan(0, {"present": True})
+        assert start.calls == [((unit, 0, {"present": True}), {})]
+
+    @pytest.mark.parametrize("slot", [0, 9], ids=["removed", "off-unit"])
+    def test_a_spool_gone_drops_its_tries(self, monkeypatch, slot):
+        unit = make_bambu_unit(slots=[slot_info(0, present=False)])
+        unit._scan_claim_tries = {slot: 3}
+        start = Recorder()
+        monkeypatch.setattr(afcBambuAMS, "_start_tag_scan", start)
+        unit._retry_claimed_scan(slot, {})
+        assert unit._scan_claim_tries == {}
+        assert start.calls == []
+
+    def test_a_failing_retry_is_logged(self, monkeypatch):
+        unit = make_bambu_unit(slots=[slot_info(0)])
+        monkeypatch.setattr(afcBambuAMS, "_start_tag_scan",
+                            Recorder(raises=RuntimeError("bus")))
+        unit._retry_claimed_scan(0, {})
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: deferred scan retry failed: bus")]
+
+
+class TestAfcBambuAMSTakeStagedSpool:
+    @staticmethod
+    def _unit(spool_id: Any = 174, spoolman: Any = "http://spoolman:7912") -> afcBambuAMS:
+        """:return afcBambuAMS: lane1 on bay 0, spool ``spool_id`` set for the next load"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.afc.spool.next_spool_id = spool_id
+        unit.afc.spoolman = spoolman
+        return unit
+
+    def test_the_next_spool_is_kept_for_the_bay(self):
+        unit = self._unit()
+        unit._staged_spool = None
+        unit._take_staged_spool(0)
+        assert unit.afc.spool.next_spool_id is None
+        assert unit._staged_spool == {0: 174}
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1 gets spool #174, set for the next load, once its "
+                      "bay is read")]
+
+    def test_a_second_bay_joins_the_first(self):
+        unit = self._unit()
+        unit._staged_spool = {2: 170}
+        unit._take_staged_spool(0)
+        assert unit._staged_spool == {2: 170, 0: 174}
+
+    @pytest.mark.parametrize("kwargs", [{"spool_id": None}, {"spoolman": None}],
+                             ids=["none-set", "no-spoolman"])
+    def test_nothing_to_keep_leaves_it(self, kwargs):
+        unit = self._unit(**kwargs)
+        unit._take_staged_spool(0)
+        assert "_staged_spool" not in vars(unit)
+        assert unit.logger.messages == []
+
+    def test_a_bay_with_no_lane_leaves_it_set(self):
+        unit = self._unit()
+        unit._take_staged_spool(3)
+        assert unit.afc.spool.next_spool_id == 174
+        assert "_staged_spool" not in vars(unit)
+
+
+class TestAfcBambuAMSGiveStagedSpool:
+    @staticmethod
+    def _unit(staged: Any) -> afcBambuAMS:
+        """:return afcBambuAMS: lane1 on bay 0 with ``staged`` kept"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._staged_spool = staged
+        return unit
+
+    def test_the_kept_spool_is_linked(self):
+        unit = self._unit({0: 174, 1: 175})
+        lane = unit.lanes["lane1"]
+        assert unit._give_staged_spool(lane, 0, "callback") is True
+        assert unit._staged_spool == {1: 175}
+        assert unit.afc.spool.calls == [
+            ("set_spoolID", (lane, 174), {"on_done": unit._save_lane_vars})]
+        assert unit.afc.spool.gcmds == ["callback"]
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane1 is spool #174, set for the next load")]
+
+    @pytest.mark.parametrize("staged", [None, {}, {1: 175}])
+    def test_nothing_kept_for_the_bay_links_nothing(self, staged):
+        unit = self._unit(staged)
+        assert unit._give_staged_spool(unit.lanes["lane1"], 0, "callback") is False
+        assert unit.afc.spool.calls == []
+
+    def test_a_failed_link_is_warned(self):
+        unit = self._unit({0: 174})
+        unit.afc.spool.set_spoolID = Recorder(raises=RuntimeError("spoolman down"))
+        assert unit._give_staged_spool(unit.lanes["lane1"], 0, "callback") is False
+        assert unit._staged_spool == {}
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: could not link lane1 to spool #174: spoolman down")]
+
+
+class TestAfcBambuAMSReturnStagedSpool:
+    HANDED_BACK = ("info", "Bambu_AMS_1: the spool came out of slot 0 before it was read, so "
+                           "spool #174 is set for the next load again")
+
+    def test_the_kept_spool_is_set_for_the_next_load_again(self):
+        unit = make_bambu_unit()
+        unit._staged_spool = {0: 174}
+        unit.afc.spool.next_spool_id = None
+        unit._return_staged_spool(0)
+        assert unit.afc.spool.next_spool_id == 174
+        assert unit._staged_spool == {}
+        assert unit.logger.messages == [self.HANDED_BACK]
+
+    def test_nothing_kept_changes_nothing(self):
+        unit = make_bambu_unit()
+        unit._staged_spool = None
+        unit.afc.spool.next_spool_id = None
+        unit._return_staged_spool(0)
+        assert unit.afc.spool.next_spool_id is None
+        assert unit.logger.messages == []
+
+    def test_a_spool_set_since_is_kept(self):
+        unit = make_bambu_unit()
+        unit._staged_spool = {0: 174}
+        unit.afc.spool.next_spool_id = 175
+        unit._return_staged_spool(0)
+        assert unit.afc.spool.next_spool_id == 175
+        assert unit._staged_spool == {}
+        assert unit.logger.messages == []
+
+    def test_an_afc_without_a_spool_object_drops_it(self):
+        unit = make_bambu_unit()
+        unit._staged_spool = {0: 174}
+        unit.afc.spool = None
+        unit._return_staged_spool(0)
+        assert unit._staged_spool == {}
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSApplyLaneDefaults:
+    def test_the_defaults_and_nothing_from_the_record(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.afc.default_material_type = "PLA"
+        unit.afc.default_color = "#FFFFFF"
+        applied = []
+        monkeypatch.setattr(bambu_mod, "apply_filament_defaults",
+                            lambda lane, info, afc_defaults: applied.append(
+                                (lane, info, afc_defaults)))
+        info = {"index": 0, "present": True, "material": "PETG", "sku": "x",
+                "variant_id": "v", "color": "ff0000ff", "color_hex": "#ff0000",
+                "temp_min": 220, "temp_max": 260, "weight": 1000, "extruder_temp": 240,
+                "bed_temp": 70}
+        unit._apply_lane_defaults(unit.lanes["lane1"], info)
+        assert applied == [(unit.lanes["lane1"], {"index": 0, "present": True},
+                            {"default_material_type": "PLA", "default_color": "#FFFFFF"})]
+
+    def test_no_record_is_the_defaults_alone(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        applied = []
+        monkeypatch.setattr(bambu_mod, "apply_filament_defaults",
+                            lambda lane, info, afc_defaults: applied.append(info))
+        unit._apply_lane_defaults(unit.lanes["lane1"], None)
+        assert applied == [{}]
+
+
+class TestAfcBambuAMSCalibrateBowden:
+    def test_it_says_none_is_needed(self):
+        unit = make_bambu_unit()
+        assert unit.calibrate_bowden(None, 100.0, 5.0, gcmd="callback") == (
+            True, "calibration_lane", 0)
+        assert unit.gcode.messages == [
+            ("respond_info", "Bambu AMS measures its own lane automatically -- bowden "
+                             "calibration is not necessary.")]
+
+    def test_a_console_that_fails_is_passed_over(self):
+        unit = make_bambu_unit()
+        unit.gcode.respond_info = Recorder(raises=RuntimeError("no console"))
+        assert unit.calibrate_bowden(None, 100.0, 5.0, gcmd="callback") == (
+            True, "calibration_lane", 0)
+
+    def test_the_unit_method_accepts_gcmd(self):
+        # AFC passes the running command to this unit method by keyword.
+        import inspect
+        assert "gcmd" in inspect.signature(afcBambuAMS.calibrate_bowden).parameters
+
+
+class TestAfcBambuAMSCalibrateLane:
+    def test_it_is_automatic(self):
+        unit = make_bambu_unit()
+        assert unit.calibrate_lane(None, 5.0, gcmd="callback") == (True, "calibration_lane", 0)
+        assert unit.gcode.messages == []
+
+    def test_the_unit_method_accepts_gcmd(self):
+        # AFC passes the running command to this unit method by keyword.
+        import inspect
+        assert "gcmd" in inspect.signature(afcBambuAMS.calibrate_lane).parameters
+
+
+class TestAfcBambuAMSCalibrateHub:
+    MSG = ("Bambu AMS has no physical hub (internal multiplexing) -- hub calibration is not "
+           "needed.")
+
+    def test_it_says_none_is_needed(self):
+        unit = make_bambu_unit()
+        assert unit.calibrate_hub(None, 5.0, "callback") == (True, self.MSG, 0)
+        assert unit.gcode.messages == [("respond_info", self.MSG)]
+
+    def test_a_console_that_fails_is_passed_over(self):
+        unit = make_bambu_unit()
+        unit.gcode.respond_info = Recorder(raises=RuntimeError("no console"))
+        assert unit.calibrate_hub(None, 5.0, "callback") == (True, self.MSG, 0)
+
+
+class TestAfcBambuAMSCalibrationLaneMessage:
+    def test_the_prompt(self):
+        assert make_bambu_unit().calibration_lane_message() == (
+            "\nBambu AMS measures its own lane automatically -- bowden/lane calibration is not "
+            "necessary for: {lanes}\n")
+
+
+class TestAfcBambuAMSUnboundLookupState:
+    @staticmethod
+    def _unit() -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: a unit and its lane1, unbound, PLA red, on bay 0"""
+        unit = make_bambu_unit(lanes=["lane1"], slots=[slot_info(0)])
+        lane = unit.lanes["lane1"]
+        lane.spool_id = None
+        lane.material, lane.color, lane.sub_type = "PLA", "#FF0000", ""
+        unit._lookup_retry = {}
+        return unit, lane
+
+    INFO = {"index": 0, "present": True, "rfid_uid": "0badf00d", "material": "PLA Basic",
+            "color": "ff0000ff"}
+
+    def _state(self, unit: afcBambuAMS, lane: Any, **info: Any) -> str:
+        """:return str: the state for lane with INFO updated by ``info``"""
+        record = dict(self.INFO)
+        record.update(info)
+        return unit._unbound_lookup_state(lane, record)
+
+    def test_a_matching_quiet_bay_is_due(self):
+        unit, lane = self._unit()
+        assert self._state(unit, lane) == "due"
+
+    def test_a_retry_not_yet_due_waits(self):
+        unit, lane = self._unit()
+        unit._lookup_retry = {0: 100.5}
+        assert self._state(unit, lane) == "wait"
+        unit._lookup_retry = {0: 100.0}
+        assert self._state(unit, lane) == "due"
+
+    @pytest.mark.parametrize("info", [{"present": False}, {"rfid_uid": ""}, {"index": None}],
+                             ids=["empty", "no-uid", "no-slot"])
+    def test_a_bay_with_nothing_to_look_up_is_no(self, info):
+        unit, lane = self._unit()
+        assert self._state(unit, lane, **info) == "no"
+
+    def test_no_lane_or_no_record_is_no(self):
+        unit, lane = self._unit()
+        assert unit._unbound_lookup_state(None, self.INFO) == "no"
+        assert unit._unbound_lookup_state(lane, {}) == "no"
+
+    def test_a_pool_unit_is_no(self):
+        unit, lane = self._unit()
+        unit.pool = True
+        assert self._state(unit, lane) == "no"
+
+    def test_a_bound_lane_is_no(self):
+        unit, lane = self._unit()
+        lane.spool_id = 136
+        assert self._state(unit, lane) == "no"
+
+    def test_a_bay_already_looked_up_is_no(self):
+        unit, lane = self._unit()
+        unit._spoolman_latched = {0}
+        assert self._state(unit, lane) == "no"
+
+    def test_a_lane_with_no_material_is_no(self):
+        unit, lane = self._unit()
+        lane.material = ""
+        assert self._state(unit, lane) == "no"
+
+    def test_a_lane_with_neither_colour_nor_sub_type_is_no(self):
+        unit, lane = self._unit()
+        lane.color = ""
+        assert self._state(unit, lane) == "no"
+
+    def test_a_lane_with_only_a_sub_type_is_looked_at(self):
+        unit, lane = self._unit()
+        lane.color, lane.sub_type = "", "Matte"
+        assert self._state(unit, lane, material="PLA Matte", color="",
+                           color_black=True) == "due"
+
+    def test_a_tag_claimed_by_another_unit_is_stale(self, monkeypatch):
+        unit, lane = self._unit()
+        monkeypatch.setattr(unit, "_uid_claimed_elsewhere", lambda uid: uid == "0badf00d")
+        assert self._state(unit, lane) == "stale"
+
+    def test_another_material_is_stale(self):
+        unit, lane = self._unit()
+        assert self._state(unit, lane, material="PETG Basic") == "stale"
+
+    def test_another_colour_is_stale(self):
+        unit, lane = self._unit()
+        assert self._state(unit, lane, color="00ff00ff") == "stale"
+
+    @pytest.mark.parametrize("busy", ["reread", "scan", "moving", "measuring"])
+    def test_a_busy_bay_waits(self, monkeypatch, busy):
+        unit, lane = self._unit()
+        info = {}
+        if busy == "reread":
+            info = {"reread_pending": True}
+        elif busy == "scan":
+            unit._scan_t0[0] = 100.0
+        elif busy == "moving":
+            monkeypatch.setattr(unit, "_scan_in_flight", lambda slot: slot == 0)
+        else:
+            unit._cap_pending = {0: 100.0}
+        assert self._state(unit, lane, **info) == "wait"
+
+    def test_a_measurement_already_answered_is_not_busy(self):
+        unit, lane = self._unit()
+        unit._cap_pending = {0: 100.0}
+        unit._cap_answered = {0}
+        assert self._state(unit, lane) == "due"
+
+    def test_an_unreadable_pending_list_falls_back_to_the_raw_one(self, monkeypatch):
+        unit, lane = self._unit()
+        monkeypatch.setattr(afcBambuAMS, "_cap_live_pending", lambda self: 1 // 0)
+        unit._cap_pending = {0: 100.0}
+        assert self._state(unit, lane) == "wait"
+
+    @pytest.mark.parametrize("tag", [None, "Unknown"])
+    def test_an_unread_tag_waits_while_busy(self, tag):
+        unit, lane = self._unit()
+        assert self._state(unit, lane, material=tag) == "no"
+        unit._scan_t0[0] = 100.0
+        assert self._state(unit, lane, material=tag) == "wait"
+
+    def test_an_unread_tag_waits_while_measuring_even_if_answered(self):
+        unit, lane = self._unit()
+        unit._cap_pending = {0: 100.0}
+        unit._cap_answered = {0}
+        assert self._state(unit, lane, material=None) == "wait"
+
+    def test_a_failure_is_no(self, monkeypatch):
+        unit, lane = self._unit()
+        monkeypatch.setattr(bambu_mod, "_split_bambu_material", lambda tag: 1 // 0)
+        assert self._state(unit, lane) == "no"
+
+
+class TestAfcBambuAMSLookupComing:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, state: str = "due",
+              spoolman: Any = "http://spoolman:7912") -> Tuple[afcBambuAMS, List[tuple]]:
+        """:return tuple: a unit whose bay 0 lookup stands at ``state``, and what was asked"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.afc.spoolman = spoolman
+        asked: List[tuple] = []
+
+        def _state(self: afcBambuAMS, lane: Any, info: dict) -> str:
+            asked.append((lane, info))
+            return state
+        monkeypatch.setattr(afcBambuAMS, "_unbound_lookup_state", _state)
+        return unit, asked
+
+    @pytest.mark.parametrize("state,want", [("due", True), ("wait", True), ("stale", False),
+                                            ("no", False)])
+    def test_a_lookup_still_to_send(self, monkeypatch, state, want):
+        unit, asked = self._unit(monkeypatch, state)
+        assert unit._lookup_coming(0, {"present": True}) is want
+        assert asked == [(unit.lanes["lane1"], {"present": True})]
+
+    def test_no_slot_or_record_is_none_coming(self, monkeypatch):
+        unit, asked = self._unit(monkeypatch)
+        assert unit._lookup_coming(None, {"present": True}) is False
+        assert unit._lookup_coming(0, {}) is False
+        assert asked == []
+
+    def test_no_spoolman_is_none_coming(self, monkeypatch):
+        unit, asked = self._unit(monkeypatch, spoolman=None)
+        assert unit._lookup_coming(0, {"present": True}) is False
+        assert asked == []
+
+    def test_no_afc_is_none_coming(self, monkeypatch):
+        unit, asked = self._unit(monkeypatch)
+        unit.afc = None
+        assert unit._lookup_coming(0, {"present": True}) is False
+
+    def test_a_failure_is_none_coming(self, monkeypatch):
+        unit, _asked = self._unit(monkeypatch)
+        monkeypatch.setattr(afcBambuAMS, "_lane_for_slot", lambda self, slot: 1 // 0)
+        assert unit._lookup_coming(0, {"present": True}) is False
+
+
+class TestAfcBambuAMSPrintingLane:
+    @staticmethod
+    def _unit(current_extruder: Any = "extruder", current_lane: Any = None
+              ) -> afcBambuAMS:
+        """:return afcBambuAMS: lane1 and lane2, AFC's extruder and lane as given"""
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.afc.function.get_current_extruder = lambda: current_extruder
+        unit.afc.function.get_current_lane = lambda: current_lane
+        return unit
+
+    def test_afcs_current_lane_on_this_unit(self):
+        unit = self._unit(current_lane="lane2")
+        assert unit._printing_lane() is unit.lanes["lane2"]
+
+    def test_afcs_current_lane_on_another_unit_is_none(self):
+        assert self._unit(current_lane="lane9")._printing_lane() is None
+
+    def test_afcs_current_lane_unmapped_is_none(self, monkeypatch):
+        unit = self._unit(current_lane="lane2")
+        monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        assert unit._printing_lane() is None
+
+    def test_without_a_current_lane_the_loaded_lane_of_the_extruder(self):
+        unit = self._unit()
+        unit.lanes["lane2"].tool_loaded = True
+        assert unit._printing_lane() is unit.lanes["lane2"]
+
+    def test_a_loaded_lane_of_another_extruder_is_none(self):
+        unit = self._unit(current_extruder="extruder1")
+        unit.lanes["lane2"].tool_loaded = True
+        assert unit._printing_lane() is None
+
+    def test_a_loaded_unmapped_lane_is_none(self, monkeypatch):
+        unit = self._unit()
+        unit.lanes["lane2"].tool_loaded = True
+        monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        assert unit._printing_lane() is None
+
+    def test_a_lane_found_by_its_extruders_name(self):
+        unit = self._unit(current_extruder="tool0")
+        unit.lanes = {"lane1": SimpleNamespace(name="lane1", tool_loaded=True,
+                                               extruder_obj=SimpleNamespace(
+            th_extruder_name=None, name="tool0"))}
+        unit._slot_map = {"lane1": 0}
+        assert unit._printing_lane() is unit.lanes["lane1"]
+
+    def test_no_extruder_is_none(self):
+        unit = self._unit(current_extruder=None)
+        unit.lanes["lane2"].tool_loaded = True
+        assert unit._printing_lane() is None
+
+    def test_an_unreadable_extruder_is_none(self):
+        unit = self._unit()
+        unit.afc.function.get_current_extruder = lambda: 1 // 0
+        assert unit._printing_lane() is None
+
+
+class TestAfcBambuAMSSelectLane:
+    def test_the_lanes_bay_is_selected(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"], ams_index=1)
+        assert unit.select_lane(unit.lanes["lane2"], gcmd="callback") == (True, 1)
+        assert unit._bridge.sent == [{"cmd": "select", "unit": 1, "slot": 1}]
+
+    def test_an_unmapped_lane_is_not(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        assert unit.select_lane(unit.lanes["lane1"], gcmd="callback") == (False, -1)
+        assert unit._bridge.sent == []
+
+    def test_no_bridge_is_not(self):
+        unit = make_bambu_unit(lanes=["lane1"], offline=True)
+        assert unit.select_lane(unit.lanes["lane1"], gcmd="callback") == (False, -1)
+
+
+class TestAfcBambuAMSFeed:
+    def test_a_move_with_no_speed_asks_the_nominal_one(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        assert unit.feed(unit.lanes["lane1"], 50.0) is True
+        assert unit._bridge.sent == [{"cmd": "feed", "unit": 0, "slot": 0, "mm": 50.0,
+                                      "mmps": 20.0}]
+
+    def test_a_speed_past_the_ceiling_is_clamped(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        assert unit.feed(unit.lanes["lane1"], 50.0, 45.0) is True
+        assert unit._bridge.sent == [{"cmd": "feed", "unit": 0, "slot": 0, "mm": 50.0,
+                                      "mmps": 30.0}]
+
+
+class TestAfcBambuAMSBmcuPullBackMm:
+    @pytest.mark.parametrize("mm,want", [(1611.0, 1561.0), (100.0, 50.0), (60.0, 30.0),
+                                         (0.0, 0.0)])
+    def test_the_short_pull_back(self, mm, want):
+        assert afcBambuAMS._bmcu_pull_back_mm(mm) == want
+
+
+def _bmcu_refusal_hex(mm: int) -> str:
+    """:return str: a BMCU's answer refusing a length, pulling back ``mm`` instead"""
+    head = bytes((0x3D, 0xC0, 0x0B))
+    frame = head + bytes((crc8(head), 0x7C, 0x00, mm & 0xFF, mm >> 8, 0))
+    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+
+
+class TestAfcBambuAMSSetPullBack:
+    @staticmethod
+    def _unit(answer: str = "take") -> afcBambuAMS:
+        """:return afcBambuAMS: a BMCU that takes, refuses or ignores the length it is sent"""
+        unit = make_bambu_unit()
+        _as_bmcu(unit, unit._bridge)
+        if answer == "refuse":
+            unit._bridge.on_send = lambda br, frame: setattr(
+                br, "_last_raw_reply", _bmcu_refusal_hex(600))
+        elif answer == "none":
+            unit._bridge.on_send = None
+        return unit
+
+    def test_a_taken_length_is_what_it_pulls_back(self):
+        unit = self._unit()
+        unit._pull_back_misses = 1
+        assert unit._set_pull_back(1611.4) == 1611
+        assert unit._bridge.sent == [
+            {"cmd": "raw", "hex": _bmcu_pull_back_hex(1611), "us": 100000}]
+        assert unit._pull_back_misses == 0
+        assert unit.logger.messages == [("debug", "Bambu_AMS_1: the BMCU pulls back 1611mm")]
+
+    @pytest.mark.parametrize("mm,sent", [(5.0, 20), (9000.0, 5000)])
+    def test_a_length_is_clamped_to_what_it_takes(self, mm, sent):
+        unit = self._unit()
+        assert unit._set_pull_back(mm) == sent
+        assert unit._bridge.sent[0]["hex"] == _bmcu_pull_back_hex(sent)
+
+    def test_a_refused_length_is_warned(self):
+        unit = self._unit("refuse")
+        assert unit._set_pull_back(1611.0) == 600
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: the BMCU refused a pull back of 1611mm and pulls back "
+                        "600mm")]
+
+    def test_no_answer_is_sent_again_then_counted(self):
+        unit = self._unit("none")
+        assert unit._set_pull_back(1611.0) is None
+        assert len(unit._bridge.sent) == 2
+        assert unit._pull_back_misses == 1
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: no answer to the pull back length (bus id 0x00), so it "
+                      "pulls back its own length")]
+
+    def test_after_two_misses_it_is_not_asked(self):
+        unit = self._unit()
+        unit._pull_back_misses = 2
+        assert unit._set_pull_back(1611.0) is None
+        assert unit._bridge.sent == []
+
+    def test_a_unit_that_takes_no_length_is_not_asked(self):
+        unit = make_bambu_unit()
+        unit.fw_version, unit.fw_model = "00.00.06.49", "AMS08"
+        assert unit._set_pull_back(1611.0) is None
+        assert unit._bridge.sent == []
+
+    def test_no_bridge_is_not_asked(self):
+        unit = self._unit()
+        unit._bridge = None
+        assert unit._set_pull_back(1611.0) is None
+
+
+class TestAfcBambuAMSRetract:
+    def test_a_move_with_no_speed_asks_the_nominal_one(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        assert unit.retract(unit.lanes["lane1"], 50.0) is True
+        assert unit._bridge.sent == [{"cmd": "retract", "unit": 0, "slot": 0, "mm": 50.0,
+                                      "mmps": 20.0}]
+
+    def test_a_speed_is_passed_on(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        assert unit.retract(unit.lanes["lane1"], 50.0, 12.5) is True
+        assert unit._bridge.sent[0]["mmps"] == 12.5
+
+
+class TestAfcBambuAMSMove:
+    def test_the_move_is_sent_rounded_and_clamped(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"], ams_index=1)
+        assert unit._move("feed", unit.lanes["lane2"], 12.3456, 99.0) is True
+        assert unit._bridge.sent == [{"cmd": "feed", "unit": 1, "slot": 1, "mm": 12.35,
+                                      "mmps": 30.0}]
+
+    def test_an_unmapped_lane_is_not_moved(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        assert unit._move("feed", unit.lanes["lane1"], 10.0, 20.0) is False
+        assert unit._bridge.sent == []
+
+    def test_no_bridge_is_not_moved(self):
+        unit = make_bambu_unit(lanes=["lane1"], offline=True)
+        assert unit._move("feed", unit.lanes["lane1"], 10.0, 20.0) is False
+
+
+class TestAfcBambuAMSSetFeedAssist:
+    def test_engaging_takes_the_lane_and_a_fresh_baseline(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._follow_last_e = 12.0
+        assert unit.set_feed_assist(unit.lanes["lane1"], True) is True
+        assert unit._bridge.sent == [{"cmd": "assist", "unit": 0, "slot": 0, "on": True}]
+        assert (unit._following_lane, unit._follow_last_e) == (unit.lanes["lane1"], None)
+
+    def test_stopping_the_followed_lane_lets_it_go(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._following_lane, unit._follow_last_e = unit.lanes["lane1"], 12.0
+        assert unit.set_feed_assist(unit.lanes["lane1"], False) is True
+        assert unit._bridge.sent == [{"cmd": "assist", "unit": 0, "slot": 0, "on": False}]
+        assert (unit._following_lane, unit._follow_last_e) == (None, None)
+
+    def test_stopping_another_lane_keeps_the_followed_one(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit._following_lane, unit._follow_last_e = unit.lanes["lane1"], 12.0
+        assert unit.set_feed_assist(unit.lanes["lane2"], False) is True
+        assert (unit._following_lane, unit._follow_last_e) == (unit.lanes["lane1"], 12.0)
+
+    def test_an_unmapped_lane_or_no_bridge_is_not_sent(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        assert unit.set_feed_assist(unit.lanes["lane1"], True) is False
+        unit2 = make_bambu_unit(lanes=["lane1"], offline=True)
+        assert unit2.set_feed_assist(unit2.lanes["lane1"], True) is False
+        assert unit._bridge.sent == []
+
+
+class TestAfcBambuAMSFaultQuiet:
+    def test_quiet_until_the_mark(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._fault_quiet_until = 100.5
+        assert unit._fault_quiet() is True
+        unit._fault_quiet_until = 100.0
+        assert unit._fault_quiet() is False
+
+
+class TestAfcBambuAMSTakeOverfeed:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, fault: Tuple[int, str, float]
+              ) -> Tuple[afcBambuAMS, Recorder]:
+        """:return tuple: a unit whose bridge's last fault is ``fault``, and its note recorder"""
+        unit = _p6_unit(monkeypatch)
+        unit._bridge.fault = fault
+        note = Recorder()
+        monkeypatch.setattr(unit, "_note_overfeed", note)
+        unit._fault_seen = 3
+        return unit, note
+
+    def test_a_new_overfeed_stall_is_taken(self, monkeypatch):
+        text = TestAfcBambuAMSTakeOverfeed._overfeed_text()
+        unit, note = self._unit(monkeypatch, (4, text, 0.5))
+        assert unit._take_overfeed(unit.lanes["lane1"]) is True
+        assert unit._fault_seen == 4
+        assert note.calls == [((unit.lanes["lane1"], -0.27, 0.64), {})]
+
+    @staticmethod
+    def _overfeed_text() -> str:
+        """:return str: a stall _overfeed_stall reads as an overfeed"""
+        return "[AMS_SWITCH]assist finish stall! pos:-0.27->0.64, det:43mm"
+
+    def test_a_stall_already_seen_is_not(self, monkeypatch):
+        unit, note = self._unit(monkeypatch, (3, self._overfeed_text(), 0.5))
+        assert unit._take_overfeed(unit.lanes["lane1"]) is False
+        assert note.calls == []
+
+    def test_another_stall_is_not(self, monkeypatch):
+        unit, note = self._unit(monkeypatch, (4, "motor stalled", 0.5))
+        assert unit._take_overfeed(unit.lanes["lane1"]) is False
+        assert unit._fault_seen == 3
+
+    def test_an_unreadable_fault_is_not(self, monkeypatch):
+        unit, note = self._unit(monkeypatch, (4, "", 0.5))
+        unit._bridge.last_fault = lambda unit: 1 // 0
+        assert unit._take_overfeed(unit.lanes["lane1"]) is False
+
+    def test_a_bridge_without_faults_is_not(self, monkeypatch):
+        unit, note = self._unit(monkeypatch, (4, "", 0.5))
+        unit._bridge.last_fault = None
+        assert unit._take_overfeed(unit.lanes["lane1"]) is False
+
+
+class TestAfcBambuAMSOverfeedActive:
+    def test_active_until_its_latch_runs_out(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._overfeed_lane = unit.lanes["lane1"]
+        unit._overfeed_until = 100.5
+        assert unit._overfeed_active() is True
+        unit._overfeed_until = 100.0
+        assert unit._overfeed_active() is False
+
+    def test_no_overfeed_lane_is_not_active(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._overfeed_lane = None
+        unit._overfeed_until = 500.0
+        assert unit._overfeed_active() is False
+
+
+class TestAfcBambuAMSNoteOverfeed:
+    def test_the_overfeed_is_latched_and_logged(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._note_overfeed(unit.lanes["lane1"], 0.104, 0.926)
+        assert unit._fault_quiet_until == 105.0
+        assert unit._overfeed_lane is unit.lanes["lane1"]
+        assert unit._overfeed_until == 190.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1: the AMS's assist timed out before the buffer filled "
+                      "(buffer 0.10 -> 0.93). Not a jam; the follower re-arms once the AMS "
+                      "recovers and the extruder pulls.")]
+
+
+class TestAfcBambuAMSStop:
+    def test_the_stop_is_sent(self):
+        unit = make_bambu_unit()
+        assert unit.stop() is True
+        assert unit._bridge.sent == [{"cmd": "stop"}]
+
+    def test_no_bridge_sends_nothing(self):
+        assert make_bambu_unit(offline=True).stop() is False
+
+
+class TestAfcBambuAMSRehome:
+    def test_the_rehome_is_sent_for_the_unit(self):
+        unit = make_bambu_unit(ams_index=2)
+        assert unit.rehome() is True
+        assert unit._bridge.sent == [{"cmd": "rehome", "unit": 2}]
+
+    def test_no_bridge_sends_nothing(self):
+        assert make_bambu_unit(offline=True).rehome() is False
+
+
+class TestAfcBambuAMSScan:
+    def test_every_slot(self):
+        unit = make_bambu_unit()
+        assert unit.scan() is True
+        assert unit._bridge.sent == [{"cmd": "scan", "unit": 0, "addr": 0x0700}]
+
+    def test_a_slot_by_number(self):
+        unit = make_bambu_unit(model="ht", ams_index=4)
+        assert unit.scan(0) is True
+        assert unit._bridge.sent == [{"cmd": "scan", "unit": 4, "addr": 0x1800, "slot": 0}]
+
+    def test_a_slot_by_its_lane(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit.scan(unit.lanes["lane2"]) is True
+        assert unit._bridge.sent == [{"cmd": "scan", "unit": 0, "addr": 0x0700, "slot": 1}]
+
+    def test_an_unmapped_lane_scans_every_slot(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        assert unit.scan(SimpleNamespace(name="lane9")) is True
+        assert unit._bridge.sent == [{"cmd": "scan", "unit": 0, "addr": 0x0700}]
+
+    def test_no_bridge_sends_nothing(self):
+        assert make_bambu_unit(offline=True).scan() is False
+
+
+class TestAfcBambuAMSFinishFrame:
+    @pytest.mark.parametrize("unit_id,slot,mode,motion,want", [
+        (0, 0, 0x09, 0xA5, "3DC50CC803000900A502800C"),
+        (0, 0, 0x07, 0x00, "3DC50CC8030007000002514C"),
+        (0, 0, 0x07, 0x7F, "3DC50CC8030007007F023654")])
+    def test_the_frame(self, unit_id, slot, mode, motion, want):
+        assert afcBambuAMS._finish_frame(unit_id, slot, mode, motion) == want
+
+    def test_the_unit_and_tray_are_in_the_frame(self):
+        frame = afcBambuAMS._finish_frame(0x81, 2, 0x07, 0x00)
+        assert frame[:8] == "3DC50CC8"
+        assert frame[8:20] == "038107020002"
+
+
+class TestAfcBambuAMSBridgeUnload:
+    def test_the_bay_is_selected_and_unloaded(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit.bridge_unload(unit.lanes["lane2"]) is True
+        assert unit._bridge.sent == [{"cmd": "select", "unit": 0, "slot": 1},
+                                     {"cmd": "unload", "unit": 0, "slot": 1}]
+
+    def test_an_unmapped_lane_or_no_bridge_is_not(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        assert unit.bridge_unload(SimpleNamespace(name="lane9")) is False
+        assert unit._bridge.sent == []
+        unit2 = make_bambu_unit(lanes=["lane1"], offline=True)
+        assert unit2.bridge_unload(unit2.lanes["lane1"]) is False
+
+
+class TestAfcBambuAMSLaneMove:
+    def test_a_forward_move_feeds(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        pull = Recorder()
+        monkeypatch.setattr(unit, "_set_pull_back", pull)
+        assert unit.lane_move(unit.lanes["lane1"], 0.0) is True
+        assert unit._bridge.sent == [{"cmd": "feed", "unit": 0, "slot": 0, "mm": 0.0,
+                                      "mmps": 20.0}]
+        assert pull.calls == []
+
+    def test_a_backward_move_retracts_with_its_pull_back(self, monkeypatch):
+        unit = make_bambu_unit(lanes=["lane1"])
+        pull = Recorder()
+        monkeypatch.setattr(unit, "_set_pull_back", pull)
+        assert unit.lane_move(unit.lanes["lane1"], -75.0) is True
+        assert pull.calls == [((75.0,), {})]
+        assert unit._bridge.sent == [{"cmd": "retract", "unit": 0, "slot": 0, "mm": 75.0,
+                                      "mmps": 20.0}]
+
+
+def _gate_lane(tool_start: Any = "buffer", still: Optional[float] = None) -> Any:
+    """:return Any: a lane stand-in whose extruder's toolhead sensor is ``tool_start``"""
+    buf = SimpleNamespace(fps_value=0.42, smoothed_fps=0.4, _homing_high_point=0.6)
+    if still is not None:
+        buf._odom_still_for = lambda: still
+    return SimpleNamespace(name="lane1", extruder_obj=SimpleNamespace(tool_start=tool_start),
+                           buffer_obj=buf)
+
+
+class TestAfcBambuAMSBufferGateReading:
+    def test_an_fps_buffer_reading(self):
+        assert make_bambu_unit()._buffer_gate_reading(_gate_lane()) == {
+            "fps": 0.42, "smoothed": 0.4, "need": 0.6}
+
+    def test_a_bambu_buffer_adds_how_long_it_is_still(self):
+        assert make_bambu_unit()._buffer_gate_reading(_gate_lane(still=1.25)) == {
+            "fps": 0.42, "smoothed": 0.4, "need": 0.6, "still": 1.25}
+
+    def test_a_real_toolhead_sensor_is_none(self):
+        assert make_bambu_unit()._buffer_gate_reading(_gate_lane("tool_pin")) is None
+
+    def test_an_unreadable_buffer_is_none(self):
+        lane = _gate_lane()
+        lane.buffer_obj = None
+        assert make_bambu_unit()._buffer_gate_reading(lane) is None
+
+
+class TestAfcBambuAMSDescribeGate:
+    def test_a_plain_reading(self):
+        assert afcBambuAMS._describe_gate({"fps": 0.421, "smoothed": 0.4, "need": 0.6}) == (
+            "buffer fps 0.42 (smoothed 0.40, needs 0.60)")
+
+    def test_a_peak_and_a_still_odometer(self):
+        reading = {"fps": 0.42, "smoothed": 0.4, "need": 0.6, "still": 1.25}
+        assert afcBambuAMS._describe_gate(reading, peak=0.55) == (
+            "buffer fps 0.42 (smoothed 0.40, peak 0.55, needs 0.60), odometer still 1.2s")
+
+
+class TestAfcBambuAMSBufferIsToolheadSensor:
+    @pytest.mark.parametrize("tool_start,want", [("buffer", True), ("tool_pin", False),
+                                                 (None, False)])
+    def test_by_the_extruders_toolhead_sensor(self, tool_start, want):
+        assert afcBambuAMS._buffer_is_toolhead_sensor(_gate_lane(tool_start)) is want
+
+    def test_no_extruder_is_not(self):
+        assert afcBambuAMS._buffer_is_toolhead_sensor(SimpleNamespace()) is False
+
+
+class TestAfcBambuAMSUnloadLeftFilament:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, sensor: bool = False,
+              hub_clear: bool = True) -> Tuple[afcBambuAMS, List[Any]]:
+        """:return tuple: a unit whose toolhead sensor and hub read as given, and hub asks"""
+        unit = make_bambu_unit()
+        monkeypatch.setattr(unit, "_toolhead_sensor_triggered", lambda lane: sensor)
+        asked: List[Any] = []
+
+        def _wait(self: afcBambuAMS, lane: Any, quiet: bool = False) -> bool:
+            asked.append((lane.name, quiet))
+            return hub_clear
+        monkeypatch.setattr(afcBambuAMS, "_wait_hub_clear", _wait)
+        return unit, asked
+
+    def test_filament_at_the_toolhead_sensor_is_left(self, monkeypatch):
+        unit, asked = self._unit(monkeypatch, sensor=True)
+        assert unit._unload_left_filament(_gate_lane()) is True
+        assert asked == []
+
+    def test_a_real_sensor_reading_clear_leaves_none(self, monkeypatch):
+        unit, asked = self._unit(monkeypatch, hub_clear=False)
+        assert unit._unload_left_filament(_gate_lane("tool_pin")) is False
+        assert asked == []
+
+    @pytest.mark.parametrize("clear,want", [(True, False), (False, True)])
+    def test_a_buffer_sensor_asks_the_hub(self, monkeypatch, clear, want):
+        unit, asked = self._unit(monkeypatch, hub_clear=clear)
+        assert unit._unload_left_filament(_gate_lane()) is want
+        assert asked == [("lane1", True)]
+
+
+class TestAfcBambuAMSLeftFilamentAt:
+    def test_a_buffer_sensor_is_the_hub(self):
+        assert make_bambu_unit()._left_filament_at(_gate_lane()) == "bay's hub sensor"
+
+    def test_a_real_sensor_is_the_toolhead(self):
+        assert make_bambu_unit()._left_filament_at(_gate_lane("tool_pin")) == "toolhead sensor"
+
+
+class TestAfcBambuAMSHasToolheadSensor:
+    @pytest.mark.parametrize("ext,want", [
+        (SimpleNamespace(has_toolhead_sensor=False), False),
+        (SimpleNamespace(has_toolhead_sensor=True), True),
+        (SimpleNamespace(), True), (None, True)],
+        ids=["none", "has", "unsaid", "no-extruder"])
+    def test_by_the_extruder(self, ext, want):
+        lane = SimpleNamespace(extruder_obj=ext)
+        assert afcBambuAMS._has_toolhead_sensor(lane) is want
+
+    def test_an_unreadable_extruder_has_one(self):
+        class _Ext:
+            """An extruder whose sensor flag raises."""
+
+            @property
+            def has_toolhead_sensor(self) -> bool:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("not built")
+        assert afcBambuAMS._has_toolhead_sensor(SimpleNamespace(extruder_obj=_Ext())) is True
+
+
+class TestAfcBambuAMSLiteFault:
+    @staticmethod
+    def _unit(entry: Optional[dict]) -> afcBambuAMS:
+        """:return afcBambuAMS: an AMS Lite whose status lists ``entry``"""
+        status = {"units": [entry]} if entry is not None else None
+        return make_bambu_unit(model="lite", bridge=FakeBridge(status=status))
+
+    def test_its_error_bytes(self):
+        assert self._unit({"n": 0, "lerr": [2, 1]})._lite_fault() == (2, 1)
+
+    def test_a_stalled_state_with_no_bytes(self):
+        assert self._unit({"n": 0, "lerr": [0, 0], "ustate": 7})._lite_fault() == (0, 0)
+
+    def test_no_fault(self):
+        assert self._unit({"n": 0, "ustate": 1})._lite_fault() is None
+
+    def test_no_status(self):
+        assert self._unit(None)._lite_fault() is None
+
+    def test_no_bridge(self):
+        unit = self._unit({"n": 0, "lerr": [2, 1]})
+        unit._bridge = None
+        assert unit._lite_fault() is None
+
+    def test_a_torn_frame_is_no_fault(self):
+        assert self._unit({"n": 0, "lerr": ["x", 1]})._lite_fault() is None
+
+
+class TestAfcBambuAMSLiteFaultWords:
+    @pytest.mark.parametrize("err,want", [
+        ((2, 1), "its feed stalled (error 02 01)"),
+        ((2, 2), "its retract stalled (error 02 02)"),
+        ((9, 10), "it stopped with a fault (error 09 0A)"),
+        ((0, 0), "it stopped with a fault")])
+    def test_the_words(self, err, want):
+        assert afcBambuAMS._lite_fault_words(err) == want
+
+
+class TestAfcBambuAMSLiteStallCause:
+    STUCK = ("The spool may be stuck or tangled, or the filament caught on its way to the "
+             "toolhead. Free it at the AMS Lite.")
+    RETRY = "Once the path is clear, run AFC_BAMBU_FAULT_RELOAD to retry the load."
+
+    @staticmethod
+    def _unit(path: float = 1000.0) -> afcBambuAMS:
+        """:return afcBambuAMS: an AMS Lite with lane1 on tray 1 and a ``path`` bowden"""
+        unit = make_bambu_unit(model="lite", lanes=["lane1"])
+        unit.afc_bowden_length = path
+        return unit
+
+    def test_no_sensor_with_its_expected_path(self):
+        unit = self._unit()
+        assert unit._lite_stall_cause(unit.lanes["lane1"], (2, 1), 120.0, 900.0, False) == (
+            f"The AMS Lite stopped feeding lane1 120mm in, well short of its 900mm path: its "
+            f"feed stalled (error 02 01) on tray 1.\n{self.STUCK} {self.RETRY}")
+
+    def test_no_sensor_nothing_known(self):
+        unit = self._unit()
+        lane = SimpleNamespace(name="lane9")
+        assert unit._lite_stall_cause(lane, (0, 0), None, None, False) == (
+            f"The AMS Lite stopped feeding lane9: it stopped with a fault.\n{self.STUCK} "
+            f"{self.RETRY}")
+
+    def test_a_stop_near_the_toolhead_blames_the_sensor(self):
+        unit = self._unit()
+        assert unit._lite_stall_cause(unit.lanes["lane1"], (2, 1), 750.0, None, True) == (
+            "The AMS Lite stopped feeding lane1 750mm in before the toolhead sensor saw it: "
+            "its feed stalled (error 02 01) on tray 1.\nIt stopped about where the toolhead "
+            "is, so also check that the toolhead sensor sits before the extruder gears and is "
+            f"reading. {self.RETRY}")
+
+    def test_a_stop_short_of_the_toolhead_is_the_spool(self):
+        unit = self._unit()
+        assert unit._lite_stall_cause(unit.lanes["lane1"], (2, 1), 749.0, None, True) == (
+            "The AMS Lite stopped feeding lane1 749mm in before the toolhead sensor saw it: "
+            f"its feed stalled (error 02 01) on tray 1.\n{self.STUCK} {self.RETRY}")
+
+    def test_an_unmeasured_path_is_never_near(self):
+        unit = self._unit(3000.0)
+        assert unit._lite_stall_cause(unit.lanes["lane1"], (2, 1), 2900.0, None, True) == (
+            "The AMS Lite stopped feeding lane1 2900mm in before the toolhead sensor saw it: "
+            f"its feed stalled (error 02 01) on tray 1.\n{self.STUCK} {self.RETRY}")
+
+    def test_no_feed_known_is_never_near(self):
+        unit = self._unit()
+        assert unit._lite_stall_cause(unit.lanes["lane1"], (2, 1), None, None, True) == (
+            "The AMS Lite stopped feeding lane1 before the toolhead sensor saw it: its feed "
+            f"stalled (error 02 01) on tray 1.\n{self.STUCK} {self.RETRY}")
+
+
+class TestAfcBambuAMSLiteGripCheck:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, odom: Callable[[float], Optional[float]]
+              ) -> afcBambuAMS:
+        """:return afcBambuAMS: an AMS Lite whose odometer reads ``odom(now)``"""
+        unit = _p6_unit(monkeypatch, model="lite")
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda lane: odom(unit.reactor.now))
+        return unit
+
+    @staticmethod
+    def _ext(stn: float = 40.0) -> Any:
+        """:return Any: an extruder with a ``stn`` advance"""
+        return SimpleNamespace(tool_stn=stn)
+
+    def test_the_odometer_moving_a_quarter_is_a_grip(self, monkeypatch):
+        unit = self._unit(monkeypatch, lambda now: 500.0 if now < 100.5 else 510.0)
+        assert unit._lite_grip_check(unit.lanes["lane1"], self._ext(), 500.0) is None
+        assert unit.reactor.now == pytest.approx(100.5, abs=0.06)
+        assert unit.logger.messages == []
+
+    def test_a_short_advance_needs_two_steps(self, monkeypatch):
+        unit = self._unit(monkeypatch, lambda now: 502.9)
+        result = unit._lite_grip_check(unit.lanes["lane1"], self._ext(10.0), 500.0)
+        assert result == (
+            "The extruder did not take lane1: it pulled 10mm, but the AMS Lite's odometer saw "
+            "only 3mm leave the tray, so the filament is not in the extruder gears.\nCheck that "
+            "it reached the extruder and that the spool turns freely. Once the path is clear, "
+            "run AFC_BAMBU_FAULT_RELOAD to retry the load.")
+        assert unit.reactor.now >= 102.0
+
+    def test_a_backwards_odometer_reads_as_none_left(self, monkeypatch):
+        unit = self._unit(monkeypatch, lambda now: 490.0)
+        result = unit._lite_grip_check(unit.lanes["lane1"], self._ext(), 500.0)
+        assert "saw only 0mm leave the tray" in result
+
+    def test_an_odometer_gone_quiet_is_not_judged(self, monkeypatch):
+        unit = self._unit(monkeypatch, lambda now: None)
+        unit.afc.toolhead.wait_moves = lambda: 1 // 0
+        assert unit._lite_grip_check(unit.lanes["lane1"], self._ext(), 500.0) is None
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: no grip check for lane1: the AMS Lite's odometer stopped "
+                      "reporting")]
+
+    @pytest.mark.parametrize("before,stn", [(None, 40.0), (500.0, 9.9), (500.0, None)])
+    def test_nothing_to_judge(self, monkeypatch, before, stn):
+        unit = self._unit(monkeypatch, lambda now: 500.0)
+        assert unit._lite_grip_check(unit.lanes["lane1"], self._ext(stn), before) is None
+        assert unit.reactor.now == 100.0
+
+
+class TestAfcBambuAMSGripMark:
+    def test_the_buffer_and_its_refill_count(self, monkeypatch):
+        unit = make_bambu_unit()
+        monkeypatch.setattr(unit, "fps_buffer_value", lambda: 0.92)
+        unit._bridge.refill_seq = 4
+        assert unit._grip_mark() == (0.92, 4)
+
+
+class TestAfcBambuAMSGripReelBack:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, eject: Recorder
+              ) -> Tuple[afcBambuAMS, Any, Recorder]:
+        """:return tuple: the unit, lane1, and its latched-error recorder"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        lane = unit.lanes["lane1"]
+        monkeypatch.setattr(lane, "disable_buffer", Recorder())
+        clear = Recorder(result=True)
+        monkeypatch.setattr(unit, "_clear_latched_error", clear)
+        monkeypatch.setattr(unit, "eject_lane", eject)
+        return unit, lane, clear
+
+    def test_the_lane_is_reeled_back_with_the_extruder(self, monkeypatch):
+        unit, lane, clear = self._unit(monkeypatch, Recorder(result=True))
+        ext = SimpleNamespace(tool_unload_speed=30.0)
+        assert unit._grip_reel_back(lane, ext, "callback") is True
+        assert lane.disable_buffer.call_count == 1
+        assert unit._bridge.sent == [{"cmd": "assist", "unit": 0, "slot": 0, "on": False}]
+        assert clear.calls == [((lane, "the reel-back"), {})]
+        assert unit.afc.e_moves == [(-50.0, 30.0, "grip back off", False)]
+        assert unit.eject_lane.calls == [((lane, "callback"), {})]
+
+    def test_no_unload_speed_uses_the_nominal_one(self, monkeypatch):
+        unit, lane, _clear = self._unit(monkeypatch, Recorder(result=False))
+        assert unit._grip_reel_back(lane, SimpleNamespace(), "callback") is False
+        assert unit.afc.e_moves == [(-50.0, 20.0, "grip back off", False)]
+
+    def test_a_reel_back_that_fails_is_warned(self, monkeypatch):
+        unit, lane, _clear = self._unit(monkeypatch, Recorder(raises=RuntimeError("jam")))
+        unit.afc.toolhead.wait_moves = lambda: 1 // 0
+        assert unit._grip_reel_back(lane, SimpleNamespace(), "callback") is False
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: reel-back of lane1 did not complete: jam")]
+
+
+class TestAfcBambuAMSGripRefeed:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, reached: bool, bmcu: bool = False
+              ) -> Tuple[afcBambuAMS, Any, List[str]]:
+        """:return tuple: the unit, lane1, and the order its steps ran in"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        if bmcu:
+            unit.fw_version, unit.fw_model = "11.00.00.01", "AMS08"
+        ran: List[str] = []
+
+        def step(name: str, result: Any = None) -> Callable[..., Any]:
+            def run(*args: Any, **kwargs: Any) -> Any:
+                ran.append(name)
+                return result
+            return run
+        monkeypatch.setattr(unit, "_grip_back_off", step("back off"))
+        monkeypatch.setattr(unit, "_feed_until_sensor", step("to sensor", reached))
+        monkeypatch.setattr(unit, "bridge_finish", step("finish", True))
+        monkeypatch.setattr(unit, "_grip_mark", step("mark", (0.9, 2)))
+        monkeypatch.setattr(unit, "_advance_into_extruder", step("advance"))
+        unit._load_full_path = True
+        return unit, unit.lanes["lane1"], ran
+
+    def test_the_lane_is_backed_off_and_fed_again(self, monkeypatch):
+        unit, lane, ran = self._unit(monkeypatch, True)
+        assert unit._grip_refeed(lane, None, 300.0, 7.0, "callback") == (0.9, 2)
+        assert ran == ["back off", "to sensor", "finish", "mark", "advance"]
+        assert unit._load_full_path is False
+        assert unit._bridge.sent == [{"cmd": "feed", "unit": 0, "slot": 0, "mm": 300.0,
+                                      "mmps": 20.0}]
+
+    def test_a_bmcu_gets_no_finish(self, monkeypatch):
+        unit, lane, ran = self._unit(monkeypatch, True, bmcu=True)
+        assert unit._grip_refeed(lane, None, 300.0, 7.0, "callback") == (0.9, 2)
+        assert ran == ["back off", "to sensor", "mark", "advance"]
+
+    def test_a_feed_that_never_reaches_the_sensor_stops(self, monkeypatch):
+        unit, lane, ran = self._unit(monkeypatch, False)
+        assert unit._grip_refeed(lane, None, 300.0, 7.0, "callback") is None
+        assert ran == ["back off", "to sensor"]
+        assert unit._bridge.sent[-1] == {"cmd": "stop"}
+
+
+class TestAfcBambuAMSAmsFaultSeq:
+    def test_the_current_sequence(self):
+        unit = make_bambu_unit()
+        unit._bridge.fault = (7, "stall", 0.4)
+        assert unit._ams_fault_seq() == 7
+
+    def test_an_empty_sequence_is_zero(self):
+        unit = make_bambu_unit()
+        unit._bridge.fault = (None, "", 0.0)
+        assert unit._ams_fault_seq() == 0
+
+    def test_an_unreadable_fault_is_zero(self):
+        unit = make_bambu_unit()
+        unit._bridge.last_fault = lambda unit: 1 // 0
+        assert unit._ams_fault_seq() == 0
+
+    def test_no_bridge_is_zero(self):
+        assert make_bambu_unit(offline=True)._ams_fault_seq() == 0
+
+
+class TestAfcBambuAMSLogDelta:
+    def test_the_first_stage_starts_the_clock(self):
+        unit = make_bambu_unit()
+        unit._log_delta("feed", debug=False)
+        assert unit.afc.afcDeltaTime.start_time == 0.0
+        assert unit.afc.afcDeltaTime.messages == [("info", "feed")]
+
+    def test_a_later_stage_keeps_the_clock(self):
+        unit = make_bambu_unit()
+        unit.afc.afcDeltaTime.start_time = 5.0
+        unit._log_delta("arrived")
+        assert unit.afc.afcDeltaTime.start_time == 5.0
+        assert unit.afc.afcDeltaTime.messages == [("debug", "arrived")]
+
+    def test_no_delta_logger_is_nothing(self):
+        unit = make_bambu_unit()
+        unit.afc.afcDeltaTime = None
+        unit._log_delta("feed")
+
+    def test_a_failing_delta_logger_is_swallowed(self):
+        unit = make_bambu_unit()
+        unit.afc.afcDeltaTime.log_with_time = Recorder(raises=RuntimeError("closed"))
+        unit._log_delta("feed")
+        assert unit.afc.afcDeltaTime.log_with_time.call_count == 1
+
+
+class TestAfcBambuAMSSettleSeqs:
+    def test_the_three_counters(self):
+        unit = make_bambu_unit(bridge=FakeBridge(finish=(3, True, ""), switch=(5, ""),
+                                                 assist=7))
+        assert unit._settle_seqs() == (3, 5, 7)
+
+    def test_no_bridge_is_none(self):
+        assert make_bambu_unit(offline=True)._settle_seqs() is None
+
+    def test_an_unreadable_bridge_is_none(self):
+        unit = make_bambu_unit()
+        unit._bridge.last_finish = lambda: 1 // 0
+        assert unit._settle_seqs() is None
+
+
+class TestAfcBambuAMSWaitArrivalSettle:
+    @staticmethod
+    def _unit(cap: float = 2.0) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit waiting up to ``cap`` for the unit to stop"""
+        unit = make_bambu_unit()
+        unit.arrival_assist_delay_s = cap
+        return unit
+
+    def test_no_wait_configured(self):
+        assert self._unit(0.0)._wait_arrival_settle() == 0.0
+
+    def test_a_counter_moving_ends_the_wait(self):
+        unit = self._unit()
+        _p6_at(unit, 100.5, lambda: setattr(unit._bridge, "assist", 1))
+        assert unit._wait_arrival_settle() == pytest.approx(0.5, abs=0.06)
+
+    def test_nothing_moving_waits_the_cap(self):
+        unit = self._unit()
+        assert unit._wait_arrival_settle() == pytest.approx(2.0)
+
+    def test_without_counters_it_waits_the_cap(self):
+        unit = self._unit()
+        unit._bridge.last_finish = lambda: 1 // 0
+        assert unit._wait_arrival_settle() == pytest.approx(2.0)
+
+    def test_counters_lost_mid_wait_wait_the_cap(self):
+        unit = self._unit()
+
+        def _lost() -> None:
+            unit._bridge.last_finish = lambda: 1 // 0
+        _p6_at(unit, 100.5, _lost)
+        assert unit._wait_arrival_settle() == pytest.approx(2.0)
+
+    def test_no_clock_is_no_wait(self):
+        unit = self._unit()
+        unit.afc.reactor = None
+        assert unit._wait_arrival_settle() == 0.0
+
+    def test_a_clock_lost_mid_wait_ends_it(self):
+        unit = self._unit()
+        reads = []
+
+        class _Reactor(FakeReactor):
+            """A clock that answers once."""
+
+            def monotonic(self) -> float:
+                reads.append(1)
+                if len(reads) > 1:
+                    raise RuntimeError("stopped")
+                return 100.0
+        unit.afc.reactor = _Reactor()
+        assert unit._wait_arrival_settle() == 0.0
+
+    def test_a_pause_that_fails_ends_the_wait(self):
+        unit = self._unit()
+
+        class _Reactor(FakeReactor):
+            """A reactor that cannot pause."""
+
+            def pause(self, waketime: float) -> float:
+                raise RuntimeError("stopped")
+        unit.afc.reactor = _Reactor(now=100.0)
+        assert unit._wait_arrival_settle() == 0.0
+
+
+class TestAfcBambuAMSPrinterArrival:
+    GATE = {"fps": 0.85, "smoothed": 0.8, "need": 0.6}
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, odom: Optional[float] = 950.0,
+              path: float = 1000.0) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit on a ``path`` bowden whose odometer reads ``odom``"""
+        unit = _p6_unit(monkeypatch, bridge=FakeBridge(finish=(4, True, "")))
+        unit.arrival_handoff, unit.arrival_buffer = "printer", 0.8
+        unit.afc_bowden_length = path
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda lane: odom)
+        return unit
+
+    def test_a_full_buffer_near_the_end_of_the_path_is_the_arrival(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        assert unit._printer_arrival(unit.lanes["lane1"], self.GATE) is True
+        assert unit._bridge.sent == [
+            {"cmd": "arrived", "unit": 0, "slot": 0},
+            {"cmd": "feed", "unit": 0, "slot": 0, "mm": 50.0, "mmps": 20.0}]
+        assert (unit._arrival_mark, unit._arrival_t) == (4, 100.0)
+        assert unit._arrival_driving is True
+        assert unit._load_odom_at_sensor == 950.0
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane1 arrived, buffer at 0.85 (handoff at 0.80); still "
+                      "driving with the arrived flag so the AMS ends its own feed")]
+
+    def test_an_unreadable_finish_count_has_no_mark(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._bridge.last_finish = lambda: 1 // 0
+        assert unit._printer_arrival(unit.lanes["lane1"], self.GATE) is True
+        assert unit._arrival_mark is None
+
+    @pytest.mark.parametrize("change", ["handoff", "gate", "bridge", "buffer", "path", "slot"])
+    def test_not_an_arrival(self, monkeypatch, change):
+        unit = self._unit(monkeypatch, path=3000.0 if change == "path" else 1000.0)
+        gate = dict(self.GATE)
+        if change == "handoff":
+            unit.arrival_handoff = "stop"
+        elif change == "gate":
+            gate = None
+        elif change == "bridge":
+            unit._bridge = None
+        elif change == "buffer":
+            gate["fps"] = 0.79
+        elif change == "slot":
+            monkeypatch.setattr(unit, "_slot_of", lambda lane: None)
+        assert unit._printer_arrival(unit.lanes["lane1"], gate) is False
+        assert unit.logger.messages == []
+        assert getattr(unit, "_arrival_driving", False) is False
+
+    @pytest.mark.parametrize("odom,where", [(899.0, "899mm"), (None, "unknown")])
+    def test_short_of_the_path_end_is_said_once(self, monkeypatch, odom, where):
+        unit = self._unit(monkeypatch, odom=odom)
+        unit._arrival_short_said = False
+        assert unit._printer_arrival(unit.lanes["lane1"], self.GATE) is False
+        assert unit._printer_arrival(unit.lanes["lane1"], self.GATE) is False
+        assert unit.logger.messages == [
+            ("debug", f"Bambu_AMS_1: lane1 buffer at 0.85 with the odometer at {where} of a "
+                      f"1000mm path; not the arrival yet")]
+
+
+class TestAfcBambuAMSWaitPrinterArrival:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, cap: float = 1.0, mark: Any = 4
+              ) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit that arrived at 100.0 with finish mark ``mark``"""
+        unit = _p6_unit(monkeypatch, bridge=FakeBridge(finish=(4, True, "")))
+        unit.arrival_assist_delay_s = cap
+        unit._arrival_t = 100.0
+        unit._arrival_mark = mark
+        return unit
+
+    def test_a_finish_after_the_minimum_ends_it(self, monkeypatch):
+        unit = self._unit(monkeypatch, cap=5.0)
+        _p6_at(unit, 100.5, lambda: setattr(unit._bridge, "finish", (5, True, " STEP7 ")))
+        assert unit._wait_printer_arrival() == pytest.approx(1.5, abs=0.06)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: arrival handoff took 1.55s; AMS said: STEP7")]
+
+    def test_nothing_said_waits_the_minimum(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        assert unit._wait_printer_arrival() == pytest.approx(1.5, abs=0.06)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: arrival handoff took 1.55s; AMS said: nothing")]
+
+    def test_a_longer_cap_waits_it_out_with_no_mark(self, monkeypatch):
+        unit = self._unit(monkeypatch, cap=3.0, mark=None)
+        _p6_at(unit, 100.5, lambda: setattr(unit._bridge, "finish", (5, True, "STEP7")))
+        assert unit._wait_printer_arrival() == pytest.approx(3.0, abs=0.06)
+        assert unit.logger.messages[-1][1].endswith("AMS said: nothing")
+
+    def test_an_unreadable_finish_waits_the_cap(self, monkeypatch):
+        unit = self._unit(monkeypatch, cap=2.0)
+        unit._bridge.last_finish = lambda: 1 // 0
+        assert unit._wait_printer_arrival() == pytest.approx(2.0, abs=0.06)
+
+    def test_no_arrival_time_starts_now(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit._arrival_t = None
+        unit.reactor.now = 110.0
+        assert unit._wait_printer_arrival() == pytest.approx(1.5, abs=0.06)
+
+
+class TestAfcBambuAMSRestoreConfigTare:
+    def test_the_configured_tare_comes_back(self):
+        unit = make_bambu_unit()
+        cfg = SimpleNamespace(getfloat=Recorder(result=250.0))
+        lane = SimpleNamespace(_config=cfg, empty_spool_weight=0.0)
+        unit._restore_config_tare(lane)
+        assert lane.empty_spool_weight == 250.0
+        assert cfg.getfloat.calls == [(("empty_spool_weight", 190), {"minval": 1})]
+
+    def test_a_lane_without_config_keeps_its_tare(self):
+        unit = make_bambu_unit()
+        lane = SimpleNamespace(_config=None, empty_spool_weight=120.0)
+        unit._restore_config_tare(lane)
+        assert lane.empty_spool_weight == 120.0
+
+    def test_an_unreadable_config_is_swallowed(self):
+        unit = make_bambu_unit()
+        cfg = SimpleNamespace(getfloat=Recorder(raises=ValueError("bad")))
+        lane = SimpleNamespace(_config=cfg, empty_spool_weight=120.0)
+        unit._restore_config_tare(lane)
+        assert lane.empty_spool_weight == 120.0
+
+
+class TestAfcBambuAMSMeasureOf:
+    def test_a_unit_gives_its_measurement_delegate(self):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace()
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        assert afcBambuAMS._measure_of(unit) is sp
+
+    def test_a_stand_in_gives_its_spool(self):
+        sp = SimpleNamespace()
+        assert afcBambuAMS._measure_of(SimpleNamespace(_spool=sp)) is sp
+
+    def test_a_stand_in_without_spool_gives_none(self):
+        assert afcBambuAMS._measure_of(SimpleNamespace()) is None
+
+    def test_a_failing_delegate_is_none(self, monkeypatch):
+        unit = make_bambu_unit()
+        monkeypatch.setattr(afcBambuAMS, "_measure", property(lambda _s: 1 // 0))
+        assert afcBambuAMS._measure_of(unit) is None
+
+
+class TestAfcBambuAMSBuiltMeasureObjs:
+    def test_the_unit_then_its_delegates(self):
+        unit = make_bambu_unit()
+        sp, meas = SimpleNamespace(), SimpleNamespace()
+        unit._spool_obj, unit._meas_obj = sp, meas
+        objs = unit._built_measure_objs()
+        assert len(objs) == 3
+        assert all(a is b for a, b in zip(objs, [unit, sp, meas]))
+
+    def test_none_and_repeats_are_left_out(self):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace()
+        unit._spool_obj, unit._meas_obj = sp, sp
+        objs = unit._built_measure_objs()
+        assert len(objs) == 2
+        assert objs[0] is unit and objs[1] is sp
+
+    def test_nothing_built_is_the_unit_alone(self):
+        unit = make_bambu_unit()
+        objs = unit._built_measure_objs()
+        assert len(objs) == 1 and objs[0] is unit
+        assert unit._meas_looked_up is False     # nothing built for it
+
+    def test_a_stand_in_and_its_spool(self):
+        sp = SimpleNamespace()
+        stand_in = SimpleNamespace(_spool=sp)
+        objs = afcBambuAMS._built_measure_objs(stand_in)
+        assert len(objs) == 2
+        assert objs[0] is stand_in and objs[1] is sp
+
+    def test_a_stand_in_without_spool_is_alone(self):
+        stand_in = SimpleNamespace()
+        objs = afcBambuAMS._built_measure_objs(stand_in)
+        assert len(objs) == 1 and objs[0] is stand_in
+
+
+class TestAfcBambuAMSHeldMeasurements:
+    def test_a_pool_holds_none(self):
+        unit = make_bambu_unit(values={"pool": True})
+        unit._measured_remain = {0: 50}
+        assert unit._held_measurements() == {}
+
+    def test_the_delegates_figure_wins(self):
+        unit = make_bambu_unit()
+        unit._measured_remain = {0: 50, 1: 60}
+        unit._spool_obj = SimpleNamespace(_measured_remain={1: 70})
+        held = unit._held_measurements()
+        assert held == {0: 50, 1: 70}
+        held[2] = 10
+        assert unit._measured_remain == {0: 50, 1: 60}
+        assert unit._spool_obj._measured_remain == {1: 70}
+
+    def test_a_memo_that_is_not_a_dict_stops_the_merge(self):
+        unit = make_bambu_unit()
+        unit._measured_remain = {0: 50}
+        unit._spool_obj = SimpleNamespace(_measured_remain=5)
+        assert unit._held_measurements() == {0: 50}
+
+
+class TestAfcBambuAMSShownRemainPct:
+    @staticmethod
+    def _unit(floor: Optional[Recorder] = None) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit whose bay 1 holds tag ABC, with ``floor`` on its delegate"""
+        unit = make_bambu_unit()
+        unit._slots[0] = {"index": 0}
+        unit._slots[1] = {"index": 1, "rfid_uid": "ABC"}
+        if floor is not None:
+            unit._spool_obj = SimpleNamespace(_remain_floor_pct=floor)
+        return unit
+
+    @pytest.mark.parametrize("pct", ["x", None], ids=["text", "none"])
+    def test_a_non_number_is_given_back(self, pct):
+        assert self._unit()._shown_remain_pct(1, pct) == pct
+
+    @pytest.mark.parametrize("pct, shown", [(42.7, 42), (150, 100), (-5, 0), (0, 0),
+                                            (100, 100)])
+    def test_without_a_floor_it_is_clamped(self, pct, shown):
+        assert self._unit()._shown_remain_pct(1, pct) == shown
+
+    def test_the_floor_is_asked_with_the_bays_tag(self):
+        floor = Recorder(result=30)
+        assert self._unit(floor)._shown_remain_pct(1, 80) == 30
+        assert floor.calls == [(("ABC", 80), {})]
+
+    def test_a_bay_without_a_tag_asks_with_no_uid(self):
+        floor = Recorder(result=130)
+        assert self._unit(floor)._shown_remain_pct(0, 80) == 100
+        assert floor.calls == [(("", 80), {})]
+
+    def test_a_slot_not_listed_asks_with_no_uid(self):
+        floor = Recorder(result=-3)
+        assert self._unit(floor)._shown_remain_pct(3, 80) == 0
+        assert floor.calls == [(("", 80), {})]
+
+    def test_no_slots_asks_with_no_uid(self):
+        floor = Recorder(result=40)
+        unit = self._unit(floor)
+        unit._slots = None
+        assert unit._shown_remain_pct(1, 80) == 40
+        assert floor.calls == [(("", 80), {})]
+
+    def test_a_floor_that_is_not_callable_is_skipped(self):
+        unit = self._unit()
+        unit._spool_obj = SimpleNamespace(_remain_floor_pct=7)
+        assert unit._shown_remain_pct(1, 80) == 80
+
+    def test_a_failing_floor_keeps_the_raw_percent(self):
+        floor = Recorder(raises=RuntimeError("model"))
+        assert self._unit(floor)._shown_remain_pct(1, 80) == 80
+        assert floor.call_count == 1
+
+
+class TestAfcBambuAMSBindByUidBg:
+    def test_it_is_forwarded_to_the_spoolman_delegate(self):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace(_bind_by_uid_bg=Recorder())
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        unit._bind_by_uid_bg(1, "ABC", force=True)
+        assert sp._bind_by_uid_bg.calls == [((1, "ABC"), {"force": True})]
+
+    def test_without_spoolman_it_does_nothing(self):
+        unit = make_bambu_unit()
+        unit._bind_by_uid_bg(1, "ABC")
+        assert unit._spool is None
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSDrainSpoolSummary:
+    def test_it_is_forwarded_to_the_measurement_delegate(self):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace(_drain_spool_summary=Recorder())
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        unit._drain_spool_summary(1, now=True)
+        assert sp._drain_spool_summary.calls == [((1,), {"now": True})]
+        assert unit.logger.messages == []
+
+    def test_no_delegate_does_nothing(self, monkeypatch):
+        unit = make_bambu_unit()
+        monkeypatch.setattr(afcBambuAMS, "_measure", property(lambda _s: None))
+        unit._drain_spool_summary(1)
+        assert unit.logger.messages == []
+
+    def test_a_failing_delegate_is_logged(self):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace(_drain_spool_summary=Recorder(raises=RuntimeError("queue")))
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        unit._drain_spool_summary(1)
+        assert unit.logger.messages == [("debug", "Bambu_AMS_1: spool summary failed")]
+        assert [(m, tb.strip().splitlines()[-1]) for m, tb in unit.logger.tracebacks] == [
+            ("Bambu_AMS_1: spool summary failed", "RuntimeError: queue")]
+
+    def test_a_failing_log_is_swallowed(self):
+        unit = make_bambu_unit()
+        sp = SimpleNamespace(_drain_spool_summary=Recorder(raises=RuntimeError("queue")))
+        unit._spool_looked_up, unit._spool_obj = True, sp
+        unit.logger.debug = Recorder(raises=RuntimeError("closed"))
+        unit._drain_spool_summary(1)
+        assert unit.logger.debug.call_count == 1
+
+
+class TestAfcBambuAMSClearLatchedError:
+    LATCHED = ("debug", "Bambu_AMS_1: unit is latched in error (state 7) before the "
+                        "feed for lane1, re-homing to clear it first")
+
+    @staticmethod
+    def _unit(before: Optional[int], after: Optional[int] = None,
+              offline: bool = False) -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: a unit in state ``before`` that a re-home leaves in ``after``"""
+        def _answer(br: FakeBridge, frame: Dict[str, Any]) -> None:
+            if frame.get("cmd") == "rehome":
+                br.status = _p6_frame(ustate=after)
+        unit = make_bambu_unit(lanes=["lane1"], offline=offline,
+                               bridge=None if offline else FakeBridge(on_send=_answer))
+        if not offline:
+            unit._bridge.status = _p6_frame(ustate=before)
+        return unit, unit.lanes["lane1"]
+
+    def test_no_bridge_is_clear(self):
+        unit, lane = self._unit(None, offline=True)
+        assert unit._clear_latched_error(lane, "the feed") is True
+        assert unit.logger.messages == []
+
+    def test_an_unreadable_state_is_clear(self):
+        unit, lane = self._unit(7)
+        unit._bridge.raising["latest_status"] = RuntimeError("torn")
+        assert unit._clear_latched_error(lane, "the feed") is True
+        assert unit._bridge.sent == []
+
+    def test_a_unit_not_stalled_is_left_alone(self):
+        unit, lane = self._unit(2)
+        assert unit._clear_latched_error(lane, "the feed") is True
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+    def test_a_rehome_that_clears_it(self):
+        unit, lane = self._unit(7, 2)
+        assert unit._clear_latched_error(lane, "the feed") is True
+        assert unit._bridge.sent == [{"cmd": "rehome", "unit": 0}]
+        assert unit.afc.reactor.pauses == [unit.afc.reactor.now]
+        assert unit.logger.messages == [
+            self.LATCHED,
+            ("debug", "Bambu_AMS_1: lane1, error cleared by the re-home (state 7 -> 2), "
+                      "continuing with the feed")]
+
+    def test_a_unit_that_stays_stalled_is_jammed(self):
+        unit, lane = self._unit(7, 7)
+        assert unit._clear_latched_error(lane, "the feed") is False
+        assert unit.logger.messages == [
+            self.LATCHED,
+            ("warning", "Bambu_AMS_1: lane1, the unit would not leave its error state "
+                        "after a re-home, so it is jammed rather than merely latched. "
+                        "Not sending the feed.")]
+
+    def test_a_rehome_that_raises_is_clear(self, monkeypatch):
+        unit, lane = self._unit(7, 7)
+        monkeypatch.setattr(unit, "rehome", Recorder(raises=RuntimeError("bus")))
+        assert unit._clear_latched_error(lane, "the feed") is True
+        assert unit.logger.messages == [
+            self.LATCHED, ("debug", "Bambu_AMS_1: re-home for lane1 raised")]
+        assert [(m, tb.strip().splitlines()[-1]) for m, tb in unit.logger.tracebacks] == [
+            ("Bambu_AMS_1: re-home for lane1 raised", "RuntimeError: bus")]
+
+
+class TestAfcBambuAMSUnloadRanOut:
+    RAN_OUT = ("warning", "Bambu_AMS_1: lane1 ran out, so its leftover filament cannot be "
+                          "reeled back into the AMS. Skipped the AMS retract; the follower "
+                          "keeps pushing so the leftover can be pulled out of lane1's path, "
+                          "until the hub sensor reads it gone, a spool goes into its bay, "
+                          "a lane on Bambu_AMS_1 loads, or AFC_BAMBU_FOLLOWER LANE=lane1 "
+                          "ENABLE=0.")
+
+    @staticmethod
+    def _rig(monkeypatch: pytest.MonkeyPatch, virtual: bool
+             ) -> Tuple[afcBambuAMS, Any, Recorder]:
+        """:return tuple: the unit, lane1 on a virtual hub or not, and the drain recorder"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        lane = unit.lanes["lane1"]
+        monkeypatch.setattr(unit, "_clear_latched_error", Recorder(result=True))
+        monkeypatch.setattr(unit, "set_feed_assist", Recorder())
+        monkeypatch.setattr(lane, "unsync_to_extruder", Recorder())
+        monkeypatch.setattr(lane, "set_tool_unloaded", Recorder())
+        drain = Recorder()
+        monkeypatch.setattr(afcBambuAMS, "_start_runout_drain", drain)
+        lane.hub_obj = SimpleNamespace(is_virtual_pin=lambda: virtual)
+        lane._load_state = True
+        lane.loaded_to_hub = True
+        return unit, lane, drain
+
+    def test_the_leftover_is_pushed_out(self, monkeypatch):
+        unit, lane, drain = self._rig(monkeypatch, virtual=False)
+        ext = SimpleNamespace(tool_stn_unload=100.0, tool_unload_speed=25.0)
+        assert unit._unload_ran_out(lane, ext, "callback") is True
+        assert unit._clear_latched_error.calls == [((lane, "pushing the leftover out"), {})]
+        assert unit.set_feed_assist.calls == [((lane, True), {})]
+        assert lane.unsync_to_extruder.calls == [((), {"gcmd": "callback"})]
+        assert unit.afc.e_moves == [(-100.0, 25.0, "STN unload", True)]
+        assert lane.set_tool_unloaded.calls == [
+            ((), {"normal_toolchange": True, "gcmd": "callback"})]
+        assert (lane.status, lane.loaded_to_hub, lane._load_state) == (
+            AFCLaneState.NONE, False, True)
+        assert drain.calls == [((unit, lane), {})]
+        assert unit.afc.save_vars.calls == [((), {})]
+        assert unit.logger.messages == [self.RAN_OUT]
+
+    def test_no_stn_unload_moves_nothing_and_a_virtual_hub_drops_its_state(
+            self, monkeypatch):
+        unit, lane, _drain = self._rig(monkeypatch, virtual=True)
+        ext = SimpleNamespace(tool_stn_unload=0.0, tool_unload_speed=25.0)
+        assert unit._unload_ran_out(lane, ext, "callback") is True
+        assert unit.afc.e_moves == []
+        assert lane._load_state is False
+        assert unit.logger.messages == [self.RAN_OUT]
+
+
+class TestAfcBambuAMSPrepLoad:
+    def test_it_does_nothing(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        assert unit.prep_load(unit.lanes["lane1"], FakeGcmd()) is None
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSOdomNowMm:
+    def test_the_reported_position(self):
+        unit = make_bambu_unit()
+        unit._bridge.status = _p6_frame(odom=523)
+        assert unit._odom_now_mm() == 523.0
+
+    @pytest.mark.parametrize("frame", [{}, _p6_frame(), _p6_frame(odom=-1),
+                                       _p6_frame(index=1, odom=523)],
+                             ids=["no-frame", "no-odom", "unset", "other-unit"])
+    def test_no_position_is_none(self, frame):
+        unit = make_bambu_unit()
+        unit._bridge.status = frame
+        assert unit._odom_now_mm() is None
+
+    def test_no_bridge_is_none(self):
+        assert make_bambu_unit(offline=True)._odom_now_mm() is None
+
+    def test_a_garbled_position_is_none(self):
+        unit = make_bambu_unit()
+        unit._bridge.status = _p6_frame(odom="x")
+        assert unit._odom_now_mm() is None
+
+
+class TestAfcBambuAMSWaitPullBackStep:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, positions: Sequence[Optional[float]]
+              ) -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: a unit whose odometer reads ``positions`` in turn, and lane1"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        reads = iter(positions)
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: next(reads))
+        return unit, unit.lanes["lane1"]
+
+    def test_no_odometer_waits_the_whole_step(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, [None] * 6)
+        assert unit._wait_pull_back_step(lane, max_s=0.45) == (None, None)
+        assert len(unit.afc.reactor.pauses) == 5
+
+    def test_a_late_first_reading_starts_the_count(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, [None, None, -10.0, -10.0, -10.0])
+        assert unit._wait_pull_back_step(lane, max_s=0.45, start_s=0.2) == (-10.0, -10.0)
+        assert len(unit.afc.reactor.pauses) == 3
+
+    def test_feeding_forward_again_ends_it(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, [0.0, -100.0, -40.0, -40.0])
+        assert unit._wait_pull_back_step(lane) == (-100.0, -40.0)
+        assert len(unit.afc.reactor.pauses) == 2
+
+    def test_a_pull_back_that_stops_ends_after_the_still_time(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, [0.0] + [-10.0] * 20)
+        assert unit._wait_pull_back_step(lane) == (-10.0, -10.0)
+        # Moved at the first pause, then still for a second (0.1 s steps drift by one).
+        assert unit.afc.reactor.now == pytest.approx(101.15, abs=0.06)
+
+    def test_one_that_never_starts_ends_after_the_start_time(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, [0.0] + [-1.0] * 40)
+        assert unit._wait_pull_back_step(lane, start_s=0.5) == (-1.0, -1.0)
+        assert unit.afc.reactor.now == pytest.approx(100.55, abs=0.06)
+
+    def test_one_still_moving_ends_at_the_cap(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, [0.0, -5.0, -10.0, -15.0, -20.0, -25.0])
+        assert unit._wait_pull_back_step(lane, max_s=0.45) == (-25.0, -25.0)
+        assert len(unit.afc.reactor.pauses) == 5
+
+
+class TestAfcBambuAMSDwLenStr:
+    def test_the_length_and_count(self):
+        unit = make_bambu_unit()
+        unit._bridge.dw = {0: (3661.4, 2, None)}
+        assert unit._dw_len_str() == "3661mm n=2"
+
+    def test_none_said_is_none(self):
+        assert make_bambu_unit()._dw_len_str() == "None"
+
+    def test_no_bridge_is_none(self):
+        assert make_bambu_unit(offline=True)._dw_len_str() == "None"
+
+
+class TestAfcBambuAMSDwLenMm:
+    @staticmethod
+    def _unit(dw: tuple, mine: int = 0x0700) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit at ``mine`` whose bridge holds ``dw``"""
+        unit = make_bambu_unit()
+        unit.dry_dev_addr = mine
+        unit._bridge.dw = {0: dw}
+        return unit
+
+    def test_its_own_length(self):
+        assert self._unit((3661.0, 2, 0x0700))._dw_len_mm() == 3661.0
+
+    def test_another_devices_length_is_refused(self):
+        assert self._unit((3661.0, 2, 0x1800))._dw_len_mm() is None
+
+    def test_no_address_is_taken(self):
+        assert self._unit((3661.0, 2, None))._dw_len_mm() == 3661.0
+
+    def test_a_unit_without_an_address_takes_any(self):
+        assert self._unit((3661.0, 2, 0x1800), mine=0)._dw_len_mm() == 3661.0
+
+    @pytest.mark.parametrize("mm, out", [(299.0, None), (300.0, 300.0), (8000.0, 8000.0),
+                                         (8001.0, None)])
+    def test_the_bounds(self, mm, out):
+        assert self._unit((mm, 1, None))._dw_len_mm() == out
+
+    def test_none_said_is_none(self):
+        assert make_bambu_unit()._dw_len_mm() is None
+
+    def test_no_bridge_is_none(self):
+        assert make_bambu_unit(offline=True)._dw_len_mm() is None
+
+
+class TestAfcBambuAMSMeasuredPathMm:
+    def test_the_units_own_length(self):
+        unit = make_bambu_unit(ams_index=1)
+        unit._bridge.tube = {1: 1500.0, None: 900.0}
+        assert unit.measured_path_mm() == 1500.0
+
+    def test_a_bridge_without_the_unit_argument_is_asked_by_address(self):
+        unit = make_bambu_unit()
+        asked: List[Any] = []
+
+        def _tube_len(addr: Any) -> float:
+            asked.append(addr)
+            return 1234.0
+        unit._bridge.tube_len = _tube_len
+        assert unit.measured_path_mm() == 1234.0
+        assert asked == [unit.dry_dev_addr]
+
+    def test_a_failing_bridge_is_none(self):
+        unit = make_bambu_unit()
+        unit._bridge.tube_len = Recorder(raises=RuntimeError("torn"))
+        assert unit.measured_path_mm() is None
+
+    def test_no_bridge_is_none(self):
+        assert make_bambu_unit(offline=True).measured_path_mm() is None
+
+
+class TestAfcBambuAMSEjectDistance:
+    @staticmethod
+    def _unit(measured: Optional[float]) -> afcBambuAMS:
+        """:return afcBambuAMS: a 1000mm unload bowden unit that measured ``measured``"""
+        unit = make_bambu_unit()
+        unit.afc_unload_bowden_length = 1000.0
+        unit.eject_buffer = 200.0
+        unit._bridge.tube = {} if measured is None else {None: measured}
+        return unit
+
+    def test_unmeasured_uses_the_configured_path(self):
+        # 1000 + 250 (hub) + 200 (buffer).
+        assert self._unit(None)._eject_distance() == 1450.0
+
+    def test_a_longer_measured_path_wins(self):
+        assert self._unit(1400.0)._eject_distance() == 1600.0
+
+    def test_a_shorter_measured_path_keeps_the_configured_one(self):
+        assert self._unit(1000.0)._eject_distance() == 1450.0
+
+
+class TestAfcBambuAMSTagAnswered:
+    @staticmethod
+    def _unit(seq: Optional[int], res: int = 1,
+              seq0: Optional[Dict[int, int]] = None) -> afcBambuAMS:
+        """:return afcBambuAMS: a unit whose bay 1 answered scan ``seq`` with ``res``"""
+        unit = make_bambu_unit()
+        unit._slots[1] = {"scan_seq": seq, "scan_res": res}
+        unit._scan_seq0 = seq0
+        return unit
+
+    def test_a_bay_with_no_tag_has_answered(self):
+        unit = self._unit(None)
+        unit._scan_notag[1] = True
+        assert unit._tag_answered(1) is True
+
+    def test_a_new_read_has_answered(self):
+        assert self._unit(4, seq0={1: 3})._tag_answered(1) is True
+
+    def test_no_baseline_takes_any_read(self):
+        assert self._unit(4)._tag_answered(1) is True
+
+    def test_the_old_read_has_not(self):
+        assert self._unit(3, seq0={1: 3})._tag_answered(1) is False
+
+    def test_a_failed_read_has_not(self):
+        assert self._unit(4, res=0, seq0={1: 3})._tag_answered(1) is False
+
+    def test_no_read_has_not(self):
+        assert self._unit(None)._tag_answered(1) is False
+
+    def test_a_slot_past_the_table_has_not(self):
+        unit = self._unit(4)
+        unit._slots = []
+        assert unit._tag_answered(1) is False

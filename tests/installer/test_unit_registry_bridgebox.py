@@ -67,7 +67,7 @@ def activate(option, tree: PrinterTree, sel: UnitSelection, answers: Sequence[st
     return message, console, prompter
 
 
-class TestFirstInstall:
+class TestBridgeBoxCopyFiles:
     def test_copies_the_hardware_and_chain_files(self, printer_tree: PrinterTree) -> None:
         ctx = install(printer_tree, selection())
         assert files(ctx) == [TEMPLATE, "AFC_Hardware.cfg"]
@@ -136,7 +136,7 @@ class TestFirstInstall:
         assert text.endswith("\npool_ht: 3\n")
 
 
-class TestAdditionalChain:
+class TestBridgeBoxInstallAdditional:
     def test_copies_the_template_under_the_chain_name_and_renames_the_section(
         self, printer_tree: PrinterTree
     ) -> None:
@@ -163,11 +163,13 @@ class TestAdditionalChain:
             assert f"#{original[0]}\n" in text
             assert f"\n{original[0]}\n" not in text
 
+
+class TestAdditionalBufferSupported:
     def test_the_chain_builds_its_own_buffer(self) -> None:
         assert additional_buffer_supported(BRIDGEBOX) is False
 
 
-class TestExtruderChoice:
+class TestBridgeBoxBufferTarget:
     def test_the_first_chain_is_targeted_in_its_own_file(self, printer_tree: PrinterTree) -> None:
         ctx = make_ctx(printer_tree)
         target = BridgeBox().buffer_target(ctx, selection(unit_name="ignored"))
@@ -183,6 +185,8 @@ class TestExtruderChoice:
             "Chain_2", "AFC_BridgeBox", ctx.afc_config_dir / "AFC_BridgeBox_2.cfg", "Chain_2", ""
         )
 
+
+class TestApplyUnitExtruder:
     def test_the_chosen_extruder_is_written_into_the_chain(
         self, printer_tree: PrinterTree
     ) -> None:
@@ -197,72 +201,82 @@ class TestExtruderChoice:
         assert "extruder: extruder" not in lines
 
 
-class TestChainNames:
-    def write(self, ctx: Context, name: str, text: str = "placeholder\n") -> None:
-        ctx.afc_config_dir.mkdir(parents=True, exist_ok=True)
-        (ctx.afc_config_dir / name).write_text(text)
+def write_cfg(ctx: Context, name: str, text: str = "placeholder\n") -> None:
+    """Write a file into the AFC config directory."""
+    ctx.afc_config_dir.mkdir(parents=True, exist_ok=True)
+    (ctx.afc_config_dir / name).write_text(text)
 
+
+class TestAdditionalDefaultName:
     def test_chain_1_when_no_chain_exists(self, printer_tree: PrinterTree) -> None:
         ctx = make_ctx(printer_tree)
-        self.write(ctx, "AFC_Turtle_1.cfg")
+        write_cfg(ctx, "AFC_Turtle_1.cfg")
         assert additional_default_name(ctx, selection()) == "Chain_1"
 
     def test_the_first_chains_file_takes_chain_1(self, printer_tree: PrinterTree) -> None:
         ctx = make_ctx(printer_tree)
-        self.write(ctx, TEMPLATE)
+        write_cfg(ctx, TEMPLATE)
         assert additional_default_name(ctx, selection()) == "Chain_2"
 
     def test_the_next_free_chain_file_is_offered(self, printer_tree: PrinterTree) -> None:
         ctx = make_ctx(printer_tree)
-        self.write(ctx, TEMPLATE)
-        self.write(ctx, "AFC_BridgeBox_2.cfg")
+        write_cfg(ctx, TEMPLATE)
+        write_cfg(ctx, "AFC_BridgeBox_2.cfg")
         assert additional_default_name(ctx, selection()) == "Chain_3"
 
     def test_a_chain_section_in_any_file_takes_its_name(self, printer_tree: PrinterTree) -> None:
         ctx = make_ctx(printer_tree)
         # An older install's file names: AFC_BridgeBox.cfg, AFC_Chain_<N>.cfg.
-        self.write(ctx, "AFC_Chain_1.cfg", "[AFC_BridgeBox Chain_1]\nserial_port: auto\n")
+        write_cfg(ctx, "AFC_Chain_1.cfg", "[AFC_BridgeBox Chain_1]\nserial_port: auto\n")
         assert additional_default_name(ctx, selection()) == "Chain_2"
 
     def test_sections_and_files_both_count(self, printer_tree: PrinterTree) -> None:
         ctx = make_ctx(printer_tree)
-        self.write(ctx, TEMPLATE)
-        self.write(ctx, "AFC_other.cfg", "[AFC_BridgeBox Chain_2 ]\n")
+        write_cfg(ctx, TEMPLATE)
+        write_cfg(ctx, "AFC_other.cfg", "[AFC_BridgeBox Chain_2 ]\n")
         assert additional_default_name(ctx, selection()) == "Chain_3"
 
     def test_commented_sections_and_backups_do_not_count(self, printer_tree: PrinterTree) -> None:
         ctx = make_ctx(printer_tree)
-        self.write(ctx, "AFC_x.cfg", "#[AFC_BridgeBox Chain_1]\n# [AFC_BridgeBox Chain_1] below\n")
-        self.write(ctx, "AFC_Chain_1.cfg.bak", "[AFC_BridgeBox Chain_1]\n")
+        write_cfg(ctx, "AFC_x.cfg", "#[AFC_BridgeBox Chain_1]\n# [AFC_BridgeBox Chain_1] below\n")
+        write_cfg(ctx, "AFC_Chain_1.cfg.bak", "[AFC_BridgeBox Chain_1]\n")
         assert additional_default_name(ctx, selection()) == "Chain_1"
-
-    def test_chain_files_are_numbered_after_the_chain(self) -> None:
-        assert bridgebox.chain_file("Chain_1") == "AFC_BridgeBox_1.cfg"
-        assert bridgebox.chain_file("Chain_12") == "AFC_BridgeBox_12.cfg"
-        assert bridgebox.chain_file("Garage") == "AFC_BridgeBox_Garage.cfg"
-
-    def test_installed_chains_skips_what_it_cannot_read(self, printer_tree: PrinterTree) -> None:
-        ctx = make_ctx(printer_tree)
-        self.write(ctx, "AFC_y.cfg", "[AFC_BridgeBox Chain_4]\n[AFC_BridgeBox Bambu_AMS_1]\n")
-        (ctx.afc_config_dir / "folder.cfg").mkdir()
-        assert bridgebox.installed_chains(ctx) == {"Chain_4", "Bambu_AMS_1"}
 
     def test_the_additional_screen_offers_that_name(self, printer_tree: PrinterTree) -> None:
         unit = unit_for(BRIDGEBOX)
         assert unit is not None
         ctx = make_ctx(printer_tree)
-        self.write(ctx, TEMPLATE)
+        write_cfg(ctx, TEMPLATE)
         sel = selection(unit_name="stale")
         assert additional_rows(unit, ctx, sel)[0] == "BridgeBox Chain Name : Chain_2"
 
+
+class TestChainFile:
+    def test_chain_files_are_numbered_after_the_chain(self) -> None:
+        assert bridgebox.chain_file("Chain_1") == "AFC_BridgeBox_1.cfg"
+        assert bridgebox.chain_file("Chain_12") == "AFC_BridgeBox_12.cfg"
+        assert bridgebox.chain_file("Garage") == "AFC_BridgeBox_Garage.cfg"
+
+
+class TestInstalledChains:
+    def test_installed_chains_skips_what_it_cannot_read(self, printer_tree: PrinterTree) -> None:
+        ctx = make_ctx(printer_tree)
+        write_cfg(ctx, "AFC_y.cfg", "[AFC_BridgeBox Chain_4]\n[AFC_BridgeBox Bambu_AMS_1]\n")
+        (ctx.afc_config_dir / "folder.cfg").mkdir()
+        assert bridgebox.installed_chains(ctx) == {"Chain_4", "Bambu_AMS_1"}
+
+
+class TestBridgeBoxDefaultName:
     def test_the_first_chain_is_always_chain1(self) -> None:
         assert BridgeBox().default_name == "Chain_1"
 
 
-class TestMessageAndRows:
+class TestBridgeBoxMessage:
     def test_there_is_no_extra_message(self, printer_tree: PrinterTree) -> None:
         assert BridgeBox().message(make_ctx(printer_tree), selection()) == ""
 
+
+class TestBridgeBoxInstallOptions:
     def test_install_rows_show_every_choice(self) -> None:
         unit = unit_for(BRIDGEBOX)
         assert unit is not None
@@ -274,6 +288,8 @@ class TestMessageAndRows:
             "Filament switch : No",
         ]
 
+
+class TestConnectionLabel:
     @pytest.mark.parametrize(
         "connection, address, label",
         [("usb", "", "USB"), ("usb_wifi", "", "USB, then WiFi"), ("wifi", "a.b", "WiFi at a.b")],
@@ -282,13 +298,15 @@ class TestMessageAndRows:
         sel = selection(bridgebox_connection=connection, bridgebox_address=address)
         assert connection_label(sel) == label
 
+
+class TestBridgeBoxOnSelect:
     def test_selecting_a_bridgebox_fixes_the_buffer(self) -> None:
         sel = UnitSelection(buffer_type="TurtleNeck")
         BridgeBox().on_select(sel)
         assert sel.buffer_type == "Bambu"
 
 
-class TestPoolOption:
+class TestPoolOptionActivate:
     def test_both_counts_are_asked_and_stored(self, printer_tree: PrinterTree) -> None:
         sel = selection()
         message, console, prompter = activate(PoolOption(), printer_tree, sel, ["2", "1"])
@@ -327,11 +345,13 @@ class TestPoolOption:
             activate(PoolOption(), printer_tree, selection(), ["1"])
         assert info.value.code == 1
 
+
+class TestPoolOptionValue:
     def test_value_shows_both_counts(self) -> None:
         assert PoolOption().value(selection(bridgebox_pool_ht=0)) == "4 AMS, 0 AMS HT"
 
 
-class TestConnectionOption:
+class TestConnectionOptionActivate:
     def test_the_three_ways_are_explained_before_the_prompt(
         self, printer_tree: PrinterTree
     ) -> None:
@@ -406,6 +426,8 @@ class TestConnectionOption:
         assert message == f"{RED}Enter 1, 2 or 3.{NC}"
         assert sel.bridgebox_connection == "usb"
 
+
+class TestConnectionOptionValue:
     def test_value_is_the_label(self) -> None:
         assert ConnectionOption().value(selection(bridgebox_connection="usb_wifi")) == (
             "USB, then WiFi"
@@ -428,15 +450,7 @@ def ports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> List[str]:
     return [str(by_id / names[1]), str(by_id / names[0])]
 
 
-class TestSerialOption:
-    def test_lists_the_bridgebox_ports_sorted_and_skips_other_boards(self,
-                                                                     ports: List[str]) -> None:
-        assert list_bridgebox_ports() == ports
-
-    def test_no_directory_means_no_ports(self, tmp_path: Path,
-                                         monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(bridgebox, "SERIAL_BY_ID", tmp_path / "missing")
-        assert list_bridgebox_ports() == []
+class TestSerialOptionActivate:
 
     def test_the_list_is_shown_with_auto_first(
         self, printer_tree: PrinterTree, ports: List[str]
@@ -488,11 +502,24 @@ class TestSerialOption:
         assert (console.messages, prompter.prompts) == ([], [])
         assert SerialOption().value(sel) == "none (WiFi only)"
 
+
+class TestSerialOptionValue:
     def test_value_is_the_port_otherwise(self) -> None:
         assert SerialOption().value(selection(bridgebox_serial="/dev/x")) == "/dev/x"
 
 
-class TestSwitchOption:
+class TestListBridgeboxPorts:
+    def test_lists_the_bridgebox_ports_sorted_and_skips_other_boards(self,
+                                                                     ports: List[str]) -> None:
+        assert list_bridgebox_ports() == ports
+
+    def test_no_directory_means_no_ports(self, tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(bridgebox, "SERIAL_BY_ID", tmp_path / "missing")
+        assert list_bridgebox_ports() == []
+
+
+class TestSwitchOptionActivate:
     def test_the_note_is_shown_before_the_prompt(self, printer_tree: PrinterTree) -> None:
         sel = selection()
         message, console, prompter = activate(SwitchOption(), printer_tree, sel, ["y"])

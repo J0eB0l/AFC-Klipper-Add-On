@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import configparser
+import importlib.util
+import sys
 from typing import Any, Dict, List, Optional
 
 import pytest
 
 from afc_lib.rfid import units as rfid_units
-from afc_lib.rfid.config import SHARED_OPTIONS, PrefixedConfig
+from afc_lib.rfid.config import (SHARED_OPTIONS, PrefixedConfig, reader_indexes,
+                                 shared_section, unit_reader_config)
+import extras.AFC_RFID as afc_rfid_mod
 from extras.AFC_RFID import AFC_RFID, _hex_key, load_config
 from tests.conftest import MockConfig
 
@@ -76,6 +80,9 @@ class TestAFCRFIDInit:
         assert section.auto_spoolman_create is False
         assert section.u1 is None
 
+
+
+class TestAFCRFIDGetStatus:
     def test_status_says_what_is_set_without_the_keys(self):
         section = load_config(RfidSectionConfig({
             "bambu_master_key": "01", "creality_key": "02", "creality_encryption_key": "03",
@@ -84,13 +91,184 @@ class TestAFCRFIDInit:
         assert section.get_status() == {"bambu_key": True, "creality_keys": True,
                                         "auto_spoolman_create": True, "u1_reader": False}
 
+    def test_nothing_set_reports_all_false(self):
+        section = AFC_RFID(RfidSectionConfig())
+        assert section.get_status() == {"bambu_key": False, "creality_keys": False,
+                                        "auto_spoolman_create": False, "u1_reader": False}
 
-class TestPrefixedConfig:
-    def _unit(self, values: Dict[str, Any]) -> RfidSectionConfig:
-        return RfidSectionConfig(values, name="AFC_BoxTurtle Turtle_1")
+    def test_creality_keys_need_the_key(self):
+        section = AFC_RFID(RfidSectionConfig({"creality_encryption_key": "03"}))
+        assert section.get_status()["creality_keys"] is False
 
+    def test_creality_keys_need_the_encryption_key(self):
+        section = AFC_RFID(RfidSectionConfig({"creality_key": "02"}))
+        assert section.get_status()["creality_keys"] is False
+
+    def test_a_running_u1_reader_is_reported(self):
+        section = AFC_RFID(RfidSectionConfig())
+        section.u1 = object()
+        assert section.get_status()["u1_reader"] is True
+
+
+class TestLoadConfig:
+    def test_returns_the_section_object_built_from_the_config(self):
+        config = RfidSectionConfig({"creality_key": "0a"})
+        section = load_config(config)
+        assert type(section) is AFC_RFID
+        assert section.printer is config.get_printer()
+        assert section.creality_key == b"\x0a"
+
+
+def _exec_afc_rfid_with_blocked_import(monkeypatch: pytest.MonkeyPatch, blocked: str) -> None:
+    """
+    Run a throwaway copy of extras/AFC_RFID.py with one dependency made unimportable.
+
+    :param monkeypatch: restores the blocked sys.modules entry afterward
+    :param blocked: module name whose import should fail
+    """
+    monkeypatch.setitem(sys.modules, blocked, None)
+    spec = importlib.util.spec_from_file_location("extras._afc_rfid_import_guard_probe",
+                                                  afc_rfid_mod.__file__)
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+
+class TestAFCRFIDModuleImportGuards:
+    def test_rfid_config_import_failure_raises_config_error(self, monkeypatch):
+        with pytest.raises(configparser.Error) as exc_info:
+            _exec_afc_rfid_with_blocked_import(monkeypatch, "afc_lib.rfid.config")
+        assert str(exc_info.value).startswith(
+            "Error when trying to import afc_lib.rfid.config\nTraceback")
+
+
+class _RecordingSection:
+    """
+    A section that answers every read with a tagged value and records the call, so a test can
+    see which section an option was read from, under which name, and with which arguments.
+    """
+
+    error = RfidSectionConfigError
+
+    def __init__(self, tag: str, values: Optional[Dict[str, Any]] = None) -> None:
+        """
+        :param tag: what this section's answers start with
+        :param values: options ``get(name, None)`` finds set; any other reads as unset
+        """
+        self.tag = tag
+        self.values = values or {}
+        self.calls: List[tuple] = []
+
+    def _answer(self, kind: str, name: str, args: tuple, kwargs: dict) -> Any:
+        self.calls.append((kind, name, args, kwargs))
+        return f"{self.tag}:{kind}:{name}"
+
+    def get(self, name, *args, **kwargs):
+        if args == (None,) and not kwargs:
+            self.calls.append(("get", name, args, kwargs))
+            return self.values.get(name)
+        return self._answer("get", name, args, kwargs)
+
+    def getint(self, name, *args, **kwargs):
+        return self._answer("getint", name, args, kwargs)
+
+    def getfloat(self, name, *args, **kwargs):
+        return self._answer("getfloat", name, args, kwargs)
+
+    def getboolean(self, name, *args, **kwargs):
+        return self._answer("getboolean", name, args, kwargs)
+
+    def getlist(self, name, *args, **kwargs):
+        return self._answer("getlist", name, args, kwargs)
+
+    def getchoice(self, name, *args, **kwargs):
+        return self._answer("getchoice", name, args, kwargs)
+
+    def getsection(self, section):
+        self.calls.append(("getsection", section, (), {}))
+        return f"{self.tag}:section:{section}"
+
+    def get_printer(self):
+        return f"{self.tag}:printer"
+
+    def get_prefix_options(self, prefix):
+        self.calls.append(("get_prefix_options", prefix, (), {}))
+        return [opt for opt in sorted(self.values) if opt.startswith(prefix)]
+
+
+def _unit_section(values: Dict[str, Any]) -> RfidSectionConfig:
+    """:return RfidSectionConfig: a BoxTurtle unit's section with the given options"""
+    return RfidSectionConfig(values, name="AFC_BoxTurtle Turtle_1")
+
+
+class TestPrefixedConfigInit:
+    def test_keeps_the_section_and_its_error_class(self):
+        unit = _unit_section({})
+        shared = RfidSectionConfig()
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid", shared=shared,
+                             shared_options=["creality_key", "creality_key"])
+        assert cfg._config is unit
+        assert cfg._prefix == "rfid_"
+        assert cfg._name == "AFC_BoxTurtle_rfid"
+        assert cfg._shared is shared
+        assert cfg._shared_options == frozenset({"creality_key"})
+        assert cfg.error is RfidSectionConfigError
+        assert cfg.fileconfig is unit.fileconfig
+
+    def test_a_section_without_a_fileconfig_has_none(self):
+        cfg = PrefixedConfig(_RecordingSection("unit"), "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.fileconfig is None
+        assert cfg._shared is None
+        assert cfg._shared_options == frozenset()
+
+
+class TestPrefixedConfigGetPrinter:
+    def test_returns_the_sections_printer(self):
+        unit = _unit_section({})
+        assert PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid").get_printer() is (
+            unit.get_printer())
+
+
+class TestPrefixedConfigGetName:
+    def test_answers_to_the_readers_section_name(self):
+        cfg = PrefixedConfig(_unit_section({}), "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.get_name() == "AFC_BoxTurtle_rfid"
+
+
+class TestPrefixedConfigSource:
+    def test_no_shared_section_reads_the_prefixed_option(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid",
+                             shared_options=SHARED_OPTIONS)
+        assert cfg._source("creality_key") == (unit, "rfid_creality_key")
+        assert unit.calls == []
+
+    def test_an_unshared_option_reads_the_prefixed_option(self):
+        unit = _RecordingSection("unit")
+        shared = _RecordingSection("shared")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid", shared=shared,
+                             shared_options=SHARED_OPTIONS)
+        assert cfg._source("serial") == (unit, "rfid_serial")
+        assert unit.calls == []
+
+    def test_a_shared_option_the_unit_sets_reads_the_unit(self):
+        unit = _RecordingSection("unit", {"rfid_creality_key": "aa"})
+        shared = _RecordingSection("shared")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid", shared=shared,
+                             shared_options=SHARED_OPTIONS)
+        assert cfg._source("creality_key") == (unit, "rfid_creality_key")
+        assert unit.calls == [("get", "rfid_creality_key", (None,), {})]
+
+    def test_a_shared_option_the_unit_leaves_out_reads_the_shared_section(self):
+        unit = _RecordingSection("unit")
+        shared = _RecordingSection("shared")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid", shared=shared,
+                             shared_options=SHARED_OPTIONS)
+        assert cfg._source("creality_key") == (shared, "creality_key")
+        assert shared.calls == []
+
+
+class TestPrefixedConfigGet:
     def test_reads_the_prefixed_option_under_the_reader_name(self):
-        cfg = PrefixedConfig(self._unit({"rfid_serial": "/dev/x", "serial": "/dev/unit"}),
+        cfg = PrefixedConfig(_unit_section({"rfid_serial": "/dev/x", "serial": "/dev/unit"}),
                              "rfid_", "AFC_BoxTurtle_rfid")
         assert cfg.get_name() == "AFC_BoxTurtle_rfid"
         assert cfg.get("serial") == "/dev/x"
@@ -98,7 +276,7 @@ class TestPrefixedConfig:
 
     def test_a_shared_option_falls_back_to_the_shared_section(self):
         shared = RfidSectionConfig({"bambu_master_key": "aa", "auto_spoolman_create": True})
-        cfg = PrefixedConfig(self._unit({"rfid_auto_spoolman_create": False}), "rfid_",
+        cfg = PrefixedConfig(_unit_section({"rfid_auto_spoolman_create": False}), "rfid_",
                              "AFC_BoxTurtle_rfid", shared=shared, shared_options=SHARED_OPTIONS)
         assert cfg.get("bambu_master_key", "") == "aa"
         # The unit's own value wins over [AFC_RFID]'s.
@@ -106,24 +284,155 @@ class TestPrefixedConfig:
 
     def test_an_unshared_option_never_reads_the_shared_section(self):
         shared = RfidSectionConfig({"serial": "/dev/shared"})
-        cfg = PrefixedConfig(self._unit({}), "rfid_", "AFC_BoxTurtle_rfid",
+        cfg = PrefixedConfig(_unit_section({}), "rfid_", "AFC_BoxTurtle_rfid",
                              shared=shared, shared_options=SHARED_OPTIONS)
         assert cfg.get("serial", None) is None
 
+    def test_passes_its_arguments_through(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.get("serial", "dflt", note=1) == "unit:get:rfid_serial"
+        assert unit.calls == [("get", "rfid_serial", ("dflt",), {"note": 1})]
+
+
+class TestPrefixedConfigGetint:
+    def test_reads_the_prefixed_option_as_an_int(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.getint("baud", 115200, minval=1) == "unit:getint:rfid_baud"
+        assert unit.calls == [("getint", "rfid_baud", (115200,), {"minval": 1})]
+
+    def test_a_shared_option_left_out_reads_the_shared_section(self):
+        unit = _RecordingSection("unit")
+        shared = _RecordingSection("shared")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid", shared=shared,
+                             shared_options=["retries"])
+        assert cfg.getint("retries", 3) == "shared:getint:retries"
+        assert shared.calls == [("getint", "retries", (3,), {})]
+
+
+class TestPrefixedConfigGetfloat:
+    def test_reads_the_prefixed_option_as_a_float(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.getfloat("speed", 40.0, above=0.0) == "unit:getfloat:rfid_speed"
+        assert unit.calls == [("getfloat", "rfid_speed", (40.0,), {"above": 0.0})]
+
+
+class TestPrefixedConfigGetboolean:
+    def test_reads_the_prefixed_option_as_a_bool(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.getboolean("debug", False) == "unit:getboolean:rfid_debug"
+        assert unit.calls == [("getboolean", "rfid_debug", (False,), {})]
+
+
+class TestPrefixedConfigGetlist:
+    def test_reads_the_prefixed_option_as_a_list(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.getlist("lanes", None, sep=",") == "unit:getlist:rfid_lanes"
+        assert unit.calls == [("getlist", "rfid_lanes", (None,), {"sep": ","})]
+
+
+class TestPrefixedConfigGetchoice:
+    def test_reads_the_prefixed_option_as_a_choice(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        choices = {"a": 1, "b": 2}
+        assert cfg.getchoice("mode", choices, "a") == "unit:getchoice:rfid_mode"
+        assert unit.calls == [("getchoice", "rfid_mode", (choices, "a"), {})]
+
+
+class TestPrefixedConfigGetsection:
+    def test_reads_the_named_section_unprefixed(self):
+        unit = _RecordingSection("unit")
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.getsection("AFC_RFID") == "unit:section:AFC_RFID"
+        assert unit.calls == [("getsection", "AFC_RFID", (), {})]
+
+
+class TestPrefixedConfigGetPrefixOptions:
     def test_prefix_options_drop_the_unit_prefix(self):
-        cfg = PrefixedConfig(self._unit({"rfid_reader0_bus": 0, "rfid_reader1_bus": 1,
-                                         "reader9": 1}), "rfid_", "AFC_BoxTurtle_rfid")
+        cfg = PrefixedConfig(_unit_section({"rfid_reader0_bus": 0, "rfid_reader1_bus": 1,
+                                            "reader9": 1}), "rfid_", "AFC_BoxTurtle_rfid")
         assert sorted(cfg.get_prefix_options("reader")) == ["reader0_bus", "reader1_bus"]
 
+    def test_no_matching_options_is_empty(self):
+        unit = _RecordingSection("unit", {"serial": "x"})
+        cfg = PrefixedConfig(unit, "rfid_", "AFC_BoxTurtle_rfid")
+        assert cfg.get_prefix_options("reader") == []
+        assert unit.calls == [("get_prefix_options", "rfid_reader", (), {})]
 
-class TestUnitDispatch:
+
+class _SectionLookupConfig(RfidSectionConfig):
+    """A section that can hand back another section by name, as ConfigWrapper.getsection."""
+
+    def getsection(self, section: str) -> str:
+        return f"section:{section}"
+
+
+class TestSharedSection:
+    def test_no_fileconfig_is_none(self):
+        assert shared_section(_RecordingSection("unit")) is None
+
+    def test_no_afc_rfid_section_is_none(self):
+        config = _SectionLookupConfig(name="AFC_BoxTurtle Turtle_1", sections=["AFC_vivid V1"])
+        assert shared_section(config) is None
+
+    def test_returns_the_afc_rfid_section(self):
+        config = _SectionLookupConfig(name="AFC_BoxTurtle Turtle_1", sections=["AFC_RFID"])
+        assert shared_section(config) == "section:AFC_RFID"
+
+
+class TestUnitReaderConfig:
+    def test_with_an_afc_rfid_section_shares_its_options(self):
+        config = _SectionLookupConfig(name="AFC_BoxTurtle Turtle_1", sections=["AFC_RFID"])
+        cfg = unit_reader_config(config, "AFC_BoxTurtle_rfid")
+        assert type(cfg) is PrefixedConfig
+        assert cfg._config is config
+        assert cfg._prefix == "rfid_"
+        assert cfg._name == "AFC_BoxTurtle_rfid"
+        assert cfg._shared == "section:AFC_RFID"
+        assert cfg._shared_options == frozenset({
+            "bambu_master_key", "creality_key", "creality_encryption_key",
+            "auto_spoolman_create"})
+
+    def test_without_one_has_no_shared_section_and_takes_a_prefix(self):
+        config = _SectionLookupConfig(name="AFC_vivid V1")
+        cfg = unit_reader_config(config, "AFC_Vivid_rfid", prefix="tag_")
+        assert cfg._shared is None
+        assert cfg._prefix == "tag_"
+
+
+class TestReaderIndexes:
+    def test_lists_each_reader_number_once_lowest_first(self):
+        config = RfidSectionConfig({"rfid_reader2_bus": 1, "rfid_reader0_bus": 0,
+                                    "rfid_reader0_lanes": "lane1", "rfid_reader10_lanes": "x"})
+        assert reader_indexes(config) == [0, 2, 10]
+
+    def test_options_without_a_reader_number_are_skipped(self):
+        config = RfidSectionConfig({"rfid_readerx_bus": 0, "rfid_reader_bus": 1,
+                                    "rfid_reader3bus": 2, "rfid_reader1_bus": 3})
+        assert reader_indexes(config) == [1]
+
+    def test_a_custom_prefix(self):
+        config = RfidSectionConfig({"u1_reader4_bus": 0, "rfid_reader1_bus": 3})
+        assert reader_indexes(config, prefix="u1_reader") == [4]
+
+
+class TestAttach:
+    """The ``rfid: True`` dispatch in afc_lib/rfid/units.py."""
+
     def test_a_unit_type_without_a_reader_is_a_config_error(self):
         config = RfidSectionConfig({"rfid": True}, name="AFC_NightOwl Owl_1")
         with pytest.raises(configparser.Error) as raised:
             rfid_units.attach(object(), config)
-        assert str(raised.value).startswith(
+        assert type(raised.value) is RfidSectionConfigError
+        assert str(raised.value) == (
             "[AFC_NightOwl Owl_1]: 'rfid: True' is set, but AFC_NightOwl units have no RFID "
-            "reader.")
+            "reader. Units with one: AFC_ACE2, AFC_BambuAMS, AFC_BoxTurtle, AFC_OpenAMS, "
+            "AFC_vivid.")
 
     def test_a_known_unit_type_goes_to_its_module(self, monkeypatch):
         seen = []

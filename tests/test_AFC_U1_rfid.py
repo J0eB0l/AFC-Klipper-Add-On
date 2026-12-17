@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import json
 import os
+import types
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
@@ -142,7 +143,7 @@ class U1Lane:
         :param spool_id: its Spoolman spool
         :param tool_loaded: loaded into the toolhead
         :param material: its material
-        :param color: its colour
+        :param color: its color
         :param send_raises: raised by send_lane_data
         :param clear_raises: raised by clear_lane_data
         """
@@ -767,6 +768,28 @@ class TestAFCU1RFIDStart:
                      "lane2=ch2"),
             ("info", "U1 RFID: lane-attached scanner(s): lane1"),
         ]
+
+
+class TestAFCU1RFIDWriteDir:
+    def test_the_configured_directory_wins(self):
+        reader = make_u1_reader({"openrfid_write_dir": "/srv/u1-write"})
+        reader.printer.start_args = {"config_file": "/home/pi/printer_data/config/printer.cfg"}
+        assert reader._write_dir() == "/srv/u1-write"
+
+    def test_defaults_to_a_hidden_directory_beside_the_config(self):
+        reader = make_u1_reader()
+        reader.printer.start_args = {"config_file": "/home/pi/printer_data/config/printer.cfg"}
+        assert reader._write_dir() == "/home/pi/printer_data/config/.afc_u1_write"
+
+    def test_no_start_args_falls_back_to_a_relative_directory(self):
+        reader = make_u1_reader()
+        reader.printer.start_args = {}
+        assert reader._write_dir() == ".afc_u1_write"
+
+    def test_a_printer_without_start_args_falls_back_to_a_relative_directory(self):
+        reader = make_u1_reader()
+        reader.printer = types.SimpleNamespace()
+        assert reader._write_dir() == ".afc_u1_write"
 
 
 class TestAFCU1RFIDRegisterWriters:
@@ -1633,7 +1656,7 @@ class TestAFCU1RFIDHandleWebhookScan:
 
 
 class TestAFCU1RFIDCheckChannel:
-    #: A lane tag as filament_detect reports it: the primary colour only.
+    #: A lane tag as filament_detect reports it: the primary color only.
     LANE_TAG = {"CARD_UID": U1_UID, "VENDOR": "Snapmaker", "MAIN_TYPE": "PLA",
                 "SUB_TYPE": "Matte", "RGB_1": 0xFFFF0000,
                 "HOTEND_MIN_TEMP": 190, "HOTEND_MAX_TEMP": 230, "BED_TEMP": 60}
@@ -2378,7 +2401,7 @@ class TestAFCU1RFIDTagColorCount:
         assert reader._tag_color_count({"color_nums": 4}) == 4
         assert reader.logger.messages == []
 
-    def test_reads_colour_count_variant(self):
+    def test_reads_color_count_variant(self):
         reader = make_u1_reader()
         assert reader._tag_color_count({"COLOUR_COUNT": "3"}) == 3
         assert reader.logger.messages == []
@@ -2398,14 +2421,14 @@ class TestAFCU1RFIDTagColorCount:
 
     def test_no_matching_key_returns_none(self):
         reader = make_u1_reader()
-        # A colour key without a count, and a count key without a colour.
+        # A color key without a count, and a count key without a color.
         assert reader._tag_color_count({"MAIN_TYPE": "PLA", "COLOR_HEX": 7,
                                         "RGB_1": 5, "NUMBER": 2}) is None
         assert reader.logger.messages == []
 
 
 class TestAFCU1RFIDMapToSlotInfo:
-    #: The debug line for a tag with no colour slots and no colour count.
+    #: The debug line for a tag with no color slots and no color count.
     NO_COLOUR = ("debug", "U1 RFID: parsed 0 colour(s) [] from RGB slots [] "
                           "(no tag count field; white-sentinel heuristic)")
 
@@ -2525,7 +2548,7 @@ class TestAFCU1RFIDMapToSlotInfo:
                       "['112233', 'ffffff'] (no tag count field; white-sentinel "
                       "heuristic)")]
 
-    def test_white_first_colour_is_kept(self):
+    def test_white_first_color_is_kept(self):
         reader = make_u1_reader()
         info = {"RGB_1": 0xFFFFFFFF, "RGB_2": 0xFFFEFEFE, "RGB_3": 0xFFFFFFFF,
                 "MAIN_TYPE": "PLA"}
@@ -2944,7 +2967,9 @@ class TestAFCU1RFIDGetStatus:
         assert reader.logger.messages == []
 
 
-class TestBuiltByAFCRFID:
+class TestAFCRFIDInit:
+    """AFC_RFID.__init__ (extras/AFC_RFID.py) building the U1 reader from u1_ options."""
+
     def test_u1_reader_reads_its_u1_options(self):
         printer = U1Printer()
         webhooks = U1Webhooks()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import importlib.util
 import sys
+import types
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import pytest
@@ -13,6 +14,7 @@ from extras.AFC_ACE import ACETimeoutError
 from extras.AFC_ACE2 import afcACE2
 from afc_lib.rfid.ace2 import AFC_ACE2_RFID, attach
 import afc_lib.rfid.ace2 as ace2_rfid_module
+import afc_lib.rfid.write as rfid_write_mod
 from afc_lib.rfid.readers import decode_btt
 from afc_lib.rfid.write import StageError
 from tests.ace_helpers import (
@@ -433,6 +435,63 @@ def ace2_rfid_gcmd_spy(monkeypatch: pytest.MonkeyPatch, reader: AFC_ACE2_RFID,
     return seen
 
 
+class TestCrc16Kermit:
+    def test_kermit_check_value_with_a_zero_start(self):
+        # CRC-16/KERMIT catalog check value for "123456789"
+        assert ace2_rfid_module.crc16_kermit(b"123456789", 0) == 0x2189
+
+    def test_default_start_is_the_mcrf4xx_variant(self):
+        # CRC-16/MCRF4XX catalog check value: same algorithm, start 0xFFFF
+        assert ace2_rfid_module.crc16_kermit(b"123456789") == 0x6F91
+
+    def test_no_data_returns_the_start_masked_to_16_bits(self):
+        assert ace2_rfid_module.crc16_kermit(b"") == 0xFFFF
+        assert ace2_rfid_module.crc16_kermit(b"", 0x12345) == 0x2345
+
+
+class TestVarint:
+    def test_a_small_value_is_one_byte(self):
+        assert ace2_rfid_module._varint(0) == b"\x00"
+        assert ace2_rfid_module._varint(0x7F) == b"\x7f"
+
+    def test_a_larger_value_sets_the_continuation_bit(self):
+        assert ace2_rfid_module._varint(0x80) == b"\x80\x01"
+        # 300 = 0b10_0101100: low seven bits 0x2C with the high bit, then 0x02
+        assert ace2_rfid_module._varint(300) == b"\xac\x02"
+
+
+class TestVarintDecode:
+    def test_a_single_byte_value(self):
+        assert ace2_rfid_module._varint_decode(b"\x05") == (5, 1)
+
+    def test_a_multi_byte_value_from_an_offset(self):
+        assert ace2_rfid_module._varint_decode(b"\x08\xac\x02\x09", 1) == (300, 3)
+
+
+class TestAce2LinkInit:
+    def test_keeps_the_transport_slot_and_frame_type(self):
+        transport = FakeTransport()
+        link = make_ace2_link(3, transport=transport, ftype=0x1234)
+        assert link._tx is transport
+        assert link.slot == 3
+        assert link._ftype == 0x1234
+        assert link._seq == 0
+        assert transport.frames == []
+
+
+class TestAce2LinkNextSeq:
+    def test_counts_up_from_one(self):
+        link = make_ace2_link()
+        assert [link._next_seq() for _ in range(3)] == [1, 2, 3]
+        assert link._seq == 3
+
+    def test_wraps_after_255(self):
+        link = make_ace2_link()
+        link._seq = 0xFE
+        assert [link._next_seq(), link._next_seq()] == [0xFF, 0]
+        assert link._seq == 0
+
+
 class TestAce2LinkBuildFrame:
     def test_frame_crc_matches_firmware_algo(self):
         link = make_ace2_link()
@@ -495,6 +554,34 @@ class TestAce2LinkParseField1:
         assert link._parse_field1(bytes.fromhex("ffaa01 0000 5001 08 fb26 fe")) == 0
 
 
+class TestAce2RegLinkInit:
+    def test_power_index_defaults_to_the_slot(self):
+        unit = make_ace2_unit()
+        link = make_ace2_reg_link(0x105, ace2=unit)
+        assert link._ace2 is unit
+        assert link.slot == 0x05
+        assert link.power_index == 0x05
+        assert link._reg_timeout == 2.0
+        assert unit._ace.commands == []
+
+    def test_a_given_power_index_and_timeout_are_kept(self):
+        link = make_ace2_reg_link(2, power_index=0x103, reg_timeout=0.5)
+        assert link.slot == 2
+        assert link.power_index == 0x03
+        assert link._reg_timeout == 0.5
+
+
+class TestAce2RegLinkConn:
+    def test_returns_the_units_connection(self):
+        unit = make_ace2_unit()
+        assert make_ace2_reg_link(0, ace2=unit)._conn() is unit._ace
+
+    def test_no_connection_raises(self):
+        unit = make_ace2_unit(connection=None)
+        with pytest.raises(IOError, match="^ACE2 serial not connected$"):
+            make_ace2_reg_link(0, ace2=unit)._conn()
+
+
 class TestAce2RegLinkRegRead:
     def test_masks_value_and_encodes_arg(self):
         unit = make_ace2_unit()
@@ -516,7 +603,7 @@ class TestAce2RegLinkRegRead:
             make_ace2_reg_link(0, ace2=unit).reg_read(0x01)
 
 
-class TestAce2RegLinkLostReply:
+class TestAce2RegLinkSend:
     def test_a_lost_read_reply_is_asked_again_once(self):
         unit = make_ace2_unit()
         unit._ace.set_reply("mfrc522_reg_read", TIMEOUT, {"val": 7})
@@ -535,6 +622,20 @@ class TestAce2RegLinkLostReply:
         with pytest.raises(ACETimeoutError):
             make_ace2_reg_link(0, ace2=unit).reg_read(0x01)
         assert len(unit._ace.commands) == 2
+
+    def test_sends_the_arg_with_the_register_timeout(self):
+        unit = make_ace2_unit()
+        unit._ace.set_reply("mfrc522_reg_read", {"val": 3})
+        link = make_ace2_reg_link(0, ace2=unit, reg_timeout=0.5)
+        assert link._send("mfrc522_reg_read", 0x20) == {"val": 3}
+        assert unit._ace.commands == [("mfrc522_reg_read", {"arg": 0x20})]
+        assert unit._ace.requests[-1][3] == 0.5
+
+    def test_a_timeout_is_retried_once_and_its_reply_returned(self):
+        unit = make_ace2_unit()
+        unit._ace.set_reply("mfrc522_reg_read", TIMEOUT, {"val": 9})
+        assert make_ace2_reg_link(0, ace2=unit)._send("mfrc522_reg_read", 0x21) == {"val": 9}
+        assert unit._ace.commands == [("mfrc522_reg_read", {"arg": 0x21})] * 2
 
 
 class TestAce2RegLinkRegWrite:
@@ -561,6 +662,18 @@ class TestAce2RegLinkSetRfidEnable:
         assert unit._ace.async_commands == [("set_rfid_enable", {"index": 2, "enable": False})]
 
 
+class TestStageCmdError:
+    def test_builds_a_stage_error_with_the_message(self):
+        err = ace2_rfid_module._StageCmd.error("move refused")
+        assert type(err) is StageError
+        assert str(err) == "move refused"
+
+
+class TestStageCmdRespondInfo:
+    def test_answers_nothing(self):
+        assert ace2_rfid_module._StageCmd.respond_info("anything") is None
+
+
 class TestAFCACE2RFIDInit:
     def test_scanner_lanes_config_parsed(self):
         reader = make_ace2_rfid({"scanner_lanes": "lane1, , lane2", "scan_seconds": 45,
@@ -572,6 +685,120 @@ class TestAFCACE2RFIDInit:
     def test_scan_seconds_defaults_to_30(self):
         reader = make_ace2_rfid({}, ace2=None, bind=False)
         assert reader.scan_seconds == 30.0
+
+class TestAFCACE2RFIDRegisterWriters:
+    @staticmethod
+    def _targets(reader: AFC_ACE2_RFID) -> Dict[str, Any]:
+        """
+        Re-register the reader's writers into an emptied registry.
+
+        :param reader: the coordinator
+        :return dict: the registry, name -> target
+        """
+        registry = rfid_write_mod._registry(reader.printer)
+        registry.clear()
+        reader._register_writers()
+        return registry
+
+    def test_one_target_per_slot_without_a_unit_name(self):
+        reader, _ = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        targets = self._targets(reader)
+        assert list(targets) == ["ace2:slot0", "ace2:slot1", "ace2:slot2", "ace2:slot3"]
+        assert [t.label for t in targets.values()] == [
+            "ACE2 Pro slot 0", "ACE2 Pro slot 1", "ACE2 Pro slot 2", "ACE2 Pro slot 3"]
+        assert all(t.unit is reader for t in targets.values())
+        assert all(t.threaded is False for t in targets.values())
+
+    def test_a_unit_name_keeps_the_slots_apart(self):
+        reader, unit = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        reader.unit = unit
+        targets = self._targets(reader)
+        assert list(targets) == ["ace2:Ace2_1:slot0", "ace2:Ace2_1:slot1",
+                                 "ace2:Ace2_1:slot2", "ace2:Ace2_1:slot3"]
+        assert targets["ace2:Ace2_1:slot2"].label == "ACE2 Pro Ace2_1 slot 2"
+
+    @pytest.mark.parametrize("count,names", [
+        (2, ["ace2:slot0", "ace2:slot1"]),
+        (0, ["ace2:slot0", "ace2:slot1", "ace2:slot2", "ace2:slot3"])])
+    def test_the_units_slot_count_sets_the_targets(self, count, names):
+        reader, _ = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        reader.ace2 = types.SimpleNamespace(slot_count=count)
+        assert list(self._targets(reader)) == names
+
+    @pytest.mark.parametrize("per_slot,reg", [(False, 1), (True, 3)])
+    def test_the_link_reaches_the_slots_reader(self, per_slot, reg):
+        reader, unit = ace2_rfid_rig(dict(ACE2_RFID_RESTORING, reader_reg_per_slot=per_slot))
+        link = rfid_write_mod._registry(reader.printer)["ace2:slot3"].open_link()
+        assert link._ace2 is unit
+        assert link.slot == reg
+        assert link.power_index == 1
+        assert link._reg_timeout == 0.8
+
+    def test_no_link_once_the_unit_is_gone(self):
+        reader, _ = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        target = rfid_write_mod._registry(reader.printer)["ace2:slot0"]
+        reader.ace2 = None
+        assert target.open_link() is None
+
+    def test_prepare_takes_the_pair_off_identify_and_powers_the_reader(self):
+        reader, unit = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        target = rfid_write_mod._registry(reader.printer)["ace2:slot3"]
+        start = reader.reactor.now
+        target.prepare(target.open_link())
+        assert unit._ace.commands == [
+            ("set_rfid_enable", {"index": 2, "enable": False}),
+            ("set_rfid_enable", {"index": 3, "enable": False}),
+            ("mfrc522_reader_power", {"arg": 0x10001})]
+        assert reader.reactor.now == pytest.approx(start + 0.2)
+        assert unit.printer.logger.messages == []
+
+    def test_release_powers_off_and_restores_identify(self):
+        reader, unit = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        target = rfid_write_mod._registry(reader.printer)["ace2:slot1"]
+        target.release(target.open_link())
+        assert unit._ace.commands == [
+            ("mfrc522_reader_power", {"arg": 0x00000}),
+            ("set_rfid_enable", {"index": 0, "enable": True}),
+            ("set_rfid_enable", {"index": 1, "enable": True})]
+        assert unit.printer.logger.messages == []
+
+    def test_release_leaves_identify_off_when_the_unit_stages(self):
+        reader, unit = ace2_rfid_rig({"skip_factory_autostage": True})
+        target = rfid_write_mod._registry(reader.printer)["ace2:slot2"]
+        target.release(target.open_link())
+        assert unit._ace.commands == [("mfrc522_reader_power", {"arg": 0x10000})]
+        assert unit.printer.logger.messages == []
+
+    def test_release_failures_are_logged_and_swallowed(self):
+        reader, unit = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        unit._ace.set_reply("mfrc522_reader_power", RuntimeError("power off wedged"))
+        unit._ace.async_hook = lambda method, params: RuntimeError("enable wedged")
+        target = rfid_write_mod._registry(reader.printer)["ace2:slot0"]
+        target.release(target.open_link())
+        logger = unit.printer.logger
+        assert logger.messages == [
+            ("error", "ACE2 RFID: reader power-off failed"),
+            ("error", "ACE2 RFID: re-enable identify failed"),
+            ("error", "ACE2 RFID: re-enable identify failed")]
+        assert [c[2]["traceback"].splitlines()[-1] for c in logger.calls] == [
+            "RuntimeError: power off wedged", "RuntimeError: enable wedged",
+            "RuntimeError: enable wedged"]
+
+    def test_stage_around_runs_the_write_around_its_slot(self, monkeypatch):
+        reader, _ = ace2_rfid_rig(ACE2_RFID_RESTORING)
+        calls: List[Tuple[Any, ...]] = []
+        monkeypatch.setattr(reader, "_stage_write_around",
+                            lambda ln, slot, body: calls.append((ln, slot, body)) or "done")
+        target = rfid_write_mod._registry(reader.printer)["ace2:slot2"]
+        assert target.stage_around("lane3", "the_body", "the_gcmd") == "done"
+        assert calls == [("lane3", 2, "the_body")]
+
+    def test_serves_the_lanes_on_its_slot(self):
+        reader, _ = ace2_rfid_rig(ACE2_RFID_RESTORING, lanes=["lane1", "lane2"])
+        target = rfid_write_mod._registry(reader.printer)["ace2:slot1"]
+        assert (target.serves("lane2"), target.serves("lane1"),
+                target.serves("ghost")) == (True, False, False)
+
 
 class TestAFCACE2RFIDOnReady:
     def test_binds_ace2(self, monkeypatch):
@@ -614,22 +841,90 @@ class TestAFCACE2RFIDOnReady:
         assert printer.reactor.pending == []
 
 
-class TestAFCACE2RFIDFollowsTheUnit:
+class TestAFCACE2RFIDSkipFactoryAutostage:
     @pytest.mark.parametrize("skip", [True, False])
-    def test_staging_and_identify_restore_follow_the_unit(self, skip):
+    def test_follows_the_unit(self, skip):
         reader, unit = ace2_rfid_rig({"skip_factory_autostage": skip})
         assert unit.skip_factory_autostage is skip
         assert reader.skip_factory_autostage is skip
-        assert reader.probe_restore_identify is not skip
-
-    def test_restore_identify_overrides(self):
-        reader, unit = ace2_rfid_rig({"skip_factory_autostage": True, "restore_identify": True})
-        assert reader.probe_restore_identify is True
 
     def test_unbound_reader_assumes_ace_staging(self):
         reader = make_ace2_rfid({}, ace2=None)
         assert reader.skip_factory_autostage is True
+
+
+class TestAFCACE2RFIDProbeRestoreIdentify:
+    @pytest.mark.parametrize("skip", [True, False])
+    def test_unset_follows_the_opposite_of_the_units_staging(self, skip):
+        reader, _ = ace2_rfid_rig({"skip_factory_autostage": skip})
+        assert reader._restore_identify is None
+        assert reader.probe_restore_identify is (not skip)
+
+    @pytest.mark.parametrize("skip,restore", [(True, True), (False, False)])
+    def test_restore_identify_overrides(self, skip, restore):
+        reader, _ = ace2_rfid_rig({"skip_factory_autostage": skip,
+                                   "restore_identify": restore})
+        assert reader.probe_restore_identify is restore
+
+    def test_unbound_reader_keeps_identify_off(self):
+        reader = make_ace2_rfid({}, ace2=None)
         assert reader.probe_restore_identify is False
+
+
+class TestAFCACE2RFIDDwell:
+    def test_pauses_the_reactor_for_the_settle(self):
+        reader, _ = ace2_rfid_rig()
+        start = reader.reactor.now
+        reader._dwell(0.25)
+        assert reader.reactor.now == pytest.approx(start + 0.25)
+
+    def test_no_reactor_is_a_no_op(self):
+        reader, _ = ace2_rfid_rig()
+        reactor = reader.reactor
+        start = reactor.now
+        reader.reactor = None
+        assert reader._dwell(0.25) is None
+        assert reactor.now == start
+
+
+class TestAFCACE2RFIDPhysicalSlot:
+    def test_the_ace_map_wins_over_the_config(self):
+        reader, _ = ace2_rfid_rig({"lane_slot_map": "lane2:3, ghost:1"},
+                                  lanes=["lane1", "lane2"])
+        assert reader._physical_slot("lane2") == 1
+        assert reader._physical_slot("ghost") == 1
+        assert reader._physical_slot("nowhere") is None
+
+    def test_without_an_ace_map_the_config_answers(self):
+        reader, _ = ace2_rfid_rig({"lane_slot_map": "lane2:3"}, lanes=["lane1", "lane2"])
+        reader.ace2 = None
+        assert reader._physical_slot("lane2") == 3
+        assert reader._physical_slot("lane1") is None
+
+
+class TestAFCACE2RFIDRegIndex:
+    def test_the_pair_by_default(self):
+        reader, _ = ace2_rfid_rig()
+        assert [reader._reg_index(s) for s in range(4)] == [0, 0, 1, 1]
+
+    def test_the_slot_itself_when_per_slot(self):
+        reader, _ = ace2_rfid_rig({"reader_reg_per_slot": True})
+        assert [reader._reg_index(s) for s in range(4)] == [0, 1, 2, 3]
+
+
+def ace2_rfid_untagged_rig() -> Tuple[AFC_ACE2_RFID, afcACE2, Any]:
+    """
+    A unit with one lane, lane0, that has no material, a white color, and
+    PLA as the AFC default material.
+
+    :return tuple: (reader, unit, lane)
+    """
+    reader, unit = ace2_rfid_rig(lanes=["lane0"])
+    reader.afc.default_material_type = "PLA"
+    lane = reader.afc.lanes["lane0"]
+    lane.material = ""
+    lane.color = "#ffffff"
+    return reader, unit, lane
 
 
 class TestAFCACE2RFIDSlotForLane:
@@ -648,7 +943,7 @@ class TestAFCACE2RFIDMap:
         A 1024-byte MIFARE Classic image in BTT's BQ Tech layout (block N at
         byte N * 16), PET (CEP), 1.75 mm, 1000 g, 200-240 C hotend, 60 C bed.
 
-        :param rgb: colour code bytes
+        :param rgb: color code bytes
         :return bytes: the image
         """
         image = bytearray(1024)
@@ -763,6 +1058,35 @@ class TestAFCACE2RFIDProbeUid:
         reader, unit = ace2_rfid_rig()
         self._field(monkeypatch, IOError("serial wedged"))
         assert reader._probe_uid(reader._new_link(0)) is None
+
+
+class TestAFCACE2RFIDReadTag:
+    def test_passes_the_keys_and_options_through(self, monkeypatch):
+        reader, _ = ace2_rfid_rig({"bambu_master_key": "aa", "creality_key": "bb",
+                                   "creality_encryption_key": "cc"})
+        tags = Ace2RfidTagScript(monkeypatch, ACE2_RFID_PLA)
+        link = reader._new_link(1)
+        seen: List[Any] = []
+
+        def excl(uid: str) -> bool:
+            return False
+
+        assert reader._read_tag(link, is_excluded=excl, seen=seen,
+                                dump_blocks=(5,)) is ACE2_RFID_PLA
+        assert tags.slots == [1]
+        assert tags.calls == [{"bambu_master_key": b"\xaa", "creality_key": b"\xbb",
+                               "creality_encryption_key": b"\xcc", "is_excluded": excl,
+                               "seen": seen, "dump_blocks": (5,)}]
+
+    def test_defaults_pass_no_keys_or_options(self, monkeypatch):
+        reader, _ = ace2_rfid_rig()
+        reader.bambu_master_key = reader.creality_key = None
+        reader.creality_encryption_key = None
+        tags = Ace2RfidTagScript(monkeypatch, None)
+        assert reader._read_tag(reader._new_link(0)) is None
+        assert tags.calls == [{"bambu_master_key": None, "creality_key": None,
+                               "creality_encryption_key": None, "is_excluded": None,
+                               "seen": None, "dump_blocks": None}]
 
 
 class TestAFCACE2RFIDReadSlot:
@@ -1047,6 +1371,42 @@ class TestAFCACE2RFIDScanSlot:
             ("set_rfid_enable", {"index": 2, "enable": True}),
             ("set_rfid_enable", {"index": 3, "enable": True})]
 
+    def test_a_read_error_is_logged_and_the_scan_goes_on(self, monkeypatch):
+        reader, unit = ace2_rfid_rig(self.SCAN)
+        found = {"uid": "beef", "filament": {"type": "PLA"}}
+        tags = Ace2RfidTagScript(monkeypatch, RuntimeError("crc"), found)
+        assert reader._scan_slot(0, duration=5.0) is found
+        assert len(tags.slots) == 2
+        assert unit.printer.logger.messages == [("error", "ACE2 RFID scan: read error")]
+        assert unit.printer.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: crc")
+
+    def test_a_decode_without_a_uid_is_returned_but_not_noted(self, monkeypatch):
+        reader, unit = ace2_rfid_rig(self.SCAN)
+        found = {"uid": None, "filament": {"type": "PLA"}}
+        Ace2RfidTagScript(monkeypatch, found)
+        assert reader._scan_slot(0, duration=5.0) is found
+        assert reader._slot_uid == {}
+        assert unit.printer.gcode.messages == []
+        assert unit.printer.logger.messages == []
+
+    def test_teardown_failures_are_logged(self, monkeypatch):
+        reader, unit = ace2_rfid_rig(dict(self.SCAN, skip_factory_autostage=False))
+        # the barrier off and the power on go through; the final off does not
+        unit._ace.set_reply("mfrc522_reader_power", {}, {}, RuntimeError("power off wedged"))
+        Ace2RfidTagScript(monkeypatch, {"uid": "beef", "filament": {"type": "PLA"}})
+        unit._ace.async_hook = lambda method, params: (
+            RuntimeError("enable wedged") if params.get("enable") else None)
+        assert reader._scan_slot(0, duration=5.0)["uid"] == "beef"
+        logger = unit.printer.logger
+        assert logger.messages == [
+            ("error", "ACE2 RFID scan: reader power-off failed"),
+            ("error", "ACE2 RFID scan: re-enable identify failed"),
+            ("error", "ACE2 RFID scan: re-enable identify failed")]
+        assert [c[2]["traceback"].splitlines()[-1] for c in logger.calls] == [
+            "RuntimeError: power off wedged", "RuntimeError: enable wedged",
+            "RuntimeError: enable wedged"]
+
 
 class TestAFCACE2RFIDScanLane:
     SCAN = {"lane_slot_map": "scan_lane:0", "scanner_lanes": "scan_lane",
@@ -1154,6 +1514,33 @@ class TestAFCACE2RFIDScanLane:
         assert unit.printer.gcode.messages == (
             ace2_rfid_hold_prompt("scan_lane")
             + ace2_rfid_scan_popup(ACE2_RFID_SCAN_TITLE, self.LINES + ["Spoolman ID: 1"]))
+
+    def test_a_lane_afc_does_not_know_syncs_with_the_unit_default(self, monkeypatch):
+        reader, unit = self._rig({"lane_slot_map": "scan_lane:0, spare:1",
+                                  "scanner_lanes": "spare", "auto_spoolman_create": True})
+        Ace2RfidTagScript(monkeypatch, self.TAG)
+        sync = Recorder()
+        monkeypatch.setattr(ace2_rfid_module, "sync_rfid_to_spoolman", sync)
+        assert reader.scan_lane("spare", 5, gcmd="callback") is self.TAG
+        args, kwargs = sync.calls[0]
+        assert args[1] is None
+        assert kwargs == {"allow_create": True, "set_next": True, "gcmd": "callback"}
+        assert reader.last_reads_status()["spare"]["uid"] == "abcd"
+        assert unit.printer.logger.messages == []
+
+    def test_without_afc_the_tag_is_noted_but_not_synced(self, monkeypatch):
+        reader, unit = self._rig()
+        reader.afc = None
+        Ace2RfidTagScript(monkeypatch, self.TAG)
+        sync = Recorder()
+        monkeypatch.setattr(ace2_rfid_module, "sync_rfid_to_spoolman", sync)
+        assert reader.scan_lane("scan_lane", 5, gcmd="callback") is self.TAG
+        assert sync.calls == []
+        assert reader.last_reads_status()["scan_lane"]["uid"] == "abcd"
+        assert unit.printer.logger.messages == []
+        assert unit.printer.gcode.messages == (
+            ace2_rfid_hold_prompt("scan_lane")
+            + ace2_rfid_scan_popup(ACE2_RFID_SCAN_TITLE, self.LINES))
 
 
 class TestAFCACE2RFIDSpoolDetails:
@@ -1397,6 +1784,34 @@ class TestAFCACE2RFIDAutoRead:
         assert reads == [gcmd]
         assert unit.printer.logger.messages == []
 
+    def test_auto_read_with_no_tag_applies_defaults(self, monkeypatch):
+        reader, _, lane = ace2_rfid_untagged_rig()
+        monkeypatch.setattr(reader, "read_lane", lambda name, gcmd: None)
+        reader._auto_read("lane0", gcmd="callback")
+        assert lane.material == "PLA"
+        assert reader.logger.messages == [
+            ("info", "ACE2 RFID auto-read lane0: no tag after 3 attempts"),
+            ("info", "ACE2 RFID: lane0 has no readable tag; AFC defaults applied "
+                     "(material PLA, color #ffffff)")]
+
+    def test_auto_read_of_an_undecodable_tag_applies_defaults(self, monkeypatch):
+        reader, _, lane = ace2_rfid_untagged_rig()
+        monkeypatch.setattr(reader, "read_lane",
+                            lambda name, gcmd: {"uid": "04a1b2c3", "filament": None})
+        reader._auto_read("lane0", gcmd="callback")
+        assert lane.material == "PLA"
+        assert reader.logger.messages == [
+            ("info", "ACE2 RFID: lane0 has no readable tag; AFC defaults applied "
+                     "(material PLA, color #ffffff)")]
+
+    def test_a_decoded_tag_gets_no_defaults(self, monkeypatch):
+        reader, _, lane = ace2_rfid_untagged_rig()
+        monkeypatch.setattr(reader, "read_lane",
+                            lambda name, gcmd: {"uid": "04a1b2c3", "filament": {"type": "ABS"}})
+        reader._auto_read("lane0", gcmd="callback")
+        assert lane.material == ""
+        assert reader.logger.messages == []
+
 
 class TestAFCACE2RFIDRfidEnabled:
     def test_rfid_enabled_uses_configured_map_as_allowlist(self):
@@ -1425,6 +1840,10 @@ class TestAFCACE2RFIDLaneAtSlot:
     def test_none_when_slot_unmapped(self):
         reader, unit = ace2_rfid_rig(lanes=[LaneSpec("laneA", slot=2)])
         assert reader._lane_at_slot(7) is None
+
+    def test_a_mapped_name_afc_does_not_know_is_skipped(self):
+        reader, _ = ace2_rfid_rig({"lane_slot_map": "ghost:2"}, lanes=["lane1"])
+        assert reader._lane_at_slot(2) is None
 
 
 class TestAFCACE2RFIDIsSiblingTag:
@@ -1469,6 +1888,146 @@ class TestAFCACE2RFIDIsSiblingTag:
     def test_is_sibling_tag_false_when_no_sibling(self):
         reader = self._reader(session_uid="4cb2dea6")
         assert reader._is_sibling_tag(2, None, "4cb2dea6") is False
+
+
+class TestAFCACE2RFIDSiblingPresent:
+    @staticmethod
+    def _reader(prep: bool) -> AFC_ACE2_RFID:
+        """
+        :param prep: lane3 (slot 3) holds a spool
+        :return AFC_ACE2_RFID: the reader
+        """
+        reader, _ = ace2_rfid_rig(lanes=[LaneSpec("lane2", slot=2),
+                                         LaneSpec("lane3", slot=3, prep=prep)])
+        return reader
+
+    def test_a_loaded_lane_is_present(self):
+        assert self._reader(True)._sibling_present(3) is True
+
+    def test_an_empty_lane_is_absent(self):
+        reader = self._reader(False)
+        reader.afc.lanes["lane3"].prep_state = False
+        assert reader._sibling_present(3) is False
+
+    def test_a_slot_without_a_lane_counts_as_present(self):
+        assert self._reader(False)._sibling_present(0) is True
+
+
+class TestAFCACE2RFIDSuppressAssist:
+    def test_no_unit_does_nothing(self):
+        reader, _ = ace2_rfid_rig()
+        reader.ace2 = None
+        reader._suppress_assist((0, 1))
+        assert reader._assist_slots is None
+        assert reader.logger.messages == []
+
+    def test_an_active_assist_is_stopped_by_the_unit_else_on_the_wire(self, monkeypatch):
+        reader, unit = ace2_rfid_rig()
+        stop = Recorder()
+        monkeypatch.setattr(unit, "_stop_feed_assist", stop)
+        unit._feed_assist_active = {0}
+        reader._suppress_assist([0, 1])
+        assert reader._assist_slots == (0, 1)
+        assert unit._assist_suppressed == {0, 1}
+        assert stop.calls == [((0,), {})]
+        assert unit._ace.commands == [("stop_feed_assist", {"index": 1})]
+        assert reader.logger.messages == ace2_rfid_assist_off(0, 1)
+
+    def test_a_unit_without_tracking_or_link_only_logs(self):
+        reader, _ = ace2_rfid_rig()
+        reader.ace2 = types.SimpleNamespace()
+        reader._suppress_assist((2,))
+        assert reader._assist_slots == (2,)
+        assert reader.logger.messages == ace2_rfid_assist_off(2)
+
+    def test_a_failed_stop_is_logged_and_the_next_slot_still_stopped(self):
+        reader, unit = ace2_rfid_rig()
+        unit._ace.set_reply("stop_feed_assist", RuntimeError("assist wedged"), {})
+        reader._suppress_assist((0, 1))
+        assert unit._ace.commands == [("stop_feed_assist", {"index": 0}),
+                                      ("stop_feed_assist", {"index": 1})]
+        assert unit._assist_suppressed == {0, 1}
+        assert reader.logger.messages == [
+            ("error", "ACE2 RFID: failed to stop feed assist on slot 0"),
+            ("debug", "ACE2 RFID: feed assist stopped on slot 1")]
+        assert reader.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: assist wedged")
+
+
+class TestAFCACE2RFIDRestoreAssist:
+    class _StuckSet(set):
+        """A suppression set that will not let go."""
+
+        def discard(self, item: Any) -> None:
+            """
+            :param item: ignored
+            """
+            error_str = "set stuck"
+            raise RuntimeError(error_str)
+
+    def test_releases_every_held_slot(self):
+        reader, unit = ace2_rfid_rig()
+        unit._assist_suppressed = {0, 1, 3}
+        reader._assist_slots = (0, 1)
+        reader._restore_assist()
+        assert reader._assist_slots is None
+        assert unit._assist_suppressed == {3}
+        assert reader.logger.messages == [
+            ("debug", "ACE2 RFID: feed assist restored on slot 0"),
+            ("debug", "ACE2 RFID: feed assist restored on slot 1")]
+
+    def test_nothing_held_does_nothing(self):
+        reader, unit = ace2_rfid_rig()
+        unit._assist_suppressed = {0}
+        reader._restore_assist()
+        assert unit._assist_suppressed == {0}
+        assert reader.logger.messages == []
+
+    def test_no_unit_only_forgets_the_slots(self):
+        reader, unit = ace2_rfid_rig()
+        unit._assist_suppressed = {0}
+        reader._assist_slots = (0,)
+        reader.ace2 = None
+        reader._restore_assist()
+        assert reader._assist_slots is None
+        assert unit._assist_suppressed == {0}
+        assert reader.logger.messages == []
+
+    def test_a_unit_without_tracking_only_logs(self):
+        reader, _ = ace2_rfid_rig()
+        reader.ace2 = types.SimpleNamespace()
+        reader._assist_slots = (2,)
+        reader._restore_assist()
+        assert reader.logger.messages == [("debug", "ACE2 RFID: feed assist restored on slot 2")]
+
+    def test_a_failed_release_is_logged(self):
+        reader, unit = ace2_rfid_rig()
+        unit._assist_suppressed = self._StuckSet({0})
+        reader._assist_slots = (0,)
+        reader._restore_assist()
+        assert reader._assist_slots is None
+        assert reader.logger.messages == [
+            ("error", "ACE2 RFID: failed to restore feed assist on slot 0")]
+        assert reader.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: set stuck")
+
+
+class TestAFCACE2RFIDProbeExcluder:
+    def test_no_sibling_means_no_excluder(self):
+        reader, _ = ace2_rfid_rig()
+        assert reader._probe_excluder(0, None) is None
+
+    def test_dedup_off_means_no_excluder(self):
+        reader, _ = ace2_rfid_rig({"shared_reader_dedup": False})
+        reader._slot_uid[1] = "beef"
+        assert reader._probe_excluder(0, 1) is None
+
+    def test_the_excluder_halts_only_the_siblings_tag(self):
+        reader, _ = ace2_rfid_rig(lanes=[LaneSpec("lane0", slot=0),
+                                         LaneSpec("lane1", slot=1, prep=True)])
+        reader._slot_uid[1] = "beef"
+        excl = reader._probe_excluder(0, 1)
+        assert (excl("beef"), excl("cafe")) == (True, False)
 
 
 class TestAFCACE2RFIDStageProbeBegin:
@@ -1973,6 +2532,480 @@ class TestAFCACE2RFIDStageProbeBegin:
         assert logger.calls[1][2]["traceback"].splitlines()[-1] == (
             "RuntimeError: assist wedged")
 
+    def test_a_lane_without_a_name_is_left_alone(self):
+        reader, unit, _ = self._rig()
+        ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
+        reader._stage_probe_begin(types.SimpleNamespace(), ctx, "callback")
+        assert ctx == {"active": False, "done": False, "initial": 500.0}
+        assert reader._probe is None
+        assert ace2_rfid_sent(unit) == []
+        assert unit.printer.logger.messages == []
+
+    def test_a_lane_the_unit_maps_to_no_slot_is_left_alone(self):
+        reader, unit, _ = self._rig()
+        reader._lane_slot = {}
+        unit._slot_map["lane1"] = None
+        ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
+        assert ctx == {"active": False, "done": False, "initial": 500.0}
+        assert reader._probe is None
+        assert ace2_rfid_sent(unit) == []
+        assert unit.printer.logger.messages == []
+
+    def test_a_failure_is_logged_and_the_assist_given_back(self, monkeypatch):
+        reader, unit, _ = self._rig()
+
+        def broken(ctx_lane: Any, ctx: Any, gcmd: Any) -> float:
+            raise RuntimeError("scan broke")
+
+        monkeypatch.setattr(reader, "_run_stage_scan", broken)
+        ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
+        assert ctx == {"active": True, "done": False, "initial": 500.0}
+        assert reader._probe is None
+        assert reader._assist_slots is None
+        assert unit._assist_suppressed == set()
+        assert unit.printer.logger.messages == ace2_rfid_assist_off(0, 1) + [
+            ("error", "ACE2 RFID: stage_probe_begin failed")] + ACE2_RFID_TEARDOWN + [
+            ("debug", "ACE2 RFID: feed assist restored on slot 0"),
+            ("debug", "ACE2 RFID: feed assist restored on slot 1")]
+
+
+class TestAFCACE2RFIDRunStageScan:
+    """The scan feed itself, run with the probe already armed."""
+    Begin = TestAFCACE2RFIDStageProbeBegin
+
+    #: lane1's scan window: initial 40mm plus its 60mm dist_hub.
+    CTX = {"initial": 40.0}
+    NO_TAG = ("info", "ACE2 RFID: stage scan slot 0, no tag seen in 100mm; staging without RFID")
+
+    def _rig(self, values: Optional[Dict[str, Any]] = None, sister: bool = False
+             ) -> Tuple[AFC_ACE2_RFID, afcACE2, Ace2RfidMotion, Any]:
+        """
+        Arm the probe on lane1 (slot 0), or on lane2 (slot 2) beside its
+        sister lane3 when sister.
+
+        :param values: options over the staging ones
+        :param sister: use the sister rig
+        :return tuple: (reader, unit, motion, lane)
+        """
+        begin = self.Begin()
+        if sister:
+            reader, unit, motion = begin._sister_rig(values=values)
+            lane, slot = unit.printer.afc.lanes["lane2"], 2
+        else:
+            reader, unit, motion = begin._rig(values)
+            lane, slot = unit.printer.afc.lanes["lane1"], 0
+        pair = slot >> 1
+        link = reader._new_link(reader._reg_index(slot), power_index=pair)
+        reader._probe = {"link": link, "shared": (pair * 2, pair * 2 + 1), "lane": lane,
+                         "slot": slot, "sibling": slot ^ 1}
+        unit.printer.logger.clear()
+        unit._ace.commands.clear()
+        return reader, unit, motion, lane
+
+    @staticmethod
+    def _uids(monkeypatch: pytest.MonkeyPatch, reader: AFC_ACE2_RFID,
+              uids: List[Optional[str]]) -> List[Any]:
+        """
+        Script _probe_uid: one answer per call, None once the list runs out.
+
+        :param monkeypatch: the test's monkeypatch
+        :param reader: the reader
+        :param uids: answers in order
+        :return list: each call's is_excluded argument
+        """
+        queue = list(uids)
+        calls: List[Any] = []
+
+        def probe(link: Any, is_excluded: Optional[Callable[[str], bool]] = None
+                  ) -> Optional[str]:
+            calls.append(is_excluded)
+            return queue.pop(0) if queue else None
+
+        monkeypatch.setattr(reader, "_probe_uid", probe)
+        return calls
+
+    def test_no_probe_feeds_nothing(self):
+        reader, unit, _, lane = self._rig()
+        reader._probe = None
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 0.0
+        assert unit._ace.commands == []
+
+    def test_no_link_feeds_nothing(self):
+        reader, unit, _, lane = self._rig()
+        conn = unit._ace
+        unit._ace = None
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 0.0
+        assert conn.commands == []
+
+    def test_an_empty_window_feeds_nothing(self):
+        reader, unit, _, lane = self._rig({"stage_scan_dist": 0.0})
+        lane.dist_hub = 0.0
+        assert reader._run_stage_scan(lane, {"initial": 0.0}, "callback") == 0.0
+        assert unit._ace.commands == []
+        assert unit.printer.logger.messages == []
+
+    def test_a_unit_slow_to_ready_still_scans(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+
+        def not_ready(timeout: float = 30.0) -> bool:
+            raise RuntimeError("still busy")
+
+        monkeypatch.setattr(unit, "_wait_for_ace_ready", not_ready)
+        self._uids(monkeypatch, reader, [])
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 100.0
+        assert ace2_rfid_sent(unit) == [
+            ("mfrc522_reader_power", {"arg": 1}),
+            ("feed_filament", {"index": 0, "length": 100.0, "speed": 25.0}),
+            ("mfrc522_reader_power", {"arg": 0})]
+        assert unit.printer.logger.messages == [self.NO_TAG]
+
+    def test_an_empty_parked_probe_scans_without_a_baseline(self, monkeypatch):
+        reader, unit, _, lane = self._rig(sister=True)
+        calls = self._uids(monkeypatch, reader, [])
+        start = reader.reactor.now
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 100.0
+        # three parked probes before the feed, then the scan polls with no excluder
+        assert calls[:3] == [None, None, None]
+        assert all(c is None for c in calls)
+        assert reader.reactor.now > start
+        assert unit.printer.logger.messages == [
+            ("info", "ACE2 RFID: stage scan slot 2, no tag seen in 100mm; staging without "
+                     "RFID")]
+        assert unit.printer.gcode.messages == []
+
+    def test_a_failed_feed_powers_the_reader_off(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+        unit._ace.set_reply("feed_filament", RuntimeError("feed jammed"))
+        self._uids(monkeypatch, reader, [])
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 0.0
+        assert ace2_rfid_sent(unit) == [
+            ("mfrc522_reader_power", {"arg": 1}),
+            ("feed_filament", {"index": 0, "length": 100.0, "speed": 25.0}),
+            ("mfrc522_reader_power", {"arg": 0})]
+        assert unit.printer.logger.messages == [("error", "ACE2 RFID: stage scan feed failed")]
+        assert unit.printer.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: feed jammed")
+
+    def test_an_unreadable_status_runs_to_the_deadline(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+
+        def unreadable(status: Any, slot: int) -> bool:
+            raise RuntimeError("status garbled")
+
+        monkeypatch.setattr(unit, "_slot_is_moving", unreadable)
+        self._uids(monkeypatch, reader, [])
+        start = reader.reactor.now
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 100.0
+        # 100mm at 25mm/s is 4s; the deadline is 1.5 times that plus 15s
+        assert reader.reactor.now - start >= 4.0 * 1.5 + 15.0
+        assert unit.printer.logger.messages == [self.NO_TAG]
+
+    def test_a_unit_without_slot_checks_runs_to_the_deadline(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+        monkeypatch.setattr(unit, "_slot_reports_empty", None)
+        monkeypatch.setattr(unit, "_slot_is_moving", None)
+        self._uids(monkeypatch, reader, [])
+        start = reader.reactor.now
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 100.0
+        assert reader.reactor.now - start >= 4.0 * 1.5 + 15.0
+        assert unit.printer.logger.messages == [self.NO_TAG]
+
+    def test_a_pulled_spool_stops_the_scan_even_if_the_stop_fails(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+        monkeypatch.setattr(unit, "_slot_reports_empty", lambda slot: True)
+        unit._ace.async_hook = lambda method, params: (
+            RuntimeError("stop lost") if method == "stop_feed_filament" else None)
+        self._uids(monkeypatch, reader, [])
+        ctx = dict(self.CTX)
+        # one 0.1s poll at 25mm/s
+        assert reader._run_stage_scan(lane, ctx, "callback") == pytest.approx(2.5)
+        assert ctx == {"initial": 40.0, "removed": True}
+        assert ace2_rfid_sent(unit) == [
+            ("mfrc522_reader_power", {"arg": 1}),
+            ("feed_filament", {"index": 0, "length": 100.0, "speed": 25.0}),
+            ("stop_feed_filament", {"index": 0}),
+            ("mfrc522_reader_power", {"arg": 0})]
+        assert unit.printer.logger.messages == []
+
+    def test_a_failing_empty_check_is_ignored(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+
+        def broken(slot: int) -> bool:
+            raise RuntimeError("sensor read failed")
+
+        monkeypatch.setattr(unit, "_slot_reports_empty", broken)
+        self._uids(monkeypatch, reader, [])
+        ctx = dict(self.CTX)
+        assert reader._run_stage_scan(lane, ctx, "callback") == 100.0
+        assert ctx == {"initial": 40.0}
+        assert unit.printer.logger.messages == [self.NO_TAG]
+
+    def test_a_slow_starting_feed_is_waited_for(self, monkeypatch):
+        reader, unit, motion, lane = self._rig()
+        motion.start_delay = 1.0
+        self._uids(monkeypatch, reader, [])
+        start = reader.reactor.now
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 100.0
+        # it ends once the feed has run: 1s to start plus 4s of feeding
+        assert reader.reactor.now - start >= 5.0
+        assert motion.pos(0) == pytest.approx(100.0)
+        assert unit.printer.logger.messages == [self.NO_TAG]
+
+    def test_an_unmovable_parked_tag_is_passed_over_and_the_user_told(self, monkeypatch):
+        reader, unit, _, lane = self._rig(sister=True)
+        retract = Recorder()
+        monkeypatch.setattr(reader, "_maybe_retract_sister", retract)
+        calls = self._uids(monkeypatch, reader, ["cafe", "cafe", "cafe"])
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 100.0
+        assert retract.calls == [((3,), {})]
+        # the scan halts the parked tag by its UID
+        assert calls[0] is None
+        assert (calls[1]("cafe"), calls[1]("beef")) == (True, False)
+        assert unit.printer.logger.messages == [
+            ("info", "ACE2 RFID: stage scan slot 2, tag cafe parked on the shared reader "
+                     "(sibling slot 3); clearing it before the read"),
+            ("info", "ACE2 RFID: stage scan slot 2, no tag seen in 100mm; staging without "
+                     "RFID")]
+        assert unit.printer.gcode.messages == [self.Begin.HINT]
+
+    def test_a_sibling_tag_seen_mid_scan_that_cannot_move_is_reported(self, monkeypatch):
+        reader, unit, _, lane = self._rig(sister=True)
+        retract = Recorder()
+        monkeypatch.setattr(reader, "_maybe_retract_sister", retract)
+        self._uids(monkeypatch, reader, [None, None, None, "cafe"])
+        assert reader._run_stage_scan(lane, dict(self.CTX), "callback") == 100.0
+        assert retract.calls == [((3,), {})]
+        assert unit.printer.logger.messages == [
+            ("info", "ACE2 RFID: stage scan slot 2 saw sibling slot 3's tag (uid=cafe), "
+                     "clearing it and continuing"),
+            ("info", "ACE2 RFID: stage scan slot 2, no tag seen in 100mm; staging without "
+                     "RFID")]
+        assert unit.printer.gcode.messages == [self.Begin.HINT]
+
+    def test_a_failed_stop_on_detect_is_logged_and_the_tag_read(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+        unit._ace.async_hook = lambda method, params: (
+            RuntimeError("stop lost") if method == "stop_feed_filament" else None)
+        self._uids(monkeypatch, reader, ["beef"])
+        Ace2RfidTagScript(monkeypatch, self.Begin._decoded("beef"))
+        ctx = dict(self.CTX)
+        assert reader._run_stage_scan(lane, ctx, "callback") == pytest.approx(2.5)
+        assert ctx == {"initial": 40.0, "done": True}
+        assert reader._slot_uid == {0: "beef"}
+        assert reader._probe is None
+        assert lane.material == "PLA"
+        assert unit.printer.logger.messages == [
+            ("info", "ACE2 RFID: stage scan stop_feed err: stop lost")] + ACE2_RFID_TEARDOWN + [
+            ("debug", "ACE2 RFID: read lane1 during staging, uid=beef type=MifareClassic1k PLA")]
+
+    def test_a_decoded_tag_without_a_uid_is_applied_but_not_noted(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+        self._uids(monkeypatch, reader, ["beef"])
+        Ace2RfidTagScript(monkeypatch, {"uid": None, "tag_type": "MifareClassic1k",
+                                        "filament": {"type": "PLA"}})
+        ctx = dict(self.CTX)
+        assert reader._run_stage_scan(lane, ctx, "callback") == pytest.approx(2.5)
+        assert ctx == {"initial": 40.0, "done": True}
+        assert reader._slot_uid == {}
+        assert unit.printer.logger.messages == ACE2_RFID_TEARDOWN + [
+            ("debug", "ACE2 RFID: read lane1 during staging, uid=None type=MifareClassic1k PLA")]
+
+    def test_a_failed_apply_is_logged(self, monkeypatch):
+        reader, unit, _, lane = self._rig()
+        self._uids(monkeypatch, reader, ["beef"])
+        Ace2RfidTagScript(monkeypatch, self.Begin._decoded("beef"))
+
+        def broken(lane: Any, tag: Any, gcmd: Any) -> None:
+            raise RuntimeError("apply broke")
+
+        monkeypatch.setattr(reader, "apply_to_lane", broken)
+        ctx = dict(self.CTX)
+        assert reader._run_stage_scan(lane, ctx, "callback") == pytest.approx(2.5)
+        assert ctx == {"initial": 40.0, "done": True}
+        assert reader._slot_uid == {0: "beef"}
+        assert unit.printer.logger.messages == ACE2_RFID_TEARDOWN + [
+            ("error", "ACE2 RFID: apply after stage read failed")]
+
+
+class TestAFCACE2RFIDParkedRead:
+    Begin = TestAFCACE2RFIDStageProbeBegin
+
+    def _rig(self, values: Optional[Dict[str, Any]] = None, sister: bool = False
+             ) -> Tuple[AFC_ACE2_RFID, afcACE2, Any]:
+        """
+        :param values: options over the staging ones
+        :param sister: use the sister rig (slot 2 beside lane3's "cafe")
+        :return tuple: (reader, unit, link)
+        """
+        begin = self.Begin()
+        if sister:
+            reader, unit, _ = begin._sister_rig(values=values)
+        else:
+            reader, unit, _ = begin._rig(values)
+        unit.retract_speed = 30.0
+        unit.printer.logger.clear()
+        unit._ace.commands.clear()
+        return reader, unit, reader._new_link(0, power_index=0)
+
+    def test_the_first_read_at_rest_wins(self, monkeypatch):
+        reader, unit, link = self._rig()
+        tag = self.Begin._decoded("beef")
+        Ace2RfidTagScript(monkeypatch, tag)
+        assert reader._parked_read(link, 0, 1) == (tag, 0.0)
+        assert unit._ace.commands == []
+        assert unit.printer.logger.messages == []
+
+    def test_the_excluder_halts_the_baseline_and_the_siblings_tag(self, monkeypatch):
+        reader, _, link = self._rig(sister=True)
+        tags = Ace2RfidTagScript(monkeypatch, self.Begin._decoded("beef"))
+        reader._parked_read(link, 2, 3, baseline="f00d")
+        excl = tags.calls[0]["is_excluded"]
+        assert (excl("f00d"), excl("cafe"), excl("beef")) == (True, True, False)
+
+    def test_without_a_sibling_only_the_baseline_is_halted(self, monkeypatch):
+        reader, _, link = self._rig()
+        tags = Ace2RfidTagScript(monkeypatch, self.Begin._decoded("beef"))
+        reader._parked_read(link, 0, None)
+        excl = tags.calls[0]["is_excluded"]
+        assert (excl("f00d"), excl("beef")) == (False, False)
+
+    def test_read_errors_and_undecoded_tags_miss(self, monkeypatch):
+        reader, unit, link = self._rig({"stage_recenter_max": 0.0})
+        Ace2RfidTagScript(monkeypatch, RuntimeError("crc"), {"uid": "beef", "filament": None},
+                          None)
+        assert reader._parked_read(link, 0, 1) == (None, 0.0)
+        assert unit._ace.commands == []
+        assert unit.printer.logger.messages == [("debug", "ACE2 RFID: parked read error")]
+        assert unit.printer.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: crc")
+
+    def test_a_miss_recenters_in_steps_until_the_tag_reads(self, monkeypatch):
+        reader, unit, link = self._rig({"stage_recenter_max": 12.0, "stage_recenter_step": 4.0})
+        tag = self.Begin._decoded("beef")
+        Ace2RfidTagScript(monkeypatch, None, None, None, None, tag)
+        assert reader._parked_read(link, 0, 1) == (tag, 8.0)
+        assert ace2_rfid_sent(unit) == [
+            ("unwind_filament", {"index": 0, "length": 4.0, "speed": 30.0, "mode": "normal"})] * 2
+        assert unit.printer.logger.messages == [
+            ("debug", "ACE2 RFID: re-centered tag after 8mm retract")]
+
+    def test_the_recenter_stops_at_its_limit(self, monkeypatch):
+        reader, unit, link = self._rig({"stage_recenter_max": 6.0, "stage_recenter_step": 3.0})
+        Ace2RfidTagScript(monkeypatch, None)
+        assert reader._parked_read(link, 0, 1) == (None, 6.0)
+        assert ace2_rfid_sent(unit) == [
+            ("unwind_filament", {"index": 0, "length": 3.0, "speed": 30.0, "mode": "normal"})] * 2
+        assert unit.printer.logger.messages == []
+
+    def test_a_failed_retract_ends_the_recenter(self, monkeypatch):
+        reader, unit, link = self._rig()
+        unit._ace.set_reply("unwind_filament", RuntimeError("unwind jammed"))
+        Ace2RfidTagScript(monkeypatch, None)
+        assert reader._parked_read(link, 0, 1) == (None, 0.0)
+        assert ace2_rfid_sent(unit) == [
+            ("unwind_filament", {"index": 0, "length": 3.0, "speed": 30.0, "mode": "normal"})]
+        assert unit.printer.logger.messages == [("error", "ACE2 RFID: re-center retract failed")]
+        assert unit.printer.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: unwind jammed")
+
+    def test_no_link_means_no_recenter(self, monkeypatch):
+        reader, unit, link = self._rig()
+        conn = unit._ace
+        unit._ace = None
+        Ace2RfidTagScript(monkeypatch, None)
+        assert reader._parked_read(link, 0, 1) == (None, 0.0)
+        assert conn.commands == []
+        assert unit.printer.logger.messages == []
+
+
+class TestAFCACE2RFIDStageProbeEnd:
+    def test_tears_down_and_gives_everything_back(self):
+        reader, unit = ace2_rfid_sister_rig()
+        link = reader._new_link(1, power_index=1)
+        reader._probe = {"link": link, "shared": (2, 3), "lane": None, "slot": 2,
+                         "sibling": 3}
+        reader._sister_retracted = (3, 60.0, 80.0)
+        reader._assist_slots = (2, 3)
+        unit._assist_suppressed = {2, 3}
+        reader._stage_probe_end(unit.printer.afc.lanes["lane2"], {})
+        assert reader._probe is None
+        assert reader._sister_retracted is None
+        assert reader._assist_slots is None
+        assert unit._assist_suppressed == set()
+        assert ace2_rfid_sent(unit) == [
+            ("mfrc522_reader_power", {"arg": 0x10000}),
+            ("feed_filament", {"index": 3, "length": 60.0, "speed": 80.0})]
+        assert unit.printer.logger.messages == ACE2_RFID_TEARDOWN + [
+            ("info", "ACE2 RFID: restored sister slot 3 (+60mm) after stage read"),
+            ("debug", "ACE2 RFID: feed assist restored on slot 2"),
+            ("debug", "ACE2 RFID: feed assist restored on slot 3")]
+
+    def test_another_units_lane_is_left_alone(self):
+        reader, unit = ace2_rfid_sister_rig()
+        reader.unit = unit
+        probe = {"link": reader._new_link(1, power_index=1), "shared": (2, 3), "lane": None,
+                 "slot": 2, "sibling": 3}
+        reader._probe = probe
+        reader._assist_slots = (2, 3)
+        reader._stage_probe_end(types.SimpleNamespace(name="elsewhere"), {})
+        assert reader._probe is probe
+        assert reader._assist_slots == (2, 3)
+        assert ace2_rfid_sent(unit) == []
+        assert unit.printer.logger.messages == []
+
+
+class TestAFCACE2RFIDForeign:
+    def test_without_a_unit_nothing_is_foreign(self):
+        reader, _ = ace2_rfid_rig(lanes=["lane1"])
+        assert reader.unit is None
+        assert reader._foreign("ghost") is False
+
+    def test_a_lane_of_the_unit_is_its_own(self):
+        reader, unit = ace2_rfid_rig(lanes=["lane1"])
+        reader.unit = unit
+        assert reader._foreign("lane1") is False
+        assert reader._foreign("ghost") is True
+        assert reader._foreign(None) is True
+
+    def test_a_unit_without_lanes_owns_nothing(self):
+        reader, _ = ace2_rfid_rig(lanes=["lane1"])
+        reader.unit = types.SimpleNamespace(lanes=None)
+        assert reader._foreign("lane1") is True
+
+
+class TestAFCACE2RFIDSisterBlockedHint:
+    def _rig(self) -> Tuple[AFC_ACE2_RFID, afcACE2]:
+        """
+        :return tuple: the sister rig: lane2 on slot 2, lane3 on slot 3
+        """
+        reader, unit = ace2_rfid_sister_rig()
+        unit.printer.gcode.messages.clear()
+        return reader, unit
+
+    def test_names_both_lanes_once(self):
+        reader, unit = self._rig()
+        reader._sister_blocked_hint(unit.printer.afc.lanes["lane2"], 3)
+        reader._sister_blocked_hint(unit.printer.afc.lanes["lane2"], 3)
+        assert reader._sister_hint_shown is True
+        assert unit.printer.gcode.messages == [TestAFCACE2RFIDStageProbeBegin.HINT]
+
+    def test_no_sibling_shows_nothing(self):
+        reader, unit = self._rig()
+        reader._sister_blocked_hint(unit.printer.afc.lanes["lane2"], None)
+        assert reader._sister_hint_shown is False
+        assert unit.printer.gcode.messages == []
+
+    def test_unnamed_lanes_fall_back_to_the_slot_and_this_lane(self):
+        reader, unit = self._rig()
+        reader._sister_blocked_hint(types.SimpleNamespace(), 0)
+        assert unit.printer.gcode.messages == [
+            ("info", "AFC ACE2: couldn't read this lane's RFID, lane slot 0's spool is on the "
+                     "shared reader blocking it. Manually move lane slot 0's spool a little "
+                     "and re-stage this lane, or set this lane's spool id by hand.")]
+
+
 class TestAFCACE2RFIDIsPrinting:
     def test_true_when_printing(self):
         reader, unit = ace2_rfid_rig(printing=True)
@@ -2090,6 +3123,36 @@ class TestAFCACE2RFIDRestoreSister:
             ("feed_filament", {"index": 3, "length": 60.0, "speed": 80.0})]
         assert unit.printer.logger.messages == [
             ("info", "ACE2 RFID: restored sister slot 3 (+60mm) after stage read")]
+
+    def test_no_unit_only_forgets_the_retract(self):
+        reader, unit = ace2_rfid_sister_rig()
+        reader._sister_retracted = (3, 60.0, 80.0)
+        reader.ace2 = None
+        reader._restore_sister()
+        assert reader._sister_retracted is None
+        assert ace2_rfid_moves(unit) == []
+        assert unit.printer.logger.messages == []
+
+    def test_no_link_only_forgets_the_retract(self):
+        reader, unit = ace2_rfid_sister_rig()
+        conn = unit._ace
+        unit._ace = None
+        reader._sister_retracted = (3, 60.0, 80.0)
+        reader._restore_sister()
+        assert reader._sister_retracted is None
+        assert conn.commands == []
+        assert unit.printer.logger.messages == []
+
+    def test_a_failed_refeed_is_logged(self):
+        reader, unit = ace2_rfid_sister_rig()
+        unit._ace.set_reply("feed_filament", RuntimeError("feed jammed"))
+        reader._sister_retracted = (3, 60.0, 80.0)
+        reader._restore_sister()
+        assert reader._sister_retracted is None
+        assert unit.printer.logger.messages == [
+            ("error", "ACE2 RFID: sister restore on slot 3 failed")]
+        assert unit.printer.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: feed jammed")
 
 
 class TestAFCACE2RFIDHandleSisterDomination:
@@ -2215,6 +3278,32 @@ class TestAFCACE2RFIDSafeProbeTeardown:
         assert logger.calls[1][2]["traceback"].splitlines()[-1] == "RuntimeError: wedge"
         assert unit._ace.commands == [("mfrc522_reader_power", {"arg": 0})]
 
+    def test_power_off_can_be_left_on(self):
+        reader, unit = ace2_rfid_rig({"probe_settle": 0.0, "probe_power_off": False,
+                                      "skip_factory_autostage": True})
+        self._probe(reader, unit)
+        reader._safe_probe_teardown()
+        assert reader._probe is None
+        assert unit._ace.commands == []
+        assert unit.printer.logger.messages == [
+            ("debug", "ACE2 RFID teardown: identify NOT restored (config)")]
+
+    def test_a_failed_identify_restore_is_logged(self):
+        reader, unit = ace2_rfid_rig({"probe_settle": 0.0, "restore_identify": True})
+        unit._ace.async_hook = lambda method, params: RuntimeError("enable wedged")
+        self._probe(reader, unit)
+        reader._safe_probe_teardown()
+        logger = unit.printer.logger
+        assert logger.messages == [
+            ("debug", "ACE2 RFID teardown: reader_power(off)..."),
+            ("debug", "ACE2 RFID teardown: reader_power(off) done"),
+            ("debug", "ACE2 RFID teardown: set_rfid_enable(0,on)..."),
+            ("error", "ACE2 RFID: probe re-enable identify failed"),
+            ("debug", "ACE2 RFID teardown: set_rfid_enable(1,on)..."),
+            ("error", "ACE2 RFID: probe re-enable identify failed")]
+        assert logger.calls[3][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: enable wedged")
+
 
 class TestAFCACE2RFIDCmdACERFIDRead:
     def test_cmd_read_error_does_not_propagate(self, monkeypatch):
@@ -2272,6 +3361,15 @@ class TestAFCACE2RFIDCmdACERFIDRead:
         assert gcmd.messages == [("info", "ACE2 RFID: no tag found")]
         assert unit.printer.logger.messages == [("info", "ACE2 RFID: no tag read on slot 3")]
 
+    def test_a_command_error_is_raised_to_the_console(self):
+        reader, unit = ace2_rfid_rig()
+        gcmd = make_gcmd(LANE="nope")
+        with pytest.raises(CommandError) as err:
+            reader.cmd_ACE_RFID_READ(gcmd)
+        assert str(err.value) == "lane 'nope' has no ACE2 reader slot (set lane_slot_map)"
+        assert gcmd.messages == []
+        assert unit.printer.logger.messages == []
+
 
 class TestAFCACE2RFIDCmdACERFIDBlocks:
     def test_bad_blocks_string(self, monkeypatch):
@@ -2318,7 +3416,7 @@ class TestAFCACE2RFIDCmdACERFIDBlocks:
         reader, unit = ace2_rfid_rig()
         tags = Ace2RfidTagScript(monkeypatch, {
             "uid": "aabb", "tag_type": "MifareClassic1k",
-            # block 16: format 0x0201, count 2, second colour as A, B, G, R
+            # block 16: format 0x0201, count 2, second color as A, B, G, R
             "raw_blocks": {5: "112233ff", 16: "01020200ff665544"},
             "filament": {"colors_argb": [0xFF112233, 0xFF445566]}})
         gcmd = make_gcmd(SLOT=1)                         # BLOCKS defaults to 5,16
@@ -2343,7 +3441,7 @@ class TestAFCACE2RFIDCmdACERFIDBlocks:
         reader.cmd_ACE_RFID_BLOCKS(gcmd)
         assert tags.slots == [1]                         # slot 2's reader
         assert tags.calls[0]["dump_blocks"] == (5, 16, 4)
-        # block 5 too short for a colour; block 4 was never read
+        # block 5 too short for a color; block 4 was never read
         assert gcmd.messages == [("info", "\n".join([
             "ACE2 RFID DUMP: uid=cc type=MifareClassic1k",
             "  block16 fmt=0000 color_count=1 second(ABGR bytes)=00000000 -> #000000",
@@ -2351,6 +3449,17 @@ class TestAFCACE2RFIDCmdACERFIDBlocks:
             "  raw block 5: 0a0b0c",
             "  raw block 16: 0000010000000000",
             "  raw block 4: (not read)"]))]
+        assert unit.printer.logger.messages == []
+
+    def test_a_tag_without_raw_blocks_dumps_only_the_header(self, monkeypatch):
+        reader, unit = ace2_rfid_rig()
+        Ace2RfidTagScript(monkeypatch, {"uid": "dd", "tag_type": "NTAG215",
+                                        "filament": {"colors_argb": []}})
+        gcmd = make_gcmd(SLOT=0, BLOCKS="5")
+        reader.cmd_ACE_RFID_BLOCKS(gcmd)
+        assert gcmd.messages == [("info", "\n".join([
+            "ACE2 RFID DUMP: uid=dd type=NTAG215",
+            "  raw block 5: (not read)"]))]
         assert unit.printer.logger.messages == []
 
 
@@ -2579,6 +3688,411 @@ class TestAFCACE2RFIDRescanLane:
         assert unit._operation_active is True
         assert gcmd.messages == []
         assert unit.printer.logger.messages == []
+
+    def test_a_tag_without_a_uid_is_applied_but_not_noted(self, monkeypatch):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        tag = {"uid": None, "tag_type": "MifareClassic1k", "filament": {"type": "PLA"}}
+        runs: List[Tuple[Any, ...]] = []
+        monkeypatch.setattr(reader, "_rescan_run",
+                            lambda *args: runs.append(args[:4]) or (tag, 210.0))
+        applied = Recorder()
+        monkeypatch.setattr(reader, "apply_to_lane", applied)
+        gcmd = make_gcmd(LANE="lane1")
+        reader.rescan_lane("lane1", gcmd)
+        assert runs == [("lane1", 0, 500.0, 25.0)]
+        assert reader._slot_uid == {}
+        assert applied.calls == [((unit.printer.afc.lanes["lane1"], tag), {"gcmd": gcmd})]
+
+
+def ace2_rfid_fail(msg: str) -> StageError:
+    """
+    :param msg: the refusal
+    :return StageError: what the rescan checks raise
+    """
+    return StageError(msg)
+
+
+class TestAFCACE2RFIDRescanTarget:
+    @staticmethod
+    def _refused(reader: AFC_ACE2_RFID, lane_name: str = "lane1") -> str:
+        """
+        :param reader: the reader
+        :param lane_name: the lane asked for
+        :return str: the refusal
+        """
+        with pytest.raises(StageError) as err:
+            reader._rescan_target(lane_name, ace2_rfid_fail)
+        return str(err.value)
+
+    def test_a_staged_idle_lane_is_the_target(self):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        assert reader._rescan_target("lane2", ace2_rfid_fail) == (
+            unit.printer.afc.lanes["lane2"], 1)
+
+    def test_no_unit(self):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        reader.ace2 = None
+        assert self._refused(reader) == "ACE2 not available"
+
+    def test_an_unmapped_lane(self):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        assert self._refused(reader, "ghost") == (
+            "lane 'ghost' has no ACE2 slot (set lane_slot_map)")
+
+    def test_rfid_disabled(self):
+        reader, _, _ = ace2_rfid_rescan_rig({}, {"disable_rfid": True})
+        assert self._refused(reader) == "ACE2 RFID is off for lane1"
+
+    def test_a_lane_left_out_of_the_reader_map(self):
+        reader, _, _ = ace2_rfid_rescan_rig({}, {"lane_slot_map": "lane2:1"})
+        assert self._refused(reader) == "ACE2 RFID is off for lane1"
+
+    def test_a_lane_afc_does_not_know(self):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        del reader.afc.lanes["lane1"]
+        assert self._refused(reader) == "lane1 is not an AFC lane"
+
+    def test_no_afc(self):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        reader.afc = None
+        assert self._refused(reader) == "lane1 is not an AFC lane"
+
+    def test_loaded_to_the_toolhead(self):
+        reader, _, _ = ace2_rfid_rescan_rig({"tool_loaded": True})
+        assert self._refused(reader) == (
+            "lane1 is loaded to the toolhead; unload it before its spool is turned past the "
+            "reader")
+
+    def test_printing(self):
+        reader, _, _ = ace2_rfid_rescan_rig(printing=True)
+        assert self._refused(reader) == (
+            "turning the spool past the reader moves filament; not while printing")
+
+    def test_not_staged(self):
+        reader, _, _ = ace2_rfid_rescan_rig({"load": False})
+        assert self._refused(reader) == (
+            "lane1 is not staged, so there is no filament to turn the spool with")
+
+    def test_no_link(self):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        unit._ace = None
+        assert self._refused(reader) == "ACE serial not connected"
+
+    def test_a_link_that_is_down(self):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        unit._ace.connected = False
+        assert self._refused(reader) == "ACE serial not connected"
+
+    def test_the_unit_is_busy(self):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        unit._operation_active = True
+        assert self._refused(reader) == (
+            "the ACE is loading or unloading; try again when it is done")
+
+
+class TestAFCACE2RFIDRescanDist:
+    def _lane(self, dist_hub: float, initial: float) -> Tuple[AFC_ACE2_RFID, Any]:
+        """
+        :param dist_hub: the lane's dist_hub
+        :param initial: the unit's stage_initial_dist
+        :return tuple: (reader, lane1)
+        """
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        unit.stage_initial_dist = initial
+        lane = unit.printer.afc.lanes["lane1"]
+        lane.dist_hub = dist_hub
+        return reader, lane
+
+    def test_the_asked_distance_fits(self):
+        reader, lane = self._lane(1000.0, 200.0)
+        assert reader._rescan_dist(lane, "lane1", 500.0, ace2_rfid_fail) == 500.0
+
+    def test_capped_to_the_staged_filament_less_the_margin(self):
+        reader, lane = self._lane(300.0, 100.0)
+        assert reader._rescan_dist(lane, "lane1", 500.0, ace2_rfid_fail) == 350.0
+
+    def test_nothing_known_staged_keeps_the_asked_distance(self):
+        reader, lane = self._lane(0.0, 0.0)
+        assert reader._rescan_dist(lane, "lane1", 40.0, ace2_rfid_fail) == 40.0
+
+    def test_too_little_staged_is_refused(self):
+        reader, lane = self._lane(55.0, 0.0)
+        with pytest.raises(StageError) as err:
+            reader._rescan_dist(lane, "lane1", 500.0, ace2_rfid_fail)
+        assert str(err.value) == (
+            "lane1 has too little filament staged to turn its spool past the reader")
+
+
+class TestAFCACE2RFIDRescanRun:
+    TAG = {"uid": "beef", "tag_type": "MifareClassic1k", "filament": {"type": "PLA"}}
+
+    @staticmethod
+    def _script(monkeypatch: pytest.MonkeyPatch, reader: AFC_ACE2_RFID, seen: Optional[float],
+                found: Tuple[Optional[dict], float]) -> List[Tuple[int, float]]:
+        """
+        Replace the moves, the pass and the seek.
+
+        :param monkeypatch: the test's monkeypatch
+        :param reader: the reader
+        :param seen: what the pass reports
+        :param found: what the seek returns
+        :return list: (slot, mm) of each move asked for
+        """
+        moves: List[Tuple[int, float]] = []
+        monkeypatch.setattr(reader, "_rescan_move",
+                            lambda slot, mm, gcmd: moves.append((slot, mm)) or (0.0, 0.0))
+        monkeypatch.setattr(reader, "_rescan_pass", lambda *args: seen)
+        monkeypatch.setattr(reader, "_rescan_seek", lambda *args, **kwargs: found)
+        return moves
+
+    def test_a_tag_seen_at_the_end_of_the_feed_is_read_without_winding_back(
+            self, monkeypatch):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        moves = self._script(monkeypatch, reader, 500.0, (self.TAG, -5.0))
+        assert reader._rescan_run("lane1", 0, 500.0, 25.0, "callback") == (self.TAG, 500.0)
+        assert moves == [(0, -500.0), (0, 5.0)]
+        assert unit._operation_active is False
+        assert ace2_rfid_sent(unit) == [
+            ("stop_feed_assist", {"index": 0}),
+            ("stop_feed_assist", {"index": 1}),
+            ("set_rfid_enable", {"index": 0, "enable": False}),
+            ("set_rfid_enable", {"index": 1, "enable": False}),
+            ("mfrc522_reader_power", {"arg": 1}),
+            ("mfrc522_reader_power", {"arg": 0}),
+            ("set_rfid_enable", {"index": 0, "enable": True}),
+            ("set_rfid_enable", {"index": 1, "enable": True})]
+        assert unit.printer.logger.messages == ace2_rfid_rescan_logs(
+            "tag went past ~500mm into the 500mm feed; winding back 0mm to it")
+
+    def test_identify_stays_off_when_the_unit_stages(self, monkeypatch):
+        reader, unit, _ = ace2_rfid_rescan_rig(values={"skip_factory_autostage": True})
+        moves = self._script(monkeypatch, reader, None, (None, 0.0))
+        assert reader._rescan_run("lane1", 0, 500.0, 25.0, "callback") == (None, None)
+        assert moves == [(0, -500.0)]
+        assert ace2_rfid_sent(unit)[-1] == ("mfrc522_reader_power", {"arg": 0})
+        assert [c for c in ace2_rfid_sent(unit) if c[0] == "set_rfid_enable"] == [
+            ("set_rfid_enable", {"index": 0, "enable": False}),
+            ("set_rfid_enable", {"index": 1, "enable": False})]
+
+    def test_a_failed_identify_restore_is_ignored(self, monkeypatch):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        self._script(monkeypatch, reader, None, (None, 0.0))
+        unit._ace.async_hook = lambda method, params: (
+            RuntimeError("enable wedged") if params.get("enable") is True else None)
+        assert reader._rescan_run("lane1", 0, 500.0, 25.0, "callback") == (None, None)
+        assert unit._operation_active is False
+        assert unit.printer.logger.messages == ace2_rfid_assist_off(0, 1) + [
+            ("debug", "ACE2 RFID: feed assist restored on slot 0"),
+            ("debug", "ACE2 RFID: feed assist restored on slot 1")]
+
+
+class TestAFCACE2RFIDRescanMove:
+    Cmd = ace2_rfid_module._StageCmd
+
+    def test_a_feed_runs_to_completion(self):
+        reader, unit, motion = ace2_rfid_rescan_rig()
+        t_start, t_end = reader._rescan_move(0, 100.0, self.Cmd, speed=50.0)
+        assert motion.pos(0) == pytest.approx(100.0)
+        # 100mm at 50mm/s, give or take the 0.05s polls
+        assert t_end - t_start == pytest.approx(2.0, abs=0.15)
+        assert ace2_rfid_moves(unit) == [
+            ("feed_filament", {"index": 0, "length": 100.0, "speed": 50.0})]
+
+    def test_without_a_speed_the_units_speeds_are_used(self):
+        reader, unit, motion = ace2_rfid_rescan_rig()
+        unit.retract_speed, unit.feed_speed = 40.0, 60.0
+        reader._rescan_move(0, -20.0, self.Cmd)
+        reader._rescan_move(0, 20.0, self.Cmd)
+        assert motion.pos(0) == pytest.approx(0.0)
+        assert ace2_rfid_moves(unit) == [
+            ("unwind_filament", {"index": 0, "length": 20.0, "speed": 40.0, "mode": "normal"}),
+            ("feed_filament", {"index": 0, "length": 20.0, "speed": 60.0})]
+
+    @pytest.mark.parametrize("mm,method,what", [(-30.0, "unwind_filament", "wind back"),
+                                                (30.0, "feed_filament", "feed")])
+    def test_a_refused_move_raises(self, mm, method, what):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        unit._ace.set_reply(method, RuntimeError("jammed"))
+        with pytest.raises(StageError) as err:
+            reader._rescan_move(0, mm, self.Cmd, speed=30.0)
+        assert str(err.value) == f"ACE2 RFID: the 30mm {what} was refused: jammed"
+
+    def test_unreadable_status_until_the_deadline_raises(self):
+        reader, unit, _ = ace2_rfid_rescan_rig()
+        unit._ace.set_reply("get_status", RuntimeError("garbled"))
+        start = reader.reactor.now
+        with pytest.raises(StageError) as err:
+            reader._rescan_move(0, 30.0, self.Cmd, speed=30.0)
+        assert str(err.value) == (
+            "ACE2 RFID: the 30mm feed on slot 0 was not seen to run to completion, so the "
+            "lane's position is unknown; check it before loading")
+        # 1s of feeding at 30mm/s, 1.5 times that plus 15s
+        assert reader.reactor.now - start >= 1.5 + 15.0
+
+    def test_a_short_move_never_seen_busy_counts_as_done(self):
+        reader, unit, motion = ace2_rfid_rescan_rig()
+        motion.start_delay = 1000.0
+        start = reader.reactor.now
+        t_start, t_end = reader._rescan_move(0, 20.0, self.Cmd, speed=25.0)
+        assert t_start == t_end
+        # past the 3s departure timeout plus 3s
+        assert t_end - start > 6.0
+
+
+class TestAFCACE2RFIDRescanPass:
+    @staticmethod
+    def _rig(monkeypatch: pytest.MonkeyPatch, polls: List[Tuple[float, Optional[str]]],
+             window: Tuple[float, float]) -> Tuple[AFC_ACE2_RFID, List[str]]:
+        """
+        Replace the move with polls at set times, each seeing a UID or none.
+
+        :param monkeypatch: the test's monkeypatch
+        :param polls: (clock, UID in the field) per poll
+        :param window: the (start, end) the move reports
+        :return tuple: (reader, the log)
+        """
+        reader, _, _ = ace2_rfid_rescan_rig()
+        field: List[Optional[str]] = []
+
+        def move(slot: int, mm: float, gcmd: Any, speed: Optional[float] = None,
+                 poll: Optional[Callable[[], None]] = None) -> Tuple[float, float]:
+            for when, uid in polls:
+                reader.reactor.now = when
+                field[:] = [uid]
+                poll()
+            return window
+
+        monkeypatch.setattr(reader, "_rescan_move", move)
+        monkeypatch.setattr(reader, "_probe_uid", lambda link: field[0])
+        return reader, []
+
+    def test_the_middle_of_the_last_pass_is_where_the_tag_is(self, monkeypatch):
+        polls = [(99.0, "beef"), (101.0, "beef"), (101.1, "beef"), (103.0, "beef"),
+                 (103.1, "cafe"), (103.2, "beef"), (106.0, "beef")]
+        reader, log = self._rig(monkeypatch, polls, (100.0, 105.0))
+        seen = reader._rescan_pass(0, None, 500.0, 25.0, lambda uid: uid == "cafe",
+                                   log.append, ace2_rfid_module._StageCmd)
+        # the last run is 103.0 to 103.2 (cafe excluded), centered 3.1s into a 5s move
+        assert seen == pytest.approx(310.0)
+        assert log == []
+
+    def test_no_sighting_in_the_move_reports_none(self, monkeypatch):
+        reader, log = self._rig(monkeypatch, [(99.0, "beef"), (102.0, None)], (100.0, 105.0))
+        assert reader._rescan_pass(0, None, 500.0, 25.0, None, log.append,
+                                   ace2_rfid_module._StageCmd) is None
+        assert log == ["no tag went past in 500mm"]
+
+
+class TestAFCACE2RFIDRescanSeek:
+    TAG = {"uid": "beef", "tag_type": "MifareClassic1k", "filament": {"type": "PLA"}}
+
+    @staticmethod
+    def _moves(monkeypatch: pytest.MonkeyPatch, reader: AFC_ACE2_RFID
+               ) -> List[Tuple[int, float]]:
+        """
+        :param monkeypatch: the test's monkeypatch
+        :param reader: the reader
+        :return list: (slot, mm) of each move asked for
+        """
+        moves: List[Tuple[int, float]] = []
+        monkeypatch.setattr(reader, "_rescan_move",
+                            lambda slot, mm, gcmd: moves.append((slot, mm)) or (0.0, 0.0))
+        return moves
+
+    def test_a_tag_at_rest_reads_where_it_was_aimed(self, monkeypatch):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        link = reader._new_link(0, power_index=0)
+        moves = self._moves(monkeypatch, reader)
+        Ace2RfidTagScript(monkeypatch, self.TAG)
+        log: List[str] = []
+        assert reader._rescan_seek(0, link, -100.0, None, log.append, "callback") == (
+            self.TAG, -100.0)
+        assert moves == []
+        assert log == []
+
+    def test_a_read_error_moves_on_and_a_later_read_is_logged(self, monkeypatch):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        link = reader._new_link(0, power_index=0)
+        moves = self._moves(monkeypatch, reader)
+        Ace2RfidTagScript(monkeypatch, RuntimeError("crc"), None, self.TAG)
+        log: List[str] = []
+        assert reader._rescan_seek(0, link, -100.0, None, log.append, "callback") == (
+            self.TAG, -95.0)
+        # 5mm back first, then 5mm forward of the aim
+        assert moves == [(0, -5.0), (0, 10.0)]
+        assert log == ["read the tag +5mm from where it was seen"]
+
+    def test_the_search_never_feeds_past_where_the_lane_started(self, monkeypatch):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        link = reader._new_link(0, power_index=0)
+        moves = self._moves(monkeypatch, reader)
+        Ace2RfidTagScript(monkeypatch, None)
+        log: List[str] = []
+        assert reader._rescan_seek(0, link, 0.0, None, log.append, "callback") == (None, -30.0)
+        # only the steps behind the aim: -5, -10, ... -30, each 5mm further back
+        assert moves == [(0, -5.0)] * 6
+        assert log == ["the tag was seen going past but did not read at rest"]
+
+    def test_a_uid_is_enough_when_no_decode_is_needed(self, monkeypatch):
+        reader, _, _ = ace2_rfid_rescan_rig()
+        link = reader._new_link(0, power_index=0)
+        self._moves(monkeypatch, reader)
+        blank = {"uid": "beef", "tag_type": "MifareClassic1k", "filament": None}
+        Ace2RfidTagScript(monkeypatch, blank)
+        assert reader._rescan_seek(0, link, -50.0, None, [].append, "callback",
+                                   need_decode=False) == (blank, -50.0)
+
+
+class TestAFCACE2RFIDScanInBackground:
+    @staticmethod
+    def _rig(monkeypatch: pytest.MonkeyPatch, result: Any) -> Tuple[AFC_ACE2_RFID, afcACE2]:
+        """
+        :param monkeypatch: the test's monkeypatch
+        :param result: what scan_lane returns, or an exception it raises
+        :return tuple: (reader, unit) with the scan marked running
+        """
+        reader, unit = ace2_rfid_rig({"lane_slot_map": "scan_lane:0"},
+                                     lanes=[LaneSpec("scan_lane", prep=True)])
+
+        def scan(lane_name: str, seconds: float, gcmd: Any) -> Any:
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        monkeypatch.setattr(reader, "scan_lane", scan)
+        reader._scan_running = True
+        unit.printer.gcode.messages.clear()
+        return reader, unit
+
+    def test_reports_the_staged_spool(self, monkeypatch):
+        reader, unit = self._rig(monkeypatch, {"uid": "abcd", "filament": {"type": "PLA"}})
+        reader.afc.spool.next_spool_id = 42
+        reader._scan_in_background("scan_lane", 5.0, gcmd="callback")
+        assert reader._scan_running is False
+        assert unit.printer.gcode.messages == [
+            ("info", "ACE2 RFID scan: staged next spool from scan_lane, uid=abcd type=PLA "
+                     "(spool #42)")]
+
+    def test_without_afc_or_filament_reports_the_bare_tag(self, monkeypatch):
+        reader, unit = self._rig(monkeypatch, {"uid": "abcd", "filament": None})
+        reader.afc = None
+        reader._scan_in_background("scan_lane", 5.0, gcmd="callback")
+        assert unit.printer.gcode.messages == [
+            ("info", "ACE2 RFID scan: staged next spool from scan_lane, uid=abcd type=")]
+
+    def test_no_tag_is_reported(self, monkeypatch):
+        reader, unit = self._rig(monkeypatch, None)
+        reader._scan_in_background("scan_lane", 5.0, gcmd="callback")
+        assert reader._scan_running is False
+        assert unit.printer.gcode.messages == [
+            ("info", "ACE2 RFID scan: no tag found on scan_lane")]
+
+    def test_even_a_command_error_is_reported_not_raised(self, monkeypatch):
+        reader, unit = self._rig(monkeypatch, CommandError("lane gone"))
+        reader._scan_in_background("scan_lane", 5.0, gcmd="callback")
+        assert reader._scan_running is False
+        assert unit.printer.gcode.messages == [("info", "ACE2 RFID scan: error: lane gone")]
+        assert unit.printer.logger.messages == [("error", "ACE2 RFID scan failed")]
 
 
 class TestAFCACE2RFIDStageWriteAround:
@@ -2910,44 +4424,89 @@ class TestAttach:
         assert (one.ace2_name, two.ace2_name) == ("AFC_ACE2 Ace2_1", "AFC_ACE2 Ace2_2")
 
 
-class TestAFCACE2RFIDUntaggedDefaults:
-    def _rig(self):
-        reader, unit = ace2_rfid_rig(lanes=["lane0"])
-        reader.afc.default_material_type = "PLA"
-        lane = reader.afc.lanes["lane0"]
-        lane.material = ""
-        return reader, unit, lane
+class TestAFCACE2RFIDApplyUntaggedDefaults:
+    @staticmethod
+    def _loose_lane(**fields: Any) -> types.SimpleNamespace:
+        """
+        A lane AFC does not know, with no material or color.
 
-    def test_defaults_fill_an_empty_lane(self):
-        reader, _, lane = self._rig()
+        :param fields: more lane attributes
+        :return SimpleNamespace: the lane
+        """
+        return types.SimpleNamespace(name="loose", material="", color="", extruder_temp=None,
+                                     bed_temp=None, **fields)
+
+    def test_defaults_fill_an_empty_lane(self, monkeypatch):
+        reader, unit, lane = ace2_rfid_untagged_rig()
+        lit = Recorder()
+        monkeypatch.setattr(unit, "lane_illuminate_spool", lit)
         reader._apply_untagged_defaults(lane)
         assert lane.material == "PLA"
+        assert lit.calls == [((lane,), {})]
+        assert reader.afc.save_vars.call_count == 1
+        assert reader.logger.messages == [
+            ("info", "ACE2 RFID: lane0 has no readable tag; AFC defaults applied "
+                     "(material PLA, color #ffffff)")]
 
     def test_defaults_never_overwrite(self):
-        reader, _, lane = self._rig()
+        reader, _, lane = ace2_rfid_untagged_rig()
         lane.material = "PETG"
         reader._apply_untagged_defaults("lane0")
         assert lane.material == "PETG"
+        assert reader.afc.save_vars.call_count == 0
+        assert reader.logger.messages == []
 
-    def test_auto_read_with_no_tag_applies_defaults(self, monkeypatch):
-        reader, _, lane = self._rig()
-        monkeypatch.setattr(reader, "read_lane", lambda name, gcmd: None)
-        reader._auto_read("lane0", gcmd="callback")
-        assert lane.material == "PLA"
-
-    def test_auto_read_of_an_undecodable_tag_applies_defaults(self, monkeypatch):
-        reader, _, lane = self._rig()
-        monkeypatch.setattr(reader, "read_lane",
-                            lambda name, gcmd: {"uid": "04a1b2c3", "filament": None})
-        reader._auto_read("lane0", gcmd="callback")
-        assert lane.material == "PLA"
-
-    def test_a_decoded_tag_gets_no_defaults(self, monkeypatch):
-        reader, _, lane = self._rig()
-        monkeypatch.setattr(reader, "read_lane",
-                            lambda name, gcmd: {"uid": "04a1b2c3", "filament": {"type": "ABS"}})
-        reader._auto_read("lane0", gcmd="callback")
+    def test_no_afc_does_nothing(self):
+        reader, _, lane = ace2_rfid_untagged_rig()
+        afc = reader.afc
+        reader.afc = None
+        reader._apply_untagged_defaults(lane)
         assert lane.material == ""
+        assert afc.save_vars.call_count == 0
+        assert reader.logger.messages == []
+
+    def test_an_unknown_lane_name_does_nothing(self):
+        reader, _, lane = ace2_rfid_untagged_rig()
+        reader._apply_untagged_defaults("ghost")
+        assert lane.material == ""
+        assert reader.afc.save_vars.call_count == 0
+        assert reader.logger.messages == []
+
+    def test_a_lane_afc_does_not_know_is_filled_as_given(self):
+        reader, _, _ = ace2_rfid_untagged_rig()
+        lane = self._loose_lane(unit_obj=None)
+        reader._apply_untagged_defaults(lane)
+        assert lane.material == "PLA"
+        assert reader.afc.save_vars.call_count == 1
+        assert reader.logger.messages == [
+            ("info", "ACE2 RFID: loose has no readable tag; AFC defaults applied "
+                     "(material PLA, color -)")]
+
+    def test_an_afc_without_lanes_fills_the_lane_given(self):
+        reader, _, _ = ace2_rfid_untagged_rig()
+        reader.afc = types.SimpleNamespace(default_material_type="ABS", default_color="#00ff00",
+                                           save_vars=Recorder())
+        lane = self._loose_lane(unit_obj=types.SimpleNamespace())
+        reader._apply_untagged_defaults(lane)
+        assert (lane.material, lane.color) == ("ABS", "#00ff00")
+        assert reader.afc.save_vars.call_count == 1
+        assert reader.logger.messages == [
+            ("info", "ACE2 RFID: loose has no readable tag; AFC defaults applied "
+                     "(material ABS, color #00ff00)")]
+
+    def test_a_failure_is_logged(self, monkeypatch):
+        reader, _, lane = ace2_rfid_untagged_rig()
+
+        def broken(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("defaults broke")
+
+        monkeypatch.setattr(ace2_rfid_module, "apply_filament_defaults", broken)
+        reader._apply_untagged_defaults(lane)
+        assert lane.material == ""
+        assert reader.afc.save_vars.call_count == 0
+        assert reader.logger.messages == [("error", "ACE2 RFID: applying defaults failed")]
+        assert reader.logger.calls[0][2]["traceback"].splitlines()[-1] == (
+            "RuntimeError: defaults broke")
 
 
 def _exec_ace2_rfid_with_blocked_import(monkeypatch: pytest.MonkeyPatch, blocked: str) -> None:

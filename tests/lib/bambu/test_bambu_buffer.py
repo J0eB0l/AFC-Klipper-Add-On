@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
 
+import afc_lib.bambu.buffer as bambu_buffer_mod
 from afc_lib.bambu.buffer import AFCBambuBuffer
 from extras.AFC_buffer import AFCFPSBuffer
 from extras.AFC_lane import AFCLaneState
@@ -198,6 +201,31 @@ BAMBU_GATE_NO_ODOMETER = (
     "Bambu_AMS_Buffer: no Bambu unit on this buffer reports an odometer, so a "
     "load is being judged on buffer pressure alone. Bowden friction can read "
     "as filament that way. Set odom_required: True to refuse instead.")
+
+
+class TestModuleImport:
+    @staticmethod
+    def _load_without(monkeypatch: pytest.MonkeyPatch, missing: str) -> BaseException:
+        """Load a second copy of the module with one import unavailable; return its error."""
+        monkeypatch.setitem(sys.modules, missing, None)
+        spec = importlib.util.spec_from_file_location("bambu_buffer_copy",
+                                                      bambu_buffer_mod.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with pytest.raises(Exception) as raised:
+            spec.loader.exec_module(module)
+        return raised.value
+
+    def test_a_missing_afc_buffer_is_a_config_error(self, monkeypatch):
+        error = self._load_without(monkeypatch, "extras.AFC_buffer")
+        assert type(error).__name__ == "Error"
+        assert str(error).startswith(
+            "Error when trying to import AFC_buffer.AFCFPSBuffer\nTraceback")
+
+    def test_a_missing_afc_lane_is_a_config_error(self, monkeypatch):
+        error = self._load_without(monkeypatch, "extras.AFC_lane")
+        assert type(error).__name__ == "Error"
+        assert str(error).startswith(
+            "Error when trying to import AFC_lane.AFCLaneState\nTraceback")
 
 
 class TestAFCBambuBufferInit:
@@ -603,6 +631,46 @@ class TestAFCBambuBufferUpdateOdom:
         assert buf.logger.messages == []
 
 
+class TestAFCBambuBufferSampleTime:
+    def test_a_list_is_timed_by_its_last_sample(self):
+        buf, _units = make_bambu_gate_buffer()
+        assert buf._sample_time([(1.5, 0.2), (1.75, 0.3)], None) == 1.75
+
+    def test_an_empty_list_takes_the_reactor_clock(self, monkeypatch):
+        buf, _units = make_bambu_gate_buffer()
+        monkeypatch.setattr(buf.reactor, "monotonic", lambda: 42.5)
+        assert buf._sample_time([], None) == 42.5
+
+    def test_a_bare_value_takes_the_reactor_clock(self, monkeypatch):
+        # Called as (value,): read_time holds the reading, not a time.
+        buf, _units = make_bambu_gate_buffer()
+        monkeypatch.setattr(buf.reactor, "monotonic", lambda: 42.5)
+        assert buf._sample_time(0.94, None) == 42.5
+
+    def test_a_time_with_its_value(self):
+        buf, _units = make_bambu_gate_buffer()
+        assert buf._sample_time(7, 0.94) == 7.0
+
+
+class TestAFCBambuBufferOdomStillFor:
+    def test_no_movement_seen_yet(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf._now_t = 12.0
+        assert buf._odom_still_for() == 0.0
+
+    def test_seconds_since_the_last_move(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf._last_move_t = 10.25
+        buf._now_t = 12.0
+        assert buf._odom_still_for() == 1.75
+
+    def test_a_move_stamped_after_now_reads_zero(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf._last_move_t = 12.0
+        buf._now_t = 11.5
+        assert buf._odom_still_for() == 0.0
+
+
 class TestAFCBambuBufferOdomConfirms:
     """_odom_confirms: whether the odometer agrees the filament stopped at the gears."""
 
@@ -750,6 +818,54 @@ class TestAFCBambuBufferOdomConfirms:
         assert t == 15.75
         assert buf._odom_confirms() is True
         assert buf.logger.messages == [BAMBU_GATE_NO_ODOMETER]
+
+
+class TestAFCBambuBufferBindWaitStart:
+    def test_before_any_sample(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf._prep_seen_t = 3.0
+        assert buf._bind_wait_start() is None
+
+    def test_before_prep_has_run(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf._first_sample_t = 3.0
+        assert buf._bind_wait_start() is None
+
+    def test_prep_after_the_first_sample(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf._first_sample_t = 0.25
+        buf._prep_seen_t = 4.0
+        assert buf._bind_wait_start() == 4.0
+
+    def test_prep_before_the_first_sample(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf._first_sample_t = 2.5
+        buf._prep_seen_t = 1.0
+        assert buf._bind_wait_start() == 2.5
+
+
+class TestAFCBambuBufferResetGate:
+    def test_forgets_the_gate_and_keeps_the_boot_state(self):
+        buf, (unit,) = make_bambu_gate_buffer()
+        buf._odom_units = [unit]
+        buf._odom_prev = {"Bambu_AMS_1": 2545.0}
+        buf._last_move_t = 10.0
+        buf._odom_moved = True
+        buf._gate_latched = True
+        buf._tension_since = 11.0
+        buf._compressed_since = 8.5
+        buf._first_sample_t = 0.25
+        buf._record_checked = True
+
+        buf._reset_gate()
+
+        assert (buf._odom_prev, buf._last_move_t, buf._odom_moved, buf._gate_latched,
+                buf._tension_since, buf._compressed_since) == ({}, None, False, False,
+                                                               None, None)
+        assert buf._odom_units == [unit]
+        assert buf._first_sample_t == 0.25
+        assert buf._record_checked is True
+        assert buf.logger.messages == []
 
 
 class TestAFCBambuBufferAdcCallback:
@@ -1501,6 +1617,87 @@ class TestAFCBambuBufferAdcCallback:
         assert buf.logger.messages == [BAMBU_GATE_LOAD3_DETECTED]
 
 
+class TestAFCBambuBufferAdoptRecordedLoad:
+    @staticmethod
+    def _buffer(*lanes: BambuGateLane) -> AFCBambuBuffer:
+        """A buffer one sample into its life, at 0.81, with the given lanes."""
+        buf, _units = make_bambu_gate_buffer()
+        buf.lanes = {lane.name: lane for lane in lanes}
+        buf._first_sample_t = 0.25
+        buf._now_t = 0.25
+        buf.fps_value = 0.94
+        buf.smoothed_fps = 0.81
+        return buf
+
+    def test_a_loaded_lane_the_buffer_agrees_with_is_adopted(self):
+        buf = self._buffer(BambuGateLane("lane28", tool_loaded=True),
+                           BambuGateLane("lane29", tool_loaded=True), BambuGateLane("lane30"))
+        buf._adopt_recorded_load()
+        assert buf._gate_latched is True
+        assert buf._record_checked is True
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: adopting lane28, lane29 as loaded at the toolhead from "
+            "AFC's own record, buffer agreeing at 0.81")]
+
+    def test_a_raw_reading_at_max_tension_refuses_it(self):
+        buf = self._buffer(BambuGateLane("lane28", tool_loaded=True))
+        buf.fps_value = 0.1
+        buf._adopt_recorded_load()
+        assert buf._gate_latched is False
+        assert buf._record_checked is True
+        assert buf.logger.messages == [(
+            "warning",
+            "Bambu_AMS_Buffer: AFC records lane28 loaded to the toolhead, but the "
+            "buffer is at max tension (0.10), which is what an empty path reads "
+            "like. Not adopting it -- the next load will settle this.")]
+
+    def test_no_loaded_lane_inside_the_window_asks_again_later(self):
+        buf = self._buffer(BambuGateLane("lane28"))
+        buf._now_t = buf._first_sample_t + buf.record_check_seconds - 0.25
+        buf._adopt_recorded_load()
+        assert buf._record_checked is False
+        assert buf._gate_latched is False
+        assert buf.logger.messages == []
+
+    def test_no_loaded_lane_once_the_window_has_passed_stops_asking(self):
+        buf = self._buffer(BambuGateLane("lane28"))
+        buf._now_t = buf._first_sample_t + buf.record_check_seconds
+        buf._adopt_recorded_load()
+        assert buf._record_checked is True
+        assert buf._gate_latched is False
+        assert buf.logger.messages == []
+
+    def test_no_lanes_at_all(self):
+        buf = self._buffer()
+        buf.lanes = None
+        buf._adopt_recorded_load()
+        assert buf._record_checked is False
+        assert buf._gate_latched is False
+
+    def test_not_asked_again_once_checked(self):
+        buf = self._buffer(BambuGateLane("lane28", tool_loaded=True))
+        buf._record_checked = True
+        buf._adopt_recorded_load()
+        assert buf._gate_latched is False
+        assert buf.logger.messages == []
+
+    def test_not_asked_while_the_gate_is_latched(self):
+        buf = self._buffer(BambuGateLane("lane28", tool_loaded=True))
+        buf._gate_latched = True
+        buf._adopt_recorded_load()
+        assert buf._record_checked is False
+        assert buf.logger.messages == []
+
+    def test_not_asked_before_the_first_sample(self):
+        buf = self._buffer(BambuGateLane("lane28", tool_loaded=True))
+        buf._first_sample_t = None
+        buf._adopt_recorded_load()
+        assert buf._record_checked is False
+        assert buf._gate_latched is False
+        assert buf.logger.messages == []
+
+
 class TestAFCBambuBufferRestingLoad:
     """_resting_load: whether a still, steadily compressed buffer means filament is held."""
 
@@ -1575,6 +1772,130 @@ class TestAFCBambuBufferRestingLoad:
         assert settled._resting_load() is True
         assert recent.logger.messages == []
         assert settled.logger.messages == []
+
+
+class TestAFCBambuBufferUnloading:
+    def test_a_lane_mid_unload(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf.lanes = {"lane28": BambuGateLane("lane28"),
+                     "lane29": BambuGateLane("lane29",
+                                             status=AFCLaneState.TOOL_UNLOADING)}
+        assert buf._unloading() is True
+
+    def test_no_lane_unloading(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf.lanes = {"lane28": BambuGateLane("lane28", status=AFCLaneState.TOOLED)}
+        assert buf._unloading() is False
+
+    def test_no_lanes(self):
+        buf, _units = make_bambu_gate_buffer()
+        buf.lanes = None
+        assert buf._unloading() is False
+
+
+class TestAFCBambuBufferLogDetection:
+    @staticmethod
+    def _buffer() -> AFCBambuBuffer:
+        """A buffer whose unit last read 2545 mm, still for 0.5 s at 10.25."""
+        buf, (unit,) = make_bambu_gate_buffer()
+        unit.odom_m = 2.545
+        buf._odom_prev = {"Bambu_AMS_1": 2545.0}
+        buf._now_t = 10.25
+        buf._last_move_t = 9.75
+        buf.fps_value = 0.94
+        buf.smoothed_fps = 0.935
+        return buf
+
+    def test_the_odometer_decided_it(self):
+        buf = self._buffer()
+        buf._log_detection(10.25)
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
+            "odometer still for 0.50s [Bambu_AMS_1=2545.0mm]")]
+
+    def test_a_resting_compressed_buffer_decided_it(self):
+        buf = self._buffer()
+        buf._compressed_since = 7.0
+        buf._log_detection(10.25, resting=True)
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
+            "filament already at the gears (resting, compressed for 3.2s) "
+            "[Bambu_AMS_1=2545.0mm]")]
+
+    def test_resting_without_a_compression_time_names_the_odometer(self):
+        buf = self._buffer()
+        buf._compressed_since = None
+        buf._log_detection(10.25, resting=True)
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
+            "odometer still for 0.50s [Bambu_AMS_1=2545.0mm]")]
+
+    def test_a_unit_with_no_reading_shows_nan(self):
+        buf = self._buffer()
+        buf._odom_prev = {}
+        buf._log_detection(10.25)
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
+            "odometer still for 0.50s [Bambu_AMS_1=nanmm]")]
+
+    def test_a_line_that_cannot_be_built_is_dropped(self):
+        buf = self._buffer()
+        buf.fps_value = None
+        buf._log_detection(10.25)
+        assert buf.logger.messages == []
+
+
+class TestAFCBambuBufferHoldLatched:
+    @staticmethod
+    def _buffer(smoothed: float, now: float = 12.0) -> AFCBambuBuffer:
+        """A latched buffer at the given smoothed reading and time."""
+        buf, _units = make_bambu_gate_buffer()
+        buf._gate_latched = True
+        buf.advance_state = False
+        buf.smoothed_fps = smoothed
+        buf._now_t = now
+        return buf
+
+    def test_compressed_keeps_the_load_and_no_tension_count(self):
+        buf = self._buffer(0.6)
+        buf._tension_since = 11.0
+        buf._hold_latched()
+        assert buf._tension_since is None
+        assert buf.advance_state is True
+        assert buf._gate_latched is True
+        assert buf.logger.messages == []
+
+    def test_max_tension_starts_the_count(self):
+        buf = self._buffer(0.1)
+        buf._hold_latched()
+        assert buf._tension_since == 12.0
+        assert buf.advance_state is True
+        assert buf._gate_latched is True
+
+    def test_max_tension_short_of_the_confirm_time_keeps_the_load(self):
+        buf = self._buffer(0.05)
+        buf._tension_since = 12.0 - buf.unload_confirm_seconds + 0.25
+        buf._hold_latched()
+        assert buf._tension_since == 10.25
+        assert buf.advance_state is True
+        assert buf._gate_latched is True
+        assert buf.logger.messages == []
+
+    def test_max_tension_for_the_confirm_time_releases_the_latch(self):
+        buf = self._buffer(0.05)
+        buf._tension_since = 12.0 - buf.unload_confirm_seconds
+        buf._hold_latched()
+        assert buf._gate_latched is False
+        assert buf._tension_since is None
+        assert buf.advance_state is False
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: buffer has been at max tension for 2.0s, releasing "
+            "the load latch")]
 
 
 class TestAFCBambuBufferBufferTriggered:

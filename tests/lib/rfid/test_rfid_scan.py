@@ -131,24 +131,89 @@ class TestScanPlan:
         unit = _unit(unit_read=PlanReader(["lane1"], "UNIT"))
         assert scan_plan(_lane("lane1", unit)) == ("UNIT", True)
 
+    def test_neither_covering_the_lane_is_none(self) -> None:
+        unit = _unit(rfid=PlanReader([]), unit_read=PlanReader([]))
+        assert scan_plan(_lane("lane1", unit)) is None
+
     def test_no_reader(self) -> None:
         assert scan_plan(_lane("lane1", _unit())) is None
         assert scan_plan(_lane("lane1", None)) is None
 
+    def test_a_lane_without_a_unit_attribute_is_none(self) -> None:
+        assert scan_plan(SimpleNamespace(name="lane1")) is None
+
+
+class TestAFCUnitRFIDScanCommand:
     def test_base_coordinator_covers_nothing(self) -> None:
         assert AFCUnitRFID().scan_command(_lane("lane1")) is None
 
 
-class TestRfidScanObject:
-    """The AFC_RFID_scan object: its status and the added readers."""
-
-    def test_register_makes_one_object_and_one_command(self) -> None:
+class TestRfidScanInit:
+    def test_registers_the_scan_command(self) -> None:
         printer = ScanPrinter()
-        scan = register(printer)
-        assert register(printer) is scan
-        assert printer.objects[OBJECT_NAME] is scan
-        assert list(printer.objects["gcode"].commands) == ["AFC_RFID_SCAN"]
+        scan = RfidScan(printer)
+        assert scan.printer is printer
+        assert scan._readers == []
+        assert scan.gcode is printer.objects["gcode"]
+        assert printer.objects["gcode"].commands == {"AFC_RFID_SCAN": scan.cmd_AFC_RFID_SCAN}
 
+
+class TestRfidScanAddReader:
+    def test_a_reader_is_added_once(self) -> None:
+        scan, _ = _scan()
+        reader = PlanReader(["lane1"])
+        scan.add_reader(reader)
+        scan.add_reader(reader)
+        assert scan._readers == [reader]
+
+    def test_readers_keep_the_order_they_were_added(self) -> None:
+        scan, _ = _scan()
+        first, second = PlanReader(["lane1"]), PlanReader(["lane2"])
+        scan.add_reader(first)
+        scan.add_reader(second)
+        assert scan._readers == [first, second]
+
+
+class TestRfidScanPlan:
+    def test_unit_reader_wins_over_an_added_reader(self) -> None:
+        lane = _lane("lane1", _unit(rfid=PlanReader(["lane1"], "BT_READ")))
+        scan, _ = _scan(lane)
+        scan.add_reader(PlanReader(["lane1"], "U1"))
+        assert scan.plan(lane) == ("BT_READ", True)
+
+    def test_the_first_added_reader_covering_the_lane_reads(self) -> None:
+        lane = _lane("lane1", _unit())
+        scan, _ = _scan(lane)
+        scan.add_reader(PlanReader(["lane2"], "OTHER"))
+        scan.add_reader(PlanReader(["lane1"], "U1", ready=False))
+        scan.add_reader(PlanReader(["lane1"], "LATER"))
+        assert scan.plan(lane) == ("U1", False)
+
+    def test_no_reader_covering_the_lane_is_none(self) -> None:
+        lane = _lane("lane1", _unit())
+        scan, _ = _scan(lane)
+        scan.add_reader(PlanReader(["lane2"], "OTHER"))
+        assert scan.plan(lane) is None
+
+
+class TestRfidScanLanes:
+    def test_afcs_lanes_by_name(self) -> None:
+        lane = _lane("lane1")
+        scan, _ = _scan(lane)
+        assert scan._lanes() == {"lane1": lane}
+
+    def test_without_afc_is_empty(self) -> None:
+        printer = ScanPrinter()
+        del printer.objects["AFC"]
+        assert register(printer)._lanes() == {}
+
+    def test_afc_without_lanes_is_empty(self) -> None:
+        scan, printer = _scan()
+        printer.afc.lanes = None
+        assert scan._lanes() == {}
+
+
+class TestRfidScanGetStatus:
     def test_status_lists_each_lane_with_a_reader(self) -> None:
         unit = _unit(rfid=PlanReader(["lane1", "lane2"]))
         loaded = _lane("lane2", unit)
@@ -166,21 +231,8 @@ class TestRfidScanObject:
         scan.add_reader(PlanReader(["lane1", "lane2"], "U1"))
         assert scan.get_status() == {"lanes": {"lane1": True, "lane2": True}}
 
-    def test_unit_reader_wins_over_an_added_reader(self) -> None:
-        lane = _lane("lane1", _unit(rfid=PlanReader(["lane1"], "BT_READ")))
-        scan, _ = _scan(lane)
-        scan.add_reader(PlanReader(["lane1"], "U1"))
-        assert scan.plan(lane) == ("BT_READ", True)
 
-    def test_a_reader_is_added_once(self) -> None:
-        scan, _ = _scan()
-        reader = PlanReader(["lane1"])
-        scan.add_reader(reader)
-        scan.add_reader(reader)
-        assert scan._readers == [reader]
-
-
-class TestAfcRfidScanCommand:
+class TestRfidScanCmdAFCRFIDSCAN:
     """AFC_RFID_SCAN runs the lane's read, or says why it can't."""
 
     def test_runs_the_read_through_afc_with_the_command(self) -> None:
@@ -201,25 +253,38 @@ class TestAfcRfidScanCommand:
 
     def test_refuses_a_lane_afc_does_not_have(self) -> None:
         scan, _ = _scan()
-        with pytest.raises(ScanCmdError, match="lane9 is not an AFC lane"):
+        with pytest.raises(ScanCmdError) as raised:
             scan.cmd_AFC_RFID_SCAN(ScanCmd(LANE="lane9"))
+        assert str(raised.value) == "AFC_RFID_SCAN: lane9 is not an AFC lane"
 
     def test_refuses_a_lane_no_reader_covers(self) -> None:
         scan, printer = _scan(_lane("lane1", _unit()))
-        with pytest.raises(ScanCmdError, match="no RFID reader covers lane1"):
+        with pytest.raises(ScanCmdError) as raised:
             scan.cmd_AFC_RFID_SCAN(ScanCmd(LANE="lane1"))
+        assert str(raised.value) == "AFC_RFID_SCAN: no RFID reader covers lane1"
         assert printer.afc.scripts == []
 
     def test_refuses_a_read_that_cannot_run_now(self) -> None:
         scan, printer = _scan(_lane("lane1", _unit(rfid=PlanReader(["lane1"], ready=False))))
-        with pytest.raises(ScanCmdError, match="Unload that lane first"):
+        with pytest.raises(ScanCmdError) as raised:
             scan.cmd_AFC_RFID_SCAN(ScanCmd(LANE="lane1"))
+        assert str(raised.value) == (
+            "AFC_RFID_SCAN: lane1 can't be scanned now: its reader moves the spool, and lane1 "
+            "or a lane sharing its path is in a toolhead. Unload that lane first.")
         assert printer.afc.scripts == []
 
 
-class TestReaderReads:
-    """Each reader's read of the lanes it covers."""
+class TestRegister:
+    def test_register_makes_one_object_and_one_command(self) -> None:
+        printer = ScanPrinter()
+        scan = register(printer)
+        assert type(scan) is RfidScan
+        assert register(printer) is scan
+        assert printer.objects[OBJECT_NAME] is scan
+        assert list(printer.objects["gcode"].commands) == ["AFC_RFID_SCAN"]
 
+
+class TestAFCBoxTurtlerfidScanCommand:
     def test_box_turtle_stages_and_not_in_the_toolhead(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         bt = build_bt_rfid(monkeypatch, readers=(("reader0", 0, ("lane1",)),)).unit
@@ -228,6 +293,8 @@ class TestReaderReads:
             "AFC_BT_RFID_STAGE LANE=lane1", False)
         assert bt.scan_command(_lane("lane2")) is None
 
+
+class TestAFCOpenAMSRfidScanCommand:
     def test_openams_scans_on_its_unit_and_not_in_the_toolhead(self) -> None:
         oams = AFC_OpenAMS_rfid(MockConfig(name="AFC_OpenAMS_rfid", printer=MockPrinter(),
                                            values={"lane_slot_map": "lane4:0"}))
@@ -238,12 +305,16 @@ class TestReaderReads:
             "AFC_OAMS_RFID_SCAN UNIT=OpenAMS_1 LANE=lane4", False)
         assert oams.scan_command(_lane("lane5", unit)) is None
 
+
+class TestAFCVividrfidScanCommand:
     def test_vivid_reads_in_place(self, monkeypatch: pytest.MonkeyPatch) -> None:
         vivid = build_vivid(monkeypatch, options={"lane_slot_map": "lane0:0"}).unit
         assert vivid.scan_command(_lane("lane0", tool_loaded=True)) == (
             "VIVID_RFID_READ LANE=lane0", True)
         assert vivid.scan_command(_lane("lane1")) is None
 
+
+class TestAFCACE2RFIDScanCommand:
     def test_ace2_rescans_mapped_lanes_and_not_in_the_toolhead(self) -> None:
         ace2 = make_ace2_rfid(ace2=make_ace2_unit(lanes=["lane1", "lane2"]))
         unit = _unit("Ace2_1")
@@ -264,6 +335,8 @@ class TestReaderReads:
         ace2 = make_ace2_rfid({"disable_rfid": True}, ace2=make_ace2_unit(lanes=["lane1"]))
         assert ace2.scan_command(_lane("lane1", _unit("Ace2_1"))) is None
 
+
+class TestAFCU1RFIDScanCommand:
     def test_u1_force_reads_its_channels(self, monkeypatch: pytest.MonkeyPatch) -> None:
         u1 = make_u1_reader()
         u1.register_lane(_lane("lane1"), 2)
@@ -276,12 +349,20 @@ class TestReaderReads:
         assert reads == [("lane1", gcmd)]
         assert u1.scan_command(_lane("lane2")) is None
 
+
+class TestAfcBambuAMSRfidScanCommand:
+    """afcBambuAMS.rfid_scan_command (afc_lib/bambu/ams.py), as AFC_RFID_SCAN asks it."""
+
     def test_bambu_scans_every_bay_and_not_in_the_toolhead(self) -> None:
         ams = make_bambu_unit("AMS_1")
         assert ams.rfid_scan_command(_lane("lane3")) == (
             "AFC_BAMBU_SCAN UNIT=AMS_1 LANE=lane3", True)
         assert ams.rfid_scan_command(_lane("lane3", tool_loaded=True)) == (
             "AFC_BAMBU_SCAN UNIT=AMS_1 LANE=lane3", False)
+
+
+class TestAfcACERfidScanCommand:
+    """afcACE.rfid_scan_command (extras/AFC_ACE.py), as AFC_RFID_SCAN asks it."""
 
     def test_v1_ace_asks_its_firmware_in_place(self) -> None:
         ace = make_ace_unit("Ace_1")
