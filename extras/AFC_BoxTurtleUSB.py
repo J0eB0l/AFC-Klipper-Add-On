@@ -524,18 +524,19 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         """
         if not was_connected:
             return
-        self.reactor.register_callback(lambda et, r=reason: self._link_lost(r),
+        self.reactor.register_callback(lambda et, r=reason: self._link_lost(r, gcmd="callback"),
                                        self.reactor.monotonic() + self.LINK_PAUSE_WAIT)
         if self.hotswap and self.claimed:
             self.reactor.update_timer(self.release_timer,
                                       self.reactor.monotonic() + self.release_grace)
 
-    def _link_lost(self, reason: str) -> None:
+    def _link_lost(self, reason: str, *, gcmd: AFCGcmd) -> None:
         """
         LINK_PAUSE_WAIT after a drop: pauses a print that was feeding from this unit if the board
         is still gone (runs outside the fd handler, since a pause runs gcode).
 
         :param reason: Why the link closed
+        :param gcmd: Command context the pause runs through
         """
         if self.link.connected:
             self.logger.info(f"{self.name}: BoxTurtle USB link dropped ({reason}) "
@@ -546,7 +547,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         if (current in self.lanes
                 and self.afc.function.is_printing()):
             self.afc.error.AFC_error(f"{msg}, pausing. Plug it back in and resume.",
-                                     pause=True, gcmd="callback")
+                                     pause=True, gcmd=gcmd)
 
 
     # ── hot swap ───────────────────────────────────────────────────
@@ -896,23 +897,25 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             name, value = msg.get("sw"), int(msg.get("v", 0))
             self.switches[name] = value
             self.reactor.register_callback(
-                lambda et, n=name, v=value: self.switch_changed(n, v, et))
+                lambda et, n=name, v=value: self.switch_changed(n, v, et, gcmd="callback"))
         elif ev == "fault":
             self.reactor.register_callback(
-                lambda et, m=msg: self.fault(m, et))
+                lambda et, m=msg: self.fault(m, et, gcmd="callback"))
         elif ev == "job" and msg.get("state") == "recovering":
             self.logger.info(f"{self.name} lane {msg.get('lane')}: {msg.get('job')} "
                              f"retry {msg.get('try')} ({msg.get('why')})")
         elif ev == "log":
             self.logger.info(f"{self.name}: {msg.get('msg')}")
 
-    def switch_changed(self, name: str, value: int, eventtime: float) -> None:
+    def switch_changed(self, name: str, value: int, eventtime: float, *,
+                       gcmd: AFCGcmd) -> None:
         """
         A switch on the board changed: runs AFC's handling for it.
 
         :param name: Switch name (prep1, load2, hub, tn_adv...)
         :param value: 1 triggered, 0 clear
         :param eventtime: Reactor time
+        :param gcmd: Command context a hub runout runs through
         """
         if name.startswith("prep") or name.startswith("load"):
             lane = self.lane_by_index(int(name[4:]))
@@ -934,7 +937,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                     and current is not None
                     and current.name in self.lanes
                     and getattr(hub, 'enable_runout', False)):
-                current.handle_hub_runout(gcmd="callback", sensor=hub.name)
+                current.handle_hub_runout(gcmd=gcmd, sensor=hub.name)
         elif name in ("tn_adv", "tn_trl") and isinstance(self.buffer_obj, TurtleNeck):
             self.buffer_obj.set_switch(name, value)
 
@@ -986,12 +989,13 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         else:
             lane._perform_pause_runout(gcmd)
 
-    def fault(self, msg: Dict[str, Any], eventtime: float) -> None:
+    def fault(self, msg: Dict[str, Any], eventtime: float, *, gcmd: AFCGcmd) -> None:
         """
         A fault the board found by itself.
 
         :param msg: The fault event (code, lane, msg)
         :param eventtime: Reactor time
+        :param gcmd: Command context the pause runs through
         """
         code = msg.get("code")
         lane = self.lane_by_index(int(msg.get("lane", 0) or 0))
@@ -1002,14 +1006,14 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                             and self.afc.function.is_printing())
         if code in ASSIST_FAULTS:
             if printing_on_lane:
-                self.afc.error.AFC_error(text, pause=True, gcmd="callback")
+                self.afc.error.AFC_error(text, pause=True, gcmd=gcmd)
             else:
                 self.logger.warning(text)
             if lane is not None and self.sync.get(lane.name):
                 # The board stopped the assist.
                 self._send_assist(lane)
         elif code in TMC_FAULTS:
-            self.afc.error.AFC_error(text, pause=printing_on_lane, gcmd="callback")
+            self.afc.error.AFC_error(text, pause=printing_on_lane, gcmd=gcmd)
         elif code == "link_lost":
             # The board let go of the assisting lanes.
             self.logger.warning(text)

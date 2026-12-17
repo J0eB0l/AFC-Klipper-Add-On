@@ -2190,7 +2190,7 @@ class TestHandleLinkDown:
             unit.handle_link_down("gone", True)
             assert unit.reactor.callback_times == [unit.reactor.now + unit.LINK_PAUSE_WAIT]
             unit.reactor.run_callbacks()
-        lost.assert_called_once_with("gone")
+        lost.assert_called_once_with("gone", gcmd="callback")
 
 
 class TestLinkLost:
@@ -2199,7 +2199,7 @@ class TestLinkLost:
         make_lane(unit)
         unit.afc.current = "lane8"
         unit.afc.function.is_printing.return_value = True
-        unit._link_lost("port closed")
+        unit._link_lost("port closed", gcmd="callback")
         unit.afc.error.AFC_error.assert_not_called()
         assert unit.logger.messages[-1] == (
             "info", "Turtle_1: BoxTurtle USB link dropped (port closed) and came back")
@@ -2210,7 +2210,7 @@ class TestLinkLost:
         unit.link.connected = False
         unit.afc.current = "lane8"
         unit.afc.function.is_printing.return_value = True
-        unit._link_lost("port closed")
+        unit._link_lost("port closed", gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with(
             "Turtle_1: BoxTurtle USB link lost (port closed), pausing. Plug it back in and resume.",
             pause=True, gcmd="callback")
@@ -2221,7 +2221,7 @@ class TestLinkLost:
         unit.link.connected = False
         unit.afc.current = "lane1"
         unit.afc.function.is_printing.return_value = True
-        unit._link_lost("port closed")
+        unit._link_lost("port closed", gcmd="callback")
         unit.afc.error.AFC_error.assert_not_called()
 
     def test_not_printing(self):
@@ -2229,7 +2229,7 @@ class TestLinkLost:
         make_lane(unit)
         unit.link.connected = False
         unit.afc.current = "lane8"
-        unit._link_lost("port closed")
+        unit._link_lost("port closed", gcmd="callback")
         unit.afc.error.AFC_error.assert_not_called()
 
 
@@ -2242,7 +2242,7 @@ class TestHandleEvent:
             unit.handle_event({"ev": "sw", "sw": "load1", "v": 1}, 5.0)
             assert unit.switches == {"load1": 1}
             unit.reactor.run_callbacks()
-        changed.assert_called_once_with("load1", 1, 100.0)
+        changed.assert_called_once_with("load1", 1, 100.0, gcmd="callback")
 
     def test_fault(self):
         unit = make_unit()
@@ -2250,7 +2250,7 @@ class TestHandleEvent:
         with patch.object(unit, "fault") as fault:
             unit.handle_event(msg, 5.0)
             unit.reactor.run_callbacks()
-        fault.assert_called_once_with(msg, 100.0)
+        fault.assert_called_once_with(msg, 100.0, gcmd="callback")
 
     def test_job_recovering(self):
         unit = make_unit()
@@ -2278,26 +2278,26 @@ class TestSwitchChanged:
     def test_load(self):
         unit = make_unit()
         lane = make_lane(unit)
-        unit.switch_changed("load1", 1, 5.0)
+        unit.switch_changed("load1", 1, 5.0, gcmd="callback")
         lane.load_callback.assert_called_once_with(5.0, True)
 
     def test_prep_inserted(self):
         unit = make_unit()
         lane = make_lane(unit)
-        unit.switch_changed("prep1", 1, 5.0)
+        unit.switch_changed("prep1", 1, 5.0, gcmd="callback")
         lane.prep_callback.assert_called_once_with(5.0, 1)
 
     def test_prep_removed(self):
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "prep_removed") as removed:
-            unit.switch_changed("prep1", 0, 5.0)
+            unit.switch_changed("prep1", 0, 5.0, gcmd="callback")
         removed.assert_called_once_with(lane, 5.0)
 
     def test_unknown_lane(self):
         unit = make_unit()
         lane = make_lane(unit)
-        unit.switch_changed("load3", 1, 5.0)
+        unit.switch_changed("load3", 1, 5.0, gcmd="callback")
         lane.load_callback.assert_not_called()
 
     def _hub_unit(self, current="lane8", runout=True, printing_lane=True):
@@ -2313,18 +2313,18 @@ class TestSwitchChanged:
 
     def test_hub_runout(self):
         unit, lane, hub = self._hub_unit()
-        unit.switch_changed("hub", 0, 5.0)
+        unit.switch_changed("hub", 0, 5.0, gcmd="callback")
         hub.switch_pin_callback.assert_called_once_with(5.0, 0)
         lane.handle_hub_runout.assert_called_once_with(gcmd="callback", sensor="Turtle_1")
 
     def test_hub_triggered_is_not_runout(self):
         unit, lane, _ = self._hub_unit()
-        unit.switch_changed("hub", 1, 5.0)
+        unit.switch_changed("hub", 1, 5.0, gcmd="callback")
         lane.handle_hub_runout.assert_not_called()
 
     def test_hub_no_current(self):
         unit, lane, _ = self._hub_unit(current=None)
-        unit.switch_changed("hub", 0, 5.0)
+        unit.switch_changed("hub", 0, 5.0, gcmd="callback")
         lane.handle_hub_runout.assert_not_called()
 
     def test_hub_current_on_other_unit(self):
@@ -2332,27 +2332,27 @@ class TestSwitchChanged:
         other = MagicMock()
         other.name = "lane1"
         unit.afc.lanes = {"lane8": other}
-        unit.switch_changed("hub", 0, 5.0)
+        unit.switch_changed("hub", 0, 5.0, gcmd="callback")
         other.handle_hub_runout.assert_not_called()
 
     def test_hub_runout_off(self):
         unit, lane, _ = self._hub_unit(runout=False)
-        unit.switch_changed("hub", 0, 5.0)
+        unit.switch_changed("hub", 0, 5.0, gcmd="callback")
         lane.handle_hub_runout.assert_not_called()
 
     def test_no_hub(self):
         unit = make_unit()
         lane = make_lane(unit)
         lane.hub_obj = None
-        unit.switch_changed("hub", 0, 5.0)
+        unit.switch_changed("hub", 0, 5.0, gcmd="callback")
         lane.handle_hub_runout.assert_not_called()
 
     def test_turtleneck(self):
         unit = make_unit()
         unit.buffer_obj = TurtleNeck(unit)
-        unit.switch_changed("tn_adv", 1, 5.0)
+        unit.switch_changed("tn_adv", 1, 5.0, gcmd="callback")
         assert unit.buffer_obj.buffer_status() == "Trailing"
-        unit.switch_changed("tn_trl", 1, 5.0)
+        unit.switch_changed("tn_trl", 1, 5.0, gcmd="callback")
         assert unit.buffer_obj.advance_state is True
         assert unit.buffer_obj.trailing_state is True
         assert unit.buffer_obj.buffer_status() == "Advancing"
@@ -2362,7 +2362,7 @@ class TestSwitchChanged:
         buffer = ext_buffer()
         buffer.advance_state = False
         unit.buffer_obj = buffer
-        unit.switch_changed("tn_adv", 1, 5.0)
+        unit.switch_changed("tn_adv", 1, 5.0, gcmd="callback")
         assert buffer.advance_state is False
 
 
@@ -2454,7 +2454,7 @@ class TestFault:
         unit.afc.current = "lane8"
         unit.afc.function.is_printing.return_value = True
         with patch.object(unit, "_send_assist") as assist:
-            unit.fault({"code": "clog", "lane": 1, "msg": "TurtleNeck stayed full"}, 5.0)
+            unit.fault({"code": "clog", "lane": 1, "msg": "TurtleNeck stayed full"}, 5.0, gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with(
             "lane8: TurtleNeck stayed full (clog)", pause=True, gcmd="callback")
         assist.assert_called_once_with(lane)
@@ -2465,7 +2465,7 @@ class TestFault:
         unit.afc.current = "lane8"
         unit.afc.function.is_printing.return_value = True
         with patch.object(unit, "_send_assist") as assist:
-            unit.fault({"code": "clog", "lane": 1, "msg": "full"}, 5.0)
+            unit.fault({"code": "clog", "lane": 1, "msg": "full"}, 5.0, gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with("lane8: full (clog)", pause=True, gcmd="callback")
         assist.assert_not_called()
 
@@ -2473,7 +2473,7 @@ class TestFault:
         unit = make_unit()
         make_lane(unit)
         with patch.object(unit, "_send_assist") as assist:
-            unit.fault({"code": "not_feeding", "lane": 1, "msg": "pulled"}, 5.0)
+            unit.fault({"code": "not_feeding", "lane": 1, "msg": "pulled"}, 5.0, gcmd="callback")
         assert unit.logger.messages == [("warning", "lane8: pulled (not_feeding)")]
         unit.afc.error.AFC_error.assert_not_called()
         assist.assert_not_called()
@@ -2481,7 +2481,7 @@ class TestFault:
     def test_assist_fault_no_lane(self):
         unit = make_unit()
         with patch.object(unit, "_send_assist") as assist:
-            unit.fault({"code": "clog", "msg": "x"}, 5.0)
+            unit.fault({"code": "clog", "msg": "x"}, 5.0, gcmd="callback")
         assert unit.logger.messages == [("warning", "Turtle_1: x (clog)")]
         assist.assert_not_called()
 
@@ -2490,7 +2490,7 @@ class TestFault:
         make_lane(unit)
         unit.afc.current = "lane8"
         unit.afc.function.is_printing.return_value = True
-        unit.fault({"code": "tmc_short", "lane": 1, "msg": "short"}, 5.0)
+        unit.fault({"code": "tmc_short", "lane": 1, "msg": "short"}, 5.0, gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with("lane8: short (tmc_short)", pause=True, gcmd="callback")
 
     def test_tmc_fault_other_lane_printing(self):
@@ -2498,26 +2498,26 @@ class TestFault:
         make_lane(unit)
         unit.afc.current = "lane9"
         unit.afc.function.is_printing.return_value = True
-        unit.fault({"code": "tmc_ot", "lane": 1, "msg": "hot"}, 5.0)
+        unit.fault({"code": "tmc_ot", "lane": 1, "msg": "hot"}, 5.0, gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with("lane8: hot (tmc_ot)", pause=False, gcmd="callback")
 
     def test_open_coil(self):
         unit = make_unit()
         make_lane(unit)
-        unit.fault({"code": "tmc_open", "lane": 1, "msg": "open coil: motor not connected?"}, 5.0)
+        unit.fault({"code": "tmc_open", "lane": 1, "msg": "open coil: motor not connected?"}, 5.0, gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with(
             "lane8: open coil: motor not connected? (tmc_open)", pause=False, gcmd="callback")
 
     def test_link_lost(self):
         unit = make_unit()
         with patch.object(unit, "_resume_after_reconnect") as resume:
-            unit.fault({"code": "link_lost", "msg": "no host"}, 5.0)
+            unit.fault({"code": "link_lost", "msg": "no host"}, 5.0, gcmd="callback")
         assert unit.logger.messages == [("warning", "Turtle_1: no host (link_lost)")]
         resume.assert_called_once_with()
 
     def test_warning(self):
         unit = make_unit()
-        unit.fault({"code": "tmc_otpw", "lane": 0, "msg": "warm"}, 5.0)
+        unit.fault({"code": "tmc_otpw", "lane": 0, "msg": "warm"}, 5.0, gcmd="callback")
         assert unit.logger.messages == [("info", "Turtle_1: warm (tmc_otpw)")]
 
     def test_healthy_driver_gets_its_assist_back(self):
@@ -2525,7 +2525,7 @@ class TestFault:
         lane = make_lane(unit)
         unit.sync["lane8"] = True
         with patch.object(unit, "_send_assist") as assist:
-            unit.fault({"code": "tmc_ok", "lane": 1}, 5.0)
+            unit.fault({"code": "tmc_ok", "lane": 1}, 5.0, gcmd="callback")
         assert unit.logger.messages == [("info", "lane8: tmc_ok")]
         assist.assert_called_once_with(lane)
 
@@ -2537,12 +2537,12 @@ class TestFault:
         if moving:
             unit.moving.add("lane8")
         with patch.object(unit, "_send_assist") as assist:
-            unit.fault({"code": "tmc_ok", "lane": 1}, 5.0)
+            unit.fault({"code": "tmc_ok", "lane": 1}, 5.0, gcmd="callback")
         assist.assert_not_called()
 
     def test_unknown_code(self):
         unit = make_unit()
-        unit.fault({"code": "cancelled", "msg": "x"}, 5.0)
+        unit.fault({"code": "cancelled", "msg": "x"}, 5.0, gcmd="callback")
         assert unit.logger.messages == []
         unit.afc.error.AFC_error.assert_not_called()
 
