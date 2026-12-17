@@ -5271,31 +5271,6 @@ class TestAfcBambuAMSPrimeScanBaseline:
         assert unit.logger.messages == self._link_replaced(
             "Spoolman records another reel for spool 71")
 
-    def test_without_async_callbacks_the_record_goes_at_once(self,
-                                                             monkeypatch):
-        # A reactor that cannot post back to itself has Spoolman's answer applied where it lands.
-        client = _HeldSpoolmanClient([_held_spool(71, tray="ff" * 16)])
-        bay = dict(self.TAG, material="PLA Matte", tray_uid=self.REEL)
-        unit = _held_claim({"lane15": dict(self.LINKED)}, bays=[bay],
-                           spoolman="http://spoolman:7912", client=client,
-                           monkeypatch=monkeypatch)
-        monkeypatch.setattr(unit.reactor, "register_async_callback", None)
-        unit._prime_scan_baseline(gcmd="callback")
-        lane = unit.lanes["lane15"]
-        assert (lane.spool_id, lane.material, lane.sub_type) == (
-            "", "PLA", "Matte")
-        assert client.asked == [("get_spool", 71), ("search_spools",)]
-        # Applied inline, the drop is logged before the line that kept the record for the check.
-        assert unit.logger.messages == [
-            ("info", "AMS: lane15 -- the tag in bay 1 (PLA Matte "
-                     "#3A7BD5) is not the spool saved for this lane (Spoolman "
-                     "records another reel for spool 71); the tag replaces "
-                     "the saved record and its link to spool 71"),
-            ("debug", "AMS: unbinding lane15 from spool 71 -- the "
-                      "tag in the bay is another spool's"),
-            *self._applied("PLA Matte", "3A7BD5", "5EED0001"),
-            self._keeps("PLA Matte"), *self._held_prep(("lane15", "PLA Matte"))]
-
     @pytest.mark.parametrize("tray", [None, "0" * 32])
     def test_a_tag_with_no_tray_uid_is_held_against_the_chips(
             self, monkeypatch, tray):
@@ -6598,31 +6573,6 @@ class TestAfcBambuAMSKeptLinkContradicted:
         assert unit._afc_owned == {0}
         assert unit.afc.save_vars.call_count == saves
         assert unit.logger.messages == []
-
-    def test_a_reactor_that_cannot_post_replaces_it_at_once(self,
-                                                            monkeypatch):
-        # Pins _check_kept_link's inline fallback.
-        client = FakeSpoolmanClient([_p2_spool(159, chips="AAAA0001")])
-        unit = _p2_held_claim(monkeypatch, {"lane15": dict(_P2_REC)},
-                              bays=[dict(self.TAG)], spoolman=_P2_SPOOLMAN_URL,
-                              client=client)
-        monkeypatch.setattr(unit.reactor, "register_async_callback", None)
-        lane = unit.lanes["lane15"]
-        queued = list(unit.reactor.callbacks)       # the claim's own
-        unit._prime_scan_baseline(gcmd="callback")
-        assert unit.reactor.callbacks == queued
-        assert (lane.spool_id, lane.material, lane.sub_type) == (
-            "", "PLA", "Matte")
-        assert unit._afc_owned == {0}
-        assert unit._match_only_bays == {0}
-        assert unit.logger.messages == [
-            _p2_dropped("PLA Matte #050505",
-                        "Spoolman records other tags for spool 159", 159),
-            ("debug", "AMS: unbinding lane15 from spool 159 -- the "
-                      "tag in the bay is another spool's"),
-            *_p2_applied("PLA Matte", "050505", "0A1B2C3D", "55C (material)"),
-            _p2_keeps("PLA Matte"),
-            *_p2_held_prep(("lane15", "PLA Matte"))]
 
 
 class TestAfcBambuAMSResolveHeldLanes:
@@ -15014,7 +14964,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
                                                    tmp_path):
         # The defaults it applies say no scan was attempted.
         unit = self._unit(monkeypatch, tmp_path)
-        unit._restore_untagged_defaults()
+        unit._restore_untagged_defaults(gcmd="callback")
         assert unit.logger.messages == [self.NO_RECORD]
 
     def test_a_unit_missing_its_defaults_memo_rebuilds_it(self, monkeypatch,
@@ -15022,7 +14972,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         # Fail-safe for a unit object without the memo __init__ gives it.
         unit = self._unit(monkeypatch, tmp_path)
         del unit._defaulted_bays
-        unit._restore_untagged_defaults(claimed_live=False)
+        unit._restore_untagged_defaults(claimed_live=False, gcmd="callback")
         assert self._lane(unit.lanes["lane15"]) == ("PLA", "", 1000, None)
         assert unit._defaulted_bays == {0}
         assert unit.logger.messages == [self.NO_RECORD]
@@ -15032,7 +14982,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         # A pool unit's lanes are unregistered while it is unclaimed, so a save then writes them
         # away.
         unit = self._unit(monkeypatch, tmp_path)
-        unit._restore_untagged_defaults(claimed_live=False)
+        unit._restore_untagged_defaults(claimed_live=False, gcmd="callback")
         assert self._lane(unit.lanes["lane15"]) == ("PLA", "", 1000, None)
         assert self._lane(unit.lanes["lane16"]) == (None, "", 0.0, None)
         assert unit._defaulted_bays == {0}
@@ -15047,7 +14997,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         # The file is read synchronously, so "nothing saved" is a fact rather than a race with the
         # async Spoolman fetch.
         unit = self._unit(monkeypatch, tmp_path, saved=saved)
-        unit._restore_untagged_defaults(claimed_live=False)
+        unit._restore_untagged_defaults(claimed_live=False, gcmd="callback")
         assert self._lane(unit.lanes["lane15"]) == (None, "", 0.0, None)
         assert unit._defaulted_bays == set()
         assert unit.logger.messages == []
@@ -15056,7 +15006,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
             self, monkeypatch, tmp_path):
         unit = self._unit(monkeypatch, tmp_path,
                           saved=dict(TestAfcBambuAMSPersistedLane.REC))
-        unit._restore_untagged_defaults(claimed_live=False)
+        unit._restore_untagged_defaults(claimed_live=False, gcmd="callback")
         assert self._lane(unit.lanes["lane15"]) == (None, "", 0.0, None)
         assert unit.afc.save_vars.call_count == 0
         assert unit._defaulted_bays == set()
@@ -15068,7 +15018,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         # clears and unbinds.
         unit = self._unit(monkeypatch, tmp_path)
         unit._auto_scanned[0] = True
-        unit._restore_untagged_defaults(claimed_live=False)
+        unit._restore_untagged_defaults(claimed_live=False, gcmd="callback")
         assert unit._prev_present == [True, False, False, False]
         assert unit._untagged_rearmed == [False] * 4
         assert unit._auto_scanned == [True, False, False, False]
@@ -15078,7 +15028,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         # A pool slot claimed long after startup, holding a spool nothing has ever looked at.
         unit = self._unit(monkeypatch, tmp_path)
         unit._auto_scanned[0] = True
-        unit._restore_untagged_defaults(claimed_live=True)
+        unit._restore_untagged_defaults(claimed_live=True, gcmd="callback")
         assert unit._prev_present == [False] * 4
         assert unit._untagged_rearmed == [True, False, False, False]
         assert unit._auto_scanned == [False] * 4
@@ -15087,7 +15037,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         unit.logger.messages.clear()
         unit._prev_present[0] = True
         unit.lanes["lane15"].material = None
-        unit._restore_untagged_defaults(claimed_live=True)
+        unit._restore_untagged_defaults(claimed_live=True, gcmd="callback")
         assert unit._prev_present == [True, False, False, False]
         assert unit.logger.messages == [self.NO_RECORD]
 
@@ -15096,7 +15046,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         # A unit that has not connected yet carries no memo to re-arm.
         unit = self._unit(monkeypatch, tmp_path)
         del unit._untagged_rearmed
-        unit._restore_untagged_defaults(claimed_live=True)
+        unit._restore_untagged_defaults(claimed_live=True, gcmd="callback")
         assert unit._prev_present == [True, False, False, False]
         assert unit.logger.messages == [self.NO_RECORD]
 
@@ -15104,7 +15054,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
             self, monkeypatch, tmp_path):
         # At boot a profile restored from saved vars is the user's.
         unit = self._unit(monkeypatch, tmp_path, material="PETG")
-        unit._restore_untagged_defaults()
+        unit._restore_untagged_defaults(gcmd="callback")
         assert self._lane(unit.lanes["lane15"]) == ("PETG", "", 0.0, None)
         assert unit._defaulted_bays == set()
         assert unit.logger.messages == []
@@ -15112,7 +15062,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
     def test_boot_restore_still_keeps_a_spoolman_link(self, monkeypatch,
                                                       tmp_path):
         unit = self._unit(monkeypatch, tmp_path, spool_id=42)
-        unit._restore_untagged_defaults()
+        unit._restore_untagged_defaults(gcmd="callback")
         assert self._lane(unit.lanes["lane15"]) == (None, "", 0.0, 42)
         assert unit._defaulted_bays == set()
         assert unit.logger.messages == []
@@ -15123,7 +15073,7 @@ class TestAfcBambuAMSRestoreUntaggedDefaults:
         bays = [slot_info(0, material="PLA Basic"), slot_info(1, present=False),
                 {}, slot_info(3)]
         unit = self._unit(monkeypatch, tmp_path, bays=bays)
-        unit._restore_untagged_defaults()
+        unit._restore_untagged_defaults(gcmd="callback")
         assert [self._lane(unit.lanes[n]) for n in ("lane15", "lane16",
                                                      "lane17")] == \
             [(None, "", 0.0, None)] * 3
@@ -15668,7 +15618,7 @@ class TestAfcBambuAMSScanVerdict:
         unit.afc.default_color = "#FFFFFF"
         assert unit._scan_verdict(0) == "waiting"
         assert unit._scan_verdict(0) == "notag"
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1: no readable tag profile in "
@@ -17930,7 +17880,7 @@ class TestAfcBambuAMSStagedSpool:
         bind = Recorder()
         monkeypatch.setattr(unit, "_bind_by_uid_bg", bind)
         unit.logger.messages.clear()
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
         assert unit.afc.spool.gcmds == ["callback"]
         assert unit._staged_spool == {}
@@ -17959,7 +17909,7 @@ class TestAfcBambuAMSStagedSpool:
         self._insert(unit)
         unit.logger.messages.clear()
         unit._slots[0] = slot_info(0, present=False)
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.afc.spool.next_spool_id == 174
         assert unit._staged_spool == {}
         assert self._links(unit) == []
@@ -17984,7 +17934,7 @@ class TestAfcBambuAMSStagedSpool:
         self._insert(unit)
         unit.afc.spool.next_spool_id = 175
         unit._slots[0] = slot_info(0, present=False)
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.afc.spool.next_spool_id == 175
         assert unit._staged_spool == {}
 
@@ -17993,7 +17943,7 @@ class TestAfcBambuAMSStagedSpool:
         unit = self._unit(monkeypatch, printing=True)
         self._insert(unit)
         unit._removed_bays = {0}
-        unit._defaults_until_read(0, {"present": True})
+        unit._defaults_until_read(0, {"present": True}, gcmd="callback")
         assert self._links(unit) == [("lane1", 174, unit._save_lane_vars)]
 
     def test_defaults_before_a_held_scan_leave_it_for_the_scan(self, monkeypatch):
@@ -18001,7 +17951,7 @@ class TestAfcBambuAMSStagedSpool:
         self._insert(unit)
         unit._removed_bays = {0}
         unit._scan_defer[0] = True
-        unit._defaults_until_read(0, {"present": True})
+        unit._defaults_until_read(0, {"present": True}, gcmd="callback")
         assert self._links(unit) == []
         assert unit._staged_spool == {0: 174}
 
@@ -18330,7 +18280,7 @@ class TestAfcBambuAMSFinalizeScan:
         m = make_bambu_spoolman(unit, section=section)
         m._measured_remain[1] = 63
         lane.weight = 518
-        unit._finalize_scan(1, scanned=True)
+        unit._finalize_scan(1, scanned=True, gcmd="callback")
         assert lane.weight == 518
         assert lane.material == "Unknown"
         assert unit.afc.save_vars.call_count == 1
@@ -18343,7 +18293,7 @@ class TestAfcBambuAMSFinalizeScan:
     def test_without_a_held_measurement_the_weight_goes(self, monkeypatch):
         # The 518 g is cleared.
         unit = self._unit(monkeypatch, lane=LaneSpec("lane1", 0, weight=518))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].weight == 1000
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
@@ -18351,8 +18301,8 @@ class TestAfcBambuAMSFinalizeScan:
     def test_the_hardware_claim_is_gone_from_both_branches(self, monkeypatch):
         # Neither wording claims the bay reader saw no chip.
         unit = self._unit(monkeypatch)
-        unit._finalize_scan(0)
-        unit._finalize_scan(0, scanned=False, no_record=True)
+        unit._finalize_scan(0, gcmd="callback")
+        unit._finalize_scan(0, scanned=False, no_record=True, gcmd="callback")
         assert unit.logger.messages == [
             self._applied(self.SCANNED),
             self._applied(self._never_read(), scanned=False)]
@@ -18360,13 +18310,13 @@ class TestAfcBambuAMSFinalizeScan:
     def test_the_scanned_wording_names_both_possibilities(self, monkeypatch):
         # A failed read is an empty bay or a foreign chip: it says both.
         unit = self._unit(monkeypatch)
-        unit._finalize_scan(0, scanned=True)
+        unit._finalize_scan(0, scanned=True, gcmd="callback")
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
     def test_the_unscanned_wording_says_nothing_about_hardware(self,
                                                               monkeypatch):
         unit = self._unit(monkeypatch)
-        unit._finalize_scan(0, scanned=False, no_record=True)
+        unit._finalize_scan(0, scanned=False, no_record=True, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.logger.messages == [
             self._applied(self._never_read(), scanned=False)]
@@ -18375,7 +18325,7 @@ class TestAfcBambuAMSFinalizeScan:
             self, monkeypatch):
         # Called with no flags it is a scan that ran.
         unit = self._unit(monkeypatch, lane=LaneSpec("lane1", 0, spool_id=42))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].spool_id == ""
         assert unit.afc.save_vars.call_count == 1
         assert unit.logger.messages == [
@@ -18387,7 +18337,7 @@ class TestAfcBambuAMSFinalizeScan:
     def test_a_uid_on_the_record_is_named(self, monkeypatch):
         # The chip UID is what a third-party spool is bound by.
         unit = self._unit(monkeypatch, info=slot_info(0, uid="0badf00d"))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.logger.messages == [self._applied(
             " -- the tag's UID is 0BADF00D, bind it to a spool in Spoolman to "
             "track this reel")]
@@ -18397,7 +18347,7 @@ class TestAfcBambuAMSFinalizeScan:
         bridge = FakeBridge()
         bridge.rfid_foreign[0x0700] = 100.5
         unit = self._unit(monkeypatch, bridge=bridge)
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.logger.messages == [self._applied(
             " -- the bay HAS a tag, but its keys are not Bambu's so the unit "
             "could not read the profile (auth failed). A third-party spool: "
@@ -18409,7 +18359,7 @@ class TestAfcBambuAMSFinalizeScan:
         unit = self._unit(monkeypatch, lane=LaneSpec(
             "lane1", 0, material="PLA Matte", spool_id=159))
         lane = unit.lanes["lane1"]
-        unit._finalize_scan(0, scanned=False)
+        unit._finalize_scan(0, scanned=False, gcmd="callback")
         assert (lane.material, lane.spool_id) == ("PLA Matte", 159)
         assert unit._scan_t0[0] is None              # only the hold closes
         assert unit.afc.save_vars.call_count == 0
@@ -18421,10 +18371,10 @@ class TestAfcBambuAMSFinalizeScan:
         unit = self._unit(monkeypatch, lane=LaneSpec(
             "lane1", 0, material="PLA Matte", spool_id=159))
         lane = unit.lanes["lane1"]
-        unit._finalize_scan(0, scanned=False)
+        unit._finalize_scan(0, scanned=False, gcmd="callback")
         assert (lane.spool_id, lane.material) == (159, "PLA Matte")
         assert unit.logger.messages == []
-        unit._finalize_scan(0, scanned=False, no_record=True)
+        unit._finalize_scan(0, scanned=False, no_record=True, gcmd="callback")
         assert (lane.spool_id, lane.material) == (159, "PLA Matte")
         assert unit.afc.save_vars.call_count == 0
         assert unit.logger.messages == [
@@ -18434,7 +18384,7 @@ class TestAfcBambuAMSFinalizeScan:
                                                             monkeypatch):
         # Written, a default would replace a record still in flight.
         unit = self._unit(monkeypatch)
-        unit._finalize_scan(0, scanned=False, no_record=True)
+        unit._finalize_scan(0, scanned=False, no_record=True, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.afc.save_vars.call_count == 0
         assert unit.logger.messages == [
@@ -18445,7 +18395,7 @@ class TestAfcBambuAMSFinalizeScan:
         unit = self._unit(monkeypatch, lane=LaneSpec(
             "lane1", 0, material="PLA Matte", spool_id=159))
         lane = unit.lanes["lane1"]
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert (lane.spool_id, lane.material) == ("", "Unknown")
         assert unit.afc.save_vars.call_count == 1
         assert unit.logger.messages == [
@@ -18457,14 +18407,14 @@ class TestAfcBambuAMSFinalizeScan:
     # the guards
     def test_slot_out_of_range_is_ignored(self, monkeypatch):
         unit = self._unit(monkeypatch)
-        unit._finalize_scan(9)                       # must not raise
+        unit._finalize_scan(9, gcmd="callback")                       # must not raise
         assert unit._scan_t0[0] == 100.0
         assert unit.lanes["lane1"].material is None
         assert unit.logger.messages == []
 
     def test_empty_bay_is_ignored(self, monkeypatch):
         unit = self._unit(monkeypatch, info=slot_info(0, present=False))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].material is None   # untouched
         assert unit._scan_t0[0] is None               # the hold is released
         assert unit.logger.messages == []
@@ -18473,7 +18423,7 @@ class TestAfcBambuAMSFinalizeScan:
         # _sync_lanes asks the unit every frame.
         unit = self._unit(monkeypatch)
         timers = list(unit.reactor.timers)
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.reactor.callbacks == []
         assert unit.reactor.timers == timers
         assert unit.lanes["lane1"].material == "Unknown"
@@ -18484,7 +18434,7 @@ class TestAfcBambuAMSFinalizeScan:
         # The record's profile is the previous spool's.
         unit = self._unit(monkeypatch, info=slot_info(
             0, material="PLA Matte", color="7A7A7AFF", tmin=190, tmax=230))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         lane = unit.lanes["lane1"]
         assert lane.material == "Unknown"
         assert lane.color == "#FFFFFF"
@@ -18494,7 +18444,7 @@ class TestAfcBambuAMSFinalizeScan:
                                                                monkeypatch):
         # A stale link is treated as authoritative elsewhere and blocks the next real tag.
         unit = self._unit(monkeypatch, lane=LaneSpec("lane1", 0, spool_id=42))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].spool_id == ""
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.logger.messages == [
@@ -18507,14 +18457,14 @@ class TestAfcBambuAMSFinalizeScan:
             self, monkeypatch):
         unit = self._unit(monkeypatch, lane=LaneSpec("lane1", 0,
                                                      material="PETG"))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
     def test_unmapped_slot_is_ignored(self, monkeypatch):
         unit = self._unit(monkeypatch)
         unit._slot_map = {}
-        unit._finalize_scan(0)                       # must not raise
+        unit._finalize_scan(0, gcmd="callback")                       # must not raise
         assert unit._scan_t0[0] is None
         assert unit.lanes["lane1"].material is None
         assert unit.logger.messages == []
@@ -18525,14 +18475,14 @@ class TestAfcBambuAMSFinalizeScan:
         # The previous spool's material is in the record: defaults apply, not "PLA".
         unit = self._unit(monkeypatch, info=slot_info(0, material="PLA",
                                                       sku="GFA10"))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
     def test_the_hold_survives_a_failed_read(self, monkeypatch):
         # Released here, the next pass would surface the leftover record straight over the defaults.
         unit = self._unit(monkeypatch, info=slot_info(0, material="PLA"))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit._scan_t0[0] == 100.0
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.logger.messages == [self._applied(self.SCANNED)]
@@ -18540,7 +18490,7 @@ class TestAfcBambuAMSFinalizeScan:
     def test_removing_the_spool_releases_the_hold(self, monkeypatch):
         unit = self._unit(monkeypatch, info=slot_info(0, material="PLA"))
         unit._slots[0]["present"] = False
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit._scan_t0[0] is None
         assert unit.lanes["lane1"].material is None
         assert unit.logger.messages == []
@@ -18548,7 +18498,7 @@ class TestAfcBambuAMSFinalizeScan:
     # startup leaves the lane alone
     def test_a_caller_that_did_not_scan_changes_nothing(self, monkeypatch):
         unit = self._unit(monkeypatch)
-        unit._finalize_scan(0, scanned=False)
+        unit._finalize_scan(0, scanned=False, gcmd="callback")
         assert unit.lanes["lane1"].material is None
         assert unit.afc.save_vars.call_count == 0
         assert unit.logger.messages == []
@@ -18558,7 +18508,7 @@ class TestAfcBambuAMSFinalizeScan:
         # The case that cost spool 159.
         unit = self._unit(monkeypatch, lane=LaneSpec(
             "lane1", 0, material="PLA Matte", spool_id=159))
-        unit._finalize_scan(0, scanned=False)
+        unit._finalize_scan(0, scanned=False, gcmd="callback")
         assert unit.lanes["lane1"].spool_id == 159
         assert unit.lanes["lane1"].material == "PLA Matte"
         assert unit.afc.save_vars.call_count == 0
@@ -18567,7 +18517,7 @@ class TestAfcBambuAMSFinalizeScan:
     def test_a_real_scan_that_read_nothing_still_applies_defaults(
             self, monkeypatch):
         unit = self._unit(monkeypatch)
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.afc.save_vars.call_count == 1
         assert unit.logger.messages == [self._applied(self.SCANNED)]
@@ -18578,14 +18528,14 @@ class TestAfcBambuAMSFinalizeScan:
         unit = self._unit(monkeypatch)
         monkeypatch.setattr(unit._bridge, "rfid_foreign_tag_since",
                             Recorder(raises=RuntimeError("lock")))
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
     def test_an_offline_unit_asks_no_bridge(self, monkeypatch):
         unit = _p4_unit(monkeypatch, offline=True, lanes=["lane1"],
                         slots=[slot_info(0)])
         unit.afc.default_material_type = "Unknown"
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
@@ -18593,14 +18543,14 @@ class TestAfcBambuAMSFinalizeScan:
         # The UID is looked up by the record's own index.
         unit = self._unit(monkeypatch, info={"present": True,
                                              "rfid_uid": "0badf00d"})
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.logger.messages == [self._applied(self.SCANNED)]
 
     def test_a_save_that_fails_does_not_undo_the_defaults(self, monkeypatch):
         unit = self._unit(monkeypatch)
         save = Recorder(raises=OSError("disk full"))
         monkeypatch.setattr(unit.afc, "save_vars", save)
-        unit._finalize_scan(0)
+        unit._finalize_scan(0, gcmd="callback")
         assert unit.lanes["lane1"].material == "Unknown"
         assert save.call_count == 1
         assert unit.logger.messages == [self._applied(self.SCANNED)]
@@ -19135,7 +19085,7 @@ class TestAfcBambuAMSDefaultsUntilRead:
         # The reconnect case: the lane was never cleared, so blank_ok does not reach it.
         unit = self._unit(monkeypatch)
         unit._presence_answered = True
-        unit._defaults_until_read(3, {"present": True}, blank_ok=True)
+        unit._defaults_until_read(3, {"present": True}, blank_ok=True, gcmd="callback")
         lane = unit.lanes["lane15"]
         assert (lane.material, lane.spool_id) == ("PLA", 136)
         assert unit.afc.save_vars.call_count == 0
@@ -19147,7 +19097,7 @@ class TestAfcBambuAMSDefaultsUntilRead:
         # them reads as an insert.
         unit = self._unit(monkeypatch, blank=True)
         unit._presence_answered = False
-        unit._defaults_until_read(3, {"present": True}, blank_ok=True)
+        unit._defaults_until_read(3, {"present": True}, blank_ok=True, gcmd="callback")
         assert unit.lanes["lane15"].material == ""
         assert unit.logger.messages == []
 
@@ -19155,7 +19105,7 @@ class TestAfcBambuAMSDefaultsUntilRead:
             self, monkeypatch):
         unit = self._unit(monkeypatch, blank=True)
         unit._presence_answered = True
-        unit._defaults_until_read(3, {"present": True}, blank_ok=True)
+        unit._defaults_until_read(3, {"present": True}, blank_ok=True, gcmd="callback")
         assert unit.lanes["lane15"].material == "Unknown"
         assert unit.afc.save_vars.call_count == 1
         assert unit.logger.messages == [self.NOTICE]
@@ -19164,14 +19114,14 @@ class TestAfcBambuAMSDefaultsUntilRead:
                                                             monkeypatch):
         unit = self._unit(monkeypatch, blank=True)
         unit._presence_answered = True
-        unit._defaults_until_read(3, {"present": True})
+        unit._defaults_until_read(3, {"present": True}, gcmd="callback")
         assert unit.lanes["lane15"].material == ""
         assert unit.logger.messages == []
 
     def test_a_removed_bay_drops_the_departed_spools_link(self, monkeypatch):
         unit = self._unit(monkeypatch)
         unit._removed_bays = {3}
-        unit._defaults_until_read(3, {"present": True})
+        unit._defaults_until_read(3, {"present": True}, gcmd="callback")
         lane = unit.lanes["lane15"]
         assert (lane.material, lane.spool_id, lane.color) == (
             "Unknown", "", "#FFFFFF")
@@ -19187,8 +19137,8 @@ class TestAfcBambuAMSDefaultsUntilRead:
         unit = self._unit(monkeypatch, blank=True)
         unit._removed_bays = {3}
         unit._defaults_until_read(3, {"present": True,
-                                      "rfid_uid": _P4_UID15})
-        unit._defaults_until_read(3, {"present": True, "material": "PLA"})
+                                      "rfid_uid": _P4_UID15}, gcmd="callback")
+        unit._defaults_until_read(3, {"present": True, "material": "PLA"}, gcmd="callback")
         assert unit.lanes["lane15"].material == ""
         assert unit.logger.messages == []
 
@@ -19196,7 +19146,7 @@ class TestAfcBambuAMSDefaultsUntilRead:
         unit = self._unit(monkeypatch, blank=True)
         unit._removed_bays = {3}
         unit._defaults_until_read(3, {"present": True, "rfid_uid": _P4_UID15,
-                                      "reread_pending": True})
+                                      "reread_pending": True}, gcmd="callback")
         assert unit.lanes["lane15"].material == "Unknown"
         assert unit.logger.messages == [self.NOTICE]
 
@@ -19204,7 +19154,7 @@ class TestAfcBambuAMSDefaultsUntilRead:
             self, monkeypatch):
         unit = self._unit(monkeypatch, blank=True)
         unit._removed_bays = {3}
-        unit._defaults_until_read(3, {"present": True}, say=False)
+        unit._defaults_until_read(3, {"present": True}, say=False, gcmd="callback")
         assert unit.lanes["lane15"].material == "Unknown"
         assert unit.afc.save_vars.call_count == 0
         assert unit.logger.messages == []
@@ -19213,15 +19163,15 @@ class TestAfcBambuAMSDefaultsUntilRead:
         unit = self._unit(monkeypatch)
         unit._removed_bays = {2}
         unit._presence_answered = True
-        unit._defaults_until_read(2, {"present": True})
-        unit._defaults_until_read(1, {"present": True}, blank_ok=True)
+        unit._defaults_until_read(2, {"present": True}, gcmd="callback")
+        unit._defaults_until_read(1, {"present": True}, blank_ok=True, gcmd="callback")
         assert unit.lanes["lane15"].material == "PLA"
         assert unit.logger.messages == []
 
     def test_a_failure_is_logged_not_raised(self, monkeypatch):
         unit = self._unit(monkeypatch)
         unit._removed_bays = {3}
-        unit._defaults_until_read(3, None)
+        unit._defaults_until_read(3, None, gcmd="callback")
         assert unit.lanes["lane15"].material == "PLA"
         line = ("Bambu_AMS_1: lane defaults for the slot 3 insert "
                 "failed")

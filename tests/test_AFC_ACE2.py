@@ -3133,17 +3133,18 @@ class TestAfcACE2Staging:
         unit = make_ace2_unit(lanes=[LaneSpec("lane0", prep=True)], values=values)
         seen = []
 
-        def begin(lane: Any, ctx: Dict[str, Any]) -> None:
+        def begin(lane: Any, ctx: Dict[str, Any], gcmd: Any) -> None:
             """
             :param lane: lane being staged
             :param ctx: the stage context
+            :param gcmd: command context of the load
             """
             seen.append(ctx["initial"])
             ctx["removed"] = True                        # stop before any feed
 
         unit.printer.register_event_handler("afc_ace:stage_probe_begin", begin)
 
-        assert unit._feed_to_hub_probing(unit.lanes["lane0"], 0, dist_hub=200.0) is False
+        assert unit._feed_to_hub_probing(unit.lanes["lane0"], 0, dist_hub=200.0, gcmd="callback") is False
         assert seen == [initial]
 
 

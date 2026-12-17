@@ -1154,11 +1154,17 @@ class BambuBridge:
                 time.sleep(WRITE_PACE_S)
 
     def _drain_writes(self, timeout: float = 2.0) -> bool:
-        end = time.time() + timeout
-        while time.time() < end:
+        """
+        Wait for the writer thread to send everything queued, pausing the reactor between checks.
+
+        :param timeout: seconds to wait at most
+        :return bool: True when the queue is empty
+        """
+        end = self.reactor.monotonic() + timeout
+        while self.reactor.monotonic() < end:
             if self._wq.empty():
                 return True
-            time.sleep(0.005)
+            self.reactor.pause(self.reactor.monotonic() + 0.005)
         return self._wq.empty()
 
     def stop(self) -> None:

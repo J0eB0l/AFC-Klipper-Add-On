@@ -1194,7 +1194,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             return False
         return self._slot_uid.get(sibling_slot) == uid
 
-    def _stage_probe_begin(self, lane: "AFCLane", ctx: dict) -> None:
+    def _stage_probe_begin(self, lane: "AFCLane", ctx: dict, gcmd: AFCGcmd) -> None:
         """
         Run the scan-and-read when ``afc_ace:stage_probe_begin`` fires.
 
@@ -1205,6 +1205,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
 
         :param lane: the lane being staged
         :param ctx: shared staging context, updated in place
+        :param gcmd: command context of the load that fired the event
         """
         try:
             if (not self.stage_read
@@ -1246,8 +1247,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             # watching the encoder it trips the stuck-spool error (fast flash).
             self._suppress_assist(shared)
             ctx["active"] = True
-            # Staging that sends this event only runs from insert callbacks.
-            ctx["fed"] = self._run_stage_scan(lane, ctx, gcmd="callback")
+            ctx["fed"] = self._run_stage_scan(lane, ctx, gcmd=gcmd)
         except Exception:
             self.logger.error("ACE2 RFID: stage_probe_begin failed",
                               traceback=traceback.format_exc())

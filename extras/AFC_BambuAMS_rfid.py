@@ -426,7 +426,7 @@ class BambuSpoolman:
                             afc.spool.set_spoolID(
                                 lane, spool.get("id"),
                                 on_done=lambda: BambuSpoolman._bind_landed(
-                                    self, lane, slot, uid),
+                                    self, lane, slot, uid, gcmd="callback"),
                                 gcmd="callback")
                             landing = True
                         else:
@@ -461,10 +461,7 @@ class BambuSpoolman:
                     except Exception:
                         pass
 
-            try:
-                self._u.afc.reactor.register_async_callback(apply)
-            except Exception:
-                apply()
+            self._u.afc.reactor.register_async_callback(apply)
 
         BambuSpoolman._spoolman_bg(self, job)
 
@@ -587,7 +584,8 @@ class BambuSpoolman:
         except Exception:
             return False
 
-    def _bind_landed(self, lane: Any, slot: Optional[int], uid: str, miss: bool = False) -> None:
+    def _bind_landed(self, lane: Any, slot: Optional[int], uid: str, miss: bool = False, *,
+                     gcmd: AFCGcmd) -> None:
         """
         A bind this module sent has run its course: settle it, then say the summary that was waiting
         on it.
@@ -596,6 +594,7 @@ class BambuSpoolman:
         :param slot: 0-based AMS slot index, or None when unknown
         :param uid: the tag UID the bind was made from
         :param miss: record an unbound answer in _spoolman_no_match
+        :param gcmd: command context the lane defaults are applied through
         """
         try:
             (getattr(self, "_bind_pending", None) or set()).discard(slot)
@@ -612,7 +611,7 @@ class BambuSpoolman:
                     if (rec.get("present")
                         and callable(dflt)
                         and slot not in (getattr(u, "_defaults_due", None) or {})):
-                        dflt(slot, rec, say=False)
+                        dflt(slot, rec, say=False, gcmd=gcmd)
                     u._save_lane_vars()
             elif bound:
                 self._remember_bound_uid(slot, uid)
@@ -816,7 +815,7 @@ class BambuSpoolman:
                     afc, lane, si, _QuietInfo(self._u.logger), "Bambu RFID",
                     allow_create=True, reactor=getattr(afc, "reactor", None),
                     on_done=lambda _s=slot: BambuSpoolman._bind_landed(
-                        self, lane, _s, uid, miss=True),
+                        self, lane, _s, uid, miss=True, gcmd=gcmd),
                     gcmd=gcmd)
             else:
                 # Match-only and off-reactor.
