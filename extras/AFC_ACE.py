@@ -1777,8 +1777,8 @@ class afcACE(afcUnit):
             self._operation_active = prev
             self._prev_states_stale = True
 
-    def _feed_to_hub_probing(self, lane: AFCLane, slot: int,
-                             dist_hub: float) -> Optional[bool]:
+    def _feed_to_hub_probing(self, lane: AFCLane, slot: int, dist_hub: float,
+                             gcmd: AFCGcmd) -> Optional[bool]:
         """
         Feed the filament into the unit and on to the hub, giving an RFID
         integration a chance to read the tag *during* the load.
@@ -1796,6 +1796,7 @@ class afcACE(afcUnit):
         :param lane: lane being staged
         :param slot: 0-based ACE slot index for the lane
         :param dist_hub: lane-to-hub distance in mm
+        :param gcmd: command context, passed to the stage-read listener
         :return Optional[bool]: False when the spool was removed mid-stage,
             None when the unit stopped the stage with a slot error (logged),
             else True
@@ -1805,7 +1806,7 @@ class afcACE(afcUnit):
         ctx = {"active": False, "done": False, "initial": self.stage_initial_dist,
                "fed": 0.0, "removed": False}
         try:
-            self.printer.send_event("afc_ace:stage_probe_begin", lane, ctx)
+            self.printer.send_event("afc_ace:stage_probe_begin", lane, ctx, gcmd)
         except Exception as e:
             self.logger.error(f"ACE prep_post_load: stage_probe_begin error: {e}")
         # Mandatory initial load (replaces the bypassed factory staging), plus the
@@ -1907,7 +1908,7 @@ class afcACE(afcUnit):
                     # Wait out the unit's own insert cycle, or it rejects the
                     # staging feed with error_2.
                     self._wait_for_ace_ready(timeout=self.prep_ready_timeout)
-                    staged = self._feed_to_hub_probing(lane, slot, lane.dist_hub)
+                    staged = self._feed_to_hub_probing(lane, slot, lane.dist_hub, gcmd)
                     if staged is None:
                         # The unit stopped the stage on a slot error (logged).
                         # Retrying a jam only grinds it; the lane stays prepped

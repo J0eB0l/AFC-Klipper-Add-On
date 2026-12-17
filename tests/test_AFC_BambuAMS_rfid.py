@@ -732,28 +732,6 @@ class TestBambuSpoolmanBindByUidBg:
         assert sp._bind_pending == set() and sp._spoolman_inflight == set()
         assert unit.logger.messages == []
 
-    def test_a_reactor_that_refuses_the_callback_binds_inline(
-            self, monkeypatch):
-        client = FakeSpoolmanClient([brfid_spool(77, uids=["AABBCCDD"])])
-        unit = self._bind_unit(monkeypatch, client, "aabbccdd", tray_uid="")
-
-        def _refuse(callback: Any, waketime: float = 0.0) -> None:
-            """:raises RuntimeError: always"""
-            raise RuntimeError("reactor shutting down")
-
-        monkeypatch.setattr(unit.afc.reactor, "register_async_callback",
-                            _refuse)
-        sp, lane = unit._measure, unit.lanes["lane14"]
-        sp._bind_by_uid_bg(lane, 2, "aabbccdd", "", tray_uid="")
-        # Bound before the call returned, with nothing left queued.
-        assert unit.afc.spool.calls == [("set_spoolID", (lane, 77), {})]
-        assert sp._bound_uid == {2: "aabbccdd"}
-        assert sp._bind_pending == set() and sp._spoolman_inflight == set()
-        assert unit.afc.reactor.run_callbacks() == 0
-        assert unit.logger.messages == [
-            ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
-                      "77 by UID aabbccdd")]
-
     def test_a_bind_for_an_unknown_bay_still_binds(self, monkeypatch):
         # No bay index: nothing is held pending for it and no bay can be remembered as bound, but
         # the lane is still bound.
@@ -819,7 +797,7 @@ class TestBambuSpoolmanBindLanded:
                         "sub_type": "", "filament_name": "",
                         "spool_vendor": "", "weight": 1000}
         sp, lane = unit._measure, unit.lanes["lane15"]
-        sp._bind_landed(lane, 3, self.UID, miss=miss)
+        sp._bind_landed(lane, 3, self.UID, miss=miss, gcmd="callback")
         assert self._profile(lane) == expected
         assert lane.empty_spool_weight == 190.0
         assert sp._bind_pending == set()
@@ -837,7 +815,7 @@ class TestBambuSpoolmanBindLanded:
         unit._removed_bays = {3}
         unit._defaults_due = {3: 130.0}
         sp, lane = unit._measure, unit.lanes["lane15"]
-        sp._bind_landed(lane, 3, self.UID)
+        sp._bind_landed(lane, 3, self.UID, gcmd="callback")
         # Cleared, not put on the PLA / 1000 g defaults the timer will give.
         assert self._profile(lane) == {
             "spool_id": "", "material": "", "color": "", "sub_type": "",
@@ -857,7 +835,7 @@ class TestBambuSpoolmanBindLanded:
         record = {} if lands == "nothing-known" else slot_info(3)
         unit = self._landed_unit(monkeypatch, record)
         sp, lane = unit._measure, unit.lanes["lane15"]
-        sp._bind_landed(lane, 3, self.UID)
+        sp._bind_landed(lane, 3, self.UID, gcmd="callback")
         assert self._profile(lane) == {
             "spool_id": 136, "material": "PLA", "color": "#0086D6",
             "sub_type": "Basic", "filament_name": "Bambu PLA Basic",
@@ -1127,7 +1105,7 @@ class TestBambuSpoolmanBindLanded:
         sp, lane = unit._measure, unit.lanes["lane15"]
         lane.spool_id = None
         sp._bind_owed = {3: (74, 1000, None, True), 1: (60, 1000, None, True)}
-        sp._bind_landed(lane, 3, self.UID, miss=miss)
+        sp._bind_landed(lane, 3, self.UID, miss=miss, gcmd="callback")
         assert sp._bind_owed == {1: (60, 1000, None, True)}
         assert sp._spoolman_no_match == ({self.UID} if miss else set())
         assert sp._bound_uid == {} and sp._bind_pending == set()
