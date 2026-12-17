@@ -6087,7 +6087,8 @@ class TestCalibrateAFC:
         self._set_lane_calibration_result(func, lane_calibration_call)
         bowden_error = (
             "\nBowden Calibration Error:"
-             "\nCannot calibrate with only post extruder sensor and no turtleneck buffer defined in config"
+            "\nCannot calibrate with only post extruder sensor and no turtleneck buffer defined in "
+            "config"
         )
 
         self._call_cmd_calibrate_afc(func, gcmd)
@@ -6686,7 +6687,8 @@ class TestCalibrationCheckToolStart:
     REFUSED = (
         True, False,
         "\nBowden Calibration Error:"
-        "\nCannot calibrate with only post extruder sensor and no turtleneck buffer defined in config"
+        "\nCannot calibrate with only post extruder sensor and no turtleneck buffer defined in "
+        "config"
     )
 
     def _lane(self, unit_type="ACE", sensor=True):
@@ -7174,7 +7176,7 @@ class TestCmdAfcTestLanesParkAndVerify:
         func.afc.gcode.run_script_from_command.assert_not_called()
 
 
-# ── check_absolute_mode ──────────────────────────────────────────────────────
+# Check_absolute_mode
 
 class _FakeGcodeMove:
     """gcode_move stand-in with the coordinate state check_absolute_mode reads."""

@@ -1457,7 +1457,8 @@ class TestGetTd1DataUnitHook:
 
         assert result == (False, self.NO_DEVICE_MSG)
         assert unit.capture_td1_data.call_args_list == [call(lane, gcmd)]
-        assert lane.afc.error.mock_calls == [call.AFC_error(self.NO_DEVICE_MSG, pause=False, gcmd=gcmd)]
+        assert lane.afc.error.mock_calls == [
+            call.AFC_error(self.NO_DEVICE_MSG, pause=False, gcmd=gcmd)]
         assert lane.logger.messages == []
 
     def test_get_td1_data_no_hook_falls_through(self):
@@ -1467,7 +1468,8 @@ class TestGetTd1DataUnitHook:
         result = lane.get_td1_data(gcmd)
 
         assert result == (False, self.NO_DEVICE_MSG)
-        assert lane.afc.error.mock_calls == [call.AFC_error(self.NO_DEVICE_MSG, pause=False, gcmd=gcmd)]
+        assert lane.afc.error.mock_calls == [
+            call.AFC_error(self.NO_DEVICE_MSG, pause=False, gcmd=gcmd)]
         assert lane.logger.messages == []
 
 

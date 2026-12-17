@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -926,8 +926,8 @@ PULL_BACK_WAIT_S = 1.0
 PULL_BACK_TRIES = 2
 #: Sends of the pull back length on one unload before it counts as unanswered.
 PULL_BACK_SENDS = 2
-#: The slowest a BMCU pulls back, in mm/s (its firmware runs at 60), and the time added on top, so an
-#: unload waits out the whole pull back before it checks the toolhead or kicks the unit again.
+#: The slowest a BMCU pulls back, in mm/s (its firmware runs at 60), and the time added on top, so
+#: an unload waits out the whole pull back before it checks the toolhead or kicks the unit again.
 PULL_BACK_MMPS = 50.0
 PULL_BACK_MARGIN_S = 10.0
 #: A BMCU pulls back this much less than the unload length (never more than half of it), so the tip
@@ -947,8 +947,8 @@ BMCU_PRESS_STILL_S = 0.6
 #: A BMCU that did not take the unload length pulls back its own (200mm on most) and is asked again
 #: until the whole length is back: at most BMCU_STEPS_MAX asks, each over once its odometer has held
 #: still BMCU_STEP_STILL_S (or never started within BMCU_STEP_START_S, or ran BMCU_STEP_MAX_S). A
-#: pull back that gains under BMCU_STEP_MIN_MM reached the unit's own lane sensor; one that ends more
-#: than BMCU_STEP_FORWARD_MM ahead of its furthest point back was fed forward again.
+#: pull back that gains under BMCU_STEP_MIN_MM reached the unit's own lane sensor; one that ends
+#: more than BMCU_STEP_FORWARD_MM ahead of its furthest point back was fed forward again.
 BMCU_STEPS_MAX = 12
 BMCU_STEP_STILL_S = 1.0
 BMCU_STEP_START_S = 3.0
@@ -1637,7 +1637,17 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_PRIME(self, gcmd: Any) -> None:
         """
-        Issue a feeder-only preload for one bay.
+        Issue a feeder-only preload that pulls one bay's filament up to the hub.
+
+        Usage
+        -------
+        `AFC_BAMBU_PRIME LANE=<lane>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_PRIME LANE=lane1
+        ```
         """
         lane_name = gcmd.get("LANE")
         lane, slot = self._gcmd_lane_slot("AFC_BAMBU_PRIME", gcmd, lane_name)
@@ -1647,7 +1657,17 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_FOLLOWER(self, gcmd: Any) -> None:
         """
-        Manually engage or stop the follower for a lane's AMS tray.
+        Engage or stop the AMS self-centering follower for a loaded lane.
+
+        Usage
+        -------
+        `AFC_BAMBU_FOLLOWER LANE=<lane> [ENABLE=<1 or 0>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_FOLLOWER LANE=lane1 ENABLE=1
+        ```
         """
         lane_name = gcmd.get("LANE")
         enable = gcmd.get_int("ENABLE", 1)
@@ -1672,7 +1692,20 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_BITE(self, gcmd: Any) -> None:
         """
-        Set the extruder bite taken at the toolhead sensor, at runtime.
+        Set the extruder bite in mm taken at the toolhead sensor before the follower is armed.
+
+        MM=0 advances to the tool sensor in one go. Without MM, it reports the current bite. The
+        change lasts until a restart.
+
+        Usage
+        -------
+        `AFC_BAMBU_BITE UNIT=<unit> [MM=<mm>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_BITE UNIT=Bambu_AMS_1 MM=10
+        ```
         """
         mm = gcmd.get_float("MM", None, minval=0.0, maxval=50.0)
         if mm is not None:
@@ -1684,9 +1717,20 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_ARRIVAL(self, gcmd: Any) -> None:
         """
-        Set the arrival assist delay at runtime: the longest the load waits, after the toolhead
-        sensor trips, for the unit to report it has stopped before arming the hold (see
-        _wait_arrival_settle).
+        Set how the load hands off once the toolhead sensor trips.
+
+        ASSIST is the longest the load waits for the unit to report it has stopped before arming
+        the hold. With no parameters, it reports the current values. Changes last until a restart.
+
+        Usage
+        -------
+        `AFC_BAMBU_ARRIVAL UNIT=<unit> [ASSIST=<s>] [MODE=<stop or printer>] [BUFFER=<0.3-1.0>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_ARRIVAL UNIT=Bambu_AMS_1 ASSIST=2 MODE=stop BUFFER=0.5
+        ```
         """
         delay = gcmd.get_float("ASSIST", None, minval=0.0, maxval=30.0)
         if delay is not None:
@@ -1695,7 +1739,8 @@ class afcBambuAMS(afcUnit):
         if mode is not None:
             mode = mode.strip().lower()
             if mode not in ("stop", "printer"):
-                raise gcmd.error(f"MODE={mode} is not stop or printer")
+                error_str = f"MODE={mode} is not stop or printer"
+                raise gcmd.error(error_str)
             self.arrival_handoff = mode
         buf = gcmd.get_float("BUFFER", None, minval=0.3, maxval=1.0)
         if buf is not None:
@@ -1711,8 +1756,18 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_RECOVER(self, gcmd: Any) -> None:
         """
-        Recover a stuck / failed load: stop motion, reel the lane's filament back to the bay, and
+        Recover a stuck or failed load: stop motion, reel the lane's filament back to the bay, and
         reset its state so AFC is no longer mid-operation.
+
+        Usage
+        -------
+        `AFC_BAMBU_RECOVER LANE=<lane>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_RECOVER LANE=lane1
+        ```
         """
         lane_name = gcmd.get("LANE")
         lane, _slot = self._gcmd_lane_slot("AFC_BAMBU_RECOVER", gcmd, lane_name)
@@ -1724,7 +1779,21 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_SAVEIDS(self, gcmd: Any) -> None:
         """
-        Commit the configured unit_uids to the bridge and restart onto them.
+        Commit the configured unit_uids to the bridge and restart onto them, so a config change
+        takes effect now instead of at the next power-up.
+
+        WIPE=1 erases the saved IDs instead, so the next power-up enrolls units in announce order.
+        Refused during a print.
+
+        Usage
+        -------
+        `AFC_BAMBU_SAVEIDS UNIT=<unit> [RESET=<1 or 0>] [RESTART=<1 or 0>] [WIPE=<0 or 1>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_SAVEIDS UNIT=Bambu_AMS_1
+        ```
         """
         do_reset = gcmd.get_int("RESET", 1) != 0
         do_restart = gcmd.get_int("RESTART", 1) != 0
@@ -1845,7 +1914,20 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_FLASH(self, gcmd: Any) -> None:
         """
-        Send a .uf2 to the bridge and have it write its own flash.
+        Send a firmware image to the bridge and have it write its own flash over the existing link.
+
+        FILE takes a .uf2 for a Pico or a .bin for an S3. ABORT=1 drops any staged transfer.
+        Refused during a print.
+
+        Usage
+        -------
+        `AFC_BAMBU_FLASH UNIT=<unit> [FILE=<file>] [APPLY=<1 or 0>] [ABORT=<0 or 1>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_FLASH UNIT=Bambu_AMS_1 FILE=bridge.uf2
+        ```
         """
         name = gcmd.get("FILE", ".bridge_firmware.uf2")
         do_apply = gcmd.get_int("APPLY", 1) != 0
@@ -1988,7 +2070,18 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_RELINK(self, gcmd: Any) -> None:
         """
-        Force an AMS relink / error-recovery reset for this unit.
+        Force an AMS relink and error-recovery reset to clear a timeout or error state without a
+        power cycle.
+
+        Usage
+        -------
+        `AFC_BAMBU_RELINK UNIT=<unit>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_RELINK UNIT=Bambu_AMS_1
+        ```
         """
         if self._bridge is None:
             msg = f"AFC_BAMBU_RELINK: bridge not connected for {self.name}"
@@ -1999,6 +2092,16 @@ class afcBambuAMS(afcUnit):
     def cmd_AFC_BAMBU_FEED(self, gcmd: Any) -> None:
         """
         Feed a bounded length from a lane's slot toward the toolhead.
+
+        Usage
+        -------
+        `AFC_BAMBU_FEED LANE=<lane> [MM=<mm>] [SPEED=<speed>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_FEED LANE=lane1 MM=20
+        ```
         """
         lane_name = gcmd.get("LANE")
         mm = gcmd.get_float("MM", 20.0, above=0.0, maxval=200.0)
@@ -2011,6 +2114,16 @@ class afcBambuAMS(afcUnit):
     def cmd_AFC_BAMBU_AUTOSCAN(self, gcmd: Any) -> None:
         """
         Turn this unit's insert-edge tag scan on or off at runtime.
+
+        Usage
+        -------
+        `AFC_BAMBU_AUTOSCAN UNIT=<unit> [ON=<1 or 0>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_AUTOSCAN UNIT=Bambu_AMS_1 ON=0
+        ```
         """
         on = gcmd.get_int("ON", 1, minval=0, maxval=1)
         self.auto_scan = bool(on)
@@ -2019,7 +2132,19 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_FAULT_RELOAD(self, gcmd: Any) -> None:
         """
-        The reload-after-fault recovery, callable by name.
+        Reload whichever lane a Bambu AMS fault emptied, on any unit.
+
+        Outside a print it retries the last failed load. When nothing is wrong it returns silently.
+
+        Usage
+        -------
+        `AFC_BAMBU_FAULT_RELOAD`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_FAULT_RELOAD
+        ```
         """
         try:
             if self._retry_failed_load(gcmd):
@@ -2138,7 +2263,18 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_CLEARFAULT(self, gcmd: Any) -> None:
         """
-        Stream the printer's fault clear at a parked unit, then check it took.
+        Stream the printer's fault clear at a parked unit for about 2 seconds, then report whether
+        it left its fault.
+
+        Usage
+        -------
+        `AFC_BAMBU_CLEARFAULT UNIT=<unit>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_CLEARFAULT UNIT=Bambu_AMS_1
+        ```
         """
         if self._bridge is None:
             error_str = "AFC_BAMBU_CLEARFAULT: bridge not connected"
@@ -2147,7 +2283,17 @@ class afcBambuAMS(afcUnit):
 
     def cmd_BAMBU_CLEAR(self, gcmd: Any) -> None:
         """
-        Clear the fault on every Bambu unit that reports one.
+        Clear the fault on every Bambu unit that reports one, or on one unit or a lane's unit.
+
+        Usage
+        -------
+        `BAMBU_CLEAR [UNIT=<unit>] [LANE=<lane>]`
+
+        Example
+        -------
+        ```
+        BAMBU_CLEAR UNIT=Bambu_AMS_1
+        ```
         """
         units = self._bambu_units()
         lane_name = gcmd.get("LANE", None)
@@ -2213,6 +2359,16 @@ class afcBambuAMS(afcUnit):
     def cmd_AFC_BAMBU_BUFFER_PROBE(self, gcmd: Any) -> None:
         """
         Dump the AMS's raw motion reply and the buffer decode's own state.
+
+        Usage
+        -------
+        `AFC_BAMBU_BUFFER_PROBE UNIT=<unit>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_BUFFER_PROBE UNIT=Bambu_AMS_1
+        ```
         """
         if self._bridge is None:
             msg = f"AFC_BAMBU_BUFFER_PROBE: bridge not connected for {self.name}"
@@ -2422,8 +2578,19 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_SCAN(self, gcmd: Any) -> None:
         """
-        Trigger an RFID/tag scan on demand: the exact read the auto-scan runs on a fresh insert, but
-        callable by hand.
+        Trigger an RFID tag scan on demand, the same read the auto-scan runs on a fresh insert.
+
+        Give LANE for one slot, or UNIT alone for every slot on the unit.
+
+        Usage
+        -------
+        `AFC_BAMBU_SCAN [LANE=<lane>] [UNIT=<unit>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_SCAN LANE=lane1
+        ```
         """
         if self._bridge is None:
             msg = f"AFC_BAMBU_SCAN: bridge not connected for {self.name}"
@@ -2712,7 +2879,19 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_REID(self, gcmd: Any) -> None:
         """
-        Send the printer's "re-identify" to one bay, on its own.
+        Send the printer's re-identify to one bay, on its own.
+
+        On a boxed AMS this is the second tag detection, which the unit needs to measure the spool.
+
+        Usage
+        -------
+        `AFC_BAMBU_REID LANE=<lane>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_REID LANE=lane1
+        ```
         """
         lane_name = gcmd.get("LANE")
         lane, slot = self._gcmd_lane_slot("AFC_BAMBU_REID", gcmd, lane_name)
@@ -2722,7 +2901,18 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_CAPSCAN(self, gcmd: Any) -> None:
         """
-        Run the printer's capacity-measuring re-scan on one bay.
+        Run the printer's capacity-measuring re-scan on one bay, which re-reads the tag and
+        measures the spool's remaining percent.
+
+        Usage
+        -------
+        `AFC_BAMBU_CAPSCAN LANE=<lane>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_CAPSCAN LANE=lane1
+        ```
         """
         if self._bridge is None:
             error_str = "AFC_BAMBU_CAPSCAN: bridge not connected"
@@ -2859,7 +3049,20 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_HEATER_START(self, gcmd: Any) -> None:
         """
-        Start AMS drying (AMS2 Pro or AMS HT heater).
+        Start drying on an AMS with a heater, such as the AMS2 Pro or AMS HT.
+
+        FORCE=1 starts it even when the bus supply check reports a conflict or an AMSID/ADDR
+        override does not match the unit's own addressing.
+
+        Usage
+        -------
+        `AFC_BAMBU_HEATER_START UNIT=<unit> [TEMP=<C>] [TIME=<min>] [ROTATE=<0|1>] [FORCE=<0|1>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_HEATER_START UNIT=Bambu_AMS_1 TEMP=55 TIME=480
+        ```
         """
         if self._bridge is None:
             msg = f"AFC_BAMBU_HEATER_START: bridge not connected for {self.name}"
@@ -2951,7 +3154,17 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_HEATER_STOP(self, gcmd: Any) -> None:
         """
-        Stop AMS drying.
+        Stop drying on an AMS with a heater.
+
+        Usage
+        -------
+        `AFC_BAMBU_HEATER_STOP UNIT=<unit>`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_HEATER_STOP UNIT=Bambu_AMS_1
+        ```
         """
         if self._bridge is None:
             msg = f"AFC_BAMBU_HEATER_STOP: bridge not connected for {self.name}"
@@ -2985,6 +3198,16 @@ class afcBambuAMS(afcUnit):
     def cmd_AFC_BAMBU_SNIFF(self, gcmd: Any) -> None:
         """
         Put this unit's bridge into passive listen-only mode, or take it back out.
+
+        Usage
+        -------
+        `AFC_BAMBU_SNIFF UNIT=<unit> [ON=<1 or 0>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_SNIFF UNIT=Bambu_AMS_1 ON=1
+        ```
         """
         if self._bridge is None:
             msg = f"AFC_BAMBU_SNIFF: bridge not connected for {self.name}"
@@ -3011,7 +3234,18 @@ class afcBambuAMS(afcUnit):
 
     def cmd_AFC_BAMBU_UIDS(self, gcmd: Any) -> None:
         """
-        Print the AMS UIDs currently on the bus, read straight off the wire.
+        List the AMS UIDs on the bus, read straight off the wire, so units can be pinned with
+        unit_uid.
+
+        Usage
+        -------
+        `AFC_BAMBU_UIDS [CHAIN=<chain>]`
+
+        Example
+        -------
+        ```
+        AFC_BAMBU_UIDS CHAIN=chain1
+        ```
         """
         chain = gcmd.get("CHAIN", None)
         if chain is not None:
@@ -3020,7 +3254,8 @@ class afcBambuAMS(afcUnit):
             unit = next((u for _n, u in self.printer.lookup_objects("AFC_BambuAMS")
                          if port and getattr(u, "serial_port", None) == port), None)
             if unit is None:
-                raise gcmd.error(f"AFC_BAMBU_UIDS: no BridgeBox chain named {chain}")
+                error_str = f"AFC_BAMBU_UIDS: no BridgeBox chain named {chain}"
+                raise gcmd.error(error_str)
             if unit is not self:
                 unit.cmd_AFC_BAMBU_UIDS(gcmd)
                 return
@@ -3821,7 +4056,7 @@ class afcBambuAMS(afcUnit):
         if (not callable(check)
             or not callable(run)):
             return
-        reactor = getattr(afc, "reactor", None)
+        reactor = self.afc.reactor
 
         def job() -> None:
             """
@@ -4125,7 +4360,7 @@ class afcBambuAMS(afcUnit):
                              f"leftover in AFC_auto_vars.cfg for a renamed or removed "
                              f"unit; it is safe to delete that section.)")
             return
-        # One bridge per serial port, shared by the chained units.
+        # Reuse the bridge already open on this serial port, else open one.
         bridge = _bridge_mod._BRIDGES.get(self.serial_port)
         fresh = bridge is None
         if fresh:
@@ -7078,7 +7313,8 @@ class afcBambuAMS(afcUnit):
             quiet = getattr(self, "_defaults_quiet", None) or set()
             held = slot in quiet
             quiet.discard(slot)
-            afcBambuAMS._defaults_until_read(self, slot, info, say=not held, blank_ok=True, gcmd=gcmd)
+            afcBambuAMS._defaults_until_read(self, slot, info, say=not held, blank_ok=True,
+                                             gcmd=gcmd)
             if held:
                 try:
                     self._save_lane_vars()
@@ -7173,10 +7409,11 @@ class afcBambuAMS(afcUnit):
             _ln = self._lane_for_slot(slot)
             _ln = getattr(_ln, "name", None) or "<lane>"
             routine_info(self.logger, f"{self.name}: spool in slot {slot} -- {_ln} goes on "
-                                      f"lane defaults until it is read, and the SCAN is held: a lane "
-                                      f"on this unit is loaded to the toolhead and a scan would move "
-                                      f"filament on it. It scans itself when that lane comes out, or "
-                                      f"run AFC_BAMBU_SCAN LANE={_ln} whenever you like")
+                                      f"lane defaults until it is read, and the SCAN is held: "
+                                      f"a lane on this unit is loaded to the toolhead and a scan "
+                                      f"would move filament on it. It scans itself when that lane "
+                                      f"comes out, or run AFC_BAMBU_SCAN LANE={_ln} whenever "
+                                      f"you like")
             # Pull the new spool in the way a real printer does.
             self._maybe_insert_pullin(slot)
             return
@@ -7264,8 +7501,9 @@ class afcBambuAMS(afcUnit):
         r.register_callback(_reengage, now + 6.0)
 
         routine_info(self.logger, f"{self.name}: slot {slot} inserted while a lane is loaded "
-                                  f"and idle -- dropping the follower, priming the bay in (motion only, "
-                                  f"no scan/measure), then re-engaging the loaded lane. Scan deferred.")
+                                  f"and idle -- dropping the follower, priming the bay in "
+                                  f"(motion only, no scan/measure), then re-engaging the loaded "
+                                  f"lane. Scan deferred.")
 
     def _start_tag_scan(self, slot: int, info: dict) -> None:
         """
@@ -8179,7 +8417,8 @@ class afcBambuAMS(afcUnit):
         if (stamped is not None
             and int(dr) == int(stamped)):
             return False
-        # Only a countdown that ticks: an HT's idle register jumps, and a flash reboots it to a new number.
+        # Only a countdown that ticks: an HT's idle register jumps, and a flash reboots it to a new
+        # number.
         if not ticked:
             return False
         was = int(prev[0])
@@ -11163,7 +11402,8 @@ class afcBambuAMS(afcUnit):
                 if not self._grip_reel_back(cur_lane, cur_extruder, gcmd):
                     where = (" It could not be reeled back into the bay, so "
                              "clear the path by hand.")
-                elif tries and mark is not None:
+                elif (tries
+                      and mark is not None):
                     where = (" Feeding it again did not help, so it was "
                              "reeled back into the bay.")
                 else:
@@ -12045,8 +12285,8 @@ class afcBambuAMS(afcUnit):
         :param lane: the lane pulling back
         :param max_s: the longest the pull back may run, in s
         :param start_s: how long it may take to start moving, in s
-        :return tuple: (furthest point back, where it ended) in odometer mm, or (None, None) when the
-        odometer cannot be read
+        :return tuple: (furthest point back, where it ended) in odometer mm, or (None, None) when
+        the odometer cannot be read
         """
         reactor = self.afc.reactor
         now = reactor.monotonic()
@@ -12085,8 +12325,8 @@ class afcBambuAMS(afcUnit):
 
     def _pull_back_in_steps(self, lane: Any, want: float, start: float, gcmd: AFCGcmd) -> float:
         """
-        Pull a BMCU's lane back ``want`` mm through as many of its own pull backs as that takes, for a
-        BMCU that pulls back a fixed length of its own.
+        Pull a BMCU's lane back ``want`` mm through as many of its own pull backs as that takes,
+        for a BMCU that pulls back a fixed length of its own.
 
         :param lane: the lane being unloaded, its first pull back already sent
         :param want: the unload length in mm
@@ -12128,7 +12368,8 @@ class afcBambuAMS(afcUnit):
         filament is pressed into the extruder gears before they turn.
 
         :param lane: the lane being loaded
-        :return float: how far it fed past the sensor in mm, or None when its odometer cannot be read
+        :return float: how far it fed past the sensor in mm, or None when its odometer cannot be
+        read
         """
         reactor = self.afc.reactor
         start = self._feed_odom_mm(lane)

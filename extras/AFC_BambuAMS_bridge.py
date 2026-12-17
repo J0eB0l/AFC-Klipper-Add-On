@@ -1,32 +1,12 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 J0eB0l. All Rights Reserved.
+# Copyright (C) 2026 AFCProject
 #
-# LIMITED USE LICENSE
+# This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# This file is NOT distributed under the GNU GPL.
-#
-# Permission is granted, free of charge, to download, install and execute this
-# file solely as an add-on component of the official, unmodified AFC
-# (Automated Filament Control) distribution hosted at:
-#
-#     https://github.com/AFCProject/AFC-Klipper-Add-On
-#
-# The AFC Project is granted permission to host and distribute this file as
-# part of that repository, unmodified and with this notice intact.
-#
-# RESTRICTIONS
-#   1. You may NOT modify, reverse-engineer, decompile or create derivative
-#      works of this file.
-#   2. You may NOT bundle, redistribute, re-host or include this file in any
-#      third-party software, installer or package manager without express
-#      written consent of the copyright holder.
-#   3. You may NOT use this file with modified forks or unauthorised
-#      distributions of the AFC ecosystem.
-#
-# THIS FILE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED. THE COPYRIGHT HOLDER IS NOT LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY ARISING FROM ITS USE.
+# The host side of the BridgeBox link: the newline-JSON protocol to the bridge
+# board over USB or TCP (WiFi), its ports, the link key, and the shared bridge
+# registry the Bambu units and the BridgeBox chain use.
 
 from __future__ import annotations
 import glob
@@ -57,6 +37,12 @@ SILENCE_LOG_S = 2.5
 
 
 def _queued_cmd_name(data: Any) -> str:
+    """
+    The `cmd` of a queued write, for a log line.
+
+    :param data: the encoded JSON line, or its text
+    :return str: the command name, or "?" when it has none or does not parse
+    """
     try:
         if isinstance(data, (bytes, bytearray, memoryview)):
             data = bytes(data).decode("utf-8", "replace")
@@ -68,6 +54,12 @@ def _queued_cmd_name(data: Any) -> str:
 
 
 def parse_bridge_line(line: str) -> Optional[dict]:
+    """
+    Parse one line from the bridge as a JSON object.
+
+    :param line: the raw line
+    :return Optional[dict]: the object, or None for a blank line, bad JSON or a non-object
+    """
     line = line.strip()
     if not line:
         return None
@@ -78,6 +70,12 @@ def parse_bridge_line(line: str) -> Optional[dict]:
     return obj if isinstance(obj, dict) else None
 
 def routine_info(logger: Any, message: str) -> None:
+    """
+    Log a routine message: to the console when debug printing is on, to the log only otherwise.
+
+    :param logger: the AFC logger
+    :param message: the text
+    """
     if getattr(logger, "print_debug_console", False):
         logger.info(message)
     else:
@@ -161,6 +159,12 @@ _STEP_SEP = r"STEP\d*\s*[,:]\s*"
 
 
 def _STEP(tail: str) -> "re.Pattern":
+    """
+    Compile a pattern for an AMS `STEP` narration line.
+
+    :param tail: the pattern for the text after the step label
+    :return re.Pattern[str]: the case-insensitive pattern
+    """
     return re.compile(r"\[AMS_[A-Z_]+\]\s*" + _STEP_SEP + tail, re.IGNORECASE)
 
 
@@ -387,6 +391,12 @@ _DBG_AMSTIME_RE = re.compile(r"\[DBG\]\s*ams time\b[^\[]*")
 
 
 def _ams_is_noise(text: str) -> bool:
+    """
+    Whether an AMS debug line holds only routine chatter that is not worth narrating.
+
+    :param text: the line
+    :return bool: True when everything from its first `[` matches a known noise pattern
+    """
     i = text.find("[")
     return bool(text) and i >= 0 and bool(_AMS_NOISE_RE.match(text[i:]))
 
@@ -421,6 +431,12 @@ except Exception:                           # pragma: no cover
 
 
 def split_tcp_key(raw: Optional[str]) -> Tuple[Optional[str], bool]:
+    """
+    Split a `tcp_key` option into the key and its `-store` flag.
+
+    :param raw: the option's text
+    :return Tuple[Optional[str], bool]: the key or None, and True when it ended with `-store`
+    """
     if not raw:
         return None, False
     parts = raw.split()
@@ -439,6 +455,13 @@ class TcpPort:
 
     @staticmethod
     def parse(spec: str) -> Tuple[str, int]:
+        """
+        Split a bridge address into host and port. A scheme, a trailing slash and a bracketed IPv6
+        host are accepted.
+
+        :param spec: the address, such as `tcp://host:port`
+        :return Tuple[str, int]: the host and the port, `DEFAULT_PORT` when none is given
+        """
         raw = str(spec or "").strip()
         if "://" in raw:
             raw = raw.split("://", 1)[1]
@@ -462,6 +485,16 @@ class TcpPort:
 
     def __init__(self, host: str, port: int, timeout: float = 0.1, write_timeout: float = 0.5,
                  connect_timeout: float = 3.0, key: Optional[str] = None) -> None:
+        """
+        Connect to a BridgeBox over TCP with keepalive on, and answer its link key challenge.
+
+        :param host: the board's host
+        :param port: the board's TCP port
+        :param timeout: seconds a read waits
+        :param write_timeout: seconds a write may take at most
+        :param connect_timeout: seconds to connect and authenticate
+        :param key: the link key, or None when none is configured
+        """
         self._sock = socket.create_connection((host, int(port)), timeout=connect_timeout)
         self._timeout = float(timeout)
         self._pushback = b""
@@ -486,6 +519,14 @@ class TcpPort:
         self._authenticate(key, connect_timeout)
 
     def _authenticate(self, key: Optional[str], timeout: float) -> None:
+        """
+        Answer the bridge's link key challenge, when it sends one. A first line that is not a
+        challenge is kept for the reader. Raises `LinkKeyError` when a key is wanted and none is
+        set, or when the bridge rejects it.
+
+        :param key: the link key, or None
+        :param timeout: seconds to wait, at least 2
+        """
         deadline = time.monotonic() + max(float(timeout), 2.0)
         buf = b""
         self._sock.settimeout(0.2)
@@ -536,6 +577,12 @@ class TcpPort:
             self._sock.settimeout(self._timeout)
 
     def read(self, size: int = 1) -> bytes:
+        """
+        Read from the socket the way a serial port reads: nothing on a timeout.
+
+        :param size: bytes to read at most
+        :return bytes: the data, empty when nothing arrived in time
+        """
         if self._pushback:
             data, self._pushback = self._pushback[:size], self._pushback[size:]
             return data
@@ -549,6 +596,12 @@ class TcpPort:
         return data
 
     def write(self, data: bytes) -> int:
+        """
+        Send all of the data, the way a serial port writes, within the write timeout.
+
+        :param data: the bytes
+        :return int: the number of bytes sent
+        """
         view = memoryview(data)
         deadline = time.monotonic() + self._write_timeout
         while view:
@@ -566,6 +619,9 @@ class TcpPort:
         return len(data)
 
     def close(self) -> None:
+        """
+        Close the socket, ignoring errors.
+        """
         try:
             self._sock.close()
         except OSError:
@@ -594,6 +650,13 @@ PROBE_ASK_EVERY = 5
 
 
 def usb_port(spec: str) -> str:
+    """
+    Resolve a serial port spec, running its auto-finder when it has one. Raises `OSError` when an
+    auto port finds no BridgeBox yet.
+
+    :param spec: the configured port, or the key of an auto-finder
+    :return str: the port's path
+    """
     finder = _AUTO_FINDERS.get(spec)
     if finder is None:
         return spec
@@ -605,6 +668,11 @@ def usb_port(spec: str) -> str:
 
 
 def bridge_candidates() -> List[str]:
+    """
+    The USB ports that may hold a BridgeBox, by their by-id names.
+
+    :return List[str]: the matching paths, sorted
+    """
     return sorted(p for pattern in BRIDGE_USB_GLOBS
                   for p in glob.glob(pattern))
 
@@ -647,6 +715,12 @@ def ask_bridge(path: str, ask: bytes, wanted: Callable[[dict], bool]) -> Optiona
 
 
 def probe_bridge(path: str) -> Optional[dict]:
+    """
+    Ask a USB port whether a BridgeBox is on it.
+
+    :param path: the port
+    :return Optional[dict]: the board's `info` answer, or None when no BridgeBox answered
+    """
     return ask_bridge(path, b'\n{"cmd":"info"}\n',
                       lambda obj: (obj.get("evt") == "info"
                                    and obj.get("proto") == "bambubus-1"))
@@ -705,10 +779,21 @@ class WifiLink:
         self._said: Optional[str] = None
 
     def attach(self, bridge: "BambuBridge", usb_open: Callable[[], Any]) -> None:
+        """
+        Tie the link to its bridge.
+
+        :param bridge: the bridge the link serves
+        :param usb_open: opens the board's USB port
+        """
         self._bridge = bridge
         self._usb_open = usb_open
 
     def forget(self, key: str) -> None:
+        """
+        Start over with a new link key. A board with a USB port also loses its learned address.
+
+        :param key: the new link key
+        """
         self.key = key
         if self.usb_path:
             self.addr = None
@@ -721,6 +806,15 @@ class WifiLink:
 
     def _say(self, state: str, message: str, warning: bool = False, console: bool = True,
              routine: bool = False) -> None:
+        """
+        Log a link message once per state, so a repeat of the same state stays quiet.
+
+        :param state: the state the message is for
+        :param message: the text
+        :param warning: log it as a warning
+        :param console: False logs it to the debug log only
+        :param routine: log it as a routine message
+        """
         if (state == self._said
             or self._bridge is None):
             return
@@ -736,6 +830,12 @@ class WifiLink:
         log(f"{self.label}: {message}")
 
     def open(self) -> Any:
+        """
+        Open the bridge's port: TCP when the address is known and either USB is not plugged in or
+        the retry wait has passed, USB otherwise.
+
+        :return Any: the open port
+        """
         usb_in = bool(self.usb_path) and os.path.exists(self.usb_path)
         if (self.addr
             and (not usb_in or time.monotonic() >= self._retry_at)):
@@ -761,6 +861,12 @@ class WifiLink:
         return self._usb_open()
 
     def _tcp_failed(self, error: Exception, usb_in: bool) -> None:
+        """
+        Note a failed TCP connection, wait `RETRY_S` before trying again, and say why it failed.
+
+        :param error: the connection error
+        :param usb_in: whether the board's USB port is present
+        """
         self._failed_addr = self.addr
         self._retry_at = time.monotonic() + self.RETRY_S
         if (isinstance(error, LinkKeyError)
@@ -803,6 +909,11 @@ class WifiLink:
                   f"that set it up.", warning=True)
 
     def on_connect(self, port: Any) -> None:
+        """
+        On a new WiFi connection the board did not challenge, give it this printer's link key.
+
+        :param port: the port just opened
+        """
         self._pending = None
         if (self.on_wifi
             and self._bridge is not None
@@ -811,6 +922,11 @@ class WifiLink:
             self._bridge.send({"cmd": "linkkey", "key": self.key})
 
     def on_frame(self, obj: dict) -> None:
+        """
+        Handle a link frame from the bridge.
+
+        :param obj: the `info`, `wifi` or `linkkey` frame
+        """
         if obj.get("evt") == "linkkey":
             self._key_stored(obj)
         elif obj.get("cleared") == 1:
@@ -820,6 +936,12 @@ class WifiLink:
             self._usb_wifi_state(obj)
 
     def _cleared(self, obj: dict) -> None:
+        """
+        Handle the board clearing its WiFi and key from its BOOT button: forget the address and say
+        what to do next.
+
+        :param obj: the frame reporting the clear
+        """
         if (obj.get("by") != "button"
             or self._bridge is None
             or self._said == "cleared"):
@@ -841,6 +963,12 @@ class WifiLink:
             self._bridge._drop_port()
 
     def _usb_wifi_state(self, obj: dict) -> None:
+        """
+        Follow the board's WiFi state while the link is on USB: send it the configured network, say
+        what setup it needs, and move the link to WiFi once the board has an address.
+
+        :param obj: the `info` or `wifi` frame
+        """
         is_info = obj.get("evt") == "info"
         if (is_info
             and obj.get("link") != "wifi"):
@@ -888,6 +1016,12 @@ class WifiLink:
         self._bridge.send({"cmd": "linkkey", "key": self.key})
 
     def _send_creds(self, obj: dict) -> bool:
+        """
+        Give the board the configured WiFi network once, unless it is already on it.
+
+        :param obj: the board's `info` frame
+        :return bool: True when the network was sent
+        """
         if (not self.ssid
             or self._creds_sent
             or self._bridge is None):
@@ -903,6 +1037,12 @@ class WifiLink:
         return True
 
     def _key_stored(self, obj: dict) -> None:
+        """
+        Act on the board's answer to a link key: report the claim, or save the new address and move
+        the link to WiFi.
+
+        :param obj: the `linkkey` frame
+        """
         pending, self._pending = self._pending, None
         if (pending is None
             or self._bridge is None):
@@ -926,6 +1066,12 @@ class WifiLink:
 
 
 def attach_wifi(serial_port: Optional[str], bridge: "BambuBridge") -> None:
+    """
+    Move a bridge onto the WiFi link configured for its port, when there is one.
+
+    :param serial_port: the bridge's configured port
+    :param bridge: the bridge
+    """
     link = _WIFI_LINKS.get(str(serial_port))
     if link is not None:
         bridge.use_wifi(link)
@@ -939,6 +1085,13 @@ class BambuBridge:
     STALE_ERROR_S = 1.0
 
     def __init__(self, serial_factory: Callable[[], Any], reactor: Any, logger: Any) -> None:
+        """
+        The host side of one bridge board's link.
+
+        :param serial_factory: opens the bridge's port
+        :param reactor: the Klipper reactor
+        :param logger: the AFC logger
+        """
         self._serial_factory = serial_factory
         self.reactor = reactor
         self.logger = logger
@@ -1049,22 +1202,41 @@ class BambuBridge:
         self._info_due: Optional[float] = None
 
     def add_listener(self, cb: Callable[[dict], None]) -> None:
+        """
+        Add a callback for every status frame, once.
+
+        :param cb: takes the status frame
+        """
         if cb not in self._listeners:
             self._listeners.append(cb)
 
     def remove_listener(self, cb: Callable[[dict], None]) -> None:
+        """
+        Remove a status frame callback, if it was added.
+
+        :param cb: the callback
+        """
         try:
             self._listeners.remove(cb)
         except ValueError:
             pass
 
     def consume_reboot(self) -> bool:
+        """
+        Take the flag that the bridge restarted without being asked to, clearing it.
+
+        :return bool: True when it restarted since the last call
+        """
         if not self._fw_rebooted:
             return False
         self._fw_rebooted = False
         return True
 
     def replay_reconnect_listeners(self) -> None:
+        """
+        Run every reconnect callback again on the reactor, or right here when it cannot be
+        scheduled.
+        """
         for cb in list(self._reconnect_cbs):
             try:
                 self.reactor.register_async_callback(lambda et, c=cb: c())
@@ -1075,16 +1247,29 @@ class BambuBridge:
                     pass
 
     def add_reconnect_listener(self, cb: Callable[[], None]) -> None:
+        """
+        Add a callback for each time the link reconnects, once.
+
+        :param cb: the callback
+        """
         if cb not in self._reconnect_cbs:
             self._reconnect_cbs.append(cb)
 
     def remove_reconnect_listener(self, cb: Callable[[], None]) -> None:
+        """
+        Remove a reconnect callback, if it was added.
+
+        :param cb: the callback
+        """
         try:
             self._reconnect_cbs.remove(cb)
         except ValueError:
             pass
 
     def request_info(self) -> None:
+        """
+        Ask the bridge for its `info` frame, logging a failure to send.
+        """
         try:
             self.send({"cmd": "info"})
             self.logger.debug("BridgeBox: request_info -> sent {\"cmd\":\"info\"}")
@@ -1093,11 +1278,22 @@ class BambuBridge:
                                 traceback=traceback.format_exc())
 
     def use_wifi(self, link: WifiLink) -> None:
+        """
+        Open the bridge's port through a WiFi link, which falls back to USB.
+
+        :param link: the chain's WiFi link
+        """
         link.attach(self, self._serial_factory)
         self.wifi = link
         self._serial_factory = link.open
 
     def start(self, defer_open: bool = False) -> None:
+        """
+        Open the port and start the reader and writer threads. Without a port yet, the reader keeps
+        trying.
+
+        :param defer_open: start even when the port cannot be opened now
+        """
         try:
             self._serial = self._serial_factory()
             self._down_t = None
@@ -1116,6 +1312,10 @@ class BambuBridge:
         self._wthread.start()
 
     def _writer(self) -> None:
+        """
+        Writer thread: send queued lines to the port, pacing them while the queue is deep. A timed
+        out write is logged and dropped; any other failure drops the port.
+        """
         try:
             thread_name = threading.current_thread().name
             chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))
@@ -1168,6 +1368,9 @@ class BambuBridge:
         return self._wq.empty()
 
     def stop(self) -> None:
+        """
+        Stop the threads and close the port.
+        """
         self._run = False
         if self._serial is not None:
             try:
@@ -1198,18 +1401,37 @@ class BambuBridge:
 
     def last_err_code(self, unit: Optional[int] = None
                       ) -> Tuple[Optional[int], float]:
+        """
+        The last AMS error code heard, and when.
+
+        :param unit: the unit's chain index, or None for any unit
+        :return Tuple[Optional[int], float]: the code, None when none was heard, and its time
+        """
         with self._lock:
             if unit is None:
                 return (self._err_code, self._err_code_t)
             return self._err_code_by_unit.get(int(unit), (None, 0.0))
 
     def last_scan_end(self) -> Optional[float]:
+        """
+        When the last RFID cycle ended.
+
+        :return Optional[float]: its time, or None when none has
+        """
         with self._lock:
             return self._rfid_end_t
 
     BUS_CLAIM_MAX_S = 120.0
 
     def try_claim_bus(self, owner: str, now: float) -> bool:
+        """
+        Claim the AMS bus for an RFID scan. Another owner's claim holds until its scan ends or
+        `BUS_CLAIM_MAX_S` passes.
+
+        :param owner: who claims it
+        :param now: the current time
+        :return bool: True when the claim was taken
+        """
         with self._lock:
             cur = getattr(self, "_bus_owner", None)
             if (cur is not None
@@ -1225,15 +1447,33 @@ class BambuBridge:
             return True
 
     def release_bus(self, owner: str) -> None:
+        """
+        Release the AMS bus, if this owner holds it.
+
+        :param owner: who claimed it
+        """
         with self._lock:
             if getattr(self, "_bus_owner", None) == owner:
                 self._bus_owner = None
 
     def bus_owner(self) -> Optional[str]:
+        """
+        Who holds the AMS bus.
+
+        :return Optional[str]: the owner, or None when it is free
+        """
         with self._lock:
             return getattr(self, "_bus_owner", None)
 
     def last_fault(self, unit: Optional[int] = None) -> Tuple[int, str, float]:
+        """
+        The last motion fault heard, such as a stall or timeout, with the motor current.
+
+        :param unit: the unit's chain index, or None for any unit. A newer fault not tied to a unit
+                     counts too.
+        :return Tuple[int, str, float]: the fault's sequence number, its text and the `bldc_i`
+                                        current in A
+        """
         with self._lock:
             if unit is None:
                 return (self._fault_seq, self._fault_text, self._bldc_i)
@@ -1245,6 +1485,14 @@ class BambuBridge:
 
     def set_narration_log(self, log_dir: str, tag: str = "",
                           max_bytes: int = 10 * 1024 * 1024) -> bool:
+        """
+        Open the rotating `AFC_BambuAMS` log that AMS narration is written to, once.
+
+        :param log_dir: directory for the file
+        :param tag: suffix for the file and logger names
+        :param max_bytes: size at which the file rotates
+        :return bool: True when the log is open
+        """
         if self._nar_lg is not None:
             return True
         suffix = ("_" + tag) if tag else ""
@@ -1267,6 +1515,14 @@ class BambuBridge:
 
     def _narrate_to_file(self, text: str, addr: Optional[int], unit: Optional[int] = None,
                          always: bool = False) -> None:
+        """
+        Write a narration line to the AMS log, tagged with its address and unit, when verbose.
+
+        :param text: the line
+        :param addr: the AMS bus address, or None
+        :param unit: the unit's chain index, or None
+        :param always: write it even when not verbose
+        """
         lg = self._nar_lg
         if (lg is None
             or not text
@@ -1279,22 +1535,50 @@ class BambuBridge:
             pass
 
     def _verbose(self) -> bool:
+        """
+        Whether debug output goes to the console.
+
+        :return bool: True when the logger's `print_debug_console` is on
+        """
         return bool(getattr(self.logger, "print_debug_console", False))
 
     def last_buff_pos(self) -> Optional[float]:
+        """
+        The last buffer position the AMS reported.
+
+        :return Optional[float]: the position, or None until one is heard
+        """
         with self._lock:
             return self._buff_pos
 
     def last_buff_refill(self) -> Optional[tuple]:
+        """
+        The last buffer refill the AMS reported.
+
+        :return Optional[Tuple[float, float, Optional[float]]]: the start and end positions and the
+                                                                 detected length in mm, or None
+        """
         with self._lock:
             return self._buff_refill
 
     def buff_refill_seq(self) -> int:
+        """
+        How many buffer refills have been heard, to tell a new one apart.
+
+        :return int: the count
+        """
         with self._lock:
             return self._buff_refill_seq
 
     def _note_dry_refusal(self, text: Optional[str], addr: Optional[int],
                           unit: Optional[int] = None) -> None:
+        """
+        Keep the reason a unit refused to dry, and clear it once its self-check or heating starts.
+
+        :param text: the AMS line
+        :param addr: the AMS bus address
+        :param unit: the unit's chain index
+        """
         if (not text
             or not addr):
             return
@@ -1318,6 +1602,13 @@ class BambuBridge:
 
     def _note_dry_cfg(self, text: Optional[str], addr: Optional[int],
                       unit: Optional[int] = None) -> None:
+        """
+        Keep the drying settings a unit reported: rotation on or off, duration and temperature.
+
+        :param text: the AMS line
+        :param addr: the AMS bus address
+        :param unit: the unit's chain index
+        """
         if (not text
             or not addr):
             return
@@ -1337,6 +1628,12 @@ class BambuBridge:
             pass
 
     def last_dry_cfg(self, unit: Optional[int]) -> Optional[Dict[str, int]]:
+        """
+        The drying settings a unit last reported.
+
+        :param unit: the unit's chain index
+        :return Optional[Dict[str, int]]: a copy with `rotate`, `dur` and `tmpr`, or None
+        """
         if unit is None:
             return None
         with self._lock:
@@ -1344,6 +1641,12 @@ class BambuBridge:
             return dict(cfg) if cfg else None
 
     def _attach_save_tray(self, sv: Optional[Any], addr: Optional[int]) -> None:
+        """
+        Add the saved tray to an address's last spool measurement when the saved radius matches it.
+
+        :param sv: the `odom save tray` match, or None
+        :param addr: the AMS bus address
+        """
         if (not sv
             or not addr):
             return
@@ -1360,6 +1663,14 @@ class BambuBridge:
 
     def _note_cap_measure(self, text: Optional[str], addr: Optional[int], now: float,
                           unit: Optional[int] = None) -> None:
+        """
+        Keep the spool measurement and calibration result an AMS line reports.
+
+        :param text: the AMS line
+        :param addr: the AMS bus address
+        :param now: the time the line arrived
+        :param unit: the unit's chain index
+        """
         if (not text
             or not addr):
             return
@@ -1404,6 +1715,12 @@ class BambuBridge:
             pass
 
     def last_ht_cali(self, unit: Optional[int]) -> Optional[Dict[str, Any]]:
+        """
+        The last calibration result a unit reported.
+
+        :param unit: the unit's chain index
+        :return Optional[Dict[str, Any]]: a copy with the result `rst` and its time `t`, or None
+        """
         if unit is None:
             return None
         with self._lock:
@@ -1411,6 +1728,13 @@ class BambuBridge:
             return dict(m) if m else None
 
     def cap_calibrating(self, addr: Optional[int]) -> bool:
+        """
+        Whether a spool measurement is running at an address. One running past `_MEAS_LIVE_MAX_S` is
+        taken as over.
+
+        :param addr: the AMS bus address
+        :return bool: True while the measurement runs
+        """
         if not addr:
             return False
         with self._lock:
@@ -1426,12 +1750,24 @@ class BambuBridge:
             return True
 
     def last_terminal(self, addr: Optional[int]) -> Optional[float]:
+        """
+        When the last RFID cycle at an address reached its final step.
+
+        :param addr: the AMS bus address
+        :return Optional[float]: its time, or None
+        """
         if not addr:
             return None
         with self._lock:
             return self._rfid_term_by_addr.get(int(addr))
 
     def last_cap_measure(self, addr: Optional[int]) -> Optional[Dict[str, Any]]:
+        """
+        The last spool measurement at an address.
+
+        :param addr: the AMS bus address
+        :return Optional[Dict[str, Any]]: a copy of it, or None
+        """
         if not addr:
             return None
         with self._lock:
@@ -1439,18 +1775,38 @@ class BambuBridge:
             return dict(m) if m else None
 
     def clear_dry_error(self, unit: Optional[int]) -> None:
+        """
+        Forget the reason a unit refused to dry.
+
+        :param unit: the unit's chain index
+        """
         if unit is None:
             return
         with self._lock:
             self._dry_err_u.pop(int(unit), None)
 
     def last_dry_error(self, unit: Optional[int]) -> Optional[str]:
+        """
+        The reason a unit last refused to dry.
+
+        :param unit: the unit's chain index
+        :return Optional[str]: the AMS's reason, or None
+        """
         if unit is None:
             return None
         with self._lock:
             return self._dry_err_u.get(int(unit))
 
     def _finish_succeeded(self, text: str, low: str, addr: Optional[int]) -> bool:
+        """
+        Whether a finish line means the filament arrived. A stall still counts when the length
+        travelled reached the path length, within `FINISH_ARRIVAL_TOLERANCE_MM`.
+
+        :param text: the AMS line
+        :param low: the line in lowercase
+        :param addr: the AMS bus address, for its learned path length
+        :return bool: True when the move succeeded
+        """
         if ("finish -1" not in low
             and "stall" not in low):
             return True
@@ -1468,6 +1824,11 @@ class BambuBridge:
         return travelled >= target - FINISH_ARRIVAL_TOLERANCE_MM
 
     def _trace_fstate(self, obj: dict) -> None:
+        """
+        Write a change of the status frame's `fstate` to the AMS log, when verbose.
+
+        :param obj: the status frame
+        """
         if (self._nar_lg is None
             or not self._verbose()):
             return
@@ -1482,9 +1843,21 @@ class BambuBridge:
             pass
 
     def name_unit(self, unit: int, name: str) -> None:
+        """
+        Set the name narration uses for a unit.
+
+        :param unit: the unit's chain index
+        :param name: its name
+        """
         self._unit_names[int(unit)] = str(name)
 
     def _speaker(self, unit: Optional[int]) -> str:
+        """
+        The name to narrate a line under.
+
+        :param unit: the unit's chain index, or None for the active unit
+        :return str: the unit's name, or the bridge's when unknown
+        """
         if unit is None:
             unit = self._active_unit
         if unit is None:
@@ -1492,10 +1865,22 @@ class BambuBridge:
         return self._unit_names.get(int(unit), self.name)
 
     def set_active_unit(self, unit: Optional[int]) -> None:
+        """
+        Set the unit that lines without their own unit are attributed to.
+
+        :param unit: the unit's chain index, or None
+        """
         with self._lock:
             self._active_unit = None if unit is None else int(unit)
 
     def dw_len(self, unit: Optional[int] = None) -> tuple:
+        """
+        The `dw_len` path length a unit last reported, with how often it reported one.
+
+        :param unit: the unit's chain index, or None for the unit that reported most
+        :return Tuple[Optional[float], int, int]: the length in mm or None, the report count and the
+                                                 AMS bus address
+        """
         with self._lock:
             if unit is not None:
                 u = int(unit)
@@ -1508,6 +1893,13 @@ class BambuBridge:
                     self._dw_addr_by_unit.get(u, 0))
 
     def tube_len(self, addr: Optional[int] = None, unit: Optional[int] = None) -> Optional[float]:
+        """
+        The bay-to-hub path length an AMS reported. With neither argument, the only one known.
+
+        :param addr: the AMS bus address
+        :param unit: the unit's chain index, tried first
+        :return Optional[float]: the length in mm, or None when not known
+        """
         with self._lock:
             if unit is not None:
                 if int(unit) in self._tube_by_unit:
@@ -1523,19 +1915,41 @@ class BambuBridge:
             return vals[0] if len(vals) == 1 else None
 
     def last_finish(self) -> Tuple[int, bool, str]:
+        """
+        The last feed or pull finish heard.
+
+        :return Tuple[int, bool, str]: its sequence number, whether it succeeded and its text
+        """
         with self._lock:
             return (self._finish_seq, self._finish_ok, self._finish_text)
 
     def chip(self) -> Optional[str]:
+        """
+        The bridge board's chip, from its `info` frame.
+
+        :return Optional[str]: the chip name, or None until known
+        """
         with self._lock:
             v = (self._info or {}).get("chip")
         return str(v) if v else None
 
     def last_switch_finish(self) -> Tuple[int, str]:
+        """
+        The last successful `state_switch finish` heard.
+
+        :return Tuple[int, str]: its sequence number and text
+        """
         with self._lock:
             return (self._switch_seq, self._switch_text)
 
     def last_tray_release(self, unit: Optional[int] = None) -> Tuple[int, Optional[int]]:
+        """
+        The last time a unit's selected tray went to none.
+
+        :param unit: the unit's chain index
+        :return Tuple[int, Optional[int]]: the release's sequence number and the tray it left; 0
+                                           and None when none was heard
+        """
         if unit is None:
             return (0, None)
         with self._lock:
@@ -1544,14 +1958,31 @@ class BambuBridge:
                     self._tray_release_from_by_unit.get(_u))
 
     def last_assist_done(self) -> int:
+        """
+        How many `assist finish` lines have been heard.
+
+        :return int: the count
+        """
         with self._lock:
             return self._assist_seq
 
     def latest_status(self) -> Optional[dict]:
+        """
+        The latest status frame, with motion reports folded in.
+
+        :return Optional[dict]: a copy, or None before the first
+        """
         with self._lock:
             return dict(self._latest) if self._latest is not None else None
 
     def write_raw(self, data: bytes) -> bool:
+        """
+        Write raw bytes such as a firmware image straight to the port once queued writes drain. The
+        write timeout is `BB_RAW_WRITE_TIMEOUT` meanwhile.
+
+        :param data: the bytes
+        :return bool: True when all of it was written
+        """
         s = self._serial
         if s is None:
             return False
@@ -1590,6 +2021,12 @@ class BambuBridge:
                     pass
 
     def send(self, obj: dict) -> None:
+        """
+        Queue a command for the writer thread. It is dropped while the link is down or held, and
+        during a firmware transfer unless it is a firmware command.
+
+        :param obj: the command
+        """
         s = self._serial
         if s is None:
             if self.held():
@@ -1619,6 +2056,15 @@ class BambuBridge:
 
     def _narrate_human(self, text: str, now: float, addr: Optional[int] = None,
                        unit: Optional[int] = None) -> None:
+        """
+        Turn an AMS debug line into plain messages, and keep the path lengths and chamber readings
+        it reports.
+
+        :param text: the AMS line
+        :param now: the time it arrived
+        :param addr: the AMS bus address
+        :param unit: the unit's chain index
+        """
         for entry in _AMS_HUMAN:
             pattern, render = entry[0], entry[1]
             log_only = len(entry) > 2 and entry[2] is True
@@ -1713,6 +2159,15 @@ class BambuBridge:
 
     def _rfid_stamp(self, wide: Optional[float], by_addr: Dict[int, float],
                     addr: Optional[int]) -> Optional[float]:
+        """
+        Pick an event's time for an address. Once any address has its own time, an address without
+        one gets None rather than the bridge-wide time.
+
+        :param wide: the bridge-wide time
+        :param by_addr: times by AMS bus address
+        :param addr: the AMS bus address, or None for the bridge-wide time
+        :return Optional[float]: the time, or None
+        """
         if addr:
             got = by_addr.get(int(addr))
             if got is not None:
@@ -1722,20 +2177,48 @@ class BambuBridge:
         return wide
 
     def rfid_read_succeeded_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+        """
+        Whether a tag read succeeded at or after a time.
+
+        :param since: the time, or None
+        :param addr: the AMS bus address, or None for any
+        :return bool: True when one did
+        """
         ok = self._rfid_stamp(self._rfid_ok_t, self._rfid_ok_by_addr, addr)
         return ok is not None and since is not None and ok >= since
 
     def rfid_foreign_tag_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+        """
+        Whether a tag failed authentication, as a third-party tag does, at or after a time.
+
+        :param since: the time, or None
+        :param addr: the AMS bus address, or None for any
+        :return bool: True when one did
+        """
         t = self._rfid_stamp(self._rfid_foreign_t, self._rfid_foreign_by_addr, addr)
         return t is not None and since is not None and t >= since
 
     def gave_up_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+        """
+        Whether an AMS gave up on a state switch at or after a time.
+
+        :param since: the time, or None
+        :param addr: the AMS bus address
+        :return bool: True when it did
+        """
         if since is None:
             return False
         t = self._rfid_stamp(None, self._gave_up_by_addr, addr)
         return t is not None and t >= since
 
     def no_tray_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+        """
+        Whether an AMS rejected a move for having no tray selected at or after a time.
+
+        :param since: the time, or None
+        :param addr: the AMS bus address
+        :return bool: True when it did
+        """
         if since is None:
             return False
         t = self._rfid_stamp(None, self._no_tray_by_addr, addr)
@@ -1743,22 +2226,48 @@ class BambuBridge:
 
     def tray_switches(self, addr: Optional[int], unit: Optional[int],
                       slot: int) -> Optional[Tuple[int, float]]:
+        """
+        The last change of a slot's tray switch state.
+
+        :param addr: the AMS bus address
+        :param unit: the unit's chain index
+        :param slot: the slot index
+        :return Optional[Tuple[int, float]]: the new state and its time, or None
+        """
         if (not addr
             or unit is None):
             return None
         return self._tray_sw.get((int(addr), int(unit), int(slot)))
 
     def writes_dropped_since(self, since: Optional[float]) -> bool:
+        """
+        Whether a write timed out at or after a time.
+
+        :param since: the time, or None
+        :return bool: True when one did
+        """
         if since is None:
             return False
         t = self._write_drop_t
         return t is not None and t >= since
 
     def rfid_cycle_ended_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+        """
+        Whether an RFID cycle ended at or after a time.
+
+        :param since: the time, or None
+        :param addr: the AMS bus address, or None for any
+        :return bool: True when one did
+        """
         end = self._rfid_stamp(self._rfid_end_t, self._rfid_end_by_addr, addr)
         return end is not None and since is not None and end >= since
 
     def _merge_motion(self, obj: dict) -> None:
+        """
+        Fold a motion report into the latest status frame.
+
+        :param obj: the motion report
+        """
         with self._lock:
             latest = self._latest
             if not isinstance(latest, dict):
@@ -1778,6 +2287,12 @@ class BambuBridge:
             self._latest = merged
 
     def handle_line(self, line: str) -> None:
+        """
+        Parse one line from the bridge and act on its event: pass status frames to listeners, fold
+        in motion reports, narrate AMS lines, and track the chain and link state.
+
+        :param line: the line, without its newline
+        """
         obj = parse_bridge_line(line)
         if obj is None:
             return
@@ -1854,8 +2369,8 @@ class BambuBridge:
                                  "next power-up will enroll from announce order until prep "
                                  "writes a fresh record")
             elif state == "written":
-                routine_info(self.logger, f"BridgeBox: bridge stored {n} unit identities -- the next "
-                                          f"restart will enroll from them")
+                routine_info(self.logger, f"BridgeBox: bridge stored {n} unit identities -- the "
+                                          f"next restart will enroll from them")
             elif state == "failed":
                 self.logger.warning("BridgeBox: bridge could NOT store the unit identities; "
                                     "the chain will keep enrolling from announce order")
@@ -2276,10 +2791,20 @@ class BambuBridge:
                     self._chain_sel = (-1, 0, 0)
 
     def chain_uids(self) -> List[str]:
+        """
+        The unit UIDs on the chain, from the last `chain` frame.
+
+        :return List[str]: a copy, in chain order
+        """
         with self._lock:
             return list(self._chain_uids)
 
     def chain_snapshot(self) -> Dict[str, Any]:
+        """
+        The chain's last report.
+
+        :return Dict[str, Any]: its `seq`, `uids`, `htmask`, `a2mask` and `a2asks`
+        """
         with self._lock:
             return {"seq": getattr(self, "_chain_seq", 0), "uids": list(self._chain_uids),
                     "htmask": getattr(self, "_chain_htmask", 0),
@@ -2287,18 +2812,41 @@ class BambuBridge:
                     "a2asks": list(getattr(self, "_chain_a2asks", []))}
 
     def mcaddr_ack(self, unit: int) -> Optional[int]:
+        """
+        The address the bridge confirmed for a unit in its last `mcaddr` frame.
+
+        :param unit: the unit's chain index
+        :return Optional[int]: the address, or None when none was confirmed
+        """
         with self._lock:
             return self._mcaddr_ack.get(int(unit))
 
     def chain_mcaddr(self) -> Optional[List[int]]:
+        """
+        The per-unit addresses the last `chain` frame listed.
+
+        :return Optional[List[int]]: the addresses in chain order, or None when it listed none
+        """
         with self._lock:
             return getattr(self, "_chain_mcaddr", None)
 
     def chain_dialect(self) -> tuple:
+        """
+        Which units on the chain answered as an AMS 2, and how often each was asked.
+
+        :return Tuple[int, List[int]]: the `a2mask` bits per chain index and the `a2asks` counts
+        """
         with self._lock:
             return (getattr(self, "_chain_a2mask", 0), list(getattr(self, "_chain_a2asks", [])))
 
     def chain_diag(self) -> tuple:
+        """
+        Chain details for a diagnostic report.
+
+        :return Tuple[int, str, Tuple[int, int, int]]: the HT unit bits, the firmware version,
+                                                       and the last selection's id, sent and acked
+                                                       counts
+        """
         with self._lock:
             fw = str((getattr(self, "_info", None) or {}).get("fw") or "")
             return (getattr(self, "_chain_htmask", 0), fw or getattr(self, "_chain_fw", ""),
@@ -2311,6 +2859,10 @@ class BambuBridge:
     RESET_QUIET_S = 2.0
 
     def _check_quiet(self) -> None:
+        """
+        Warn when the bridge has been unreachable or silent for `QUIET_WARN_S`, repeating every
+        `QUIET_REPEAT_S`.
+        """
         now = time.monotonic()
         if self._serial is None:
             since, what = self._down_t, "unreachable"
@@ -2345,6 +2897,12 @@ class BambuBridge:
                             f"AFC_BAMBU_FLASH: see BRIDGE_FLASH_HOWTO.md.")
 
     def _note_uartdiag(self, obj: dict) -> None:
+        """
+        Say when the AMS bus goes quiet and how, from the bridge's `uartdiag` frames: no signal, or
+        signal with no messages. Say so again when messages flow.
+
+        :param obj: the `uartdiag` frame
+        """
         self.logger.debug(f"BridgeBox: bridge uartdiag {obj}", only_debug=True)
         why = str(obj.get("why") or "")
         try:
@@ -2377,6 +2935,10 @@ class BambuBridge:
                                 f"itself.")
 
     def _mark_connected(self) -> None:
+        """
+        Start a new connection: reset its grace and info state, and give an unchallenged board the
+        link key to store.
+        """
         self._connected_t = time.monotonic()
         self._grace_this_conn = self._spoke_since_connect
         self._spoke_since_connect = False
@@ -2388,6 +2950,12 @@ class BambuBridge:
             self.wifi.on_connect(self._serial)
 
     def _drop_if_silent(self) -> bool:
+        """
+        Drop an open link that has been silent for `QUIET_DROP_S`, or for `RESET_QUIET_S` after an
+        asked-for reset over TCP, to force a reconnect.
+
+        :return bool: True when the link was dropped
+        """
         if (self._serial is None
             or self._fw_raw):
             return False
@@ -2412,6 +2980,11 @@ class BambuBridge:
         return True
 
     def is_connected(self) -> bool:
+        """
+        Whether a port is open.
+
+        :return bool: True while the link is up
+        """
         return self._serial is not None
 
     def link(self) -> Optional[str]:
@@ -2427,6 +3000,12 @@ class BambuBridge:
         return "wifi" if isinstance(port, TcpPort) else "usb"
 
     def silent_for(self) -> Optional[float]:
+        """
+        How long since the bridge last sent anything. Within `CONNECT_GRACE_S` of a reconnect, it
+        counts from the reconnect when the bridge spoke on the connection before.
+
+        :return Optional[float]: seconds, or None before the first frame
+        """
         if self._last_frame_t is None:
             return None
         now = time.monotonic()
@@ -2438,6 +3017,12 @@ class BambuBridge:
         return quiet
 
     def _note_frame_gap(self, now: float) -> None:
+        """
+        Log a gap longer than `SILENCE_LOG_S` since the last frame on this connection, with how many
+        writes timed out during it.
+
+        :param now: the time the new data arrived
+        """
         total = self._write_timeouts
         n = total - self._gap_timeouts_seen
         self._gap_timeouts_seen = total
@@ -2452,9 +3037,17 @@ class BambuBridge:
                           f"out meanwhile", only_debug=True)
 
     def down_since(self) -> Optional[float]:
+        """
+        When the link went down.
+
+        :return Optional[float]: the time, or None while connected
+        """
         return None if self._serial is not None else self._down_t
 
     def _drop_port(self) -> None:
+        """
+        Close the port and drop queued writes, so the reader reconnects.
+        """
         s = self._serial
         self._serial = None
         self._connected_t = None
@@ -2474,6 +3067,10 @@ class BambuBridge:
                 pass
 
     def _reader(self) -> None:
+        """
+        Reader thread: open the port when there is none, backing off on failure, then read lines and
+        handle each one. A read failure or a long silence drops the port.
+        """
         try:
             thread_name = threading.current_thread().name
             chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))

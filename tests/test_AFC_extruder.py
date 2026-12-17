@@ -737,7 +737,7 @@ class TestAFCExtruderHandleReady:
         assert ext.no_lanes is True
         assert ext.logger.messages == [("info", "extruder no lanes")]
 
-# ── _lanes_pending ────────────────────────────────────────────────────────────
+# _lanes_pending
 
 class TestAFCExtruderLanesPending:
     def _register(self, ext, name, extruder_obj=None, afc_extruder_name=None):

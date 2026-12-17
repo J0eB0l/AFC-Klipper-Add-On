@@ -241,7 +241,9 @@ class afcInstaller:
         self.afc = self.printer.lookup_object("AFC")
         self.logger = self.afc.logger
         afc_file = class_file(self.afc)
-        if not has_scripts(self.repo) and afc_file and has_scripts(repo_dir(afc_file)):
+        if (not has_scripts(self.repo)
+            and afc_file
+            and has_scripts(repo_dir(afc_file))):
             # Where AFC's installer linked AFC's files into Klipper, as on a Snapmaker U1, a module
             # copied in later is no link, while AFC.py still leads to the folder it ran from.
             self.repo = repo_dir(afc_file)
@@ -416,7 +418,8 @@ class afcInstaller:
         :param code: its exit status
         :param eventtime: reactor time
         """
-        while self._master is not None and self._read_once(eventtime):
+        while (self._master is not None
+               and self._read_once(eventtime)):
             pass
         self._close_terminal()
         self._close_log()
@@ -482,11 +485,13 @@ class afcInstaller:
         error_str = ""
         if mode not in SCRIPTS:
             error_str = f"MODE must be UPDATE or INSTALL, not {mode.upper()}"
-        elif branch and not BRANCH_NAME.fullmatch(branch):
+        elif (branch
+              and not BRANCH_NAME.fullmatch(branch)):
             error_str = f"BRANCH must be a branch name, not {branch}"
         elif self.why:
             error_str = self.why
-        elif mode == "update" and self.configs_only:
+        elif (mode == "update"
+              and self.configs_only):
             error_str = ("AFC's updater does not run on a Snapmaker U1; the installer runs "
                          "there, for AFC's configs only")
         elif self._proc is not None:
@@ -569,7 +574,8 @@ class afcInstaller:
         """
         password = web_request.get_str("password")
         master = self._master
-        if master is None or not self._asks_password():
+        if (master is None
+            or not self._asks_password()):
             error_str = "AFC's installer is not asking for a password"
             raise web_request.error(error_str)
         try:

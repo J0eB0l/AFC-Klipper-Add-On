@@ -387,8 +387,17 @@ class TestSisterBayTagNeverTaken:
 
         assert ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback") is False
         assert coord.applied == []
-        assert ("debug", "OAMS: RFID scan lane1: passing over the sister bay's "
-                         "tag(s) B6DC5FEB") in ams.logger.messages
+        assert ams.logger.messages == [
+            ("debug", "OAMS: RFID scan lane1: unit ready after 1.3s settle"),
+            ("debug", "OAMS: RFID scan lane1: tag(s) in field at rest: b6dc5feb (sister vs own "
+                      "decided by motion)"),
+            ("debug", "OAMS: RFID scan lane1: passing over the sister bay's tag(s) B6DC5FEB"),
+            ("debug", "OAMS: RFID scan lane1: sending load for bay 0 (attempt 1)"),
+            ("debug", "OAMS: RFID scan lane1: polling reader (window 2s)"),
+            ("debug", "OAMS: RFID scan lane1: load complete, follower forward for slow "
+                      "rotation"),
+            ("info", "OAMS: RFID scan found no tag on lane1 within 2s (10 reader polls), "
+                     "keeping lane defaults")]
 
     def test_the_sister_spools_spoolman_tag_is_passed_over(self, monkeypatch):
         spoolman = FakeSpoolman({118: {"tags": [{"uid": "B6DC5FEB"}]}})
@@ -880,22 +889,25 @@ class TestWriteStagedByTheScan:
     """AFC_OpenAMS_rfid._stage_write_around: the write command's hook into the
     scan above, with the same refusals as AFC_OAMS_RFID_SCAN."""
 
-    def _setup(self, fields=([], [], ["aabb"]), reads=(BLANK,)):
-        from extras.AFC_OpenAMS_rfid import AFC_OpenAMS_rfid
+    def _setup(self, monkeypatch, fields=([], [], ["aabb"]), reads=(BLANK,)):
+        """
+        :param monkeypatch: serves the readers a fake bus
+        :param fields: the scan coordinator's reader fields
+        :param reads: the scan coordinator's full reads
+        :return tuple: (rfid, ams, lane1, RFID_A on slots 0 and 1, RFID_B on slots 2 and 3), the
+            coordinator built and connected with lane1 on slot 0
+        """
+        from tests.test_AFC_OpenAMS_rfid import _connected
         ams, scan_coord = _build_unit(coord=FakeCoordinator(
             fields=[list(f) for f in fields], full_reads=list(reads)))
         lane = ams.lanes["lane1"]
         lane.unit_obj = ams
-        rfid = AFC_OpenAMS_rfid.__new__(AFC_OpenAMS_rfid)
-        rfid.afc = types.SimpleNamespace(lanes={"lane1": lane})
-        rfid._lane_slot = {"lane1": 0}
-        rdr_a = types.SimpleNamespace(name="RFID_A", slots=[0, 1])
-        rdr_b = types.SimpleNamespace(name="RFID_B", slots=[2, 3])
-        rfid._slot_reader = {0: rdr_a, 1: rdr_a, 2: rdr_b, 3: rdr_b}
-        return rfid, ams, lane, rdr_a, rdr_b
+        rfid, _printer, readers = _connected(monkeypatch, lane_map="lane1:0")
+        rfid.afc.lanes["lane1"] = lane
+        return rfid, ams, lane, readers["RFID_A"], readers["RFID_B"]
 
-    def test_the_write_runs_inside_the_scan(self):
-        rfid, ams, lane, rdr_a, _ = self._setup()
+    def test_the_write_runs_inside_the_scan(self, monkeypatch):
+        rfid, ams, lane, rdr_a, _ = self._setup(monkeypatch)
         ams._rfid_scanned.add("lane1")       # a scan on insert already ran
         calls = []
         rfid._stage_write_around(
@@ -904,24 +916,24 @@ class TestWriteStagedByTheScan:
         assert calls == [0]
         assert ams.oams.unload_calls == 1
 
-    def test_the_other_readers_lane_is_refused(self):
+    def test_the_other_readers_lane_is_refused(self, monkeypatch):
         from extras.AFC_rfid_write import StageError
-        rfid, ams, lane, _, rdr_b = self._setup()
+        rfid, ams, lane, _, rdr_b = self._setup(monkeypatch)
         with pytest.raises(StageError, match="READER=oams:RFID_A"):
             rfid._stage_write_around("lane1", rdr_b, lambda ex: None, gcmd="callback")
         assert ams.oams.oams_load_spool_cmd.sent == []
 
-    def test_a_lane_in_the_toolhead_is_refused(self):
+    def test_a_lane_in_the_toolhead_is_refused(self, monkeypatch):
         from extras.AFC_rfid_write import StageError
-        rfid, ams, lane, rdr_a, _ = self._setup()
+        rfid, ams, lane, rdr_a, _ = self._setup(monkeypatch)
         lane.tool_loaded = True
         with pytest.raises(StageError, match="blocked"):
             rfid._stage_write_around("lane1", rdr_a, lambda ex: None, gcmd="callback")
         assert ams.oams.oams_load_spool_cmd.sent == []
 
-    def test_no_tag_is_reported(self):
+    def test_no_tag_is_reported(self, monkeypatch):
         from extras.AFC_rfid_write import StageError
-        rfid, ams, lane, rdr_a, _ = self._setup(fields=[[]], reads=())
+        rfid, ams, lane, rdr_a, _ = self._setup(monkeypatch, fields=[[]], reads=())
         with pytest.raises(StageError, match="came to rest"):
             rfid._stage_write_around(
                 "lane1", rdr_a, lambda ex: pytest.fail("must not write"), gcmd="callback")

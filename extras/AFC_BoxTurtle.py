@@ -9,7 +9,7 @@ import traceback
 
 from configparser import Error as error
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Tuple
 
 if TYPE_CHECKING:
     from gcode import GCodeCommand
@@ -450,7 +450,7 @@ class afcBoxTurtle(afcUnit):
 
     # Helper functions for movement and calibration
     def calibrate_hub(self, cur_lane, tol, gcmd: AFCGcmd):
-        hub_pos = 0
+        hub_pos: float = 0
         msg = ''
         hub_fault_dis = cur_lane.dist_hub + 150
         checkpoint = 'hub calibration {}'.format(cur_lane.name)
@@ -482,9 +482,25 @@ class afcBoxTurtle(afcUnit):
         # when successful return values to calibration macro
         return True, msg, tuned_hub_pos
 
-    def move_until_state(self, cur_lane, state, move_dis, tolerance, short_move, pos=0,
-                         fault_dis=250, checkpoint=None, *, gcmd: AFCGcmd):
-        # moves filament until specified sensor, returns values for further calibration
+    def move_until_state(self, cur_lane: AFCLane, state: Callable[[], bool], move_dis: float,
+                         tolerance: float, short_move: float, pos: float = 0,
+                         fault_dis: float = 250, checkpoint: str = "", *,
+                         gcmd: AFCGcmd) -> Tuple[float, str, bool]:
+        """
+        Move filament until a sensor reaches its state, for calibration.
+
+        :param cur_lane: lane being moved
+        :param state: returns True once the sensor is in the wanted state
+        :param move_dis: distance of each move, mm
+        :param tolerance: distance of each fine move back, mm
+        :param short_move: distance of each fine move, mm
+        :param pos: distance moved so far, mm
+        :param fault_dis: distance after which the move gives up, mm
+        :param checkpoint: name of the check, used in the failure message
+        :param gcmd: command context the moves are run through
+        :return tuple: float: distance moved, str: checkpoint or failure message,
+                       bool: True when the sensor reached its state
+        """
         while not state():
             cur_lane.move(move_dis, cur_lane.short_moves_speed, cur_lane.short_moves_accel,
                           gcmd=gcmd)

@@ -97,7 +97,12 @@ class afcPrep:
                                 break
                     self.logger.info("Done capturing TD-1 data")
 
-    def PREP(self, gcmd):
+    def PREP(self, gcmd: AFCGcmd) -> None:
+        """
+        Run each unit's system test once Klipper is ready and restore what the lanes held.
+
+        :param gcmd: command context the checks run through
+        """
         overrall_status = True
         while self.printer.state_message != 'Printer is ready':
             self.afc.reactor.pause(self.afc.reactor.monotonic() + 1)
@@ -323,7 +328,8 @@ class afcPrep:
                 # Only a switched buffer has both switches. An ace buffer reads advance while
                 # its lane is loaded and trailing while it is not full, so both are normal there.
                 if (buffer_obj.type == "switched"
-                    and buffer_obj.advance_state and buffer_obj.trailing_state):
+                    and buffer_obj.advance_state
+                    and buffer_obj.trailing_state):
                     self.logger.raw("<span class=warning--text>Warning: Both advance and trailing "
                                     "switches are triggered on Buffer {}. "
                                     "Please check your buffer switches or configuration.</span>".format(buffer_name))

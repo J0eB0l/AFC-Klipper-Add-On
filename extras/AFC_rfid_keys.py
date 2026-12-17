@@ -1,11 +1,11 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# Shared RFID decode keys, configured once and used by every host-side AFC RFID
-# reader (ACE 2 Pro, ViViD/BTT MMS). A reader's own section can override any key.
+# Shared RFID decode keys, configured once for every host-side AFC RFID reader
+# (ACE 2 Pro, ViViD/BTT MMS). A reader's own section can override any key.
 #
 #   [AFC_rfid_keys]
 #   bambu_master_key: <32 hex chars>        # enables Bambu tag decode

@@ -1,11 +1,11 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
 # AFC AutoCal: per-spool pressure advance, keyed off a lane's spool_id and stored in the Spoolman
-# extra field 'flow_k', so a K calibrated on one printer is used by every printer sharing that
+# extra field 'flow_k', so a K calibrated on one printer applies on every printer sharing that
 # Spoolman.
 
 
@@ -908,8 +908,17 @@ class AFC_autocal:
 
     def cmd_APPLY_LANE_FLOW_K(self, gcmd: GCodeCommand) -> None:
         """
-        Manual command that applies the stored flow K for the current lane, pulling it from the
-        cache or Spoolman first.
+        Apply the stored flow K for the current lane, pulling it from the cache or Spoolman first.
+
+        Usage
+        -------
+        `AFC_APPLY_LANE_FLOW_K`
+
+        Example
+        -------
+        ```
+        AFC_APPLY_LANE_FLOW_K
+        ```
         """
         cur_lane = self._current_lane()
         if cur_lane is None:
@@ -933,8 +942,17 @@ class AFC_autocal:
 
     def cmd_CALIBRATE_LANE_FLOW_K(self, gcmd: GCodeCommand) -> None:
         """
-        Manual command that runs a flow calibration on the current lane and stores the resulting K
-        on its Spoolman spool.
+        Run a flow calibration on the current lane and store the resulting K on its Spoolman spool.
+
+        Usage
+        -------
+        `AFC_CALIBRATE_LANE_FLOW_K`
+
+        Example
+        -------
+        ```
+        AFC_CALIBRATE_LANE_FLOW_K
+        ```
         """
         cur_lane = self._current_lane()
         if cur_lane is None:

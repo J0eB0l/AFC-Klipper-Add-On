@@ -205,3 +205,20 @@ class FakeOams:
         self.action_status = action_status
         self._load_retry_failures = load_failures
         self._unload_retry_failures = unload_failures
+
+
+def make_ams_unit(name="AMS_1"):
+    """
+    An afcAMS built through its real __init__ on conftest's MockPrinter, then
+    given a FakeAFC and a FakeLogger so the tests read typed fakes.
+
+    :param name: the unit's name, the last word of its section
+    :return afcAMS: the unit, with no lanes, no OAMS and no monitor yet
+    """
+    from extras.AFC_OpenAMS import afcAMS
+    from tests.conftest import MockAFC, MockConfig, MockPrinter
+    printer = MockPrinter(afc=MockAFC())
+    unit = afcAMS(MockConfig(name=f"AFC_OpenAMS {name}", printer=printer, values={}))
+    unit.afc = FakeAFC()
+    unit.logger = FakeLogger()
+    return unit

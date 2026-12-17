@@ -32,7 +32,7 @@ from extras.AFC_OpenAMS import (
 from tests.openams_helpers import FakeLogger, FakeReactor, Recorder
 
 
-# ── Fakes ─────────────────────────────────────────────────────────────────────
+# Fakes
 
 class _FakeExtruder:
     """A Klipper extruder stand-in: identity + its own position counter."""
@@ -73,7 +73,7 @@ def _make_monitor(fps=None):
     return monitor, on_clog, on_stuck, on_cleared
 
 
-# ── _check_clog: gates ────────────────────────────────────────────────────────
+# _check_clog: gates
 
 def test_clog_post_load_grace_suppresses():
     monitor, on_clog, _, _ = _make_monitor()
@@ -96,7 +96,7 @@ def test_clog_requires_extruder_position():
     assert not on_clog.called
 
 
-# ── _check_clog: genuine clog on a single extruder ────────────────────────────
+# _check_clog: genuine clog on a single extruder
 
 def test_clog_fires_same_extruder():
     extruder = _FakeExtruder("extruder", last_position=100.0)
@@ -115,7 +115,8 @@ def test_clog_fires_same_extruder():
     assert monitor.state.clog_active is True
     fps_name, msg = on_clog.last_args
     assert fps_name == "FPS_test"
-    assert "Clog detected" in msg
+    assert msg == ("Clog detected on FPS_test: extruder advanced 25.0mm, encoder moved 0 "
+                   "clicks, FPS pressure 0.50 (dwell 11.0s)")
 
 
 def test_clog_does_not_fire_below_extrusion_window():
@@ -143,7 +144,7 @@ def test_clog_active_does_not_refire():
     assert on_clog.call_count == 1  # one-shot while active
 
 
-# ── _check_clog: extruder swap (the toolchange false positive) ────────────────
+# _check_clog: extruder swap (the toolchange false positive)
 
 def test_extruder_swap_restarts_window():
     """A toolchange mid-window swaps fps.extruder to a different object whose
@@ -202,7 +203,7 @@ def test_swap_back_and_forth_never_fires_without_advance():
     assert monitor.state.clog_active is False
 
 
-# ── _check_clog: re-baselining and condition resets ───────────────────────────
+# _check_clog: re-baselining and condition resets
 
 def test_cumulative_encoder_progress_restarts_window():
     """Cumulative encoder movement past the slack means filament IS flowing:
@@ -248,7 +249,7 @@ def test_encoder_moving_resets_tracking():
     assert monitor.state.clog_start_time is None
 
 
-# ── _check_stuck_spool ────────────────────────────────────────────────────────
+# _check_stuck_spool
 
 LOW = STUCK_PRESSURE_LOW - 0.01
 
@@ -344,7 +345,7 @@ def test_stuck_spool_pending_timer_clears_before_firing():
     assert not on_cleared.called
 
 
-# ── FPSState.reset ────────────────────────────────────────────────────────────
+# FPSState.reset
 
 def test_state_reset_clears_clog_window():
     extruder = _FakeExtruder("extruder", last_position=100.0)

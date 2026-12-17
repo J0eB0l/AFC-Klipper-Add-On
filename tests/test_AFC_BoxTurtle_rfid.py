@@ -123,7 +123,8 @@ class BtRfidCompletion(FakeCompletion):
     def wait(self, waketime: float = 0.0, waketime_result: Any = None) -> Any:
         """:return Any: the completed result, or waketime_result after 10s"""
         deadline = time.monotonic() + 10.0
-        while not self.done and time.monotonic() < deadline:
+        while (not self.done
+               and time.monotonic() < deadline):
             self._reactor.run_callbacks()
             time.sleep(0.0005)
         return self.result if self.done else waketime_result
@@ -299,7 +300,8 @@ class BtRfidField:
             return {"uid": self.parked} if self.parked else None
         if not self.present():
             return None
-        if excluder is not None and excluder(self.uid):
+        if (excluder is not None
+            and excluder(self.uid)):
             return None
         return {"uid": self.uid, "sak": 8}
 
@@ -381,7 +383,8 @@ class BtRfidUnitObj:
         """
         self.calls.append("prep_post_load")
         self.gcmds.append(gcmd)
-        if lane.loaded_to_hub or not lane.raw_load_state:
+        if (lane.loaded_to_hub
+            or not lane.raw_load_state):
             return
         lane.move(lane.dist_hub, 100.0, 400, False, gcmd=gcmd)
         lane.loaded_to_hub = True
@@ -445,7 +448,8 @@ class BtRfidLane:
 
     def _check_fault(self) -> None:
         """Raise ``fault`` once ``fail_after`` plain moves have been made."""
-        if self.fail_after is not None and len(self.moves) >= self.fail_after:
+        if (self.fail_after is not None
+            and len(self.moves) >= self.fail_after):
             raise RuntimeError(self.fault)
 
     def move(self, distance: float, speed: float, accel: float,
@@ -463,7 +467,8 @@ class BtRfidLane:
         self.moves.append((distance, speed, accel, assist_active))
         self.gcmds.append(gcmd)
         self.pos += distance * (1.0 - self.slip) if distance > 0 else distance
-        if distance > 0 and self.after_feed is not None:
+        if (distance > 0
+            and self.after_feed is not None):
             self.after_feed()
 
     def move_to(self, distance: float, speed_mode: Any, endstop: Any = None,
@@ -1608,7 +1613,8 @@ class TestAFCBoxTurtlerfidConnectTimer:
     @staticmethod
     def _wait_probe(rig: BtRfidRig) -> None:
         deadline = time.monotonic() + 5.0
-        while rig.unit._probing and time.monotonic() < deadline:
+        while (rig.unit._probing
+               and time.monotonic() < deadline):
             time.sleep(0.002)
         assert rig.unit._probing is False, "the probe thread never finished"
 
@@ -3308,7 +3314,7 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
             rig.unit.cmd_AFC_BT_RFID_STAGE(gcmd)
         return str(err.value), gcmd
 
-    # ── the sweep ──
+    # The sweep
 
     def test_revs_convert_to_a_circumference_bounded_sweep(self, monkeypatch):
         rig, lane = self._rig(monkeypatch, tag_after=None)
@@ -3541,7 +3547,7 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
                      "its load switch, then fed dist_hub (200mm). The hub is "
                      "untouched.")]
 
-    # ── refusing while something else moves ──
+    # Refusing while something else moves
 
     def test_it_refuses_while_the_toolhead_is_moving(self, monkeypatch):
         rig, lane = self._rig(monkeypatch, idle=BtRfidIdle("Printing"))
@@ -3618,7 +3624,7 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
         assert gcmd.messages == [self.ANNOUNCE, self.TAG20]
         assert rig.logged() == []
 
-    # ── worker threads ──
+    # Worker threads
 
     def test_the_closing_read_runs_on_a_worker_thread(self, monkeypatch):
         rig, lane = self._rig(monkeypatch, tag_after=None)
@@ -3650,7 +3656,7 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
                                   self._no_tag("40", self._short("0.1"))]
         assert rig.logged() == []
 
-    # ── a lane staged at the hub, or a hub in use ──
+    # A lane staged at the hub, or a hub in use
 
     def test_a_lane_in_the_toolhead_is_refused(self, monkeypatch):
         rig, lane = self._hub_rig(monkeypatch)

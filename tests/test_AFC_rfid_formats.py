@@ -92,7 +92,7 @@ def _openspool(**fields) -> bytes:
                                json.dumps(data).encode()))
 
 
-# ── the recorded tags, through read_tag and the simulated reader ─────────────
+# The recorded tags, through read_tag and the simulated reader
 
 def test_openspool_generic_magenta():
     res = read_tag(RfidSimLink(_ntag(_dump("openspool_generic_pla_magenta.bin"))))
@@ -161,7 +161,7 @@ def test_qidi_petg_red():
         "AUTH 0", "AUTH 0", "AUTH 4", "AUTH 8", "AUTH 16", "AUTH 20", "AUTH 4"]
 
 
-# ── reading only as far as the message goes ─────────────────────────────────
+# Reading only as far as the message goes
 
 def test_a_long_ndef_message_is_read_to_its_end_and_no_further():
     image = _dump("openspool_generic_pla_magenta.bin")
@@ -201,7 +201,7 @@ def test_ndef_bytes_needed(tlvs, needed):
     assert ndef_bytes_needed(bytes(16) + tlvs + bytes(16)) == needed
 
 
-# ── existing formats keep their tags ─────────────────────────────────────────
+# Existing formats keep their tags
 
 def test_an_afc_written_tag_still_reads_as_before():
     image = bytes(16) + encode_tag_payload(
@@ -218,7 +218,7 @@ def test_a_blank_classic_tag_decodes_as_nothing():
     assert fil is None
 
 
-# ── the decoders on their own ────────────────────────────────────────────────
+# The decoders on their own
 
 def test_openspool_u1_extended_fields():
     fil = decode_ndef(_openspool(

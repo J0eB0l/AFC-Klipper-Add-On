@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -454,6 +454,12 @@ class SpoolmanClient:
             return None
 
         def hexes(*values: Any) -> list:
+            """
+            Collect color hexes in uppercase without `#`, from lists or comma strings.
+
+            :param values: lists, tuples or comma strings of hexes
+            :return list: the hexes, in order
+            """
             out = []
             for value in values:
                 if isinstance(value, str):
@@ -462,6 +468,13 @@ class SpoolmanClient:
             return out
 
         def same(a: Any, b: Optional[str]) -> bool:
+            """
+            Whether two texts match, ignoring case and surrounding space.
+
+            :param a: the first text, or None
+            :param b: the second text, or None
+            :return bool: True when they match
+            """
             return str(a or "").strip().lower() == str(b or "").strip().lower()
 
         want = hexes(multi_color_hexes) or hexes(color_hex)
@@ -470,7 +483,8 @@ class SpoolmanClient:
                 or (material and not same(f.get("material"), material))):
                 continue
             have = hexes(f.get("multi_color_hexes")) or hexes(f.get("color_hex"))
-            if want and have == want:
+            if (want
+                and have == want):
                 return f
         return None
 
@@ -1215,6 +1229,12 @@ def _merged_used_weight(keep: dict, dupe: dict) -> Optional[float]:
     :return Optional[float]: the used weight to write, None when it is already right
     """
     def used(spool: dict) -> float:
+        """
+        The used weight a spool record holds.
+
+        :param spool: Spoolman spool dict
+        :return float: its used weight, 0 when missing or not a number
+        """
         try:
             return float(spool.get("used_weight") or 0)
         except (TypeError, ValueError):

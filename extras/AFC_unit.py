@@ -48,6 +48,11 @@ class afcUnit:
     HOMING_DELTA = 300  # Delta for which to warn if homing move delta is not within this amount from
                         # command move distance.
     def __init__(self, config: ConfigWrapper) -> None:
+        """
+        Read the unit's config section and register its event handlers.
+
+        :param config: the unit's config section
+        """
         self.printer        = config.get_printer()
         self.gcode          = self.printer.load_object(config, 'gcode')
         self.printer.register_event_handler("klippy:connect", self.handle_connect)
@@ -77,7 +82,9 @@ class afcUnit:
         self.hub                         = config.get("hub", None)                                           # Hub name(AFC_hub) that belongs to this unit, can be overridden in AFC_stepper section
         self.extruder                    = config.get("extruder", None)                                      # Extruder name(AFC_extruder) that belongs to this unit, can be overridden in AFC_stepper section
         self.buffer_name                 = config.get('buffer', None)                                        # Buffer name(AFC_buffer) that belongs to this unit, can be overridden in AFC_stepper section
-        self.environment_sensor          = config.get('environment_sensor', None)                            # Name of a temperature/humidity sensor section beside this unit, when it is not named after the unit
+        # Name of a temperature/humidity sensor section beside this unit, when it is not named
+        # after the unit
+        self.environment_sensor          = config.get('environment_sensor', None)
 
         self.remember_spool              = config.getboolean('remember_spool', False)                        # Turns on/off ability to remember last ejected spool values for all lanes in this unit, can be overridden in AFC_stepper section
         # LED SETTINGS

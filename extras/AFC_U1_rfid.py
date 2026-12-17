@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -221,8 +221,8 @@ class AFC_U1_RFID:
             if cb == original_cb:
                 fd._notify_data_update_cb[i] = patched_rfid_cb
                 self.logger.info(
-                    "U1 RFID: protecting scanner channels %s from U1 display "
-                    "overwrite" % sorted(scanner_channels))
+                    f"U1 RFID: protecting scanner channels {sorted(scanner_channels)} from U1 "
+                    "display overwrite")
                 return
         self.logger.warning("U1 RFID: could not locate print_task_config RFID callback to patch")
 
@@ -448,8 +448,8 @@ class AFC_U1_RFID:
                  'update_filament_info', 'request_update')
         present = [n for n in known if hasattr(fd, n)]
         self.logger.info(
-            "U1 RFID: filament_detect attached (api: %s)"
-            % (", ".join(present) or "none recognized"))
+            f"U1 RFID: filament_detect attached "
+            f"(api: {', '.join(present) or 'none recognized'})")
         self._register_fd_callback(fd)
         return True
 
@@ -685,7 +685,7 @@ class AFC_U1_RFID:
                 info[info_key] = val
         for idx, c in enumerate(colors, start=1):
             try:
-                info['RGB_%d' % idx] = int(c)
+                info[f'RGB_{idx}'] = int(c)
             except (ValueError, TypeError):
                 continue
         # The first webhook makes this channel webhook-authoritative. Keep
@@ -1082,7 +1082,7 @@ class AFC_U1_RFID:
             return None
         if isinstance(raw, (list, tuple)):
             try:
-                return "".join("%02X" % (int(b) & 0xFF) for b in raw)
+                return "".join(f"{int(b) & 0xFF:02X}" for b in raw)
             except (ValueError, TypeError):
                 return None
         # A hex string (e.g. the webhook's scan.uid): uppercase to match the
@@ -1126,10 +1126,10 @@ class AFC_U1_RFID:
 
             if is_scanner:
                 title = "Spool Scanned"
-                header = "Spool scanned on %s:" % lane_name if lane_name else "Spool scanned:"
+                header = f"Spool scanned on {lane_name}:" if lane_name else "Spool scanned:"
             else:
-                title = "Spool Loaded: %s" % lane_name if lane_name else "Spool Loaded"
-                header = "Spool loaded on %s:" % lane_name if lane_name else "Spool loaded:"
+                title = f"Spool Loaded: {lane_name}" if lane_name else "Spool Loaded"
+                header = f"Spool loaded on {lane_name}:" if lane_name else "Spool loaded:"
 
             lines = [header]
             if name:
@@ -1178,7 +1178,7 @@ class AFC_U1_RFID:
                 em = self.printer.lookup_object("exception_manager", None)
                 if em is not None:
                     label = name or " ".join(p for p in (brand, material) if p)
-                    msg = "%s: %s" % (title, label) if label else title
+                    msg = f"{title}: {label}" if label else title
                     channel = self._lane_channel_map.get(lane_name, 0)
                     em.raise_exception_async(id=529, index=channel, code=99, message=msg,
                                              oneshot=1, level=1)

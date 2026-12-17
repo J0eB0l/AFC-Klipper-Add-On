@@ -1324,8 +1324,12 @@ class TestCmdAfcPause:
         # for the pause is already reported
         err, afc, gcmd = self._refusing_pause(in_print=False)
         err.cmd_AFC_PAUSE(gcmd)
-        assert ("debug", "AFC_PAUSE: the printer refused PAUSE outside a print: "
-                         "!! Cannot pause while not printing: standby") in err.logger.messages
+        assert err.logger.messages == [
+            ("debug", "AFC_PAUSE: Pausing"),
+            ("debug", "AFC_PAUSE: the printer refused PAUSE outside a print: "
+                      "!! Cannot pause while not printing: standby"),
+            ("debug", "PAUSE-Error State: False, Is Paused False, Position_saved False, "
+                      "in toolchange: False")]
 
     def test_a_pause_refused_during_a_print_still_raises(self):
         from tests.conftest import CommandError
@@ -1512,8 +1516,16 @@ class TestPauseResumeExtrudeMode:
         assert afc.gcode_move.allow_absolute_extrude is False
         assert afc.gcode_move.absolute_coord is True
         assert err.pause_modes is None
-        assert ("debug", "AFC_RESUME: restored absolute_coord True, absolute_extrude False") \
-            in err.logger.messages
+        assert err.logger.messages == [
+            ("debug", "AFC_PAUSE: Pausing"),
+            ("debug", "AFC_PAUSE: not moving in z cur_pos:[0.0, 0.0, 10.0, 0.0] move_z_pos:0.0"),
+            ("debug", "PAUSE-Error State: False, Is Paused False, Position_saved False, "
+                      "in toolchange: False"),
+            ("debug", "AFC_RESUME: not moving in z cur_pos:[0.0, 0.0, 10.0, 0.0] move_z_pos:0.0"),
+            ("debug", "AFC_RESUME: Before User Restore"),
+            ("debug", "AFC_RESUME: restored absolute_coord True, absolute_extrude False"),
+            ("debug", "RESUME-Error State: False, Is Paused False, Position_saved False, "
+                      "in toolchange: False")]
 
     def test_relative_coords_restored_after_resume(self):
         err, afc = self._make(absolute_coord=False, absolute_extrude=False)
@@ -1545,8 +1557,16 @@ class TestPauseResumeExtrudeMode:
         self._pause_then_resume(err, afc)
         assert afc.gcode_move.allow_absolute_extrude is False
         assert afc.gcode_move.absolute_coord is True
-        assert ("debug", "AFC_RESUME: restored absolute_coord True, absolute_extrude False") \
-            in err.logger.messages
+        assert err.logger.messages == [
+            ("debug", "AFC_PAUSE: Pausing"),
+            ("debug", "AFC_PAUSE: not moving in z cur_pos:[0.0, 0.0, 10.0, 0.0] move_z_pos:0.0"),
+            ("debug", "PAUSE-Error State: False, Is Paused False, Position_saved True, "
+                      "in toolchange: False"),
+            ("debug", "AFC_RESUME: not moving in z cur_pos:[0.0, 0.0, 10.0, 0.0] move_z_pos:0.0"),
+            ("debug", "AFC_RESUME: Before User Restore"),
+            ("debug", "AFC_RESUME: restored absolute_coord True, absolute_extrude False"),
+            ("debug", "RESUME-Error State: False, Is Paused False, Position_saved True, "
+                      "in toolchange: False")]
 
     def test_resume_without_pause_snapshot_leaves_modes(self):
         from tests.conftest import MockGCodeCommand

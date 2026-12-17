@@ -45,7 +45,7 @@ NO_VAR_FILE = "/nonexistent-bambu-test/AFC.var"
 _MODULE_BRIDGES = bridge_mod._BRIDGES
 
 
-# ── recorders ────────────────────────────────────────────────────────────────
+# Recorders
 
 class Recorder:
     """A plain callable that records its calls; may return a value or raise."""
@@ -289,7 +289,7 @@ class FakeGcmd(MockGCodeCommand):
         self.messages.append(("respond_raw", msg))
 
 
-# ── time ─────────────────────────────────────────────────────────────────────
+# Time
 
 class FakeTimer:
     """A registered reactor timer."""
@@ -419,7 +419,8 @@ class FakeReactor:
             pending, self.async_callbacks = self.async_callbacks, []
             due = [c for c in self.callbacks if c[1] <= self.now]
             self.callbacks = [c for c in self.callbacks if c[1] > self.now]
-            if not pending and not due:
+            if (not pending
+                and not due):
                 return ran
             for cb in pending:
                 cb(self.now)
@@ -479,7 +480,7 @@ def _module_clock() -> Optional[FakeReactor]:
     return clock.reactor if isinstance(clock, _ClockTime) else None
 
 
-# ── Klipper objects ──────────────────────────────────────────────────────────
+# Klipper objects
 
 class FakePrintStats:
     """Klipper's print_stats object."""
@@ -683,7 +684,7 @@ class FakeLed:
         self.changes.append((list(index), status))
 
 
-# ── AFC core ─────────────────────────────────────────────────────────────────
+# AFC core
 
 class FakeError:
     """AFC's error object (afcError), recording what reaches it."""
@@ -1041,7 +1042,7 @@ class BambuAFC(MockAFC):
         self.tool_changes.append(gcmd)
 
 
-# ── config and printer ───────────────────────────────────────────────────────
+# Config and printer
 
 class BambuConfig(MockConfig):
     """
@@ -1225,7 +1226,8 @@ class BambuPrinter(MockPrinter):
           ``AFC_led`` raises as klippy does
         :return Any: the object
         """
-        if name.startswith("AFC_led ") and name not in self._objects:
+        if (name.startswith("AFC_led ")
+            and name not in self._objects):
             if default is MockPrinter._NO_DEFAULT:
                 error_str = f"Unknown config object '{name}'"
                 raise configparser.Error(error_str)
@@ -1260,7 +1262,8 @@ class BambuPrinter(MockPrinter):
             for handler in handlers:
                 self.run_connect_handler(handler)
             return
-        if event == "klippy:ready" and _bambu_ready_owners(handlers):
+        if (event == "klippy:ready"
+            and _bambu_ready_owners(handlers)):
             _require_isolated_bridges("klippy:ready")
         super().send_event(event, *args)
 
@@ -1282,13 +1285,15 @@ class BambuPrinter(MockPrinter):
         if name in self._objects:
             return self._objects[name]
         fc = getattr(config, "fileconfig", None)
-        if (name.startswith("gcode_macro ") and fc is not None
-                and fc.has_section(name)):
+        if (name.startswith("gcode_macro ")
+            and fc is not None
+            and fc.has_section(name)):
             obj = FabricatedSection(name, dict(fc.items(name)))
             self._objects[name] = obj
             return obj
         if (getattr(config, "get_name", lambda: None)() == name
-                and fc is not None and fc.has_section(name)):
+            and fc is not None
+            and fc.has_section(name)):
             self.loaded.append((name, config))
             obj = self._build_section(fc, name)
             self._objects[name] = obj
@@ -1368,7 +1373,7 @@ def make_printer(now: float = 100.0, step: float = 0.0,
     return printer
 
 
-# ── hub, extruder, buffer, LED, transports ───────────────────────────────────
+# Hub, extruder, buffer, LED, transports
 
 class FakeRunoutHelper:
     """A filament switch's runout helper, scriptable by read count."""
@@ -1670,7 +1675,7 @@ class FakeSocket:
         self.closed = True
 
 
-# ── the bridge a unit talks to ───────────────────────────────────────────────
+# The bridge a unit talks to
 
 class FakeBridge:
     """The BambuBridge surface afcBambuAMS uses, with recorded sends and settable tables."""
@@ -1710,7 +1715,8 @@ class FakeBridge:
         :param raising: method name -> the exception it raises
         """
         self.sent: List[dict] = []
-        if status is None and online is not None:
+        if (status is None
+            and online is not None):
             status = {"units": [{"n": i, "online": bool(b)}
                                 for i, b in enumerate(online)]}
         self.status = status
@@ -1787,7 +1793,8 @@ class FakeBridge:
         :param addr: the address asked about
         :return Optional[float]: its stamp, else the bridge-wide one
         """
-        if addr is not None and addr in table:
+        if (addr is not None
+            and addr in table):
             return table[addr]
         return table.get(None)
 
@@ -1991,7 +1998,8 @@ class FakeBridge:
                    ) -> Tuple[int, str, float]:
         """:return tuple: (sequence, text, motor current)"""
         self._check("last_fault")
-        if unit is not None and unit in self.fault_by_unit:
+        if (unit is not None
+            and unit in self.fault_by_unit):
             return self.fault_by_unit[unit]
         return self.fault
 
@@ -2007,7 +2015,8 @@ class FakeBridge:
     def tube_len(self, addr: Optional[int] = None,
                  unit: Optional[int] = None) -> Optional[float]:
         """:return Optional[float]: the calibrated PTFE path, mm"""
-        if unit is not None and unit in self.tube:
+        if (unit is not None
+            and unit in self.tube):
             return self.tube[unit]
         return self.tube.get(None)
 
@@ -2121,7 +2130,7 @@ def bridge_sent(bridge: BambuBridge) -> List[dict]:
     return out
 
 
-# ── slot records ─────────────────────────────────────────────────────────────
+# Slot records
 
 def wire_slot(index: int, *, present: bool = True,
               material: Optional[str] = None, color: Optional[str] = None,
@@ -2145,7 +2154,7 @@ def slot_info(index: int, *, present: bool = True,
                                          **fields))
 
 
-# ── lanes ────────────────────────────────────────────────────────────────────
+# Lanes
 
 @dataclass
 class LaneSpec:
@@ -2216,7 +2225,7 @@ def add_bambu_lane(unit: afcBambuAMS, name: str, slot: int, *,
     return lane
 
 
-# ── the unit ─────────────────────────────────────────────────────────────────
+# The unit
 
 def unit_config(name: str = "Bambu_AMS_1", *,
                 printer: Optional[BambuPrinter] = None,
@@ -2251,7 +2260,8 @@ def make_bambu_unit(name: str = "Bambu_AMS_1", *,
         opts["hub"] = None
     opts.update(values or {})
     cfg = unit_config(name, printer=printer, values=opts)
-    if hub and cfg.get("hub", None):
+    if (hub
+        and cfg.get("hub", None)):
         hub_name = cfg.get("hub")
         printer._objects.setdefault(f"AFC_hub {hub_name}",
                                     FakeHub(hub_name, virtual=virtual_hub))
@@ -2276,12 +2286,14 @@ def make_bambu_unit(name: str = "Bambu_AMS_1", *,
     if not offline:
         attached = attach_bridge(unit, bridge if bridge is not None
                                  else FakeBridge())
-        if bridges_isolated() and unit.serial_port:
+        if (bridges_isolated()
+            and unit.serial_port):
             live_bridges().setdefault(unit.serial_port, attached)
     for i, info in enumerate(slots or ()):
         unit._slots[i] = dict(info)
-        if (info.get("present") and i not in inserted
-                and i < len(unit._prev_present)):
+        if (info.get("present")
+            and i not in inserted
+            and i < len(unit._prev_present)):
             unit._prev_present[i] = True
             unit._present_seen.add(i)
     unit._prep_seen = prep_seen
@@ -2327,11 +2339,12 @@ def attach_bridge(unit: afcBambuAMS, bridge: Any) -> Any:
     return bridge
 
 
-# ── Spoolman ─────────────────────────────────────────────────────────────────
+# Spoolman
 
 def make_spoolman_section(printer: BambuPrinter,
                           enabled: bool = True) -> AFC_BambuAMS_RFID:
-    """The [AFC_BambuAMS_rfid] object through its real ``__init__``, registered where units look it up."""
+    """The [AFC_BambuAMS_rfid] object through its real ``__init__``, registered where units look it
+    up."""
     cfg = BambuConfig("AFC_BambuAMS_rfid", printer, {"enabled": enabled})
     section = AFC_BambuAMS_RFID(cfg)
     printer.add_object("AFC_BambuAMS_rfid", section)
@@ -2382,7 +2395,8 @@ class FakeSpoolmanClient:
 
 def use_spoolman_client(monkeypatch: pytest.MonkeyPatch,
                         client: Optional[FakeSpoolmanClient]) -> None:
-    """Make ``client`` the Spoolman client the Bambu delegate builds (None: Spoolman unreachable)."""
+    """Make ``client`` the Spoolman client the Bambu delegate builds (None: Spoolman
+    unreachable)."""
     monkeypatch.setattr(rfid_mod, "_bambu_spoolman_client",
                         lambda afc: client)
 
@@ -2395,14 +2409,15 @@ def make_bambu_spoolman(unit: Optional[afcBambuAMS] = None, *,
     unit = unit or make_bambu_unit()
     if spoolman_url is not None:
         unit.afc.spoolman = spoolman_url
-    if section and unit.printer.lookup_object("AFC_BambuAMS_rfid",
-                                              None) is None:
+    if (section
+        and unit.printer.lookup_object("AFC_BambuAMS_rfid", None) is None):
         make_spoolman_section(unit.printer)
     delegate = unit._measure
     if delegate is None:
         error_str = f"{unit.name}: no Spoolman delegate could be built"
         raise RuntimeError(error_str)
-    if section and unit._spool is not delegate:
+    if (section
+        and unit._spool is not delegate):
         error_str = (f"{unit.name}: the Spoolman delegate was looked up "
                      f"before the section existed")
         raise RuntimeError(error_str)
@@ -2411,7 +2426,7 @@ def make_bambu_spoolman(unit: Optional[afcBambuAMS] = None, *,
     return delegate
 
 
-# ── AFC_BridgeBox ────────────────────────────────────────────────────────────
+# AFC_BridgeBox
 
 def bridgebox_options(tmp_path: pathlib.Path, name: str = "chain1",
                       **options: Any) -> Dict[str, Any]:
@@ -2499,7 +2514,7 @@ def drain_var_writes(printer: BambuPrinter) -> List[Dict[str, Any]]:
     return out
 
 
-# ── transports ───────────────────────────────────────────────────────────────
+# Transports
 
 def make_tcp_port(script: Sequence[bytes] = (), *, key: Optional[str] = None,
                   host: str = "test", port: int = 8888,
@@ -2511,7 +2526,8 @@ def make_tcp_port(script: Sequence[bytes] = (), *, key: Optional[str] = None,
         reactor = reactor or FakeReactor()
         patch_module_time(monkeypatch, reactor)
     clock = _module_clock()
-    if reactor is not None and clock is not reactor:
+    if (reactor is not None
+        and clock is not reactor):
         error_str = ("make_tcp_port: the bridge module does not read this "
                      "reactor's clock; pass monkeypatch")
         raise ValueError(error_str)
@@ -2550,7 +2566,7 @@ def make_bt_bridge_serial(lines: Sequence[bytes] = (), *,
     return bridge
 
 
-# ── upstream AFC objects ─────────────────────────────────────────────────────
+# Upstream AFC objects
 
 def make_afc_spool(printer: Optional[BambuPrinter] = None) -> AFCSpool:
     """AFC_spool through its real ``__init__``, connected as AFC connects it."""

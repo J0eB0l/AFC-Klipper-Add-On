@@ -403,7 +403,8 @@ class afcError:
         # The pause's own position is restored after the user's RESUME, and the
         # change was counted when it first ran
         self.afc.CHANGE_TOOL(lane, purge_length, restore_pos=False, count_change=False, gcmd=gcmd)
-        if self.afc.error_state or not lane.tool_loaded:
+        if (self.afc.error_state
+            or not lane.tool_loaded):
             self.logger.error(f"AFC_RESUME: {lane.name} did not load, so the print stays "
                               "paused. Clear the fault and resume again.")
             return False
@@ -424,7 +425,9 @@ class afcError:
             return
         curtime = self.afc.reactor.monotonic()
         homed = self.afc.toolhead.get_kinematics().get_status(curtime)["homed_axes"]
-        if "z" in homed and ("x" not in homed or "y" not in homed):
+        if ("z" in homed
+            and ("x" not in homed
+                 or "y" not in homed)):
             self.logger.info("AFC_RESUME: homing X and Y before finishing the tool change")
             self.afc.run_script("G28 X Y", gcmd)
             self.afc.toolhead.wait_moves()
@@ -516,7 +519,8 @@ class afcError:
             # Call users PAUSE. Some printers (a Snapmaker U1) refuse PAUSE outside a
             # print; the error is already reported, so that refusal is only logged.
             try:
-                renamed_pause_script = f"{self.AFC_RENAME_PAUSE_NAME} {gcmd.get_raw_command_parameters()}"
+                params = gcmd.get_raw_command_parameters()
+                renamed_pause_script = f"{self.AFC_RENAME_PAUSE_NAME} {params}"
                 self.afc.run_script(renamed_pause_script, gcmd=gcmd)
             except self.afc.gcode.error as e:
                 if self.afc.function.in_print():

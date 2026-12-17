@@ -17,26 +17,23 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from extras.AFC_OpenAMS import afcAMS, FollowerController, FollowerState
+from extras.AFC_OpenAMS import FollowerController, FollowerState
 from extras.AFC_lane import AFCLaneState
 
 from tests.openams_helpers import (
-    FakeAFC,
     FakeExtruderObj,
     FakeLane,
     FakeLogger,
     FakeReactor,
+    make_ams_unit,
     Recorder,
 )
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+# Helpers
 
 def _make_unit(lanes=()):
-    unit = afcAMS.__new__(afcAMS)
-    unit.name = "AMS_1"
-    unit.logger = FakeLogger()
-    unit.afc = FakeAFC()
+    unit = make_ams_unit()
     for lane in lanes:
         unit.afc.lanes[lane.name] = lane
     unit.lane_not_ready = Recorder()
@@ -53,7 +50,7 @@ def _lane(name, extruder="extruder", runout_lane=None, **kw):
                     runout_lane=runout_lane, **kw)
 
 
-# ── handle_runout: branch 1, no runout lane configured ───────────────────────
+# Handle_runout: branch 1, no runout lane configured
 
 def test_runout_without_runout_lane_pauses_and_handles():
     lane = _lane("lane0", runout_lane=None)
@@ -77,7 +74,7 @@ def test_runout_without_runout_lane_pauses_and_handles():
     assert lane._oams_runout_empty is False
 
 
-# ── handle_runout: branch 2, runout lane doesn't resolve ─────────────────────
+# Handle_runout: branch 2, runout lane doesn't resolve
 
 def test_runout_with_unresolvable_target_pauses_and_handles():
     lane = _lane("lane0", runout_lane="lane_missing")
@@ -90,14 +87,14 @@ def test_runout_with_unresolvable_target_pauses_and_handles():
     assert lane.status == AFCLaneState.NONE
     assert unit.lane_unloaded.calls == [((lane,), {"gcmd": gcmd})]
     assert unit.afc.error.AFC_error.call_count == 1
-    assert "lane_missing" in unit.afc.error.AFC_error.last_args[0]
-    assert "not found" in unit.afc.error.AFC_error.last_args[0]
+    assert unit.afc.error.AFC_error.last_args == (
+        "Runout on OAMS lane0: runout lane 'lane_missing' not found",)
     assert unit.afc.error.AFC_error.last_kwargs == {"pause": True, "gcmd": gcmd}
     assert not unit.handle_same_fps_reload.called
     assert lane._oams_runout_empty is False
 
 
-# ── handle_runout: branch 3, same extruder, seamless reload ──────────────────
+# Handle_runout: branch 3, same extruder, seamless reload
 
 def test_same_extruder_runout_does_seamless_reload():
     lane = _lane("lane0", extruder="extruder", runout_lane="lane1")
@@ -117,7 +114,7 @@ def test_same_extruder_runout_does_seamless_reload():
     assert lane.status is None                  # untouched on this branch
 
 
-# ── handle_runout: branch 4, cross extruder, defer to generic ────────────────
+# Handle_runout: branch 4, cross extruder, defer to generic
 
 def test_cross_extruder_runout_defers_to_generic_infinite_spool():
     lane = _lane("lane0", extruder="extruder", runout_lane="lane4")
@@ -135,7 +132,7 @@ def test_cross_extruder_runout_defers_to_generic_infinite_spool():
     assert not unit.lane_not_ready.called
 
 
-# ── _is_same_extruder: every branch ───────────────────────────────────────────
+# _is_same_extruder: every branch
 
 def test_is_same_extruder_matches_case_and_whitespace():
     unit = _make_unit()
@@ -170,7 +167,7 @@ def test_is_same_extruder_missing_names():
     assert unit._is_same_extruder(_lane("a"), c) is False
 
 
-# ── _resolve_lane_reference: every branch ─────────────────────────────────────
+# _resolve_lane_reference: every branch
 
 def test_resolve_lane_exact_match():
     lane = _lane("lane0")
@@ -191,7 +188,7 @@ def test_resolve_lane_missing_and_empty():
     assert unit._resolve_lane_reference("") is None
 
 
-# ── _should_block_sensor_for_runout: full condition matrix ────────────────────
+# _should_block_sensor_for_runout: full condition matrix
 
 def _runout_lane(printing=True, tool_loaded=True,
                  status=AFCLaneState.INFINITE_RUNOUT, detected=True):
@@ -270,7 +267,7 @@ def test_sensor_block_exception_treated_as_inactive():
     assert lane._oams_runout_detected is False
 
 
-# ── FollowerController constructor contract ──────────────────────────────────
+# FollowerController constructor contract
 # The e1a2da0 bug was a call-site/constructor mismatch:
 # FollowerController(oams_obj, printer, logger) vs (oams_dict, reactor, logger).
 

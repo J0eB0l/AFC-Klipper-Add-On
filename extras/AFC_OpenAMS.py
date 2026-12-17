@@ -1251,8 +1251,9 @@ class afcAMS(afcUnit):
 
             fps_after = self._oams_fps_value()
             if (self._engagement_min_fps_drop > 0
-                    and fps_before is not None and fps_after is not None
-                    and fps_before - fps_after >= self._engagement_min_fps_drop):
+                and fps_before is not None
+                and fps_after is not None
+                and fps_before - fps_after >= self._engagement_min_fps_drop):
                 self.logger.info(
                     f"Engagement verified: FPS fell {fps_before:.2f} -> {fps_after:.2f} "
                     f"(encoder moved {encoder_delta} clicks)")
@@ -2749,7 +2750,7 @@ class afcAMS(afcUnit):
         except Exception:
             pass
 
-    # ── RFID scan-on-insert ─────────────────────────────────────────
+    # RFID scan-on-insert
 
     def _rfid_coordinator(self) -> Optional[AFC_OpenAMS_rfid]:
         """
@@ -2823,7 +2824,8 @@ class afcAMS(afcUnit):
             if uid:
                 held.add(uid)
             spool_id = getattr(other, "spool_id", None)
-            if client is None or not spool_id:
+            if (client is None
+                or not spool_id):
                 continue
             try:
                 spool = client.get_spool(int(spool_id))
@@ -2856,7 +2858,8 @@ class afcAMS(afcUnit):
         seen_extruders = set()
         for ln in self.lanes.values():
             ext = getattr(ln, 'extruder_obj', None)
-            if ext is None or id(ext) in seen_extruders:
+            if (ext is None
+                or id(ext) in seen_extruders):
                 continue
             seen_extruders.add(id(ext))
             loaded = getattr(ext, 'lane_loaded', None)
@@ -2872,7 +2875,8 @@ class afcAMS(afcUnit):
                 if val:
                     return f"hub sensor shows filament (bay {idx})"
         try:
-            if self.afc is not None and self.afc.function.in_print():
+            if (self.afc is not None
+                and self.afc.function.in_print()):
                 return "printer is printing"
         except Exception:
             pass
@@ -2885,11 +2889,13 @@ class afcAMS(afcUnit):
 
         :param lane: the lane a spool was just inserted into.
         """
-        if not self.rfid_scan_on_insert or self.oams is None:
+        if (not self.rfid_scan_on_insert
+            or self.oams is None):
             return
         if self._operation_active:
             return
-        if lane.name in self._rfid_scanned or lane.name in self._rfid_scan_timers:
+        if (lane.name in self._rfid_scanned
+            or lane.name in self._rfid_scan_timers):
             return
         # Hub check deferred to the scan: insert staging trips the hub HES now.
         reason = self._rfid_scan_blocked_reason(lane, check_hub=False)
@@ -2900,7 +2906,8 @@ class afcAMS(afcUnit):
         if self._rfid_coordinator() is None:
             return
         slot = self._spool_map.get(lane.name)
-        if slot is None or not self.oams.is_bay_ready(slot):
+        if (slot is None
+            or not self.oams.is_bay_ready(slot)):
             return
         self.logger.info(
             f"OAMS: insert seen on {lane.name}, RFID scan scheduled")
@@ -2959,7 +2966,8 @@ class afcAMS(afcUnit):
         :return bool: True if a tag was decoded and applied, or held.
         """
         coord = self._rfid_coordinator()
-        if coord is None or self.oams is None:
+        if (coord is None
+            or self.oams is None):
             return False
         # Never drive filament on top of a load/unload started since scheduling.
         if self._operation_active:
@@ -2970,7 +2978,8 @@ class afcAMS(afcUnit):
                 f"OAMS: RFID scan for {lane.name} not run: {reason}")
             return False
         slot = self._spool_map.get(lane.name)
-        if slot is None or not self.oams.is_bay_ready(slot):
+        if (slot is None
+            or not self.oams.is_bay_ready(slot)):
             return False
         rfid_slot = self._rfid_scan_slot(coord, lane)
         if rfid_slot is None:
@@ -3060,14 +3069,16 @@ class afcAMS(afcUnit):
                         pass
                 # The load is too fast to stop on the tag: cancel it at hub
                 # engage or rfid_scan_feed_clicks, then creep with the follower.
-                if not follower_reenabled and self.oams.action_status is not None:
+                if (not follower_reenabled
+                    and self.oams.action_status is not None):
                     try:
                         hub_now = bool(self.oams.hub_hes_value[slot])
                     except Exception:
                         hub_now = False
                     fed = abs(self._enc_delta(self.oams.encoder_clicks,
                                               clicks_load_start))
-                    if hub_now or fed >= self.rfid_scan_feed_clicks:
+                    if (hub_now
+                        or fed >= self.rfid_scan_feed_clicks):
                         why = "hub engaged" if hub_now else (
                             f"{fed} clicks fed")
                         self.logger.debug(
@@ -3136,7 +3147,8 @@ class afcAMS(afcUnit):
                         tag = self._rfid_reposition_and_read(
                             coord, lane, slot, rfid_slot, sisters,
                             detect_delta, need_decode=need_decode)
-                    if tag is not None and hold is not None:
+                    if (tag is not None
+                        and hold is not None):
                         self.logger.info(
                             f"OAMS: RFID scan {lane.name}, holding tag "
                             f"{tag.get('uid')} at the reader for the write")
@@ -3157,7 +3169,8 @@ class afcAMS(afcUnit):
                 self._rfid_scan_stop_load()
 
             # 7) Apply a decoded tag to the lane; a held tag was written instead.
-            if tag is not None and hold is not None:
+            if (tag is not None
+                and hold is not None):
                 pass
             elif tag is not None:
                 try:
@@ -3247,7 +3260,8 @@ class afcAMS(afcUnit):
                 or code in done_codes):
                 return True
             refusal = _oams_enum_name(OAMSOpCode, code, 'code')
-            if code == OAMSOpCode.ERROR_BUSY and attempt == 1:
+            if (code == OAMSOpCode.ERROR_BUSY
+                and attempt == 1):
                 # The ready-wait raced the staging routine: wait once more.
                 self.logger.debug(
                     f"OAMS: RFID scan {lane.name}: load refused busy; "
@@ -3295,9 +3309,11 @@ class afcAMS(afcUnit):
             except Exception as e:
                 tag = None
                 self.logger.debug(f"OAMS RFID stationary read error: {e}")
-            if tag and tag.get("filament"):
+            if (tag
+                and tag.get("filament")):
                 return tag
-            if tag and tag.get("uid"):
+            if (tag
+                and tag.get("uid")):
                 if not need_decode:
                     return tag
                 undecoded = tag
@@ -3361,7 +3377,8 @@ class afcAMS(afcUnit):
                     break
             except Exception:
                 pass
-            if self.oams.action_status is None and not creeping:
+            if (self.oams.action_status is None
+                and not creeping):
                 # Load finished short of the target: creep the rest.
                 self._rfid_set_follower(1, 1, "rfid reposition creep")
                 creeping = True
@@ -3459,7 +3476,8 @@ class afcAMS(afcUnit):
                 seen_report = st_time
                 st = getattr(self.oams, 'motion_status', None)
                 code = getattr(self.oams, 'motion_status_code', None)
-                if st in active_states or code == OAMSOpCode.ERROR_BUSY:
+                if (st in active_states
+                    or code == OAMSOpCode.ERROR_BUSY):
                     quiet_since = now
             try:
                 clicks = int(self.oams.encoder_clicks)
@@ -3550,7 +3568,9 @@ class afcAMS(afcUnit):
             msg = f"RFID scan blocked: {reason}"
             raise gcmd.error(msg)
         slot = self._spool_map.get(lane_name)
-        if slot is None or self.oams is None or not self.oams.is_bay_ready(slot):
+        if (slot is None
+            or self.oams is None
+            or not self.oams.is_bay_ready(slot)):
             msg = (f"RFID scan blocked: no filament inserted in {lane_name} "
                    f"(the scan feeds the lane to rotate the spool)")
             raise gcmd.error(msg)

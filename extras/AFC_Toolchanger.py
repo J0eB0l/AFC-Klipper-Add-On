@@ -201,7 +201,7 @@ class AfcToolchanger(afcUnit):
             current_extruder.status = State.IDLE
 
 
-    def tool_swap(self, lane: AFCLane, set_start_time=True, *, gcmd: AFCGcmd):
+    def tool_swap(self, lane: AFCLane, set_start_time: bool = True, *, gcmd: AFCGcmd) -> None:
         """
         Perform a tool swap operation for the specified lane.
 
@@ -241,7 +241,7 @@ class AfcToolchanger(afcUnit):
                 self.logger.info(f"Running custom select: {lane.extruder_obj.custom_tool_swap}")
                 self.afc.run_script(f"{lane.extruder_obj.custom_tool_swap}", gcmd=gcmd)
             else:
-                self.afc.run_script('SELECT_TOOL T={}'.format(tool_index), gcmd=gcmd)
+                self.afc.run_script(f'SELECT_TOOL T={tool_index}', gcmd=gcmd)
         except Exception:
             # A swap that raises never gets its offsets added back below, and the retry
             # after the pause takes them off again, so put the saved position back

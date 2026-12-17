@@ -88,7 +88,12 @@ class afc:
     class sentinel: pass
     # Short moves HUB_LOAD makes toward a sensor before it gives up, as TOOL_LOAD's hub check
     HUB_LOAD_MAX_MOVES = 20
-    def __init__(self, config: ConfigWrapper):
+    def __init__(self, config: ConfigWrapper) -> None:
+        """
+        Read the [AFC] section and register AFC's commands and event handlers.
+
+        :param config: the [AFC] config section
+        """
         self.config  = config
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -677,7 +682,7 @@ class afc:
 
         return present
 
-    def _reset_file_callback(self):
+    def _reset_file_callback(self) -> None:
         """
         Set timer to check back to see if printer is printing. This is needed as file and print status is set after
         this callback.
@@ -789,12 +794,17 @@ class afc:
                     break
         return float(temp_value), using_min_value
 
-    def _check_extruder_temp(self, cur_lane: AFCLane, no_wait: bool=False):
+    def _check_extruder_temp(self, cur_lane: AFCLane, no_wait: bool=False) -> Optional[bool]:
         """
         Helper function that check to see if extruder needs to be heated, and wait for hotend
         to get to temp if needed. During a print with per-tool temperatures available from the
         sliced file's metadata, target temp is looked up from `print_tool_temperatures` instead
         of the lane's configured/default material temp.
+
+        :param cur_lane: lane whose extruder is checked
+        :param no_wait: set the target without waiting for the hotend to reach it
+        :return bool: True when the hotend has to heat up and was told to wait, None when no
+                      check applies
         """
 
         # Prepare extruder and heater.
@@ -812,7 +822,7 @@ class afc:
         if (self.heater.can_extrude
             and self.function.is_printing()
             and (self.disable_print_temp_check or not self.print_tool_temperatures)):
-            return
+            return None
 
         # The guard above only covers a hot extruder, so the flag is checked here too.
         if (self.function.is_printing()
@@ -841,9 +851,10 @@ class afc:
                 )
                 # Returning instead of trying to lookup from default material
                 if self.heater.can_extrude:
-                    return
+                    return None
 
-            if target_temp is None and not self.heater.can_extrude:
+            if (target_temp is None
+                and not self.heater.can_extrude):
                 # Too cold to extrude: use the lane's material temperature so the
                 # toolchange does not abort half unloaded.
                 self.logger.info(
@@ -856,7 +867,7 @@ class afc:
                 # Returning instead of trying to lookup from default material,
                 # don't want to modify extruder temperature to temperatures that could be wrong
                 # during prints
-                return
+                return None
         else:
             target_temp, using_min_value = self._get_default_material_temps(cur_lane)
 
@@ -1404,7 +1415,7 @@ class afc:
         self.current_state = State.IDLE
         self.position_saved = False
 
-    def save_vars(self):
+    def save_vars(self) -> None:
         """
         save_vars function saves lane variables to var file and prints with indents to
                   make it more readable for users
@@ -1513,7 +1524,7 @@ class afc:
 
     # HUB COMMANDS
     cmd_HUB_LOAD_help = "Load lane into hub"
-    def cmd_HUB_LOAD(self, gcmd):
+    def cmd_HUB_LOAD(self, gcmd: GCodeCommand) -> None:
         """
         This function handles the loading of a specified lane into the hub. It performs
         several checks and movements to ensure the lane is properly loaded.
@@ -1894,7 +1905,8 @@ class afc:
                     # G92 E0 zeroes it; the resume restores the print's E position.
                     # That RESUME also goes back to the head active at the pause, so it
                     # is told the head this load went into.
-                    if self.snapmaker_printer and self.function.is_paused():
+                    if (self.snapmaker_printer
+                        and self.function.is_paused()):
                         self.run_script("G92 E0", gcmd)
                         self.error.point_snapmaker_resume_at(cur_lane, gcmd)
                     # Update lane and extruder state for tracking.
@@ -2974,7 +2986,8 @@ class afc:
                 if (self.TOOL_LOAD(cur_lane, purge_length, set_start_time=False, gcmd=gcmd)
                     and not self.error_state):
                     self.resume_toolchange = None
-                    if restore_pos and not paused:
+                    if (restore_pos
+                        and not paused):
                         self.restore_pos()
                     total_time = self.afcDeltaTime.log_total_time("Total change time:")
                     if self.afc_stats is not None:

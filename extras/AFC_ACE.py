@@ -83,7 +83,8 @@ except Exception:
         :param color_array: [r, g, b] values
         :return str: '#rrggbb', or '' when the input is not a usable colour
         """
-        if isinstance(color_array, (list, tuple)) and len(color_array) >= 3:
+        if (isinstance(color_array, (list, tuple))
+            and len(color_array) >= 3):
             try:
                 r, g, b = (int(color_array[0]), int(color_array[1]),
                            int(color_array[2]))
@@ -115,21 +116,26 @@ except Exception:
         if material.lower() == "unknown":
             material = ""
         color_hex = info.get("color_hex", "") or ""
-        if not color_hex and color_converter is not None:
+        if (not color_hex
+            and color_converter is not None):
             raw = info.get("color", [0, 0, 0])
             if raw != [0, 0, 0]:
                 color_hex = color_converter(raw)
 
-        if not has_material and material:
+        if (not has_material
+            and material):
             lane.material = material
-        if not has_color and color_hex:
+        if (not has_color
+            and color_hex):
             lane.color = color_hex if color_hex.startswith("#") else "#" + color_hex
-        if not has_ext_temp and info.get("extruder_temp") is not None:
+        if (not has_ext_temp
+            and info.get("extruder_temp") is not None):
             try:
                 lane.extruder_temp = float(info.get("extruder_temp"))
             except (TypeError, ValueError):
                 pass
-        if not has_bed_temp and info.get("bed_temp") is not None:
+        if (not has_bed_temp
+            and info.get("bed_temp") is not None):
             try:
                 lane.bed_temp = float(info.get("bed_temp"))
             except (TypeError, ValueError):

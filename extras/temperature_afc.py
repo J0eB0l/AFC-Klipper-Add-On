@@ -68,7 +68,8 @@ class TemperatureAFC:
                 valid = ", ".join(sorted(set(AFC_TYPE_FACTORIES)))
                 error_str = (f"[{config.get_name()}] sensor_type: aht2x could not determine "
                             f"which AFC unit type this sensor belongs to; add ace_unit, "
-                            f"i2c_mcu/i2c_bus, cfs_unit or bambu_unit, or set afc_type to one of: {valid}")
+                            f"i2c_mcu/i2c_bus, cfs_unit or bambu_unit, or set afc_type to one "
+                            f"of: {valid}")
                 raise config.error(error_str)
         module_name, class_name = factory
         module = __import__(module_name, fromlist=[class_name])

@@ -109,8 +109,8 @@ class TemperatureBambu:
         if (unit is None
             and not self._warned):
             self._warned = True
-            _fallback_logger.warning("temperature_bambu %s: no AFC_BambuAMS unit '%s'", self.name,
-                                     self.unit_name)
+            _fallback_logger.warning(f"temperature_bambu {self.name}: no AFC_BambuAMS unit "
+                                     f"'{self.unit_name}'")
         return unit
 
     def _sample(self, eventtime: float) -> float:
@@ -138,11 +138,10 @@ class TemperatureBambu:
                     if (self.temp < self.min_temp
                         or self.temp > self.max_temp):
                         self.printer.invoke_shutdown(
-                            "temperature_bambu %s: %.1f outside range %.1f:%.1f"
-                            % (self.name, self.temp, self.min_temp,
-                               self.max_temp))
+                            f"temperature_bambu {self.name}: {self.temp:.1f} outside range "
+                            f"{self.min_temp:.1f}:{self.max_temp:.1f}")
         except Exception as e:
-            _fallback_logger.debug("temperature_bambu %s: sample failed: %s", self.name, e)
+            _fallback_logger.debug(f"temperature_bambu {self.name}: sample failed: {e}")
 
         measured_time = self.reactor.monotonic()
         if self._callback is not None:

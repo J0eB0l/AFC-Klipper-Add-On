@@ -16,7 +16,7 @@ except ImportError:
 from configparser import Error as error
 from math import ceil
 
-from typing import TYPE_CHECKING, Optional, Union, Dict
+from typing import TYPE_CHECKING, Optional, Union, Dict, List
 
 if TYPE_CHECKING:
     from klippy import Printer
@@ -476,7 +476,10 @@ class AFCExtruder:
             self.afc.lanes.pop(self.tc_lane.name)
             self.printer.objects.pop(f"AFC_lane {self.name}")
 
-    def handle_ready(self):
+    def handle_ready(self) -> None:
+        """
+        Mark a toolhead with no lanes of its own as standalone once Klipper is ready.
+        """
         # Check to see if extruder name is currently in `self.lanes`, if it is then that means that
         # no other lanes are setup for this extruder, and that this is a "standalone" toolhead
         if self.name in self.lanes:
@@ -490,7 +493,8 @@ class AFCExtruder:
                 self.tc_lane.set_loaded(gcmd="callback")
                 self.tc_lane.set_tool_loaded(gcmd="callback")
 
-            if self.tool_start == "buffer" and self._lanes_pending():
+            if (self.tool_start == "buffer"
+                and self._lanes_pending()):
                 self.logger.info(
                     f"{self.name}: no lane has registered yet, so pin_tool_start "
                     f"buffer cannot be judged now. Lanes are on their way from a "
@@ -520,7 +524,9 @@ class AFCExtruder:
         """
         for _name, lane in self.printer.lookup_objects("AFC_lane"):
             lane_name = getattr(lane, "name", None)
-            if not lane_name or lane_name == self.name or lane_name in self.lanes:
+            if (not lane_name
+                or lane_name == self.name
+                or lane_name in self.lanes):
                 continue
             # The configured name covers a lane whose unit has not connected yet.
             if getattr(lane, "extruder_obj", None) is self:
@@ -1046,7 +1052,7 @@ class AFCExtruder:
         else:
             self.logger.error("tool_sensor_after_extruder length should be greater than zero")
 
-    def set_status_led(self, color):
+    def set_status_led(self, color: Optional[Union[str, List[float]]]) -> None:
         """
         Function to set status led indexes on toolhead if user defines `status_led_idx`
 
@@ -1063,11 +1069,12 @@ class AFCExtruder:
             or self.check_transmit_status_fn is None):
             return
 
-        if isinstance(color, str):
-            color = color.split(',')
-        color = tuple(map(float, color))
+        if color is None:
+            return
+        values = color.split(',') if isinstance(color, str) else color
+        rgbw = tuple(map(float, values))
         for idx in self.toolhead_status_index:
-            self.set_status_color_fn(idx, color)
+            self.set_status_color_fn(idx, rgbw)
 
         self.check_transmit_status_fn(None)
 

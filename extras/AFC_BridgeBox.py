@@ -1,8 +1,10 @@
-# AFC BambuAMS chain master: one section that fabricates the rest.
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2026 J0eB0l
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+#
+# AFC BambuAMS chain master: one section that fabricates the rest.
 #
 # Fabricates each unit's [AFC_BambuAMS], [AFC_lane] and [AFC_hub] sections from the roster and the
 # chain's extruder/buffer, as AFC_utils.add_filament_switch does.
@@ -2233,8 +2235,20 @@ class afcBridgeBox:
 
     def cmd_AFC_BRIDGEBOX_STATUS(self, gcmd: Any) -> None:
         """
-        List every BridgeBox chain on the printer, in config order: its board, how it is linked, its
-        extruder, and each unit on a bay with its lanes, their T#s and spools.
+        List every BridgeBox chain on the printer, in config order.
+
+        Each chain shows its board, how it is linked, its extruder, and each unit on a bay with
+        its lanes, their T#s and spools.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_STATUS`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_STATUS
+        ```
         """
         lines: List[str] = []
         for chain in self._all_chains():
@@ -2359,6 +2373,19 @@ class afcBridgeBox:
         """
         Wipe the BridgeBox's WiFi network and link key, and forget the address and key this chain
         saved for it.
+
+        Use it to move the BridgeBox to another printer or network. It restarts with its setup
+        hotspot. Refused during a print.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_RESET_WIFI [CHAIN=<chain>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_RESET_WIFI CHAIN=chain1
+        ```
         """
         if self._is_printing():
             error_str = (f"AFC_BRIDGEBOX_RESET_WIFI: not during a print, the "
@@ -2399,8 +2426,20 @@ class afcBridgeBox:
 
     def cmd_AFC_BRIDGEBOX_FORGET_BOARD(self, gcmd: Any) -> None:
         """
-        Forget the BridgeBox a chain on serial_port: auto saved, and its WiFi address, for a
+        Forget the BridgeBox that a chain on serial_port: auto saved, and its WiFi address, for a
         replacement board.
+
+        After a restart the chain takes the next free BridgeBox it finds on USB.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_FORGET_BOARD [CHAIN=<chain>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_FORGET_BOARD CHAIN=chain1
+        ```
         """
         if not self._auto:
             error_str = (f"AFC_BRIDGEBOX_FORGET_BOARD: {self.name} uses "
@@ -2414,7 +2453,22 @@ class afcBridgeBox:
 
     def cmd_AFC_BRIDGEBOX_FORGET(self, gcmd: Any) -> None:
         """
-        The deliberate half of removal: erase a unit's tombstones.
+        Release a departed unit's lane numbers and unit name for reuse, and erase its learned values
+        and saved lane records.
+
+        Give UID or NAME to pick the unit. With neither, it pops a picker of every recorded unit.
+        FORCE=1 forgets a unit that is on a bay during a print or has a lane loaded to the
+        toolhead.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_FORGET [CHAIN=<chain>] [UID=<uid>] [NAME=<unit name>] [FORCE=<0 or 1>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_FORGET CHAIN=chain1 NAME=AMS_1
+        ```
         """
         uid = _norm_uid(gcmd.get("UID", ""))
         name = (gcmd.get("NAME", "") or "").strip()
@@ -2799,7 +2853,20 @@ class afcBridgeBox:
 
     def cmd_AFC_BRIDGEBOX_ASSIGN(self, gcmd: Any) -> None:
         """
-        Pin a detected unit's UID onto a chosen named pool bay, live.
+        Pin a detected unit's UID onto a named pool bay, live.
+
+        With UID alone, it pops the bay picker. It refuses an occupied bay or one saved for another
+        unit. FORCE=1 clears the toolhead record of a lane loaded from the bay the unit leaves.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_ASSIGN [CHAIN=<chain>] UID=<uid> [NAME=<bay name>] [FORCE=<0 or 1>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_ASSIGN CHAIN=chain1 UID=0123456789abcdef NAME=AMS_1
+        ```
         """
         uid = _norm_uid(gcmd.get("UID", ""))
         name = (gcmd.get("NAME", "") or "").strip()
@@ -2913,7 +2980,20 @@ class afcBridgeBox:
 
     def cmd_AFC_BRIDGEBOX_UNASSIGN(self, gcmd: Any) -> None:
         """
-        Unlink a UID from its pool bay: the reverse of ASSIGN.
+        Unlink a UID from its pool bay, live. The unit's learned values are kept.
+
+        Give UID or NAME to pick the bay. FORCE=1 unassigns a unit that is online now, dropping its
+        lanes, or one with a lane loaded to the toolhead.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_UNASSIGN [CHAIN=<chain>] [UID=<uid>] [NAME=<bay name>] [FORCE=<0 or 1>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_UNASSIGN CHAIN=chain1 NAME=AMS_1
+        ```
         """
         uid = _norm_uid(gcmd.get("UID", ""))
         name = (gcmd.get("NAME", "") or "").strip()
@@ -2990,6 +3070,19 @@ class afcBridgeBox:
     def cmd_AFC_BRIDGEBOX_BAYS(self, gcmd: Any) -> None:
         """
         Pop the bay manager, listing every pool bay with its occupant.
+
+        Each occupied bay gets an Unassign button, and each unit waiting for a bay gets a Replace
+        button.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_BAYS [CHAIN=<chain>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_BAYS CHAIN=chain1
+        ```
         """
         pools = sorted(getattr(self, "_pool_units", []), key=_pool_laneno)
         lines, buttons = [], []
@@ -3042,7 +3135,20 @@ class afcBridgeBox:
 
     def cmd_AFC_BRIDGEBOX_REPLACE(self, gcmd: Any) -> None:
         """
-        Put a unit that found no free bay onto the bay of a unit that is offline.
+        Forget an offline unit and put a unit that found no free bay onto its bay, live.
+
+        UID may be left out when only one unit is waiting for a bay. Without OLD, it pops a picker
+        of the bays held for offline units.
+
+        Usage
+        -------
+        `AFC_BRIDGEBOX_REPLACE [CHAIN=<chain>] [UID=<uid>] [OLD=<uid or bay name>] [FORCE=<0 or 1>]`
+
+        Example
+        -------
+        ```
+        AFC_BRIDGEBOX_REPLACE CHAIN=chain1 UID=0123456789abcdef OLD=AMS_1
+        ```
         """
         cmd = "AFC_BRIDGEBOX_REPLACE"
         new = _norm_uid(gcmd.get("UID", ""))
@@ -6537,7 +6643,16 @@ class afcBridgeBox:
             pending.add(key)
             cmd = f"FEED_AUTO MODULE={module} CHANNEL={channel} AUTO=0"
 
-            def _off(_et, cmd=cmd, key=key, ext_name=ext.name):
+            def _off(_et: float, cmd: str = cmd, key: Tuple[Any, Any] = key,
+                     ext_name: str = ext.name) -> None:
+                """
+                Turn the U1's automatic loading off for one feeder channel.
+
+                :param _et: reactor time of this firing
+                :param cmd: the FEED_AUTO command to run
+                :param key: the feeder module and channel, held in `pending`
+                :param ext_name: the extruder the channel feeds
+                """
                 try:
                     self.printer.lookup_object("gcode").run_script(cmd)
                     self.logger.info(f"{self.name}: turned off the U1's automatic loading on "
