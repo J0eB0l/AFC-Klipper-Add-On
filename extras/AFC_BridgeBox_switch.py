@@ -1481,12 +1481,15 @@ class afcBridgeBoxSwitch:
 
     def _unload(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
         """
-        Unload a lane from its toolhead, whichever toolhead is active.
+        Unload a lane from its toolhead, whichever toolhead is active. It homes first, as the
+        tool change to that toolhead needs it; the unload heats the toolhead itself.
 
         :param lane: the lane to unload
         :param gcmd: command context the unload runs through
         :return bool: True when the lane was unloaded
         """
+        if not self.afc.function.check_homed(gcmd=gcmd):
+            return False
         if self.afc.function.get_current_extruder() != lane.extruder_obj.th_extruder_name:
             lane.tool_swap(gcmd=gcmd)
         done = self.afc.TOOL_UNLOAD(lane, set_start_time=False, force_unload=True, gcmd=gcmd)
