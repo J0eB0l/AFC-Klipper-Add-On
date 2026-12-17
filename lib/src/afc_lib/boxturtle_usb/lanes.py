@@ -1,6 +1,6 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 Armored Turtle
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -41,7 +41,8 @@ def restore_lane(lane: AFCLane, rec: Dict[str, Any], afc: Any, *, gcmd: AFCGcmd)
     if 'spool_id' in rec:
         lane.spool_id = rec['spool_id']
     lane.filament_id = rec.get('filament_id', '') or ''
-    if afc.spoolman is not None and lane.spool_id:
+    if (afc.spoolman is not None
+        and lane.spool_id):
         afc.spool.set_spoolID(lane, lane.spool_id, save_vars=False, gcmd=gcmd)
     else:
         for key, attr in RESTORE_FIELDS:

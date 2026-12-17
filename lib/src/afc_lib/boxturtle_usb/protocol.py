@@ -1,6 +1,6 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 Armored Turtle
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -14,7 +14,7 @@ import hashlib
 import json
 import os
 import struct
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Union
 
 PROTO = "boxturtle-1"
 PORT_GLOB = "/dev/serial/by-id/usb-AFC_BoxTurtle_*-if00"
@@ -112,7 +112,9 @@ def parse_turtle_led(spec: str, counts: Dict[int, int]) -> list:
             last_led = int(last) if last else first_led
         except ValueError:
             header = 0
-        if not sep or header not in counts or not 1 <= first_led <= last_led:
+        if (not sep
+            or header not in counts
+            or not 1 <= first_led <= last_led):
             error_string = (f"turtle_led {part} is not "
                             f"RGB<1-{LED_HEADERS}>:<first>[-<last>]")
             raise ValueError(error_string)
@@ -159,19 +161,27 @@ def read_firmware(path: str) -> tuple:
         image = f.read()
     with open(path + ".json") as f:
         manifest = json.load(f)
-    if not isinstance(manifest, dict) or manifest.get("format") != FW_FORMAT:
-        raise ValueError(f"{os.path.basename(path)}.json is not a BoxTurtle firmware manifest")
+    if (not isinstance(manifest, dict)
+        or manifest.get("format") != FW_FORMAT):
+        error_string = f"{os.path.basename(path)}.json is not a BoxTurtle firmware manifest"
+        raise ValueError(error_string)
     if manifest.get("proto") != PROTO:
-        raise ValueError(f"the firmware speaks {manifest.get('proto')} and this AFC speaks {PROTO}; "
-                         f"update AFC first")
+        error_string = (f"the firmware speaks {manifest.get('proto')} and this AFC speaks "
+                        f"{PROTO}; update AFC first")
+        raise ValueError(error_string)
     if (manifest.get("len") != len(image)
             or manifest.get("sha256") != hashlib.sha256(image).hexdigest()):
-        raise ValueError(f"{os.path.basename(path)} does not match its manifest")
-    if len(image) < 8 or struct.unpack_from("<I", image, 4)[0] >> 16 not in FW_APP_REGIONS:
-        raise ValueError(f"{os.path.basename(path)} does not start above the bootloader")
+        error_string = f"{os.path.basename(path)} does not match its manifest"
+        raise ValueError(error_string)
+    if (len(image) < 8
+        or struct.unpack_from("<I", image, 4)[0] >> 16 not in FW_APP_REGIONS):
+        error_string = f"{os.path.basename(path)} does not start above the bootloader"
+        raise ValueError(error_string)
     version = manifest.get("version")
-    if not isinstance(version, str) or not version:
-        raise ValueError(f"{os.path.basename(path)}.json names no version")
+    if (not isinstance(version, str)
+        or not version):
+        error_string = f"{os.path.basename(path)}.json names no version"
+        raise ValueError(error_string)
     return image, version
 
 
@@ -183,7 +193,7 @@ def board_file(var_file: str) -> str:
     return os.path.expanduser(f"{var_file}.turtle")
 
 
-def led_hex(color) -> Optional[str]:
+def led_hex(color: Union[str, List[float]]) -> Optional[str]:
     """
     Turns an AFC LED color ("r,g,b,w" string or list, 0..1 each) into the firmware's RRGGBBWW hex.
 

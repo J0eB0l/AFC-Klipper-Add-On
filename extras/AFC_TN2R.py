@@ -1,4 +1,8 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
+#
+# Copyright (C) 2026 AFCProject
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
 #
 # TurtleNeck 2 buffer board (TN2R) on its own USB firmware (protocol tn2r-1).
 #
@@ -35,22 +39,21 @@ from configparser import Error as error
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
+    from configfile import ConfigWrapper
     from afc_lib.utils import AFCGcmd
 
 try: from afc_lib.utils import ERROR_STR
-except: raise error(
-    "Error when trying to import afc_lib.utils.ERROR_STR\n{trace}".format(
-        trace=traceback.format_exc()))
-
-try:
-    pass
-except: raise error(ERROR_STR.format(import_lib="afc_lib.boxturtle_usb", trace=traceback.format_exc()))
+except:
+    error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
+    raise error(error_str)
 
 try:
     from afc_lib.tn2r.board import (
         ADC_INPUTS, SWITCHES, ADC_MAX, LED_ORDERS, LED_MAX, port_serial, adc_index, TN2RLink,
         TN2RAdc, TN2RLed)
-except: raise error(ERROR_STR.format(import_lib="afc_lib.tn2r", trace=traceback.format_exc()))
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.tn2r", trace=traceback.format_exc())
+    raise error(error_str)
 
 
 class AFCTN2R:
@@ -59,7 +62,12 @@ class AFCTN2R:
     the optional LED stand-in.
     """
 
-    def __init__(self, config):
+    def __init__(self, config: ConfigWrapper) -> None:
+        """
+        Reads the board's options and sets up its link, pins and LED stand-in.
+
+        :param config: This board's config section
+        """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.name = config.get_name().split()[-1]
@@ -103,7 +111,7 @@ class AFCTN2R:
                                         self.cmd_AFC_TURTLENECK_BOOTLOADER,
                                         desc=self.cmd_AFC_TURTLENECK_BOOTLOADER_help)
 
-    # ── pin chip ──────────────────────────────────────────────────────────────
+    # Pin chip
 
     def setup_pin(self, pin_type: str, pin_params: Dict[str, Any]) -> TN2RAdc:
         """
@@ -115,7 +123,8 @@ class AFCTN2R:
         """
         pin = pin_params.get("pin", "")
         index = adc_index(pin)
-        if pin_type != "adc" or index is None:
+        if (pin_type != "adc"
+            or index is None):
             names = ", ".join(names[0] for names in ADC_INPUTS)
             error_string = (f"{self.name} only has ADC pins ({names}); "
                             f"'{pin}' as {pin_type} is not one")
@@ -124,7 +133,7 @@ class AFCTN2R:
         self.pins.append(adc)
         return adc
 
-    # ── link ──────────────────────────────────────────────────────────────────
+    # Link
 
     def _handle_ready(self) -> None:
         """
@@ -151,7 +160,8 @@ class AFCTN2R:
         for _, other in self.printer.lookup_objects('AFC_TN2R'):
             if other is self:
                 continue
-            if other.link.fd is not None and other.link.port:
+            if (other.link.fd is not None
+                and other.link.port):
                 busy.add(os.path.realpath(other.link.port))
             elif other.link.port_cfg != "auto":
                 busy.add(os.path.realpath(other.link.port_cfg))
@@ -160,7 +170,8 @@ class AFCTN2R:
         for port in ports:
             if os.path.realpath(port) in busy:
                 continue
-            if not self.serial_uid and port_serial(port) in claimed:
+            if (not self.serial_uid
+                and port_serial(port) in claimed):
                 continue
             return port
         return None
@@ -222,7 +233,7 @@ class AFCTN2R:
             if name in SWITCHES:
                 self.switches[name] = int(msg.get("v", 0))
 
-    # ── commands and status ───────────────────────────────────────────────────
+    # Commands and status
 
     cmd_AFC_TURTLENECK_STATUS_help = "Shows a TN2R board's link, firmware and readings"
     def cmd_AFC_TURTLENECK_STATUS(self, gcmd: AFCGcmd) -> None:
@@ -303,5 +314,11 @@ class AFCTN2R:
         }
 
 
-def load_config_prefix(config):
+def load_config_prefix(config: ConfigWrapper) -> AFCTN2R:
+    """
+    Builds the TN2R board from its config section.
+
+    :param config: The [AFC_TN2R] config section
+    :return AFCTN2R: The board
+    """
     return AFCTN2R(config)

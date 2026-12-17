@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -136,7 +136,7 @@ class AFC_Vivid_rfid_reader:
 
 
 class AFC_Vivid_rfid(AFCUnitRFID):
-    """Coordinator for the ViViD RFID readers. Turned on with ``rfid: True`` in the ViViD unit section.
+    """Coordinator for the ViViD RFID readers, turned on with ``rfid: True`` in the ViViD unit.
 
     Maps AFC lanes to physical slots, resolves each slot to its reader, and reads
     a lane's tag through the shared multi-manufacturer ``read_tag`` stack, syncing
@@ -913,7 +913,7 @@ class AFC_Vivid_rfid(AFCUnitRFID):
                 hint += ", no decoder/key matched)"
             gcmd.respond_info(f"ViViD RFID: no tag decoded on slot {slot}{hint}")
             return
-        self._respond_tag(gcmd, self._map(tag), "slot %d" % slot)
+        self._respond_tag(gcmd, self._map(tag), f"slot {slot}")
 
     def _respond_tag(self, gcmd: GCodeCommand, si: dict, where: str) -> None:
         """
@@ -925,7 +925,7 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         :param si: The AFC slot_info dict.
         :param where: A label for the source (lane or slot).
         """
-        gcmd.respond_info(format_tag_summary(si, "ViViD RFID tag on %s:" % where))
+        gcmd.respond_info(format_tag_summary(si, f"ViViD RFID tag on {where}:"))
 
     def get_status(self, eventtime: Optional[float] = None) -> dict:
         """

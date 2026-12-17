@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -510,11 +510,12 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
                 gcmd.respond_info(f"OpenAMS RFID: no tag decoded on {lane_name}{hint}")
             else:
                 gcmd.respond_info(
-                    "OpenAMS RFID: %s -> %s %s" % (
-                        lane_name, si.get("brand", ""), si.get("material", "")))
+                    f"OpenAMS RFID: {lane_name} -> {si.get('brand', '')} "
+                    f"{si.get('material', '')}")
             return
         tag = self.read_slot(slot)
-        gcmd.respond_info("OpenAMS RFID: slot %d -> %s" % (slot, self._map(tag) if tag else None))
+        mapped = self._map(tag) if tag else None
+        gcmd.respond_info(f"OpenAMS RFID: slot {slot} -> {mapped}")
 
 
 
@@ -522,7 +523,8 @@ def attach(unit: Any, config: ConfigWrapper) -> AFC_OpenAMS_rfid:
     """
     Turn RFID on for a OpenAMS whose section says ``rfid: True``: its ``rfid_`` options build
     the unit's own coordinator, and each ``rfid_reader<n>_`` group one of its readers. Every
-    OpenAMS's coordinator joins the ``AFC_OpenAMS_rfid`` hub, which carries the commands and the status.
+    OpenAMS's coordinator joins the ``AFC_OpenAMS_rfid`` hub, which carries the commands and
+    the status.
 
     :param unit: the OpenAMS being configured
     :param config: the unit's section

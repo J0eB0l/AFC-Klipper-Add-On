@@ -1,6 +1,6 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 Armored Turtle
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -25,7 +25,7 @@ class TurtleRotation:
     multiplier applied.
     """
 
-    def __init__(self, drive: "TurtleDrive"):
+    def __init__(self, drive: "TurtleDrive") -> None:
         """
         :param drive: The lane's TurtleDrive
         """
@@ -49,7 +49,7 @@ class TurtleDrive:
     Stands in for a lane's Klipper drive stepper.
     """
 
-    def __init__(self, unit: "afcBoxTurtleUSB", lane: AFCLane):
+    def __init__(self, unit: "afcBoxTurtleUSB", lane: AFCLane) -> None:
         """
         :param unit: The unit whose board drives this lane
         :param lane: The lane
@@ -79,7 +79,7 @@ class TurtleDrive:
         """
         self.unit.fw_move(self.lane, distance, speed, accel, assist_active, gcmd=gcmd)
 
-    def home_to(self, endstop_spec, distance: float, speed: float, accel: float,
+    def home_to(self, endstop_spec: Optional[str], distance: float, speed: float, accel: float,
                 triggered: bool = True, check_trigger: bool = True,
                 assist_active: bool = True, *, gcmd: AFCGcmd) -> tuple:
         """

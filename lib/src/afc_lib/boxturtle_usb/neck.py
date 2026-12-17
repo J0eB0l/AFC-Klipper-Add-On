@@ -1,6 +1,6 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 Armored Turtle
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -10,10 +10,11 @@ The board's TurtleNeck, standing in for an AFC_buffer.
 
 from __future__ import annotations
 
-from typing import Any, Dict, TYPE_CHECKING
+from typing import Any, Dict, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from extras.AFC_BoxTurtleUSB import afcBoxTurtleUSB
+    from extras.AFC_lane import AFCLane
 
 
 class TurtleNeck:
@@ -22,7 +23,7 @@ class TurtleNeck:
     the feed assist and its clog checks.
     """
 
-    def __init__(self, unit: "afcBoxTurtleUSB"):
+    def __init__(self, unit: "afcBoxTurtleUSB") -> None:
         """
         :param unit: The unit whose board reads the TurtleNeck
         """
@@ -35,14 +36,14 @@ class TurtleNeck:
         self.trailing_state = False
         self.last_state = "Unknown"
         self.enable = False
-        self.current_lane = None
+        self.current_lane: Optional[AFCLane] = None
         self.fault_detection = True
 
-    def enable_buffer(self, lane=None) -> None:
+    def enable_buffer(self, lane: Optional[AFCLane] = None) -> None:
         """
-        Called by the lane once it is loaded to the toolhead.
+        Turns the assist on for a lane loaded to the toolhead.
 
-        :param lane: Lane now feeding the toolhead
+        :param lane: Lane now feeding the toolhead, or None for the current lane
         """
         if lane is None:
             lane = self.current_lane
@@ -108,9 +109,12 @@ class TurtleNeck:
         self.fault_detection = True
         self.unit.send_fault_mm(self.unit.assist_fault_mm)
 
-    def update_filament_error_pos(self, *args, **kwargs) -> None:
+    def update_filament_error_pos(self, *args: Any, **kwargs: Any) -> None:
         """
         The board measures the clog distance itself.
+
+        :param args: Unused
+        :param kwargs: Unused
         """
         return
 
@@ -126,8 +130,11 @@ class TurtleNeck:
         """
         return
 
-    def get_status(self, eventtime=None) -> Dict[str, Any]:
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
+        TurtleNeck state.
+
+        :param eventtime: Klipper event time, unused
         :return dict: TurtleNeck state for the unit's status
         """
         return {"state": self.buffer_status(),

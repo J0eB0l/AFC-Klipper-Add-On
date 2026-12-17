@@ -703,7 +703,8 @@ class MockPrinter:
     def add_object(self, name, obj):
         """Mirrors real Klipper's Printer.add_object: a name is added once."""
         if name in self._objects:
-            raise Exception(f"Printer object '{name}' already created")
+            error_str = f"Printer object '{name}' already created"
+            raise Exception(error_str)
         self._objects[name] = obj
 
     _NO_DEFAULT = object()

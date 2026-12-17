@@ -59,7 +59,7 @@ TAG_UNDECODED = {"uid": "aabb", "sak": 8, "tag_type": "MifareClassic1k",
 SCAN_TIME = 1000.0
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+# Helpers
 
 class _FakeSpi:
     """MCU_SPI stand-in recording every transfer and send."""
@@ -215,7 +215,7 @@ def _boom(*args, **kwargs):
     raise RuntimeError("boom")
 
 
-# ── Module-level import guards ────────────────────────────────────────────────
+# Module-level import guards
 
 class TestModuleImportGuards:
     def _load_with_blocked(self, monkeypatch, blocked):
@@ -237,7 +237,7 @@ class TestModuleImportGuards:
             "Error trying to import AFC_RFID, please rerun install-afc.sh")
 
 
-# ── _OamsSpiRegLink ───────────────────────────────────────────────────────────
+# _OamsSpiRegLink
 
 class TestOamsSpiRegLinkInit:
     def test_keeps_the_spi(self):
@@ -303,7 +303,7 @@ class TestOamsSpiRegLinkReaderPower:
         assert link.spi is spi
 
 
-# ── AFC_OpenAMS_rfid_reader ───────────────────────────────────────────────────
+# AFC_OpenAMS_rfid_reader
 
 class _FakePin:
     def __init__(self):
@@ -423,7 +423,7 @@ class TestAFCOpenAMSRfidReaderInit:
         assert str(exc.value) == "AFC_OpenAMS_rfid RFID_A: bad slot number 'x' in 'slots'"
 
 
-# ── AFC_OpenAMS_rfid.__init__ ─────────────────────────────────────────────────
+# AFC_OpenAMS_rfid.__init__
 
 class _SharedKeys:
     """[AFC_RFID] stand-in."""
@@ -501,7 +501,7 @@ class TestAFCOpenAMSRfidInit:
         assert str(exc.value) == expected
 
 
-# ── AFC_OpenAMS_rfid._on_connect ──────────────────────────────────────────────
+# AFC_OpenAMS_rfid._on_connect
 
 class TestAFCOpenAMSRfidOnConnect:
     def _record_register(self, monkeypatch):
@@ -642,7 +642,7 @@ class TestAFCOpenAMSRfidOnConnect:
         assert target.open_link() is rdrs["RFID_A"].link
 
 
-# ── AFC_OpenAMS_rfid._stage_write_around ──────────────────────────────────────
+# AFC_OpenAMS_rfid._stage_write_around
 
 class TestAFCOpenAMSRfidStageWriteAround:
     def _setup(self, monkeypatch, unit=None, rfid_slot=0, excluder="ex"):
@@ -774,7 +774,7 @@ class TestAFCOpenAMSRfidStageWriteAround:
         assert unit._rfid_scanned == {"lane1"}
 
 
-# ── AFC_OpenAMS_rfid._get_slot ────────────────────────────────────────────────
+# AFC_OpenAMS_rfid._get_slot
 
 class TestAFCOpenAMSRfidGetSlot:
     def test_mapped_lane_returns_its_slot(self):
@@ -786,7 +786,7 @@ class TestAFCOpenAMSRfidGetSlot:
         assert coord._get_slot("lane5") is None
 
 
-# ── AFC_OpenAMS_rfid.read_slot ────────────────────────────────────────────────
+# AFC_OpenAMS_rfid.read_slot
 
 class TestAFCOpenAMSRfidReadSlot:
     def test_reads_through_the_slots_reader_with_keys(self, monkeypatch):
@@ -825,7 +825,7 @@ class TestAFCOpenAMSRfidReadSlot:
         assert coord._last == {}
 
 
-# ── AFC_OpenAMS_rfid.scan_slot_uids ───────────────────────────────────────────
+# AFC_OpenAMS_rfid.scan_slot_uids
 
 class TestAFCOpenAMSRfidScanSlotUids:
     def test_lists_every_uid_in_the_field(self, monkeypatch):
@@ -871,7 +871,7 @@ class TestAFCOpenAMSRfidScanSlotUids:
             ("debug", "scan_slot_uids failed on slot 2: spi timeout")]
 
 
-# ── AFC_OpenAMS_rfid.detect_slot_tag ──────────────────────────────────────────
+# AFC_OpenAMS_rfid.detect_slot_tag
 
 class TestAFCOpenAMSRfidDetectSlotTag:
     def test_returns_new_tags_uid_hex(self, monkeypatch):
@@ -912,7 +912,7 @@ class TestAFCOpenAMSRfidDetectSlotTag:
             ("debug", "detect_slot_tag failed on slot 1: boom")]
 
 
-# ── AFC_OpenAMS_rfid.read_slot_excluding ──────────────────────────────────────
+# AFC_OpenAMS_rfid.read_slot_excluding
 
 class TestAFCOpenAMSRfidReadSlotExcluding:
     def test_reads_with_keys_and_excluder(self, monkeypatch):
@@ -951,7 +951,7 @@ class TestAFCOpenAMSRfidReadSlotExcluding:
         assert printer._afc.logger.messages == []
 
 
-# ── AFC_OpenAMS_rfid.read_lane ────────────────────────────────────────────────
+# AFC_OpenAMS_rfid.read_lane
 
 class TestAFCOpenAMSRfidReadLane:
     def _setup(self, monkeypatch, tag):
@@ -1039,7 +1039,7 @@ class TestAFCOpenAMSRfidReadLane:
         assert coord.last_reads_status()["lane1"]["decoded"] is True
 
 
-# ── AFC_OpenAMS_rfid._map ─────────────────────────────────────────────────────
+# AFC_OpenAMS_rfid._map
 
 class TestAFCOpenAMSRfidMap:
     def test_maps_basic_tag(self):
@@ -1051,17 +1051,15 @@ class TestAFCOpenAMSRfidMap:
         tag = {"uid": "01020304", "tag_type": None,
                "filament": {"type": "PETG", "hotend_min_c": 190,
                             "hotend_max_c": 230, "bed_temp_c": 70}}
-        info = coord._map(tag)
-        assert info["material"] == "PETG"
-        assert info["extruder_temp"] == 210
-        assert info["extruder_temp_min"] == 190
-        assert info["extruder_temp_max"] == 230
-        assert info["bed_temp"] == 70
-        assert info["uid"] == "01020304"
-        assert "tag_type" not in info
+        # A tag with no tag_type maps to a record without one.
+        assert coord._map(tag) == {
+            "material": "PETG", "color_hex": "", "multi_color": [], "is_dual_color": False,
+            "sku": "", "brand": "", "sub_type": "", "diameter": 1.75, "extruder_temp": 210,
+            "bed_temp": 70, "mfg_date": "", "uid": "01020304", "weight_g": None,
+            "extruder_temp_min": 190, "extruder_temp_max": 230}
 
 
-# ── AFC_OpenAMS_rfid.get_status ───────────────────────────────────────────────
+# AFC_OpenAMS_rfid.get_status
 
 class TestAFCOpenAMSRfidGetStatus:
     def test_before_connect(self):
@@ -1086,7 +1084,7 @@ class TestAFCOpenAMSRfidGetStatus:
         assert coord._lane_slot == {"lane2": 3, "lane1": 1}
 
 
-# ── AFC_OpenAMS_rfid.cmd_OAMS_RFID_READ ───────────────────────────────────────
+# AFC_OpenAMS_rfid.cmd_OAMS_RFID_READ
 
 class TestAFCOpenAMSRfidCmdOamsRfidRead:
     def _setup(self, monkeypatch, tag):
@@ -1162,7 +1160,7 @@ class TestAFCOpenAMSRfidCmdOamsRfidRead:
         gcmd.respond_info.assert_called_once_with("OpenAMS RFID: slot 0 -> None")
 
 
-# ── attach ────────────────────────────────────────────────────────────────────
+# Attach
 
 class TestAttach:
     def test_rfid_true_builds_the_coordinator_and_its_readers(self, monkeypatch):

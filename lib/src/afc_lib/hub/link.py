@@ -1,11 +1,12 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 Armored Turtle
+# Copyright (C) 2026 AFCProject
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
 #
 # A unit on a BridgeHub (firmwares/BridgeHub), or on anything that relays a
 # unit's serial bytes the same way: a tcp:// serial_port and the hub's link
-# key. Shared by every unit type that can sit on a hub, so they all connect
-# one way.
+# key. Every unit type that can sit on a hub connects the same way.
 #
 # The hub greets each connection before any of the unit's bytes:
 #   keyed: {"evt":"auth","nonce":"<32 hex>"}, answered with
@@ -45,7 +46,7 @@ AUTH_REPLY_TIME = 2.0
 CONNECT_TIME = 3.0
 # Longest line the hub sends during the exchange.
 AUTH_LINE_MAX = 160
-# The key file is shared by every unit.
+# Serializes reads and writes of the key file.
 _KEY_FILE_LOCK = threading.Lock()
 
 BOOT_HINT = "hold the hub's BOOT button for 10 s to clear it"
@@ -90,7 +91,8 @@ def parse_tcp(spec: str) -> Tuple[str, int]:
         number = int(port) if sep else HUB_PORT
     except ValueError:
         number = 0
-    if bad or not 0 < number < 65536:
+    if (bad
+        or not 0 < number < 65536):
         error_string = f"serial_port {spec} is not tcp://<ip address>[:<port>]"
         raise ValueError(error_string)
     return host, number
@@ -114,7 +116,8 @@ def bad_tcp_key(key: Optional[str]) -> Optional[str]:
     :param key: The option's value, or None when unset
     :return str: Why it can't be used, or None when it can
     """
-    if key is None or check_link_key(key):
+    if (key is None
+        or check_link_key(key)):
         return None
     return (f"tcp_key must be 1 to {LINK_KEY_MAX} characters "
             f"with no spaces, quotes or backslashes")
@@ -165,7 +168,8 @@ def _saved_or_new_key(path: str, name: str, make: bool, logger: Any) -> Optional
     if not isinstance(keys, dict):
         keys = {}
     key = keys.get(name)
-    if isinstance(key, str) and check_link_key(key):
+    if (isinstance(key, str)
+        and check_link_key(key)):
         return key
     if not make:
         return None
@@ -216,7 +220,8 @@ def hub_answer(greeting: Dict[str, Any],
         if not key:
             raise HubLinkError(NO_KEY_TO_GIVE)
         return auth_line({"cmd": "linkkey", "key": key}), True
-    raise HubLinkError(f"the hub sent an unknown greeting {greeting}")
+    error_string = f"the hub sent an unknown greeting {greeting}"
+    raise HubLinkError(error_string)
 
 
 def hub_verdict(reply: Optional[Dict[str, Any]]) -> None:
@@ -279,7 +284,8 @@ class HubSocket:
         except (BlockingIOError, InterruptedError):
             return b""
         if not data:
-            raise OSError(f"{self.port}: the hub closed the connection (disconnected)")
+            error_string = f"{self.port}: the hub closed the connection (disconnected)"
+            raise OSError(error_string)
         return data
 
     def write(self, data: bytes) -> int:
@@ -297,8 +303,10 @@ class HubSocket:
             except (BlockingIOError, InterruptedError):
                 pass
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([], [self.sock], [], left)[1]:
-                raise OSError(f"{self.port}: write timeout")
+            if (left <= 0
+                or not select.select([], [self.sock], [], left)[1]):
+                error_string = f"{self.port}: write timeout"
+                raise OSError(error_string)
         return len(data)
 
     def flush(self) -> None:
@@ -344,7 +352,8 @@ def _read_auth(sock: socket.socket, buf: bytearray, timeout: float) -> Optional[
     end = time.monotonic() + timeout
     while b"\n" not in buf:
         left = end - time.monotonic()
-        if left <= 0 or len(buf) > AUTH_LINE_MAX:
+        if (left <= 0
+            or len(buf) > AUTH_LINE_MAX):
             return None
         if not select.select([sock], [], [], left)[0]:
             return None

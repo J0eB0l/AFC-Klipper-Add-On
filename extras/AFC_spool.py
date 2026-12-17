@@ -389,7 +389,8 @@ class AFCSpool:
             # Multiple lanes can feed it. The table names an extruder, not a lane, so a
             # T(n) it left on its lane's extruder was not remapped and keeps its lane,
             # loaded or not; a T(n) moved to this extruder takes the lane loaded there.
-            if index_already_matches and cur_lane is not None:
+            if (index_already_matches
+                and cur_lane is not None):
                 return cur_lane, target_extruder
             if target_extruder.lane_loaded is None:
                 unresolved.append(map_cmd)

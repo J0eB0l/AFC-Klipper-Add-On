@@ -294,7 +294,8 @@ class ChipSerialOption(UnitOption):
         choice = answer.strip()
         if choice.lower() == "a":
             sel.turtle_serial = "auto"
-        elif _NUMBER.fullmatch(choice) and 1 <= int(choice) <= len(serials):
+        elif (_NUMBER.fullmatch(choice)
+              and 1 <= int(choice) <= len(serials)):
             sel.turtle_serial = serials[int(choice) - 1]
         elif _CHIP_SERIAL.fullmatch(choice):
             sel.turtle_serial = choice

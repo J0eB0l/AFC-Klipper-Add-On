@@ -1,4 +1,8 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
+#
+# Copyright (C) 2026 AFCProject
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
 #
 # BoxTurtle on its own USB firmware (boxturtle_fw, protocol boxturtle-1).
 #
@@ -41,27 +45,39 @@ import sys
 import traceback
 
 from configparser import Error as error
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
+from typing import IO, TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Union, cast
 
 if TYPE_CHECKING:
+    from configfile import ConfigWrapper
+    from gcode import GCodeCommand
+    from extras.AFC_extruder import AFCExtruder
+    from extras.AFC_hub import afc_hub
     from extras.AFC_lane import AFCLane
     from afc_lib.utils import AFCGcmd
+    from reactor import ReactorCompletion
 
 try: from afc_lib.utils import ERROR_STR
-except: raise error(
-    "Error when trying to import afc_lib.utils.ERROR_STR\n{trace}".format(
-        trace=traceback.format_exc()))
+except:
+    error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
+    raise error(error_str)
 
 try: from extras.AFC_lane import (AFCLaneState, AFCMoveWarning, AssistActive, MoveDirection,
                                   SpeedMode)
-except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
+except:
+    error_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
+    raise error(error_str)
 
 try: from extras.AFC_BoxTurtle import afcBoxTurtle
-except: raise error(ERROR_STR.format(import_lib="AFC_BoxTurtle", trace=traceback.format_exc()))
+except:
+    error_str = ERROR_STR.format(import_lib="AFC_BoxTurtle", trace=traceback.format_exc())
+    raise error(error_str)
 
 try:
-    from afc_lib.hub.link import (TCP_SCHEME, bad_tcp_key, link_key_file, parse_tcp, stored_link_key)
-except: raise error(ERROR_STR.format(import_lib="afc_lib.hub.link", trace=traceback.format_exc()))
+    from afc_lib.hub.link import (TCP_SCHEME, bad_tcp_key, link_key_file, parse_tcp,
+                                  stored_link_key)
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.hub.link", trace=traceback.format_exc())
+    raise error(error_str)
 
 try:
     from afc_lib.boxturtle_usb.protocol import (
@@ -72,7 +88,9 @@ try:
     from afc_lib.boxturtle_usb.link import TurtleLink
     from afc_lib.boxturtle_usb.neck import TurtleNeck
     from afc_lib.boxturtle_usb.drive import TurtleDrive
-except: raise error(ERROR_STR.format(import_lib="afc_lib.boxturtle_usb", trace=traceback.format_exc()))
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.boxturtle_usb", trace=traceback.format_exc())
+    raise error(error_str)
 
 
 class afcBoxTurtleUSB(afcBoxTurtle):
@@ -95,7 +113,12 @@ class afcBoxTurtleUSB(afcBoxTurtle):
     # Most the at-extruder check pushes on to find the extruder after a drag, mm.
     VERIFY_MAX_MM = 300.0
 
-    def __init__(self, config):
+    def __init__(self, config: ConfigWrapper) -> None:
+        """
+        Reads the unit's link, driver, LED and job options.
+
+        :param config: This unit's config section
+        """
         super().__init__(config)
         # Fluidd and Mainsail find a unit as AFC_<type without underscores>.
         self.type = config.get('type', 'BoxTurtleUSB')
@@ -108,7 +131,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         self.serial_uid = config.get('serial_uid', None)
         # A slot for whichever board turns up (see the top of this file).
         self.hotswap = config.getboolean('hotswap', False)
-        if self.hotswap and self.serial_port != 'auto':
+        if (self.hotswap
+            and self.serial_port != 'auto'):
             error_string = f"{self.name}: hotswap needs serial_port: auto"
             raise error(error_string)
         # How long an unplugged slot's lanes stay in AFC.
@@ -180,18 +204,18 @@ class afcBoxTurtleUSB(afcBoxTurtle):
 
         self.lane_settings = self._read_lane_settings(config)
         self.link = TurtleLink(self, self.serial_port, self.serial_uid)
-        self.sync = {}       # lane name -> synced to its extruder
-        self.buffer_on = {}  # lane name -> TurtleNeck buffer enabled
-        self.assist_mode = {}  # lane name -> mode last sent (tn, follow, ext)
-        self.e_last = {}     # lane name -> last extruder position read
-        self.e_sent = {}     # lane name -> last position sent (scaled in ext)
+        self.sync: Dict[str, bool] = {}  # lane name -> synced to its extruder
+        self.buffer_on: Dict[str, bool] = {}  # lane name -> TurtleNeck buffer enabled
+        self.assist_mode: Dict[str, str] = {}  # lane name -> mode last sent (tn, follow, ext)
+        self.e_last: Dict[str, float] = {}  # lane name -> last extruder position read
+        self.e_sent: Dict[str, float] = {}  # lane name -> last position sent (scaled in ext)
         self.switches: Dict[str, int] = {}
         self.led_colors: Dict[str, Any] = {}
         self.ever_connected = False
         self.mcu = None
         self._pulse_tick = 0
         self._seq = 0
-        self.moving = set()  # lanes running a move or job for AFC
+        self.moving: Set[str] = set()  # lanes running a move or job for AFC
         self.e_timer = self.reactor.register_timer(self._e_stream_cb)
         # The chip serial of the board the unit is kept for (see keeps_board). Hot swap: whether
         # its lanes are in AFC, every lane of the slot (in AFC or not), and the saved records of
@@ -258,7 +282,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         return (not self.claimed
                 or self._claiming)
 
-    def _read_lane_settings(self, config) -> Dict[str, Dict[str, Any]]:
+    def _read_lane_settings(self, config: ConfigWrapper) -> Dict[str, Dict[str, Any]]:
         """
         Reads the driver and LED options from each [AFC_lane] section that belongs to this unit,
         with the unit's values as defaults.
@@ -267,18 +291,22 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :return dict: lane name -> settings
         """
         settings = {}
-        for section in config.get_prefix_sections('AFC_lane '):
+        for section in config.get_prefix_sections('AFC_lane '):  # type: ignore[attr-defined]
             unit = section.get('unit', '')
             if unit.split(':')[0] != self.name:
                 continue
             name = section.get_name().split()[-1]
             settings[name] = {
-                'rotation_distance': section.getfloat('rotation_distance', self.rotation_distance, above=0.),
+                'rotation_distance': section.getfloat('rotation_distance', self.rotation_distance,
+                                                      above=0.),
                 'microsteps': section.getint('microsteps', self.microsteps, minval=1, maxval=256),
                 'invert_dir': section.getboolean('invert_dir', self.invert_dir),
-                'run_current': section.getfloat('run_current', self.run_current, above=0., maxval=2.),
-                'hold_current': section.getfloat('hold_current', self.hold_current, above=0., maxval=2.),
-                'print_current': section.getfloat('print_current', self.print_current, above=0., maxval=2.),
+                'run_current': section.getfloat('run_current', self.run_current, above=0.,
+                                                maxval=2.),
+                'hold_current': section.getfloat('hold_current', self.hold_current, above=0.,
+                                                 maxval=2.),
+                'print_current': section.getfloat('print_current', self.print_current, above=0.,
+                                                  maxval=2.),
                 'turtle_led': self._lane_leds(name, unit, section.get('turtle_led', None)),
             }
         return settings
@@ -295,7 +323,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         counts = {header: chain[0] for header, chain in self.led_chains.items()}
         if spec is None:
             index = unit.partition(':')[2]
-            if index.isdigit() and 1 <= int(index) <= counts[1]:
+            if (index.isdigit()
+                and 1 <= int(index) <= counts[1]):
                 return [(1, int(index), int(index))]
             return []
         try:
@@ -304,12 +333,13 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             error_string = f"{name}: {e}"
             raise error(error_string)
 
-    def handle_connect(self):
+    def handle_connect(self) -> None:
         """
         Hands the lanes a TurtleNeck (unless a buffer is named) and a TurtleDrive each, then starts
         looking for the board.
         """
-        if self.buffer_name is None and self.use_turtleneck:
+        if (self.buffer_name is None
+            and self.use_turtleneck):
             self.buffer_obj = TurtleNeck(self)
             # Fluidd and Mainsail read a lane's buffer as "AFC_buffer <name>".
             key = f"AFC_buffer {self.buffer_obj.name}"
@@ -467,11 +497,14 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         if not first:
             self._resume_after_reconnect()
         serial = port_serial(link.port)
-        if self.keeps_board and self.board is None and serial:
+        if (self.keeps_board
+            and self.board is None
+            and serial):
             self._save_board(serial)
             self.logger.info(f"{self.name}: takes BoxTurtle {serial}; this unit is kept for "
                              f"it until AFC_TURTLE_FORGET UNIT={self.name}")
-        if self.hotswap and not self.claimed:
+        if (self.hotswap
+            and not self.claimed):
             self.reactor.update_timer(self.claim_timer, self.reactor.NOW)
         return True
 
@@ -485,20 +518,22 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             lane.prep_state = bool(sw.get(f"prep{lane.index}", 0))
             lane._load_state = bool(sw.get(f"load{lane.index}", 0))
         hub = self._hub()
-        if hub is not None and hasattr(hub, 'switch_pin_callback'):
+        if (hub is not None
+            and hasattr(hub, 'switch_pin_callback')):
             hub.switch_pin_callback(self.reactor.monotonic(), int(sw.get("hub", 0)))
         if isinstance(self.buffer_obj, TurtleNeck):
             self.buffer_obj.sync_switches(sw.get("tn_adv", 0), sw.get("tn_trl", 0))
 
-    def _hub(self):
+    def _hub(self) -> Optional[afc_hub]:
         """
-        :return: This unit's hub object, or None
+        :return afc_hub: This unit's hub object, or None
         """
         if self.hub_obj is not None:
             return self.hub_obj
         for lane in self.lanes.values():
-            hub = getattr(lane, 'hub_obj', None)
-            if hub is not None and hasattr(hub, 'switch_pin_callback'):
+            hub: Optional[afc_hub] = getattr(lane, 'hub_obj', None)
+            if (hub is not None
+                and hasattr(hub, 'switch_pin_callback')):
                 return hub
         return None
 
@@ -509,7 +544,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         """
         for lane in self.lanes.values():
             # A lane in a move or job gets its assist back when that ends.
-            if self.sync.get(lane.name) and lane.name not in self.moving:
+            if (self.sync.get(lane.name)
+                and lane.name not in self.moving):
                 self._send_assist(lane)
             if lane.name in self.led_colors:
                 self.board_led(lane, self.led_colors[lane.name])
@@ -526,7 +562,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             return
         self.reactor.register_callback(lambda et, r=reason: self._link_lost(r, gcmd="callback"),
                                        self.reactor.monotonic() + self.LINK_PAUSE_WAIT)
-        if self.hotswap and self.claimed:
+        if (self.hotswap
+            and self.claimed):
             self.reactor.update_timer(self.release_timer,
                                       self.reactor.monotonic() + self.release_grace)
 
@@ -550,7 +587,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                                      pause=True, gcmd=gcmd)
 
 
-    # ── hot swap ───────────────────────────────────────────────────
+    # Hot swap
 
     def _connect_slot(self) -> None:
         """
@@ -632,12 +669,14 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :return str: The port to open, or None to wait
         """
         turtles = self._turtles()
-        busy, owned = set(), set()
+        busy: Set[str] = set()
+        owned: Set[str] = set()
         for unit in turtles:
             if unit is self:
                 continue
             link = unit.link
-            if link.fd is not None and link.port:
+            if (link.fd is not None
+                and link.port):
                 busy.add(os.path.realpath(link.port))
             elif link.port_cfg != "auto":
                 busy.add(os.path.realpath(link.port_cfg))
@@ -651,7 +690,9 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             if not waiting:
                 self._tell_spare(turtles, free)
             return next((port for port in free if port_serial(port) == self.board), None)
-        if free and (self.serial_uid or waiting[0] is self):
+        if (free
+            and (self.serial_uid
+                 or waiting[0] is self)):
             return free[0]
         return None
 
@@ -667,7 +708,9 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                 if unit.board and not unit.link.connected]
         for port in ports:
             serial = port_serial(port)
-            if not serial or serial == self.board or serial in told:
+            if (not serial
+                or serial == self.board
+                or serial in told):
                 continue
             told.add(serial)
             msg = (f"BoxTurtle {serial} is plugged in, but every BoxTurtle unit is kept for "
@@ -686,7 +729,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :param eventtime: Reactor time
         :return float: Next wake time
         """
-        if self.claimed or not self.link.connected:
+        if (self.claimed
+            or not self.link.connected):
             return self.reactor.NEVER
         if not getattr(self.afc, 'prep_done', False):
             return eventtime + 1.0
@@ -700,7 +744,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
 
         :param gcmd: Command context
         """
-        if self.claimed or not self.link.connected:
+        if (self.claimed
+            or not self.link.connected):
             return
         from extras.AFC_BridgeBox import activate_from_pool
         self.reactor.update_timer(self.release_timer, self.reactor.NEVER)
@@ -738,7 +783,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             if not getattr(ext, "no_lanes", False):
                 continue
             tc = getattr(ext, "tc_lane", None)
-            if tc is not None and tc.name in getattr(ext, "lanes", {}):
+            if (tc is not None
+                and tc.name in getattr(ext, "lanes", {})):
                 continue
             ext.no_lanes = False
             if tc is not None:
@@ -772,7 +818,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             saved = _parse_map(rec.get('map'))
             keep = []
             for cmd in saved:
-                if cmd not in others and _tcmd_free(afc, lane.name, cmd, take_macros):
+                if (cmd not in others
+                    and _tcmd_free(afc, lane.name, cmd, take_macros)):
                     keep.append(cmd)
                     continue
                 holder = (_tcmd_holder(afc, cmd)
@@ -781,7 +828,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             current = rec.get('current_map')
             if keep:
                 self._set_map(lane, keep, current if current in keep else keep[0])
-            elif rec.get('map') and not saved:
+            elif (rec.get('map')
+                  and not saved):
                 self._set_map(lane, ["NONE"], "")
             else:
                 fresh.append((lane, bool(saved)))
@@ -818,7 +866,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :param eventtime: Reactor time
         :return float: Next wake time
         """
-        if not self.claimed or self.link.connected:
+        if (not self.claimed
+            or self.link.connected):
             self._release_told = False
             return self.reactor.NEVER
         if self.flash["state"] == "running":
@@ -879,10 +928,12 @@ class afcBoxTurtleUSB(afcBoxTurtle):
 
         :param data: The snapshot, unit name -> lane name -> record
         """
-        if not self.claimed and self.held and not data.get(self.name):
+        if (not self.claimed
+            and self.held
+            and not data.get(self.name)):
             data[self.name] = copy.deepcopy(self.held)
 
-    # ── board events ──────────────────────────────────────────────
+    # Board events
 
     def handle_event(self, msg: Dict[str, Any], eventtime: float) -> None:
         """
@@ -901,7 +952,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         elif ev == "fault":
             self.reactor.register_callback(
                 lambda et, m=msg: self.fault(m, et, gcmd="callback"))
-        elif ev == "job" and msg.get("state") == "recovering":
+        elif (ev == "job"
+              and msg.get("state") == "recovering"):
             self.logger.info(f"{self.name} lane {msg.get('lane')}: {msg.get('job')} "
                              f"retry {msg.get('try')} ({msg.get('why')})")
         elif ev == "log":
@@ -917,7 +969,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :param eventtime: Reactor time
         :param gcmd: Command context a hub runout runs through
         """
-        if name.startswith("prep") or name.startswith("load"):
+        if (name.startswith("prep")
+            or name.startswith("load")):
             lane = self.lane_by_index(int(name[4:]))
             if lane is None:
                 return
@@ -938,7 +991,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                     and current.name in self.lanes
                     and getattr(hub, 'enable_runout', False)):
                 current.handle_hub_runout(gcmd=gcmd, sensor=hub.name)
-        elif name in ("tn_adv", "tn_trl") and isinstance(self.buffer_obj, TurtleNeck):
+        elif (name in ("tn_adv", "tn_trl")
+              and isinstance(self.buffer_obj, TurtleNeck)):
             self.buffer_obj.set_switch(name, value)
 
     def prep_removed(self, lane: AFCLane, eventtime: float) -> None:
@@ -1009,7 +1063,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                 self.afc.error.AFC_error(text, pause=True, gcmd=gcmd)
             else:
                 self.logger.warning(text)
-            if lane is not None and self.sync.get(lane.name):
+            if (lane is not None
+                and self.sync.get(lane.name)):
                 # The board stopped the assist.
                 self._send_assist(lane)
         elif code in TMC_FAULTS:
@@ -1021,13 +1076,14 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         elif code == "tmc_ok":
             self.logger.info(text)
             # A driver fault stopped the assist and the board leaves restarting it to the host.
-            if (lane is not None and self.sync.get(lane.name)
-                    and lane.name not in self.moving):
+            if (lane is not None
+                and self.sync.get(lane.name)
+                and lane.name not in self.moving):
                 self._send_assist(lane)
         elif code == "tmc_otpw":
             self.logger.info(text)
 
-    # ── moves ──────────────────────────────────────────────────────
+    # Moves
 
     def _espool_fields(self, lane: AFCLane, speed: float, assist: bool) -> Dict[str, Any]:
         """
@@ -1101,7 +1157,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         """
         Waits for the moves already queued on the toolhead to finish.
         """
-        if self.printer.state_message != 'Printer is ready' or self.mcu is None:
+        if (self.printer.state_message != 'Printer is ready'
+            or self.mcu is None):
             return
         toolhead = self.printer.lookup_object('toolhead', None)
         if toolhead is None:
@@ -1142,7 +1199,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                 self.link.send("stop", lane=lane.index)
             self.link.request("replay", lane=lane.index)
             msg = self.link.wait(done, timeout)
-            if msg is None or msg.get("ev") != "link_down":
+            if (msg is None
+                or msg.get("ev") != "link_down"):
                 return msg
         return None
 
@@ -1166,17 +1224,19 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :param lane: Lane that moved
         :param synced: What _pause_assist returned
         """
-        if synced and self.sync.get(lane.name):
+        if (synced
+            and self.sync.get(lane.name)):
             self._send_assist(lane)
 
-    def _start_move(self, lane: AFCLane, fields: Dict[str, Any], *, gcmd: AFCGcmd) -> tuple:
+    def _start_move(self, lane: AFCLane, fields: Dict[str, Any], *,
+                    gcmd: AFCGcmd) -> Optional[ReactorCompletion]:
         """
         Sends a move, retrying while the lane is still slowing from its assist.
 
         :param lane: Lane to move
         :param fields: move request fields
         :param gcmd: Command context errors are reported through
-        :return tuple: (move_done completion, or None when refused)
+        :return ReactorCompletion: move_done completion, or None when refused
         """
         for _ in range(20):
             done = self.link.expect(lambda m, n=lane.index: m.get("ev") == "move_done"
@@ -1213,7 +1273,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             if done is None:
                 return "fault", moved
             msg = self.link.wait(done, timeout)
-            if msg is not None and msg.get("ev") == "link_down":
+            if (msg is not None
+                and msg.get("ev") == "link_down"):
                 msg = self._after_drop(lane, "move_done", seq, timeout)
                 if msg is None:
                     self._report(lane, "BoxTurtle disconnected during a move", gcmd=gcmd)
@@ -1229,7 +1290,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                 self._settle_switches()
                 return msg.get("end", "done"), moved
             rest = float(distance) - moved
-            if abs(rest) < 0.01 or (rest > 0) != (distance > 0):
+            if (abs(rest) < 0.01
+                or (rest > 0) != (distance > 0)):
                 self._settle_switches()
                 return ("no_trigger" if fields.get("until") else "done"), moved
             self.logger.info(f"{lane.name}: BoxTurtle stopped on a link drop, "
@@ -1244,7 +1306,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         """
         status = self.link.request("status")
         sw = status.get("sw")
-        if not status.get("ok") or not isinstance(sw, dict):
+        if (not status.get("ok")
+            or not isinstance(sw, dict)):
             return
         self.switches.update(sw)
         self._apply_switches()
@@ -1328,14 +1391,17 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                              gcmd=gcmd)
                 return "fault", moved
             moved += float(msg.get("mm", 0.0))
-            if hit or bool(predicate()) == want:
+            if (hit
+                or bool(predicate()) == want):
                 self._settle_switches()
                 return "triggered", moved
-            if not dropped and msg.get("end") != "link_lost":
+            if (not dropped
+                and msg.get("end") != "link_lost"):
                 self._settle_switches()
                 return msg.get("end", "done"), moved
             rest = float(distance) - moved
-            if abs(rest) < 0.01 or (rest > 0) != (distance > 0):
+            if (abs(rest) < 0.01
+                or (rest > 0) != (distance > 0)):
                 self._settle_switches()
                 return "done", moved
             self.logger.info(f"{lane.name}: BoxTurtle link dropped during a move to a "
@@ -1343,7 +1409,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         self._report(lane, "BoxTurtle link kept dropping during a move", gcmd=gcmd)
         return "fault", moved
 
-    def endstop_switch(self, lane: AFCLane, spec) -> Optional[str]:
+    def endstop_switch(self, lane: AFCLane, spec: Optional[str]) -> Optional[str]:
         """
         Board switch for an AFC endstop name.
 
@@ -1365,7 +1431,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                 return "tn_trl"
         return None
 
-    def _sensor_predicate(self, lane: AFCLane, spec) -> Optional[Callable[[], bool]]:
+    def _sensor_predicate(self, lane: AFCLane,
+                          spec: Optional[str]) -> Optional[Callable[[], bool]]:
         """
         Reader for a Klipper-side sensor AFC homes to.
 
@@ -1376,30 +1443,43 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         name = str(spec) if spec is not None else ""
         extruder = lane.extruder_obj
         if name in lane.drive_stepper.polled:
-            return lane.drive_stepper.polled[name]
+            polled: Callable[[], bool] = lane.drive_stepper.polled[name]
+            return polled
         if name in ("tool", "tool_start", f"{lane.name}_tool_start"):
             return lane.get_toolhead_pre_sensor_state
         if name == "tool_end":
             return lambda: bool(extruder.tool_end_state)
-        if name in ("buffer", "buffer_advance") and lane.buffer_obj is not None:
+        if (name in ("buffer", "buffer_advance")
+            and lane.buffer_obj is not None):
             return lambda: bool(lane.buffer_obj.advance_state)
-        if name == "buffer_trailing" and lane.buffer_obj is not None:
+        if (name == "buffer_trailing"
+            and lane.buffer_obj is not None):
             return lambda: bool(lane.buffer_obj.trailing_state)
         return None
 
-    def fw_home(self, lane: AFCLane, spec, distance: float, speed: float, accel: float,
-                triggered: bool, check_trigger: bool, assist: bool, *,
+    def fw_home(self, lane: AFCLane, spec: Optional[str], distance: float, speed: float,
+                accel: float, triggered: bool, check_trigger: bool, assist: bool, *,
                 gcmd: AFCGcmd) -> tuple:
         """
         AFC_stepper.home_to on the board.
 
+        :param lane: Lane that homes
+        :param spec: AFC endstop name
+        :param distance: Most to move, mm
+        :param speed: mm/s
+        :param accel: mm/s^2
+        :param triggered: Stop when the switch triggers, or when it clears if False
+        :param check_trigger: A move that never reaches the state fails
+        :param assist: Run the espooler
         :param gcmd: Command context errors are reported through
         :return tuple: (homed, distance moved, error)
         """
         switch = self.endstop_switch(lane, spec)
         if switch is not None:
             watch = None
-            if switch == "hub" and distance < 0 and not triggered:
+            if (switch == "hub"
+                and distance < 0
+                and not triggered):
                 # The tail leaving the lane while the hub still reads filament is a broken piece
                 # (or a stuck switch) in the hub: stop there, not after the whole retract.
                 if self.switches.get(f"load{lane.index}"):
@@ -1421,11 +1501,13 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             end, moved = self._fw_move_poll(lane, distance, speed, accel, assist,
                                             predicate, bool(triggered), gcmd=gcmd)
         if end == "triggered":
-            if distance > 0 and abs(moved) < 0.01:
+            if (distance > 0
+                and abs(moved) < 0.01):
                 self.logger.warning(f"{lane.name}: {spec} already read triggered when the move "
                                     f"to it started")
-            if (switch == "tn_adv" and distance > 0
-                    and lane.status != AFCLaneState.CALIBRATING):
+            if (switch == "tn_adv"
+                and distance > 0
+                and lane.status != AFCLaneState.CALIBRATING):
                 return self._verify_at_extruder(lane, abs(distance) - abs(moved), speed, accel,
                                                 abs(moved), check_trigger, assist, gcmd=gcmd)
             return True, abs(moved), False
@@ -1494,11 +1576,19 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         backs off and feeds again slower, and after job_tries retries it stops with an error
         instead of AFC feeding on. Calibration and retracts move like a stock BoxTurtle.
 
+        :param lane: Lane to move
+        :param dist: Distance to move, mm
+        :param dir: Direction of the move
+        :param use_homing: Home to the hub switch
+        :param speed_mode: Speed and acceleration profile
+        :param assist_active: When the espooler assists
+        :param gcmd: Command context errors are reported through
         :return tuple: (moved ok, distance moved, AFCMoveWarning) like afcUnit.move_to_hub
         """
-        if (dir != MoveDirection.POS or not use_homing
-                or speed_mode == SpeedMode.CALIBRATION
-                or self.endstop_switch(lane, lane.hub_endstop_name) != "hub"):
+        if (dir != MoveDirection.POS
+            or not use_homing
+            or speed_mode == SpeedMode.CALIBRATION
+            or self.endstop_switch(lane, lane.hub_endstop_name) != "hub"):
             return super().move_to_hub(lane, dist, dir, use_homing, speed_mode, assist_active,
                                        gcmd=gcmd)
         self.select_lane(lane, gcmd=gcmd)
@@ -1517,7 +1607,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             return True, moved, AFCMoveWarning.WARN
         return True, moved, AFCMoveWarning.NONE
 
-    # ── sync and assist ──────────────────────────────────────────
+    # Sync and assist
 
     def set_sync(self, lane: AFCLane, on: bool) -> None:
         """
@@ -1617,7 +1707,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         """
         s = self.lane_settings.get(lane.name, {})
         current = s.get('print_current') if printing else None
-        if printing and current is None:
+        if (printing
+            and current is None):
             return
         if current is None:
             current = s.get('run_current', self.run_current)
@@ -1642,7 +1733,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         last = self.e_last.get(lane.name)
         sent = self.e_sent.get(lane.name)
         self.e_last[lane.name] = e_pos
-        if last is None or sent is None:
+        if (last is None
+            or sent is None):
             pos = e_pos
         elif self.assist_mode.get(lane.name) == "ext":
             pos = sent + (e_pos - last) * lane.drive_stepper.multiplier
@@ -1659,7 +1751,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :param eventtime: Reactor time
         :return float: Next wake time
         """
-        if not any(self.sync.values()) or not self.link.connected:
+        if (not any(self.sync.values())
+            or not self.link.connected):
             return self.reactor.NEVER
         print_time = self.mcu.estimated_print_time(eventtime)
         positions = {}
@@ -1684,7 +1777,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                     self._send_pulses(lane)
         return eventtime + self.E_STREAM_TIME
 
-    # ── AFC unit hooks ─────────────────────────────────────────────
+    # AFC unit hooks
 
     def _wait_for_board(self) -> bool:
         """
@@ -1693,13 +1786,22 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :return bool: True when the board is connected
         """
         end = self.reactor.monotonic() + self.CONNECT_WAIT
-        while not self.link.connected and self.reactor.monotonic() < end:
+        while (not self.link.connected
+               and self.reactor.monotonic() < end):
             self.reactor.pause(self.reactor.monotonic() + 0.2)
         return self.link.connected
 
-    def system_Test(self, cur_lane, delay, assignTcmd, enable_movement, gcmd: AFCGcmd) -> bool:
+    def system_Test(self, cur_lane: AFCLane, delay: float, assignTcmd: bool,
+                    enable_movement: bool, gcmd: AFCGcmd) -> bool:
         """
         PREP's lane check, after the board is up.
+
+        :param cur_lane: Lane to check
+        :param delay: Pause between lane moves, seconds
+        :param assignTcmd: Assign the lane's T command
+        :param enable_movement: Move the lane during the check
+        :param gcmd: Command context errors are reported through
+        :return bool: True when the lane passed
         """
         if not self._wait_for_board():
             if self._katapult_port():
@@ -1715,10 +1817,13 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             return False
         return super().system_Test(cur_lane, delay, assignTcmd, enable_movement, gcmd)
 
-    def prep_load(self, lane: AFCLane, gcmd: AFCGcmd):
+    def prep_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         A spool was inserted: the board's feed job pulls it to the load switch, retrying on its own
         before AFC hears about a problem.
+
+        :param lane: Lane the spool went into
+        :param gcmd: Command context errors are reported through
         """
         if lane.raw_load_state:
             return
@@ -1727,17 +1832,22 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                              mm=self.PREP_FEED_MM,
                              speed=float(speed), accel=float(accel), watch="prep",
                              hold=True, **self._espool_fields(lane, speed, False))
-        if not result.get("ok") and lane.prep_state:
-            msg = (f' FAILED TO LOAD, CHECK FILAMENT AT TRIGGER ({result.get("msg") or result.get("code")})'
+        if (not result.get("ok")
+            and lane.prep_state):
+            msg = (' FAILED TO LOAD, CHECK FILAMENT AT TRIGGER '
+                   f'({result.get("msg") or result.get("code")})'
                    '\n||==>--||----||------||\nTRG   LOAD   HUB    TOOL')
             self.afc.error.AFC_error(msg, False, gcmd=gcmd)
             self.lane_fault(lane, gcmd=gcmd)
             lane.status = AFCLaneState.NONE
 
-    def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd):
+    def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Ejects a spool with the board's unload job: back past the load switch, retrying a stuck
         retract, then extruder_clear_dis more.
+
+        :param lane: Lane to eject
+        :param gcmd: Command context errors are reported through
         """
         try:
             mm = float(lane.dist_hub) + 100.0
@@ -1752,7 +1862,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         finally:
             lane.do_enable(False)
 
-    def fw_job(self, lane: AFCLane, job: str, **fields) -> Dict[str, Any]:
+    def fw_job(self, lane: AFCLane, job: str, **fields: Any) -> Dict[str, Any]:
         """
         Runs a self-recovering job on the board and waits for job_done.
 
@@ -1779,7 +1889,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                     self.link.wait(done, 0.0)
                     return {"ok": False, "code": reply.get("err")}
                 msg = self.link.wait(done, timeout)
-                if msg is not None and msg.get("ev") == "link_down":
+                if (msg is not None
+                    and msg.get("ev") == "link_down"):
                     msg = self._after_drop(lane, "job_done", seq, timeout)
                     if msg is None:
                         return {"ok": False, "code": "link_down"}
@@ -1796,18 +1907,29 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         finally:
             self.moving.discard(lane.name)
 
-    def _trigger_led_state(self, lane=None, extruder=None, static_color=None,
-                           extruder_static_color=None, effect_suffix=None, *,
+    def _trigger_led_state(self, lane: Optional[AFCLane] = None,
+                           extruder: Optional[AFCExtruder] = None,
+                           static_color: Optional[str] = None,
+                           extruder_static_color: Optional[str] = None,
+                           effect_suffix: Optional[str] = None, *,
                            gcmd: AFCGcmd) -> None:
         """
         AFC's lane LED states, also shown on the board's own LEDs.
+
+        :param lane: Lane to apply the LED effect to
+        :param extruder: Extruder to apply the LED effect to
+        :param static_color: Color to always apply to the LED
+        :param extruder_static_color: Color for the extruder LED
+        :param effect_suffix: Suffix added to the lane or extruder name for SET_LED_EFFECT
+        :param gcmd: Command context the macro is run through
         """
         super()._trigger_led_state(lane, extruder, static_color,
                                    extruder_static_color, effect_suffix, gcmd=gcmd)
-        if lane is not None and static_color is not None:
+        if (lane is not None
+            and static_color is not None):
             self.board_led(lane, static_color)
 
-    def board_led(self, lane: AFCLane, color) -> None:
+    def board_led(self, lane: AFCLane, color: Union[str, List[float]]) -> None:
         """
         Sets a lane's LEDs on the board (turtle_led in its [AFC_lane]).
 
@@ -1822,11 +1944,14 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             self.link.send("led", strip=header, i=first, n=last - first + 1,
                            color=hex_color)
 
-    def get_status(self, eventtime=None):
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
         Unit status plus the board's link state.
+
+        :param eventtime: Klipper event time
+        :return dict: The unit's status
         """
-        response = super().get_status(eventtime)
+        response: Dict[str, Any] = super().get_status(eventtime)
         response["turtle"] = {
             "connected": self.link.connected,
             "port": self.link.port,
@@ -1834,7 +1959,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             "uid": self.link.info.get("uid"),
             "reset": self.link.info.get("reset"),
             "error": self.link.last_error,
-            "turtleneck": self.buffer_obj.get_status() if isinstance(self.buffer_obj, TurtleNeck) else None,
+            "turtleneck": (self.buffer_obj.get_status()
+                           if isinstance(self.buffer_obj, TurtleNeck) else None),
             "assist": dict(self.assist_mode),
             "proto": PROTO,
             "flash_tool": self.flash_tool is not None,
@@ -1846,15 +1972,26 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             response["turtle"]["slot"] = {"board": self.board, "in_afc": self.claimed}
         return response
 
-    # ── gcode ──────────────────────────────────────────────────────
+    # Gcode
 
     cmd_AFC_TURTLE_STATUS_help = "Show the BoxTurtle board's link and switch states"
-    def cmd_AFC_TURTLE_STATUS(self, gcmd):
+    def cmd_AFC_TURTLE_STATUS(self, gcmd: GCodeCommand) -> None:
         """
         Shows the USB link, firmware and the board's live status.
+
+        Usage
+        -------
+        `AFC_TURTLE_STATUS UNIT=<unit_name>`
+
+        Example
+        -------
+        ```
+        AFC_TURTLE_STATUS UNIT=Turtle_1
+        ```
         """
         if not self.link.connected:
-            gcmd.respond_info(f"{self.name}: not connected ({self.link.last_error or 'no board found'})")
+            gcmd.respond_info(f"{self.name}: not connected "
+                              f"({self.link.last_error or 'no board found'})")
             return
         status = self.link.request("status")
         info = self.link.info
@@ -1862,9 +1999,19 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                           f"switches: {status.get('sw')}\nlanes: {status.get('lanes')}")
 
     cmd_AFC_TURTLE_SEND_help = "Send one raw JSON request to the BoxTurtle board"
-    def cmd_AFC_TURTLE_SEND(self, gcmd):
+    def cmd_AFC_TURTLE_SEND(self, gcmd: GCodeCommand) -> None:
         """
         Bench tool: sends a raw request and shows the reply.
+
+        Usage
+        -------
+        `AFC_TURTLE_SEND UNIT=<unit_name> CMD=<request> ARGS=<JSON fields>`
+
+        Example
+        -------
+        ```
+        AFC_TURTLE_SEND UNIT=Turtle_1 CMD=status ARGS={}
+        ```
         """
         cmd = gcmd.get('CMD')
         args = gcmd.get('ARGS', '{}')
@@ -1876,22 +2023,42 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         gcmd.respond_info(str(self.link.request(cmd, timeout=3.0, **fields)))
 
     cmd_AFC_TURTLE_BOOTLOADER_help = "Restart the BoxTurtle board into its bootloader"
-    def cmd_AFC_TURTLE_BOOTLOADER(self, gcmd):
+    def cmd_AFC_TURTLE_BOOTLOADER(self, gcmd: GCodeCommand) -> None:
         """
         Restarts the board into Katapult for a flash; refused while printing.
+
+        Usage
+        -------
+        `AFC_TURTLE_BOOTLOADER UNIT=<unit_name>`
+
+        Example
+        -------
+        ```
+        AFC_TURTLE_BOOTLOADER UNIT=Turtle_1
+        ```
         """
         if self.afc.function.is_printing():
             error_string = "Cannot restart the BoxTurtle into its bootloader while printing"
             raise gcmd.error(error_string)
         gcmd.respond_info(str(self.link.request("bootloader")))
 
-    cmd_AFC_TURTLE_FLASH_help = ("Update the BoxTurtle's firmware over USB from FILE= (in the config "
-                                 f"folder, {FW_DEFAULT} by default)")
-    def cmd_AFC_TURTLE_FLASH(self, gcmd):
+    cmd_AFC_TURTLE_FLASH_help = ("Update the BoxTurtle's firmware over USB from FILE= (in the "
+                                 f"config folder, {FW_DEFAULT} by default)")
+    def cmd_AFC_TURTLE_FLASH(self, gcmd: GCodeCommand) -> None:
         """
         Restarts the board into its bootloader, writes the image with Katapult's flashtool and waits
         for the board to come back on it. Also finishes an update that left the board waiting in
         its bootloader. Refused while printing.
+
+        Usage
+        -------
+        `AFC_TURTLE_FLASH UNIT=<unit_name> FILE=<firmware image>`
+
+        Example
+        -------
+        ```
+        AFC_TURTLE_FLASH UNIT=Turtle_1 FILE=boxturtle/boxturtle.bin
+        ```
         """
         name = gcmd.get('FILE', FW_DEFAULT)
         try:
@@ -1903,7 +2070,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         if self.afc.function.is_printing():
             error_string = f"{self.name}: not while printing"
             raise gcmd.error(error_string)
-        if self.flash["state"] == "running" or self.moving:
+        if (self.flash["state"] == "running"
+            or self.moving):
             error_string = f"{self.name}: busy, try again once it is idle"
             raise gcmd.error(error_string)
         serial = self._board_serial()
@@ -1917,7 +2085,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             error_string = (f"{self.name}: Katapult's flashtool is not installed "
                             f"(looked for {', '.join(FLASH_TOOLS)})")
             raise gcmd.error(error_string)
-        if not self.link.connected and self._katapult_port() is None:
+        if (not self.link.connected
+            and self._katapult_port() is None):
             error_string = f"{self.name}: its BoxTurtle is not connected"
             raise gcmd.error(error_string)
 
@@ -1928,7 +2097,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             error_string = f"{self.name}: {failed}"
             self._flash_step(error_string, -1, version, "failed")
             raise gcmd.error(error_string)
-        message = f"{self.name} now runs BoxTurtle firmware {version}" + (f" (was {was})" if was else "")
+        message = (f"{self.name} now runs BoxTurtle firmware {version}"
+                   + (f" (was {was})" if was else ""))
         self._flash_step(message, 100, version, "done")
         gcmd.respond_info(message)
 
@@ -1946,13 +2116,15 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             self.link.request("bootloader", timeout=1.0)
         port = None
         end = reactor.monotonic() + 15.0
-        while port is None and reactor.monotonic() < end:
+        while (port is None
+               and reactor.monotonic() < end):
             reactor.pause(reactor.monotonic() + 0.25)
             port = self._katapult_port()
         if port is None:
             return ("the BoxTurtle did not start its bootloader; reboot the host or power the "
                     "BoxTurtle off and on, then update it again")
-        self.logger.info(f"{self.name}: writing {os.path.basename(path)} ({version}) through {port}")
+        self.logger.info(f"{self.name}: writing {os.path.basename(path)} ({version}) "
+                         f"through {port}")
         self._flash_step("Writing the firmware", 0, version)
         try:
             proc = subprocess.Popen([sys.executable, self.flash_tool, "-d", port, "-f", path],
@@ -1960,26 +2132,29 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                                     stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as e:
             return f"could not run Katapult's flashtool: {e}"
-        os.set_blocking(proc.stdout.fileno(), False)
+        stdout = cast(IO[bytes], proc.stdout)
+        os.set_blocking(stdout.fileno(), False)
         output = b""
         end = reactor.monotonic() + 120.0
-        while proc.poll() is None and reactor.monotonic() < end:
+        while (proc.poll() is None
+               and reactor.monotonic() < end):
             reactor.pause(reactor.monotonic() + 0.2)
-            output += self._read_some(proc.stdout)
+            output += self._read_some(stdout)
             # Two progress bars, writing then checking, each 50 #s.
             self._flash_step("Writing the firmware", min(99, output.count(b"#")), version)
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-        output += self._read_some(proc.stdout)
-        proc.stdout.close()
+        output += self._read_some(stdout)
+        stdout.close()
         text = output.decode("utf-8", "replace")
         self.logger.info(f"{self.name}: flashtool exit {proc.returncode}: "
                          + " | ".join(line.strip() for line in text.splitlines()
                                       if line.strip() and "#" not in line)[-600:])
         if proc.returncode != 0:
             last = [line.strip() for line in text.splitlines() if line.strip()]
-            return "Katapult's flashtool failed" + (f": {last[-1]}" if last else f" (exit {proc.returncode})")
+            return ("Katapult's flashtool failed"
+                    + (f": {last[-1]}" if last else f" (exit {proc.returncode})"))
 
         # The new build must hear AFC within a minute or the board returns to its bootloader.
         self._flash_step("Waiting for the BoxTurtle to start", 99, version)
@@ -1990,7 +2165,7 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         return None
 
     @staticmethod
-    def _read_some(pipe) -> bytes:
+    def _read_some(pipe: IO[bytes]) -> bytes:
         """
         :param pipe: A non-blocking pipe
         :return bytes: What it holds now
@@ -2006,7 +2181,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
             out += chunk
         return out
 
-    def _flash_step(self, message: str, progress: int, version: str, state: str = "running") -> None:
+    def _flash_step(self, message: str, progress: int, version: str,
+                    state: str = "running") -> None:
         """
         Records where an update is, for the status and the log.
 
@@ -2015,7 +2191,8 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         :param version: The firmware it writes
         :param state: running, done or failed
         """
-        if state != "running" or message != self.flash["message"]:
+        if (state != "running"
+            or message != self.flash["message"]):
             log = self.logger.error if state == "failed" else self.logger.info
             log(f"{self.name}: {message}" if not message.startswith(self.name) else message)
         self.flash = {"state": state, "message": message, "progress": progress, "version": version}
@@ -2043,10 +2220,11 @@ class afcBoxTurtleUSB(afcBoxTurtle):
         """
         if self.link.connected:
             serial = port_serial(self.link.port)
-            if serial is None and self.link.port:
+            if (serial is None
+                and self.link.port):
+                real_port = os.path.realpath(self.link.port)
                 serial = port_serial(next((p for p in glob.glob(PORT_GLOB)
-                                           if os.path.realpath(p) == os.path.realpath(self.link.port)),
-                                          None))
+                                           if os.path.realpath(p) == real_port), None))
             return serial
         return self.board or self.serial_uid or port_serial(self.serial_port) or self.flash_serial
 
@@ -2062,15 +2240,26 @@ class afcBoxTurtleUSB(afcBoxTurtle):
 
     cmd_AFC_TURTLE_FORGET_help = ("Free a BoxTurtle unit of the board it is kept for, and a hot "
                                   "swap slot of that board's T#s")
-    def cmd_AFC_TURTLE_FORGET(self, gcmd):
+    def cmd_AFC_TURTLE_FORGET(self, gcmd: GCodeCommand) -> None:
         """
         For a board that is gone for good: the unit takes the next board no unit knows, and a hot
         swap slot's T#s are free for any unit.
+
+        Usage
+        -------
+        `AFC_TURTLE_FORGET UNIT=<unit_name>`
+
+        Example
+        -------
+        ```
+        AFC_TURTLE_FORGET UNIT=Turtle_1
+        ```
         """
         if self.link.connected:
             error_string = f"{self.name}: unplug its BoxTurtle first"
             raise gcmd.error(error_string)
-        if self.hotswap and self.claimed:
+        if (self.hotswap
+            and self.claimed):
             error_string = (f"{self.name}: its lanes are still in AFC; they come out "
                             f"release_grace after the BoxTurtle is unplugged, once no lane "
                             f"is loaded")
@@ -2086,5 +2275,11 @@ class afcBoxTurtleUSB(afcBoxTurtle):
                           + "; the next BoxTurtle no unit knows takes this unit")
 
 
-def load_config_prefix(config):
+def load_config_prefix(config: ConfigWrapper) -> afcBoxTurtleUSB:
+    """
+    Builds the BoxTurtle USB unit from its config section.
+
+    :param config: The [AFC_BoxTurtleUSB] config section
+    :return afcBoxTurtleUSB: The unit
+    """
     return afcBoxTurtleUSB(config)

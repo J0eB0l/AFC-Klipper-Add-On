@@ -6903,7 +6903,8 @@ class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchIdentify:
 
         def identify(fed: FakeLane, gcmd: Any) -> str:
             if fed.unit == fails:
-                raise SwitchError(f"Switch_1: {fed.name} did not work")
+                error_str = f"Switch_1: {fed.name} did not work"
+                raise SwitchError(error_str)
             inlet = "A" if fed.unit == "Bambu_AMS_1" else "B"
             switch.inlets[inlet].append(fed.unit)
             return inlet
@@ -7038,7 +7039,8 @@ class TestAfcBridgeBoxSwitchIdentifyUnits:
 
         def identify(fed: FakeLane, gcmd: Any) -> str:
             if fed.unit == fails:
-                raise SwitchError(f"Switch_1: {fed.name} did not work")
+                error_str = f"Switch_1: {fed.name} did not work"
+                raise SwitchError(error_str)
             inlet = "A" if fed.unit == "Bambu_AMS_1" else "B"
             switch.inlets[inlet].append(fed.unit)
             return inlet
@@ -8183,7 +8185,8 @@ class TestAfcBridgeBoxSwitchCmdAFCBridgeboxSwitchSetup:
         def identify_units(units: List[str], name: Optional[str], done: List[str],
                            prompt: AFCprompt, gcmd: Any) -> None:
             if units[0] in fails:
-                raise error(f"{units[0]} failed")
+                error_str = f"{units[0]} failed"
+                raise error(error_str)
             done.append(f"{units[0]} found")
 
         def find_toolheads(name: Optional[str], done: List[str], prompt: AFCprompt,
@@ -10033,8 +10036,12 @@ class TestAfcBridgeBoxSwitchFeedReadElsewhere:
                "primary")
         assert switch._fix == [fix]
         switch._calibration_menu(MockGCodeCommand(), "it failed")
-        assert ("raw", f"// action:prompt_button {fix[0]}|{fix[1]}|{fix[2]}") in \
-            switch.logger.messages
+        menu = TestAfcBridgeBoxSwitchCalibrationMenu
+        assert switch.logger.messages == [
+            menu.MADE_BEGIN, ("raw", "// action:prompt_text it failed"), menu.MADE_NO_LANE,
+            ("raw", "// action:prompt_button Set outlet A to extruder1|AFC_BRIDGEBOX_SWITCH_OUTLET "
+                    "SWITCH=Chain_1 OUTLET=A EXTRUDER=extruder1|primary"),
+            menu.FIND, SET_BY_HAND] + TO_MADE
         # It is offered once.
         assert switch._fix == []
 
@@ -10274,16 +10281,37 @@ class TestAfcBridgeBoxSwitchOtherUnits:
         switch = pooled()
         with_turtle(switch)
         switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand())
-        assert ("raw", "// action:prompt_button Other units|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
-                       "SWITCH=Chain_1 OTHER=1|default") in switch.logger.messages
+        assert switch.logger.messages == [
+            ("raw", "// action:prompt_begin Chain_1 Inlets"),
+            ("raw", "// action:prompt_text Feeds one lane of a unit to the switch and reels it "
+                    "back, to find the inlet the unit is plumbed into. A lane that is loaded "
+                    "through the switch is unloaded first. Put a spool in the unit, then pick "
+                    "it. Other units offers the units that are on no BridgeBox, such as a "
+                    "BoxTurtle, to find their inlet the same way."),
+            ("raw", "// action:prompt_button Bambu_AMS_1: inlet A|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                    "SWITCH=Chain_1 UNIT=Bambu_AMS_1|secondary"),
+            ("raw", "// action:prompt_button Bambu_AMS_2: inlet B|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                    "SWITCH=Chain_1 UNIT=Bambu_AMS_2|secondary"),
+            ("raw", "// action:prompt_button All units|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                    "SWITCH=Chain_1 UNIT=all|default"),
+            ("raw", "// action:prompt_button Other units|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                    "SWITCH=Chain_1 OTHER=1|default")] + TO_MADE
 
     def test_other_units_prompt_offers_each_one(self):
         switch = pooled()
         with_turtle(switch)
         switch.cmd_AFC_BRIDGEBOX_SWITCH_IDENTIFY(MockGCodeCommand({"OTHER": 1}))
-        assert ("raw", "// action:prompt_begin Chain_1 Other units") in switch.logger.messages
-        assert ("raw", "// action:prompt_button Turtle_1|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
-                       "SWITCH=Chain_1 UNIT=Turtle_1|primary") in switch.logger.messages
+        assert switch.logger.messages == [
+            ("raw", "// action:prompt_begin Chain_1 Other units"),
+            ("raw", "// action:prompt_text Pick a unit that is plumbed into the switch. One of "
+                    "its lanes that holds filament is fed to the switch and reeled back, and "
+                    "the unit is on the inlet that reads it from then on, its lanes on the "
+                    "toolhead that inlet starts on. A unit no inlet reads stays off the "
+                    "switch."),
+            ("raw", "// action:prompt_button Turtle_1|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                    "SWITCH=Chain_1 UNIT=Turtle_1|primary"),
+            ("raw", "// action:prompt_footer_button Back|AFC_BRIDGEBOX_SWITCH_IDENTIFY "
+                    "SWITCH=Chain_1|info")] + CANCEL
 
 
 class TestAfcBridgeBoxSwitchReelBack:

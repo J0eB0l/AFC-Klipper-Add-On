@@ -50,7 +50,9 @@ def settings(ctx: Context, name: str = TEMPLATE) -> List[str]:
     """The uncommented ``key: value`` lines of a chain file, without their comments."""
     out = []
     for line in (ctx.afc_config_dir / name).read_text().splitlines():
-        if line and not line.startswith(("#", "[")) and ":" in line:
+        if (line
+            and not line.startswith(("#", "["))
+            and ":" in line):
             out.append(line.split("#")[0].rstrip())
     return out
 
@@ -87,15 +89,14 @@ class TestFirstInstall:
         assert (ctx.afc_config_dir / TEMPLATE).read_text() == template
 
     def test_the_counts_and_the_port_are_written(self, printer_tree: PrinterTree) -> None:
+        port = "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_AA-if00"
         sel = selection(
-            bridgebox_pool_ams=2, bridgebox_pool_ht=0,
-            bridgebox_serial="/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_AA-if00",
-            extruder="extruder1",
+            bridgebox_pool_ams=2, bridgebox_pool_ht=0, bridgebox_serial=port, extruder="extruder1",
         )
         lines = settings(install(printer_tree, sel))
         assert "pool_ams: 2" in lines
         assert "pool_ht: 0" in lines
-        assert "serial_port: /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_AA-if00" in lines
+        assert f"serial_port: {port}" in lines
         assert "extruder: extruder" in lines, "the installer's extruder step writes it"
 
     def test_usb_then_wifi_turns_the_connection_line_on(self, printer_tree: PrinterTree) -> None:
@@ -305,7 +306,8 @@ class TestPoolOption:
         assert message == "Units on this chain: 3 AMS, 0 AMS HT"
         assert (sel.bridgebox_pool_ams, sel.bridgebox_pool_ht) == (3, 0)
 
-    @pytest.mark.parametrize("answers", [["5", "1"], ["1", "9"], ["x", "1"], ["1", "-1"], ["10", "1"]])
+    @pytest.mark.parametrize("answers", [["5", "1"], ["1", "9"], ["x", "1"], ["1", "-1"],
+                                         ["10", "1"]])
     def test_out_of_range_counts_are_refused_together(
         self, printer_tree: PrinterTree, answers: List[str]
     ) -> None:
@@ -349,7 +351,8 @@ class TestConnectionOption:
 
     def test_three_asks_for_the_address(self, printer_tree: PrinterTree) -> None:
         sel = selection()
-        message, _, prompter = activate(ConnectionOption(), printer_tree, sel, ["3", "192.168.1.50"])
+        message, _, prompter = activate(ConnectionOption(), printer_tree, sel,
+                                        ["3", "192.168.1.50"])
         assert prompter.prompts[1] == (
             "The address the BridgeBox's setup page showed (for example 192.168.1.50): "
         )
@@ -426,10 +429,12 @@ def ports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> List[str]:
 
 
 class TestSerialOption:
-    def test_lists_the_bridgebox_ports_sorted_and_skips_other_boards(self, ports: List[str]) -> None:
+    def test_lists_the_bridgebox_ports_sorted_and_skips_other_boards(self,
+                                                                     ports: List[str]) -> None:
         assert list_bridgebox_ports() == ports
 
-    def test_no_directory_means_no_ports(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_no_directory_means_no_ports(self, tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(bridgebox, "SERIAL_BY_ID", tmp_path / "missing")
         assert list_bridgebox_ports() == []
 
@@ -455,7 +460,8 @@ class TestSerialOption:
         message, _, _ = activate(SerialOption(), printer_tree, sel, [answer])
         assert (message, sel.bridgebox_serial) == ("USB serial port: auto", "auto")
 
-    def test_a_dev_path_is_taken_as_typed(self, printer_tree: PrinterTree, ports: List[str]) -> None:
+    def test_a_dev_path_is_taken_as_typed(self, printer_tree: PrinterTree,
+                                          ports: List[str]) -> None:
         sel = selection()
         path = "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_AA:BB-if00"
         message, _, _ = activate(SerialOption(), printer_tree, sel, [f" {path} "])

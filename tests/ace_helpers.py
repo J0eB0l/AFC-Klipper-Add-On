@@ -1897,7 +1897,8 @@ class AcePrinter:
             return self.objects[section]
         fileconfig = getattr(config, "fileconfig", None)
         if (section.startswith("temperature_sensor ")
-                and fileconfig is not None and fileconfig.has_section(section)):
+            and fileconfig is not None
+            and fileconfig.has_section(section)):
             # A unit's own sensor section: kept as the options it was made with.
             obj = types.SimpleNamespace(name=section, options=dict(fileconfig.items(section)))
             self.objects[section] = obj

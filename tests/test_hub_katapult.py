@@ -141,7 +141,7 @@ class FakeProc:
         return self.code
 
 
-# ── log ──────────────────────────────────────────────────────────────────────
+# Log
 
 class TestLog:
     def test_prints_with_prefix(self, capsys):
@@ -149,7 +149,7 @@ class TestLog:
         assert lines(capsys) == ["hub: hello"]
 
 
-# ── parse_target ─────────────────────────────────────────────────────────────
+# Parse_target
 
 class TestParseTarget:
     @pytest.mark.parametrize("spec, expected", [
@@ -181,7 +181,7 @@ class TestParseTarget:
         assert str(e.value) == f"{spec} is not <host>[:<port>]"
 
 
-# ── saved_key ────────────────────────────────────────────────────────────────
+# Saved_key
 
 class TestSavedKey:
     def test_reads_the_units_key(self, tmp_path):
@@ -210,7 +210,7 @@ class TestSavedKey:
         assert lines(capsys) == [f"hub: {path} has no link key for Turtle_1"]
 
 
-# ── read_line ────────────────────────────────────────────────────────────────
+# Read_line
 
 class TestReadLine:
     def test_one_line_only(self, pair):
@@ -242,7 +242,7 @@ class TestReadLine:
         assert str(e.value) == "the hub closed the connection"
 
 
-# ── hub_auth ─────────────────────────────────────────────────────────────────
+# Hub_auth
 
 class FakeAuthHub(threading.Thread):
     """A BridgeHub's greeting and its check of the answer."""
@@ -349,7 +349,7 @@ class TestHubAuth:
         assert lines(capsys) == []
 
 
-# ── read_lines ───────────────────────────────────────────────────────────────
+# Read_lines
 
 class TestReadLines:
     def test_nothing_arrives(self, pair, capsys):
@@ -383,7 +383,7 @@ class TestReadLines:
         assert str(e.value) == "the hub closed the connection"
 
 
-# ── ask ──────────────────────────────────────────────────────────────────────
+# Ask
 
 class TestAsk:
     def test_matching_reply(self, pair, capsys):
@@ -405,7 +405,7 @@ class TestAsk:
         assert lines(capsys) == []
 
 
-# ── open_tty ─────────────────────────────────────────────────────────────────
+# Open_tty
 
 class TestOpenTty:
     def test_raw_tty_with_only_the_master_open(self):
@@ -426,7 +426,7 @@ class TestOpenTty:
             os.close(master)
 
 
-# ── relay ────────────────────────────────────────────────────────────────────
+# Relay
 
 class TestRelay:
     def test_carries_bytes_both_ways_until_exit(self, pair, stub):
@@ -490,7 +490,7 @@ class TestRelay:
             os.close(master)
 
 
-# ── flash ────────────────────────────────────────────────────────────────────
+# Flash
 
 def ok(rid: int) -> dict:
     return {"id": rid, "ok": True}
@@ -548,7 +548,7 @@ class TestFlash:
             f"hub: flashtool on {path}",
             "hub: flashtool exit 3",
         ]
-        assert b'"cmd": "info"' not in hub.received
+        assert hub.received == b'\n{"id": 1, "cmd": "bootloader"}\nPING'
 
     def test_new_build_silent(self, pair, stub, fast, ttys, capsys):
         a, b = pair
@@ -567,7 +567,7 @@ class TestFlash:
                                      b'\n{"id": 3, "cmd": "info"}\n')
 
 
-# ── main ─────────────────────────────────────────────────────────────────────
+# Main
 
 @pytest.fixture
 def files(tmp_path):

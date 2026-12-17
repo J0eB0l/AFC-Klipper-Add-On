@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 # Offered in the UI.
 TEMP_CHOICES = (40, 45, 50, 55, 60, 65, 70, 75, 80, 85)
 # Both vendors' commands take minutes.
-TIME_CHOICES = tuple((h * 60, "%d h" % h) for h in range(1, 13))
+TIME_CHOICES = tuple((h * 60, f"{h} h") for h in range(1, 13))
 
 
 def _css_color(value: Any) -> str:
@@ -42,7 +42,7 @@ def _css_color(value: Any) -> str:
             r, g, b = (max(0, min(255, int(c))) for c in value[:3])
         except (TypeError, ValueError):
             return ""
-        return "" if (r, g, b) == (0, 0, 0) else "rgb(%d,%d,%d)" % (r, g, b)
+        return "" if (r, g, b) == (0, 0, 0) else f"rgb({r},{g},{b})"
     if (isinstance(value, str)
         and value):
         v = value.strip().lstrip("#")[:6]
@@ -895,7 +895,18 @@ class AFCDryer:
 
     def cmd_STATUS(self, gcmd: Any) -> None:
         """
-        Report where the panel is served and what it found.
+        Report where the AFC Unit Heaters panel is served and the dryers it found, with the state of
+        each.
+
+        Usage
+        -------
+        `AFC_DRYER_STATUS`
+
+        Example
+        -------
+        ```
+        AFC_DRYER_STATUS
+        ```
         """
         units = self.get_state().get("units", [])
         running = "running" if self._server else "NOT running"

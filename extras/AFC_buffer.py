@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Dict, Optional, Union
 
 if TYPE_CHECKING:
     from extras.AFC import afc
+    from afc_lib.bambu.buffer import AFCBambuBuffer
+    from extras.AFC_ACE2_buffer import AFCACEBuffer
     from extras.AFC_lane import AFCLane
     from extras.AFC_stepper import AFCExtruderStepper
     from gcode import GCodeCommand
@@ -272,7 +274,7 @@ class AFCBuffer:
         if current_pos is not None:
             self.filament_error_pos = current_pos + self.fault_sensitivity
 
-    def _lane_on_inactive_extruder(self):
+    def _lane_on_inactive_extruder(self) -> bool:
         """
         True when this buffer's lane sits on a toolhead other than the active one. The
         extruder position read is the active toolhead's, so on a toolchanger another
@@ -288,7 +290,7 @@ class AFCBuffer:
                     and hasattr(active_extruder, 'name')
                     and active_extruder.name != lane_extruder_name)
 
-    def extruder_pos_update_event(self, eventtime):
+    def extruder_pos_update_event(self, eventtime: float) -> float:
         """
         Timer callback to check extruder position and trigger fault detection if threshold exceeded.
 
@@ -1568,7 +1570,14 @@ class AFCFPSBuffer(AFCBuffer):
 
         return response
 
-def load_config_prefix(config):
+def load_config_prefix(config: ConfigWrapper) -> Union[AFCBuffer, AFCFPSBuffer, AFCACEBuffer,
+                                                       AFCBambuBuffer]:
+    """
+    Build the buffer its `type` option names.
+
+    :param config: the [AFC_buffer] config section
+    :return AFCBuffer: the buffer object for that type
+    """
     buffer_type = config.get("type", "switched")
     if buffer_type == "switched":
         return AFCBuffer(config)

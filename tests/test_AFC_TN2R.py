@@ -15,7 +15,7 @@ from tests.conftest import MockConfig, MockGCodeCommand, MockLogger, MockPrinter
 from tests.test_AFC_BoxTurtleUSB import FakeReactor, PtyBoard, wait_readable
 
 
-# ── fakes ─────────────────────────────────────────────────────────────────────
+# Fakes
 
 class Pins:
     """Klipper's pin registry: chips by name."""
@@ -90,7 +90,7 @@ def push_line(board: AFCTN2R, fake: PtyBoard, reactor: FakeReactor, obj: Dict[st
     reactor.step()
 
 
-# ── helpers ───────────────────────────────────────────────────────────────────
+# Helpers
 
 class TestHelpers:
     def test_adc_index_by_board_name(self):
@@ -112,7 +112,7 @@ class TestHelpers:
         assert port_serial(None) is None
 
 
-# ── setup ─────────────────────────────────────────────────────────────────────
+# Setup
 
 class TestSetup:
     def test_registers_its_chip_under_its_name(self):
@@ -143,7 +143,8 @@ class TestSetup:
         make_board(printer=printer)
         calls = printer._gcode.register_mux_command.call_args_list
         assert [(c.args[0], c.args[1], c.args[2]) for c in calls] == [
-            ("AFC_TURTLENECK_STATUS", "NAME", "TN2R"), ("AFC_TURTLENECK_BOOTLOADER", "NAME", "TN2R")]
+            ("AFC_TURTLENECK_STATUS", "NAME", "TN2R"),
+            ("AFC_TURTLENECK_BOOTLOADER", "NAME", "TN2R")]
 
     def test_command_names_have_no_digits(self):
         """Klipper cuts a command name at its first digit (AFC_TN2R_X would parse as AFC_TN2)."""
@@ -154,7 +155,7 @@ class TestSetup:
             assert re.fullmatch(r"[A-Z_]+", call.args[0])
 
 
-# ── pins ──────────────────────────────────────────────────────────────────────
+# Pins
 
 class TestPins:
     def test_adc_pin(self):
@@ -193,7 +194,7 @@ class TestPins:
         TN2RAdc(make_board(), 0).push(1.0, 0.5)
 
 
-# ── link ──────────────────────────────────────────────────────────────────────
+# Link
 
 class TestLink:
     def test_handshake_sets_stream_switches_and_led(self, linked):
@@ -208,8 +209,8 @@ class TestLink:
         assert any(m.get("debounce_ms") == 3 for m in sw)
         led_cfg = next(m for m in fake.received if m["cmd"] == "led_cfg")
         assert led_cfg["count"] == 1 and led_cfg["order"] == "GRBW"
-        assert any(level == "info" and "TN2R connected" in msg
-                   for level, msg in board.logger.messages)
+        assert board.logger.messages == [
+            ("info", f"TN2R: TN2R connected on {board.link.port} (firmware 0.1.0, board UID1)")]
 
     def test_wrong_protocol_is_refused(self):
         master, slave = os.openpty()
@@ -220,7 +221,8 @@ class TestLink:
         assert board.link.open(path)
         board.reactor.run_callbacks()
         assert not board.link.connected
-        assert "not tn2r-1" in board.link.last_error
+        assert board.link.last_error == (
+            f"TN2R: board at {path} speaks boxturtle-1, not tn2r-1; flash the matching firmware")
         os.close(master)
         os.close(slave)
 
@@ -293,6 +295,7 @@ class TestLink:
         cb = Recorder()
         psf.setup_adc_callback(cb)
         push_line(board, fake, reactor, {"ev": "adc", "v": [1000]})
+        port = board.link.port
         board.link.close("port closed")
         assert not board.link.connected
         assert board.disconnects == 1
@@ -300,8 +303,11 @@ class TestLink:
         assert board.link.timer["when"] == reactor.NOW
         assert board.values[0] == pytest.approx(1000 / ADC_MAX)
         assert len(cb.samples) == 1
-        assert any(level == "warning" and "TN2R disconnected" in msg
-                   for level, msg in board.logger.messages)
+        assert board.logger.messages == [
+            ("info", f"TN2R: TN2R connected on {port} (firmware 0.1.0, board UID1)"),
+            ("warning", f"TN2R: closed {port}: port closed"),
+            ("warning", "TN2R: TN2R disconnected (port closed); its readings stop until "
+                        "it is back")]
 
     def test_status(self, linked):
         board, fake, reactor = linked
@@ -363,7 +369,7 @@ class TestPickPort:
         assert make_board().pick_port([]) is None
 
 
-# ── LED stand-in ──────────────────────────────────────────────────────────────
+# LED stand-in
 
 class TestLed:
     def test_sends_colors(self, linked):

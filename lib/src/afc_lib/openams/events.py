@@ -1,10 +1,11 @@
-# AFCProject Automated Filament Changer Software
+# AFCProject Automated Filament Changer
 #
 # Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-# This file include code inspired/modified from OpenAms Project. https://github.com/OpenAMSOrg/klipper_openams
+# This file include code inspired/modified from OpenAms Project.
+# https://github.com/OpenAMSOrg/klipper_openams
 # Originally authored by JR Lomas(aka KnightRadiant) and licensed under the MIT license
 # Full license text available at: https://mit-license.org/
 
@@ -56,7 +57,8 @@ class AMSEventBus:
         with cls._lock:
             if cls._instance is None:
                 cls._instance = cls()
-            if logger is not None and cls._instance.logger is None:
+            if (logger is not None
+                and cls._instance.logger is None):
                 cls._instance.logger = logger
             return cls._instance
 

@@ -1,6 +1,6 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 Armored Turtle
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -25,6 +25,7 @@ from afc_lib.hub.link import (AUTH_REPLY_TIME, GREETING_TIME, HubLinkError, TCP_
 from afc_lib.boxturtle_usb.protocol import LINE_MAX, PORT_GLOB, PROTO, encode_line
 
 if TYPE_CHECKING:
+    from reactor import ReactorCompletion
     from extras.AFC_BoxTurtleUSB import afcBoxTurtleUSB
 
 
@@ -44,7 +45,7 @@ class TurtleLink:
     FAST_RETRY_TIME = 0.1
     FAST_RETRY_WINDOW = 10.0
 
-    def __init__(self, unit: "afcBoxTurtleUSB", port: str, uid: Optional[str]):
+    def __init__(self, unit: "afcBoxTurtleUSB", port: str, uid: Optional[str]) -> None:
         """
         :param unit: The unit that owns this link
         :param port: tty path, "auto" to find the board by its USB name, or tcp://<ip>:<port> for a
@@ -267,7 +268,8 @@ class TurtleLink:
 
         :param eventtime: Reactor time
         """
-        if self.sock is not None and not self._hub_auth():
+        if (self.sock is not None
+            and not self._hub_auth()):
             return
         self._write(b"\n")
         reply = self.request("info", timeout=2.0)
@@ -292,7 +294,8 @@ class TurtleLink:
         :param timeout: Seconds to wait
         :return dict: The line, or None on timeout or a closed link
         """
-        if not self._auth_lines and self.fd is not None:
+        if (not self._auth_lines
+            and self.fd is not None):
             self._auth_wait = self.reactor.completion()
             self._auth_wait.wait(self.reactor.monotonic() + timeout, None)
             self._auth_wait = None
@@ -311,7 +314,8 @@ class TurtleLink:
         if self.fd is None:
             return False
         if greeting is None:
-            if self.unit.tcp_key and not self._key_unused_logged:
+            if (self.unit.tcp_key
+                and not self._key_unused_logged):
                 self.logger.warning(f"{name}: {self.port} asked for no link key, "
                                     f"so tcp_key is not used")
                 self._key_unused_logged = True
@@ -344,7 +348,8 @@ class TurtleLink:
         if self.fd is None:
             return
         was_connected = self.connected
-        if notify and reason != self.last_error:
+        if (notify
+            and reason != self.last_error):
             self.logger.warning(f"{self.unit.name}: closed {self.port}: {reason}")
         self.last_error = reason
         if self.fd_handle is not None:
@@ -369,7 +374,8 @@ class TurtleLink:
         waiters, self._waiters = self._waiters, []
         for _, completion in waiters:
             completion.complete({"ev": "link_down"})
-        if notify and was_connected:
+        if (notify
+            and was_connected):
             # Look for the board again at once.
             self._dropped_at = self.reactor.monotonic()
             self.reactor.update_timer(self.timer, self.reactor.NOW)
@@ -457,7 +463,7 @@ class TurtleLink:
         except OSError as e:
             self.close(f"write failed: {e}")
 
-    def send(self, cmd: str, **fields) -> None:
+    def send(self, cmd: str, **fields: Any) -> None:
         """
         Sends a request without waiting for its reply.
 
@@ -487,7 +493,7 @@ class TurtleLink:
                           f"over the board's {LINE_MAX}; not sent")
         return True
 
-    def request(self, cmd: str, timeout: float = 1.0, **fields) -> Dict[str, Any]:
+    def request(self, cmd: str, timeout: float = 1.0, **fields: Any) -> Dict[str, Any]:
         """
         Sends a request and waits for its reply.
 
@@ -527,13 +533,13 @@ class TurtleLink:
             self.reactor.pause(now + 0.05)
         return True
 
-    def expect(self, predicate: Callable[[Dict[str, Any]], bool]):
+    def expect(self, predicate: Callable[[Dict[str, Any]], bool]) -> ReactorCompletion:
         """
         Registers a wait for an event before the request that causes it is sent, so a fast event
         can't slip past.
 
         :param predicate: Returns True for the event to wait for
-        :return: Completion that gets the event, or {"ev": "link_down"}
+        :return ReactorCompletion: Completion that gets the event, or {"ev": "link_down"}
         """
         completion = self.reactor.completion()
         if self.fd is None:
@@ -542,7 +548,7 @@ class TurtleLink:
             self._waiters.append((predicate, completion))
         return completion
 
-    def wait(self, completion, timeout: float) -> Optional[Dict[str, Any]]:
+    def wait(self, completion: ReactorCompletion, timeout: float) -> Optional[Dict[str, Any]]:
         """
         Waits for an event registered with expect.
 

@@ -40,7 +40,7 @@ class TestRepoLayout:
     HT_UNIT = "Bambu_AMS_HT_1"
     CHAIN_PORT = "/dev/serial/by-id/usb-chain1-if00"
 
-    # ── helpers ──────────────────────────────────────────────────────────────
+    # Helpers
 
     @classmethod
     def _depends_on_private(cls, path: pathlib.Path) -> bool:
@@ -67,7 +67,8 @@ class TestRepoLayout:
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
                                  ast.AsyncFunctionDef)):
                 body = node.body
-                if (body and isinstance(body[0], ast.Expr)
+                if (body
+                    and isinstance(body[0], ast.Expr)
                     and isinstance(body[0].value, ast.Constant)
                     and isinstance(body[0].value.value, str)):
                     docstrings.add(id(body[0].value))
@@ -78,8 +79,10 @@ class TestRepoLayout:
             elif isinstance(node, ast.ImportFrom):
                 if cls.PRIVATE in (node.module or ""):
                     return True
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if id(node) not in docstrings and cls.PRIVATE in node.value:
+            elif (isinstance(node, ast.Constant)
+                  and isinstance(node.value, str)):
+                if (id(node) not in docstrings
+                    and cls.PRIVATE in node.value):
                     return True
         return False
 
@@ -157,7 +160,7 @@ class TestRepoLayout:
         return make_bambu_unit(name, printer=printer, offline=True,
                                values={"serial_port": port, "pool": True})
 
-    # ── the release boundary ─────────────────────────────────────────────────
+    # The release boundary
 
     def test_no_shipped_module_references_the_firmware_tree(
             self, tmp_path: pathlib.Path) -> None:
@@ -205,7 +208,7 @@ class TestRepoLayout:
             assert (self.ROOT / path).is_file(), path
             assert [n for n in crossing if self._tool_of(n) == tool] != [], tool
 
-    # ── seams AFC_BridgeBox reaches by name ──────────────────────────────────
+    # Seams AFC_BridgeBox reaches by name
 
     def test_the_fabricated_unit_section_is_built_from_afc_lib(
             self, tmp_path: pathlib.Path) -> None:

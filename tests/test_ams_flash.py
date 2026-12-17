@@ -410,7 +410,8 @@ class _Bus:
         tx = bytes.fromhex(obj["hex"]) if cmd == "raw" else b""
         if cmd in ("fwreplay", "sniff"):
             self.log.append(f"{cmd} {'on' if obj['on'] else 'off'}")
-        elif cmd == "raw" and tx[11:13] == b"\x03\x01":
+        elif (cmd == "raw"
+              and tx[11:13] == b"\x03\x01"):
             self.log.append(f"version? 0x{tx[13]:02x}")
         elif cmd == "raw":
             self.log.append(f"cmd1 0x{tx[19]:02x}")
@@ -426,7 +427,8 @@ class _Bus:
         elif cmd == "sniff":
             self.queue.append(json.dumps({"evt": "sniff_mode", "on": bool(obj["on"])}))
             for unit in self.units:
-                if obj["on"] and unit.mode == "loader":
+                if (obj["on"]
+                    and unit.mode == "loader"):
                     hexed = _loader_frame(unit.dev, unit.unit_id).hex().upper()
                     self.queue.append(json.dumps({"evt": "sniff", "us": 1, "hex": hexed}))
         elif cmd == "status":
@@ -523,7 +525,8 @@ class _Rig:
         if self.flash_hook is not None:
             return self.flash_hook(link, reconnect)
         for unit in self.bus.units:
-            if self.flash_rc == 0 and unit.mode == "loader":
+            if (self.flash_rc == 0
+                and unit.mode == "loader"):
                 unit.mode, unit.version = "app", self.new_version
         return self.flash_rc
 
@@ -1590,7 +1593,8 @@ class TestReadVersion:
         def answer(obj: Dict[str, Any]) -> List[str]:
             asked.append(obj["hex"])
             rx = bytes.fromhex(obj["hex"])               # the bridge hears its own frame
-            if answer_from is not None and len(asked) > answer_from:
+            if (answer_from is not None
+                and len(asked) > answer_from):
                 rx += _version_frame(0x0700, 0x01, "01.02.03.04", "N3F05")
             return [json.dumps({"evt": "raw", "rx": rx.hex().upper()})]
         return answer
@@ -1655,7 +1659,8 @@ class TestLoaderOnBus:
         def answer(obj: Dict[str, Any]) -> List[str]:
             on = "true" if obj["on"] else "false"
             out = [f'{{"evt":"sniff_mode","on":{on}}}']
-            if obj["on"] and heard:
+            if (obj["on"]
+                and heard):
                 out.append(f'{{"evt":"sniff","us":1,"n":22,"hex":"{heard}"}}')
             return out
         return answer

@@ -733,7 +733,8 @@ class TestSelectLane:
 
         assert result == (True, 15.26)
         assert unit.selector_stepper_obj.do_homing_move.call_args_list == [self.HOMING_MOVE]
-        assert unit.selector_stepper_obj.move.call_args_list == [mock.call(5.0, 50.0, 400.0, False, gcmd=self.GCMD)]
+        assert unit.selector_stepper_obj.move.call_args_list == [mock.call(5.0, 50.0, 400.0, False,
+                                                                           gcmd=self.GCMD)]
         assert unit.logger.messages == self.HOMING_LOGS
 
     def test_calibration_move_skipped_when_cal_dis_none(self):

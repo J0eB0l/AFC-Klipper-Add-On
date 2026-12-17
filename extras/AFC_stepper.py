@@ -22,7 +22,9 @@ except:
     raise error(raise_string)
 
 try: from afc_lib.sensors import PollingEndstopWrapper
-except: raise error(ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc())
+    raise error(error_str)
 
 try: from extras.AFC_lane import AFCLane, AFCHomingPoints, VALID_DIRECT_HUB
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))

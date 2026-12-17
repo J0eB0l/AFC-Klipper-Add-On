@@ -194,7 +194,8 @@ def install_afc(
     replace_varfile_path(ctx.afc_file, ctx.afc_config_dir)
     if ctx.git_install and not ctx.is_snapmaker:
         _update_moonraker_config(ctx, runner)
-    if ctx.is_snapmaker and not ctx.configs_only:
+    if (ctx.is_snapmaker
+        and not ctx.configs_only):
         u1_write_debug_file(console, runner, euid, oem_dir)
     ctx.files_updated_or_installed = True
     return build_install_message(ctx, sel)

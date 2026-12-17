@@ -1,10 +1,11 @@
-# AFCProject Automated Filament Changer Software
+# AFCProject Automated Filament Changer
 #
 # Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-# This file include code inspired/modified from OpenAms Project. https://github.com/OpenAMSOrg/klipper_openams
+# This file include code inspired/modified from OpenAms Project.
+# https://github.com/OpenAMSOrg/klipper_openams
 # Originally authored by JR Lomas(aka KnightRadiant) and licensed under the MIT license
 # Full license text available at: https://mit-license.org/
 
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from reactor import SelectReactor as Reactor
 
 
-# ---- Constants ----
+# Constants
 
 MONITOR_INTERVAL = 2.0          # Seconds between monitoring checks
 MONITOR_INTERVAL_IDLE = 4.0     # Slower interval when not printing
@@ -181,16 +182,18 @@ class OAMSMonitor:
         self._oams: Optional[AFC_OAMS] = None  # Set when lane loads
 
         # Configurable thresholds (can be overridden)
-        self.stuck_pressure_low = stuck_pressure_low if stuck_pressure_low is not None else STUCK_PRESSURE_LOW
+        self.stuck_pressure_low = (stuck_pressure_low if stuck_pressure_low is not None
+                                   else STUCK_PRESSURE_LOW)
         self.stuck_pressure_clear = STUCK_PRESSURE_CLEAR
         self.stuck_dwell = STUCK_DWELL
-        self.stuck_load_grace = stuck_load_grace if stuck_load_grace is not None else STUCK_LOAD_GRACE
+        self.stuck_load_grace = (stuck_load_grace if stuck_load_grace is not None
+                                 else STUCK_LOAD_GRACE)
         self.stuck_min_encoder = STUCK_MIN_ENCODER
         self.clog_dwell = CLOG_DWELL * (self.clog_multiplier or 1.0)
         self.clog_extrusion_window = CLOG_EXTRUSION_WINDOW
         self.clog_post_load_grace = CLOG_POST_LOAD_GRACE
 
-    # ---- Lifecycle ----
+    # Lifecycle
 
     def start(self, oams_obj: AFC_OAMS) -> None:
         """
@@ -266,7 +269,7 @@ class OAMSMonitor:
         self.state.engagement_in_progress = False
         self.state.engagement_checked_at = self.reactor.monotonic()
 
-    # ---- Main monitoring loop ----
+    # Main monitoring loop
 
     def _monitor_tick(self, eventtime: float) -> float:
         """
@@ -277,7 +280,8 @@ class OAMSMonitor:
         :param eventtime: reactor time the timer fired.
         :return float: next scheduled reactor time, or `NEVER` to stop.
         """
-        if not self._running or self._oams is None:
+        if (not self._running
+            or self._oams is None):
             return self.reactor.NEVER
 
         st = self.state
@@ -307,7 +311,8 @@ class OAMSMonitor:
 
         # Only run detection while actively printing: skip during
         # idle, PRINT_START, homing, probing, manual moves, etc.
-        if self._is_printing and not self._is_printing():
+        if (self._is_printing
+            and not self._is_printing()):
             # Reset clog tracking so it doesn't accumulate during non-print
             st.clog_start_time = None
             st.clog_start_extruder = None
@@ -320,7 +325,8 @@ class OAMSMonitor:
             return eventtime + MONITOR_INTERVAL
 
         # Grace period after load
-        if st.since and (eventtime - st.since) < self.stuck_load_grace:
+        if (st.since
+            and (eventtime - st.since) < self.stuck_load_grace):
             return eventtime + MONITOR_INTERVAL
 
         try:
@@ -344,7 +350,7 @@ class OAMSMonitor:
 
         return eventtime + MONITOR_INTERVAL
 
-    # ---- Stuck spool detection ----
+    # Stuck spool detection
 
     def _check_stuck_spool(self, eventtime: float, encoder_delta: int, pressure: float) -> None:
         """
@@ -359,13 +365,15 @@ class OAMSMonitor:
         st = self.state
 
         # Grace after engagement check
-        if st.engagement_checked_at and (eventtime - st.engagement_checked_at) < 6.0:
+        if (st.engagement_checked_at
+            and (eventtime - st.engagement_checked_at) < 6.0):
             return
 
         encoder_moving = encoder_delta >= self.stuck_min_encoder
         pressure_low = pressure <= self.stuck_pressure_low
 
-        if not encoder_moving and pressure_low:
+        if (not encoder_moving
+            and pressure_low):
             # Condition met: start or continue dwell timer
             if not st.stuck_active:
                 if st.stuck_start_time is None:
@@ -384,14 +392,17 @@ class OAMSMonitor:
                         self._on_stuck_spool(self.fps_name, msg)
         else:
             # Condition cleared
-            if st.stuck_start_time is not None or st.stuck_active:
-                if pressure >= self.stuck_pressure_clear or encoder_moving:
-                    if st.stuck_active and self._on_stuck_cleared:
+            if (st.stuck_start_time is not None
+                or st.stuck_active):
+                if (pressure >= self.stuck_pressure_clear
+                    or encoder_moving):
+                    if (st.stuck_active
+                        and self._on_stuck_cleared):
                         self._on_stuck_cleared(self.fps_name)
                     st.stuck_active = False
                     st.stuck_start_time = None
 
-    # ---- Clog detection ----
+    # Clog detection
 
     def _check_clog(self, eventtime: float, encoder_delta: int, pressure: float) -> None:
         """
@@ -436,7 +447,8 @@ class OAMSMonitor:
         # Encoder not moving despite extrusion
         encoder_stuck = encoder_delta <= CLOG_ENCODER_SLACK
 
-        if pressure_near_target and encoder_stuck:
+        if (pressure_near_target
+            and encoder_stuck):
             if st.clog_start_time is None:
                 st.clog_start_time = eventtime
                 st.clog_start_extruder = extruder_pos
@@ -459,7 +471,8 @@ class OAMSMonitor:
                     st.clog_start_extruder = extruder_pos
                     st.clog_start_extruder_obj = extruder_obj
                     st.clog_start_encoder = st.last_encoder
-                elif elapsed >= self.clog_dwell and extrusion_delta >= self.clog_extrusion_window:
+                elif (elapsed >= self.clog_dwell
+                      and extrusion_delta >= self.clog_extrusion_window):
                     # Clog confirmed: extruder advanced past the window while the
                     # encoder stayed essentially stationary the whole time.
                     if not st.clog_active:

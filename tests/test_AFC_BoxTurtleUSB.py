@@ -38,7 +38,7 @@ from tests.conftest import MockConfig, MockGCodeCommand, MockLogger, MockPrinter
 GCMD = MagicMock()
 
 
-# ── reactor fakes ─────────────────────────────────────────────────────────────
+# Reactor fakes
 
 class FakeCompletion:
     """Reactor completion: wait() runs the fake reactor until it completes."""
@@ -57,7 +57,8 @@ class FakeCompletion:
 
     def wait(self, waketime: Optional[float] = None, waketime_result: Any = None) -> Any:
         while not self.done:
-            if waketime is not None and self.reactor.now >= waketime:
+            if (waketime is not None
+                and self.reactor.now >= waketime):
                 return waketime_result
             self.reactor.step()
         return self.result
@@ -108,7 +109,8 @@ class FakeReactor:
         for pump in list(self.pumps):
             pump()
         for fd, callback in list(self.fds.items()):
-            if fd in self.fds and select.select([fd], [], [], 0)[0]:
+            if (fd in self.fds
+                and select.select([fd], [], [], 0)[0]):
                 callback(self.now)
         self.now += dt
 
@@ -122,7 +124,7 @@ class FakeReactor:
             self.callbacks.pop(0)(self.now)
 
 
-# ── link fakes ────────────────────────────────────────────────────────────────
+# Link fakes
 
 class LinkUnit:
     """What TurtleLink needs from its unit."""
@@ -142,9 +144,11 @@ class LinkUnit:
 
     def link_key(self, make):
         self.key_calls.append(make)
-        if self.tcp_key or self.saved_key:
+        if (self.tcp_key
+            or self.saved_key):
             return self.tcp_key or self.saved_key
-        if make and self.new_key:
+        if (make
+            and self.new_key):
             self.saved_key = self.new_key
         return self.saved_key
 
@@ -322,7 +326,7 @@ def tcp_handshake(link: TurtleLink, reactor: FakeReactor, url: str, accept,
     return board
 
 
-# ── unit fakes ────────────────────────────────────────────────────────────────
+# Unit fakes
 
 class FakeLink:
     """Records what the unit sends; replies and events are scripted."""
@@ -367,7 +371,9 @@ class FakeLink:
         return completion
 
     def wait(self, completion, timeout):
-        if not completion.done and self.events and timeout > 0:
+        if (not completion.done
+            and self.events
+            and timeout > 0):
             event = self.events.pop(0)
             if event is None:
                 return None
@@ -409,7 +415,8 @@ class TurtlePrinter(MockPrinter):
         :param obj: The object
         """
         if name in self._objects:
-            raise Exception(f"Printer object '{name}' already created")
+            error_string = f"Printer object '{name}' already created"
+            raise Exception(error_string)
         self._objects[name] = obj
 
 
@@ -480,13 +487,14 @@ def ext_buffer(lane=None, enable=True):
     return buffer
 
 
-# ── encode_line ───────────────────────────────────────────────────────────────
+# Encode_line
 
 class TestEncodeLine:
     def test_types(self):
         line = encode_line({"id": 3, "cmd": "move", "mm": 1.5, "hold": True,
                             "watch": False, "until": "load"})
-        assert line == b'{"id":3,"cmd":"move","mm":1.500,"hold":true,"watch":false,"until":"load"}\n'
+        assert line == (b'{"id":3,"cmd":"move","mm":1.500,"hold":true,'
+                        b'"watch":false,"until":"load"}\n')
 
     def test_float_never_uses_an_exponent(self):
         assert encode_line({"pos": 1e-7}) == b'{"pos":0.000}\n'
@@ -495,7 +503,7 @@ class TestEncodeLine:
         assert encode_line({"x": None}) == b'{"x":"None"}\n'
 
 
-# ── split_fields ──────────────────────────────────────────────────────────────
+# Split_fields
 
 # Ten fields of 48 bytes each (',"k0":"' + 40 x + '"').
 TEN = {f"k{i}": "x" * 40 for i in range(10)}
@@ -530,7 +538,7 @@ class TestSplitFields:
         assert split_fields("cfg", {}) == [{}]
 
 
-# ── led_hex ───────────────────────────────────────────────────────────────────
+# Led_hex
 
 class TestLedHex:
     def test_string(self):
@@ -549,7 +557,7 @@ class TestLedHex:
         assert led_hex(None) is None
 
 
-# ── TurtleLink ────────────────────────────────────────────────────────────────
+# TurtleLink
 
 class TestParseTurtleLed:
     COUNTS = {1: 4, 2: 64, 3: 0, 4: 0}
@@ -1410,7 +1418,7 @@ class TestTurtleLinkWaitUp:
         assert reactor.now == pytest.approx(start + 0.5, abs=0.06)
 
 
-# ── TurtleNeck ────────────────────────────────────────────────────────────────
+# TurtleNeck
 
 @pytest.fixture
 def neck():
@@ -1547,7 +1555,7 @@ class TestTurtleNeckGetStatus:
         assert tn.get_status()["lane"] is None
 
 
-# ── TurtleRotation and TurtleDrive ────────────────────────────────────────────
+# TurtleRotation and TurtleDrive
 
 class TestTurtleRotationGetRotationDistance:
     def test_lane_settings_and_multiplier(self):
@@ -1595,7 +1603,8 @@ class TestTurtleDriveHomeTo:
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "fw_home", return_value=(True, 5.0, False)) as fw_home:
-            assert lane.drive_stepper.home_to("hub", 100, 50, 400, False, True, False, gcmd=GCMD) == (True, 5.0, False)
+            assert lane.drive_stepper.home_to("hub", 100, 50, 400, False, True, False,
+                                              gcmd=GCMD) == (True, 5.0, False)
         fw_home.assert_called_once_with(lane, "hub", 100, 50, 400, False, True, False, gcmd=GCMD)
 
 
@@ -1718,7 +1727,7 @@ class TestTurtleDriveSetCurrentRotationDistance:
         assert lane.drive_stepper.multiplier == 1.0
 
 
-# ── afcBoxTurtleUSB construction ──────────────────────────────────────────────
+# AfcBoxTurtleUSB construction
 
 class TestInit:
     def test_defaults(self):
@@ -2023,7 +2032,7 @@ class TestPulseSettings:
         assert unit.pulse_settings(lane) == (150.0, 0)
 
 
-# ── link up and down ──────────────────────────────────────────────────────────
+# Link up and down
 
 class TestHandleLinkUp:
     def _unit(self, **values):
@@ -2233,7 +2242,7 @@ class TestLinkLost:
         unit.afc.error.AFC_error.assert_not_called()
 
 
-# ── board events ──────────────────────────────────────────────────────────────
+# Board events
 
 class TestHandleEvent:
     def test_switch(self):
@@ -2454,7 +2463,8 @@ class TestFault:
         unit.afc.current = "lane8"
         unit.afc.function.is_printing.return_value = True
         with patch.object(unit, "_send_assist") as assist:
-            unit.fault({"code": "clog", "lane": 1, "msg": "TurtleNeck stayed full"}, 5.0, gcmd="callback")
+            unit.fault({"code": "clog", "lane": 1, "msg": "TurtleNeck stayed full"}, 5.0,
+                       gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with(
             "lane8: TurtleNeck stayed full (clog)", pause=True, gcmd="callback")
         assist.assert_called_once_with(lane)
@@ -2466,7 +2476,8 @@ class TestFault:
         unit.afc.function.is_printing.return_value = True
         with patch.object(unit, "_send_assist") as assist:
             unit.fault({"code": "clog", "lane": 1, "msg": "full"}, 5.0, gcmd="callback")
-        unit.afc.error.AFC_error.assert_called_once_with("lane8: full (clog)", pause=True, gcmd="callback")
+        unit.afc.error.AFC_error.assert_called_once_with("lane8: full (clog)", pause=True,
+                                                         gcmd="callback")
         assist.assert_not_called()
 
     def test_assist_fault_idle(self):
@@ -2491,7 +2502,8 @@ class TestFault:
         unit.afc.current = "lane8"
         unit.afc.function.is_printing.return_value = True
         unit.fault({"code": "tmc_short", "lane": 1, "msg": "short"}, 5.0, gcmd="callback")
-        unit.afc.error.AFC_error.assert_called_once_with("lane8: short (tmc_short)", pause=True, gcmd="callback")
+        unit.afc.error.AFC_error.assert_called_once_with("lane8: short (tmc_short)", pause=True,
+                                                         gcmd="callback")
 
     def test_tmc_fault_other_lane_printing(self):
         unit = make_unit()
@@ -2499,12 +2511,14 @@ class TestFault:
         unit.afc.current = "lane9"
         unit.afc.function.is_printing.return_value = True
         unit.fault({"code": "tmc_ot", "lane": 1, "msg": "hot"}, 5.0, gcmd="callback")
-        unit.afc.error.AFC_error.assert_called_once_with("lane8: hot (tmc_ot)", pause=False, gcmd="callback")
+        unit.afc.error.AFC_error.assert_called_once_with("lane8: hot (tmc_ot)", pause=False,
+                                                         gcmd="callback")
 
     def test_open_coil(self):
         unit = make_unit()
         make_lane(unit)
-        unit.fault({"code": "tmc_open", "lane": 1, "msg": "open coil: motor not connected?"}, 5.0, gcmd="callback")
+        unit.fault({"code": "tmc_open", "lane": 1, "msg": "open coil: motor not connected?"}, 5.0,
+                   gcmd="callback")
         unit.afc.error.AFC_error.assert_called_once_with(
             "lane8: open coil: motor not connected? (tmc_open)", pause=False, gcmd="callback")
 
@@ -2547,7 +2561,7 @@ class TestFault:
         unit.afc.error.AFC_error.assert_not_called()
 
 
-# ── moves ─────────────────────────────────────────────────────────────────────
+# Moves
 
 class TestEspoolFields:
     def test_no_assist(self):
@@ -2599,7 +2613,8 @@ class TestFwMove:
         unit = make_unit()
         lane = make_lane(unit)
         unit.link.events = [{"ev": "move_done", "lane": 1, "end": "triggered", "mm": 42.5}]
-        assert unit.fw_move(lane, 100, 0, 0, False, until="hub", until_v=0, gcmd=GCMD) == ("triggered", 42.5)
+        assert unit.fw_move(lane, 100, 0, 0, False, until="hub", until_v=0,
+                            gcmd=GCMD) == ("triggered", 42.5)
         assert unit.link.requests == [("move", {
             "lane": 1, "mm": 100.0, "speed": 50.0, "accel": 400.0, "hold": True,
             "until": "hub", "until_v": 0, "espool_fwd": 0.0, "espool_rwd": 0.0,
@@ -2824,7 +2839,8 @@ class TestFwMovePoll:
     def test_already_there(self):
         unit = make_unit()
         lane = make_lane(unit)
-        assert unit._fw_move_poll(lane, 50, 25, 400, False, lambda: True, True, gcmd=GCMD) == ("triggered", 0.0)
+        assert unit._fw_move_poll(lane, 50, 25, 400, False, lambda: True, True,
+                                  gcmd=GCMD) == ("triggered", 0.0)
         assert unit.link.requests == []
 
     def test_given_speed(self):
@@ -2842,7 +2858,8 @@ class TestFwMovePoll:
         unit.sync["lane8"] = True
         with patch.object(unit, "_poll_move", return_value=("done", 5.0)) as poll, \
                 patch.object(unit, "_send_assist") as assist:
-            assert unit._fw_move_poll(lane, 50, 0, 0, False, lambda: False, True, gcmd=GCMD) == ("done", 5.0)
+            assert unit._fw_move_poll(lane, 50, 0, 0, False, lambda: False, True,
+                                      gcmd=GCMD) == ("done", 5.0)
         fields = poll.call_args[0][1]
         assert fields == {"lane": 1, "mm": 50.0, "speed": 50.0, "accel": 400.0, "hold": True,
                           "espool_fwd": 0.0, "espool_rwd": 0.0, "espool_kick": False}
@@ -2853,7 +2870,8 @@ class TestFwMovePoll:
 class TestPollMove:
     def _complete_at(self, unit, when, event):
         def pump():
-            if unit.reactor.now >= when and unit.link.waiters:
+            if (unit.reactor.now >= when
+                and unit.link.waiters):
                 completion = unit.link.waiters[-1][1]
                 if not completion.done:
                     completion.complete(event)
@@ -2863,14 +2881,16 @@ class TestPollMove:
         unit = make_unit()
         lane = make_lane(unit)
         unit.link.replies["move"] = {"ok": False, "err": "bad"}
-        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("fault", 0.0)
+        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                               gcmd=GCMD) == ("fault", 0.0)
 
     def test_sensor_hit_stops_lane(self):
         unit = make_unit()
         lane = make_lane(unit)
         reactor = unit.reactor
         self._complete_at(unit, 100.06, {"ev": "move_done", "lane": 1, "end": "stopped", "mm": 1.5})
-        result = unit._poll_move(lane, {}, 50, 25, 400, lambda: reactor.now >= 100.03, True, gcmd=GCMD)
+        result = unit._poll_move(lane, {}, 50, 25, 400, lambda: reactor.now >= 100.03, True,
+                                 gcmd=GCMD)
         assert result == ("triggered", 1.5)
         assert unit.link.sent == [("stop", {"lane": 1})]
 
@@ -2878,7 +2898,8 @@ class TestPollMove:
         unit = make_unit()
         lane = make_lane(unit)
         self._complete_at(unit, 100.03, {"ev": "move_done", "lane": 1, "end": "done", "mm": 50})
-        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("done", 50.0)
+        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                               gcmd=GCMD) == ("done", 50.0)
         assert unit.link.sent == []
 
     def test_sensor_reads_true_after_the_move(self):
@@ -2887,14 +2908,16 @@ class TestPollMove:
         reactor = unit.reactor
         self._complete_at(unit, 100.03, {"ev": "move_done", "lane": 1, "mm": 50})
         assert unit._poll_move(lane, {}, 50, 25, 400,
-                               lambda: reactor.now >= 100.035, True, gcmd=GCMD) == ("triggered", 50.0)
+                               lambda: reactor.now >= 100.035, True,
+                               gcmd=GCMD) == ("triggered", 50.0)
 
     def test_overrun_stops(self):
         unit = make_unit()
         lane = make_lane(unit)
         unit.link.events = [{"ev": "move_done", "lane": 1, "end": "stopped", "mm": 0.1}]
         start = unit.reactor.now
-        assert unit._poll_move(lane, {}, 0.1, 100, 1000, lambda: False, True, gcmd=GCMD) == ("stopped", 0.1)
+        assert unit._poll_move(lane, {}, 0.1, 100, 1000, lambda: False, True,
+                               gcmd=GCMD) == ("stopped", 0.1)
         assert unit.link.sent == [("stop", {"lane": 1})]
         assert unit.reactor.now > start + 10.0
 
@@ -2903,16 +2926,19 @@ class TestPollMove:
         lane = make_lane(unit)
         unit.link.events = [None]
         with patch.object(unit, "_report") as report:
-            assert unit._poll_move(lane, {}, 0.1, 100, 1000, lambda: False, True, gcmd=GCMD) == ("fault", 0.0)
+            assert unit._poll_move(lane, {}, 0.1, 100, 1000, lambda: False, True,
+                                   gcmd=GCMD) == ("fault", 0.0)
         assert unit.link.sent == [("stop", {"lane": 1}), ("stop", {"lane": 1})]
-        report.assert_called_once_with(lane, "BoxTurtle move to a Klipper-side sensor did not finish", gcmd=GCMD)
+        report.assert_called_once_with(
+            lane, "BoxTurtle move to a Klipper-side sensor did not finish", gcmd=GCMD)
 
     def test_link_down(self):
         unit = make_unit()
         lane = make_lane(unit)
         self._complete_at(unit, 100.02, {"ev": "link_down"})
         with patch.object(unit, "_report") as report:
-            assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("fault", 0.0)
+            assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                                   gcmd=GCMD) == ("fault", 0.0)
         report.assert_called_once()
 
 
@@ -2923,7 +2949,9 @@ class TestPollMoveDrops:
         """ends: (time, event) per waiter, in the order the waiters are made."""
         def pump():
             for i, (predicate_unused, completion) in enumerate(unit.link.waiters):
-                if i < len(ends) and not completion.done and unit.reactor.now >= ends[i][0]:
+                if (i < len(ends)
+                    and not completion.done
+                    and unit.reactor.now >= ends[i][0]):
                     completion.complete(ends[i][1])
         unit.reactor.pumps.append(pump)
 
@@ -2934,7 +2962,8 @@ class TestPollMoveDrops:
         self._script(unit, [(100.02, {"ev": "link_down"}),
                             (100.05, {"ev": "move_done", "lane": 1, "seq": 1,
                                       "end": "stopped", "mm": 3})])
-        result = unit._poll_move(lane, {}, 50, 25, 400, lambda: reactor.now >= 100.04, True, gcmd=GCMD)
+        result = unit._poll_move(lane, {}, 50, 25, 400, lambda: reactor.now >= 100.04, True,
+                                 gcmd=GCMD)
         assert result == ("triggered", 3.0)
         assert unit.link.sent == [("stop", {"lane": 1})]
         assert unit.link.requests == [("move", {"mm": 50.0, "seq": 1}),
@@ -2949,7 +2978,8 @@ class TestPollMoveDrops:
                                       "end": "stopped", "mm": 20}),
                             (100.05, {"ev": "move_done", "lane": 1, "seq": 2,
                                       "end": "done", "mm": 30})])
-        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("done", 50.0)
+        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                               gcmd=GCMD) == ("done", 50.0)
         assert unit.link.requests == [("move", {"mm": 50.0, "seq": 1}),
                                       ("replay", {"lane": 1}),
                                       ("move", {"mm": 30.0, "seq": 2}), ("status", {})]
@@ -2964,7 +2994,8 @@ class TestPollMoveDrops:
                                       "end": "link_lost", "mm": 10}),
                             (100.04, {"ev": "move_done", "lane": 1, "seq": 2,
                                       "end": "done", "mm": 40})])
-        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("done", 50.0)
+        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                               gcmd=GCMD) == ("done", 50.0)
         assert unit.link.sent == []
         assert [r[1] for r in unit.link.requests[:2]] == [{"mm": 50.0, "seq": 1},
                                                            {"mm": 40.0, "seq": 2}]
@@ -2975,7 +3006,8 @@ class TestPollMoveDrops:
         self._script(unit, [(100.02, {"ev": "link_down"}),
                             (100.03, {"ev": "move_done", "lane": 1, "seq": 1,
                                       "end": "done", "mm": 50})])
-        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("done", 50.0)
+        assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                               gcmd=GCMD) == ("done", 50.0)
         assert unit.link.requests[-1] == ("status", {})
 
     def test_link_stays_down(self):
@@ -2984,9 +3016,11 @@ class TestPollMoveDrops:
         unit.link.up_results = [False]
         self._script(unit, [(100.02, {"ev": "link_down"})])
         with patch.object(unit, "_report") as report:
-            assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("fault", 0.0)
+            assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                                   gcmd=GCMD) == ("fault", 0.0)
         assert unit.link.sent == [("stop", {"lane": 1})]
-        report.assert_called_once_with(lane, "BoxTurtle move to a Klipper-side sensor did not finish", gcmd=GCMD)
+        report.assert_called_once_with(
+            lane, "BoxTurtle move to a Klipper-side sensor did not finish", gcmd=GCMD)
 
     def test_keeps_dropping(self):
         unit = make_unit()
@@ -2994,8 +3028,10 @@ class TestPollMoveDrops:
         self._script(unit, [(100.02, {"ev": "move_done", "lane": 1, "seq": n,
                                       "end": "link_lost", "mm": 1}) for n in range(1, 5)])
         with patch.object(unit, "_report") as report:
-            assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True, gcmd=GCMD) == ("fault", 4.0)
-        report.assert_called_once_with(lane, "BoxTurtle link kept dropping during a move", gcmd=GCMD)
+            assert unit._poll_move(lane, {}, 50, 25, 400, lambda: False, True,
+                                   gcmd=GCMD) == ("fault", 4.0)
+        report.assert_called_once_with(lane, "BoxTurtle link kept dropping during a move",
+                                       gcmd=GCMD)
 
 
 class TestAfterDrop:
@@ -3183,7 +3219,8 @@ class TestFwHome:
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "fw_move", return_value=("triggered", -12.0)) as move:
-            assert unit.fw_home(lane, "hub", -100, 50, 400, False, True, True, gcmd=GCMD) == (True, 12.0, False)
+            assert unit.fw_home(lane, "hub", -100, 50, 400, False, True, True,
+                                gcmd=GCMD) == (True, 12.0, False)
         move.assert_called_once_with(lane, -100, 50, 400, True, until="hub", until_v=0, watch=None,
                                      gcmd=GCMD)
 
@@ -3198,7 +3235,8 @@ class TestFwHome:
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "_fw_move_poll", return_value=("triggered", 30.0)) as poll:
-            assert unit.fw_home(lane, "tool", 100, 50, 400, 1, True, True, gcmd=GCMD) == (True, 30.0, False)
+            assert unit.fw_home(lane, "tool", 100, 50, 400, 1, True, True,
+                                gcmd=GCMD) == (True, 30.0, False)
         assert poll.call_args[0][:5] == (lane, 100, 50, 400, True)
         assert poll.call_args[0][5] == lane.get_toolhead_pre_sensor_state
         assert poll.call_args[0][6] is True
@@ -3217,7 +3255,8 @@ class TestFwHome:
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "_report") as report:
-            assert unit.fw_home(lane, "spam", 100, 50, 400, True, True, True, gcmd=GCMD) == (False, 0.0, True)
+            assert unit.fw_home(lane, "spam", 100, 50, 400, True, True, True,
+                                gcmd=GCMD) == (False, 0.0, True)
         report.assert_called_once_with(lane, "BoxTurtle cannot home to endstop spam", gcmd=GCMD)
 
     @pytest.mark.parametrize("end", ["done", "no_trigger"])
@@ -3225,26 +3264,30 @@ class TestFwHome:
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "fw_move", return_value=(end, 80.0)):
-            assert unit.fw_home(lane, "hub", -100, 50, 400, True, True, True, gcmd=GCMD) == (False, 100, False)
+            assert unit.fw_home(lane, "hub", -100, 50, 400, True, True, True,
+                                gcmd=GCMD) == (False, 100, False)
 
     def test_not_reached_unchecked(self):
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "fw_move", return_value=("done", -80.0)):
-            assert unit.fw_home(lane, "hub", -100, 50, 400, True, False, True, gcmd=GCMD) == (True, 80.0, False)
+            assert unit.fw_home(lane, "hub", -100, 50, 400, True, False, True,
+                                gcmd=GCMD) == (True, 80.0, False)
 
     def test_fault(self):
         unit = make_unit()
         lane = make_lane(unit)
         with patch.object(unit, "fw_move", return_value=("fault", -3.0)):
-            assert unit.fw_home(lane, "hub", -100, 50, 400, True, True, True, gcmd=GCMD) == (False, 3.0, True)
+            assert unit.fw_home(lane, "hub", -100, 50, 400, True, True, True,
+                                gcmd=GCMD) == (False, 3.0, True)
 
     def test_hub_retract_watches_the_load_switch(self):
         unit = make_unit()
         lane = make_lane(unit)
         unit.switches = {"load1": 1, "hub": 1}
         with patch.object(unit, "fw_move", return_value=("triggered", -40.0)) as move:
-            assert unit.fw_home(lane, "hub", -100, 50, 400, False, False, True, gcmd=GCMD) == (True, 40.0, False)
+            assert unit.fw_home(lane, "hub", -100, 50, 400, False, False, True,
+                                gcmd=GCMD) == (True, 40.0, False)
         assert move.call_args[1]["watch"] == "load"
 
     def test_hub_stuck_before_the_retract(self):
@@ -3252,7 +3295,8 @@ class TestFwHome:
         lane = make_lane(unit)
         unit.switches = {"load1": 0, "hub": 1}
         with patch.object(unit, "fw_move") as move, patch.object(unit, "_report") as report:
-            assert unit.fw_home(lane, "hub", -100, 50, 400, False, False, True, gcmd=GCMD) == (False, 0.0, True)
+            assert unit.fw_home(lane, "hub", -100, 50, 400, False, False, True,
+                                gcmd=GCMD) == (False, 0.0, True)
         move.assert_not_called()
         report.assert_called_once_with(lane, proto_mod.HUB_STUCK, gcmd=GCMD)
 
@@ -3270,7 +3314,8 @@ class TestFwHome:
         unit.switches = {"load1": 1, "hub": 1}
         with patch.object(unit, "fw_move", return_value=("watch", -60.0)), \
                 patch.object(unit, "_report") as report:
-            assert unit.fw_home(lane, "hub", -100, 50, 400, False, False, True, gcmd=GCMD) == (False, 60.0, True)
+            assert unit.fw_home(lane, "hub", -100, 50, 400, False, False, True,
+                                gcmd=GCMD) == (False, 60.0, True)
         report.assert_called_once_with(lane, proto_mod.HUB_STUCK, gcmd=GCMD)
 
     def test_feed_onto_a_switch_already_triggered_warns(self):
@@ -3278,7 +3323,8 @@ class TestFwHome:
         lane = make_lane(unit)
         with patch.object(unit, "fw_move", return_value=("triggered", 0.0)), \
                 patch.object(unit, "logger") as logger:
-            assert unit.fw_home(lane, "load", 100, 50, 400, True, True, False, gcmd=GCMD) == (True, 0.0, False)
+            assert unit.fw_home(lane, "load", 100, 50, 400, True, True, False,
+                                gcmd=GCMD) == (True, 0.0, False)
         logger.warning.assert_called_once_with(
             "lane8: load already read triggered when the move to it started")
 
@@ -3286,8 +3332,10 @@ class TestFwHome:
         unit = make_unit()
         lane = make_lane(unit, buffer=TurtleNeck(unit))
         with patch.object(unit, "fw_move", return_value=("triggered", 120.0)), \
-                patch.object(unit, "_verify_at_extruder", return_value=(True, 125.0, False)) as verify:
-            assert unit.fw_home(lane, "buffer", 500, 50, 400, True, True, False, gcmd=GCMD) == (True, 125.0, False)
+                patch.object(unit, "_verify_at_extruder",
+                             return_value=(True, 125.0, False)) as verify:
+            assert unit.fw_home(lane, "buffer", 500, 50, 400, True, True, False,
+                                gcmd=GCMD) == (True, 125.0, False)
         verify.assert_called_once_with(lane, 380.0, 50, 400, 120.0, True, False, gcmd=GCMD)
 
     def test_no_verify_while_calibrating(self):
@@ -3296,7 +3344,8 @@ class TestFwHome:
         lane.status = AFCLaneState.CALIBRATING
         with patch.object(unit, "fw_move", return_value=("triggered", 120.0)), \
                 patch.object(unit, "_verify_at_extruder") as verify:
-            assert unit.fw_home(lane, "buffer", 500, 50, 400, True, True, False, gcmd=GCMD) == (True, 120.0, False)
+            assert unit.fw_home(lane, "buffer", 500, 50, 400, True, True, False,
+                                gcmd=GCMD) == (True, 120.0, False)
         verify.assert_not_called()
 
     def test_no_verify_on_a_retract(self):
@@ -3451,7 +3500,8 @@ class TestMoveToHub:
         unit = make_unit()
         lane = self._lane(unit)
         with patch.object(unit, "select_lane"), \
-                patch.object(unit, "fw_job", return_value={"ok": False, "code": "no_hub", "mm": 790.0}), \
+                patch.object(unit, "fw_job",
+                             return_value={"ok": False, "code": "no_hub", "mm": 790.0}), \
                 patch.object(unit, "_report") as report:
             assert unit.move_to_hub(lane, 700.0, MoveDirection.POS, gcmd=GCMD) == (
                 False, 790.0, AFCMoveWarning.ERROR)
@@ -3476,7 +3526,7 @@ class TestMoveToHub:
         lane.move_to.assert_called_once()
 
 
-# ── sync and assist ───────────────────────────────────────────────────────────
+# Sync and assist
 
 class TestSetSync:
     def test_on(self):
@@ -3804,7 +3854,7 @@ class TestEStreamCb:
         assert "lane_cfg" not in [c for c, _ in unit.link.sent]
 
 
-# ── AFC unit hooks ────────────────────────────────────────────────────────────
+# AFC unit hooks
 
 class TestWaitForBoard:
     def test_connected(self):
@@ -3904,7 +3954,9 @@ class TestPrepLoad:
                                                         "msg": "stuck at 30 mm"}), \
                 patch.object(unit, "lane_fault"):
             unit.prep_load(lane, gcmd=GCMD)
-        assert "(stuck at 30 mm)" in unit.afc.error.AFC_error.call_args[0][0]
+        assert unit.afc.error.AFC_error.call_args[0][0] == (
+            " FAILED TO LOAD, CHECK FILAMENT AT TRIGGER (stuck at 30 mm)"
+            "\n||==>--||----||------||\nTRG   LOAD   HUB    TOOL")
 
     def test_failed_after_removal(self):
         unit = make_unit()
@@ -3934,7 +3986,8 @@ class TestEjectLane:
         lane = make_lane(unit)
         with patch.object(unit, "fw_job", return_value={"ok": False, "code": "not_clear"}):
             unit.eject_lane(lane, gcmd=GCMD)
-        unit.afc.error.AFC_error.assert_called_once_with(" Failed to eject lane8 (not_clear)", False, gcmd=GCMD)
+        unit.afc.error.AFC_error.assert_called_once_with(" Failed to eject lane8 (not_clear)",
+                                                         False, gcmd=GCMD)
         lane.do_enable.assert_called_once_with(False)
 
     def test_disables_even_on_error(self):
@@ -4162,7 +4215,7 @@ class TestGetStatus:
             assert "bootloader" not in unit.get_status()["turtle"]
 
 
-# ── gcode ─────────────────────────────────────────────────────────────────────
+# Gcode
 
 class TestCmdAfcTurtleStatus:
     def test_not_connected(self):
@@ -4186,7 +4239,8 @@ class TestCmdAfcTurtleStatus:
         gcmd = MagicMock()
         unit.cmd_AFC_TURTLE_STATUS(gcmd)
         gcmd.respond_info.assert_called_once_with(
-            f"Turtle_1: firmware fw1 on {unit.link.port}\nswitches: {{'hub': 1}}\nlanes: [{{'pos': 1}}]")
+            f"Turtle_1: firmware fw1 on {unit.link.port}\n"
+            "switches: {'hub': 1}\nlanes: [{'pos': 1}]")
 
 
 class TestCmdAfcTurtleSend:
@@ -4209,7 +4263,8 @@ class TestCmdAfcTurtleSend:
     def test_bad_json(self):
         unit = make_unit()
         gcmd = MagicMock()
-        gcmd.get = MagicMock(side_effect=lambda key, default=None: {"CMD": "x", "ARGS": "{"}.get(key, default))
+        gcmd.get = MagicMock(
+            side_effect=lambda key, default=None: {"CMD": "x", "ARGS": "{"}.get(key, default))
         gcmd.error = ValueError
         with pytest.raises(ValueError) as err:
             unit.cmd_AFC_TURTLE_SEND(gcmd)
@@ -4223,7 +4278,8 @@ class TestCmdAfcTurtleBootloader:
         unit.afc.function.is_printing.return_value = True
         gcmd = MagicMock()
         gcmd.error = ValueError
-        with pytest.raises(ValueError, match="Cannot restart the BoxTurtle into its bootloader while printing"):
+        with pytest.raises(ValueError,
+                           match="Cannot restart the BoxTurtle into its bootloader while printing"):
             unit.cmd_AFC_TURTLE_BOOTLOADER(gcmd)
         assert unit.link.requests == []
 
@@ -4235,7 +4291,7 @@ class TestCmdAfcTurtleBootloader:
         gcmd.respond_info.assert_called_once_with("{'ok': True}")
 
 
-# ── firmware updates ──────────────────────────────────────────────────────────
+# Firmware updates
 
 def firmware(tmp_path, name="boxturtle.bin", version="0.2.0", proto=PROTO, vector=0x08020101,
              manifest=None):
@@ -4295,7 +4351,8 @@ class TestReadFirmware:
 class TestFindFlashTool:
     def test_first_found(self, tmp_path, monkeypatch):
         (tmp_path / "b.py").write_text("")
-        monkeypatch.setattr(proto_mod, "FLASH_TOOLS", (str(tmp_path / "a.py"), str(tmp_path / "b.py")))
+        monkeypatch.setattr(proto_mod, "FLASH_TOOLS",
+                            (str(tmp_path / "a.py"), str(tmp_path / "b.py")))
         assert proto_mod.find_flash_tool() == str(tmp_path / "b.py")
 
     def test_none(self, tmp_path, monkeypatch):
@@ -4344,7 +4401,8 @@ class TestCmdAfcTurtleFlash:
         monkeypatch.setattr(proto_mod, "FLASH_TOOLS", (str(tmp_path / "flashtool.py"),))
         kat = tmp_path / "dev"
         kat.mkdir()
-        monkeypatch.setattr(mod, "KATAPULT_GLOB", str(kat / "usb-katapult_stm32h723xx_{serial}-if00"))
+        monkeypatch.setattr(mod, "KATAPULT_GLOB",
+                            str(kat / "usb-katapult_stm32h723xx_{serial}-if00"))
         gcmd = MockGCodeCommand({"FILE": "boxturtle/boxturtle.bin"})
         gcmd.respond_info = MagicMock()
         return unit, gcmd, cfg, kat
@@ -4362,7 +4420,8 @@ class TestCmdAfcTurtleFlash:
             return {"ok": False, "err": "disconnected"}
 
         def pump():
-            if "t" in start and unit.reactor.now - start["t"] >= after:
+            if ("t" in start
+                and unit.reactor.now - start["t"] >= after):
                 (kat / "usb-katapult_stm32h723xx_UID1-if00").write_text("")
 
         link.request = request
@@ -4383,7 +4442,8 @@ class TestCmdAfcTurtleFlash:
 
         def popen(args, **kwargs):
             calls.append(args)
-            return FakeProc([b"Flashing...\n[" + b"#" * 50 + b"]\n", b"Verifying\n[" + b"#" * 50 + b"]\n"])
+            return FakeProc([b"Flashing...\n[" + b"#" * 50 + b"]\n",
+                             b"Verifying\n[" + b"#" * 50 + b"]\n"])
 
         with patch.object(mod.subprocess, "Popen", side_effect=popen):
             unit.cmd_AFC_TURTLE_FLASH(gcmd)
@@ -4393,7 +4453,8 @@ class TestCmdAfcTurtleFlash:
         assert unit.link.requests == [("bootloader", {})]
         assert unit.flash == {"state": "done", "progress": 100, "version": "0.2.0",
                               "message": "Turtle_1 now runs BoxTurtle firmware 0.2.0 (was fw1)"}
-        gcmd.respond_info.assert_called_once_with("Turtle_1 now runs BoxTurtle firmware 0.2.0 (was fw1)")
+        gcmd.respond_info.assert_called_once_with(
+            "Turtle_1 now runs BoxTurtle firmware 0.2.0 (was fw1)")
 
     def test_finishes_one_left_in_the_bootloader(self, tmp_path, monkeypatch):
         unit, gcmd, cfg, kat = self._setup(tmp_path, monkeypatch)
@@ -4466,7 +4527,8 @@ class TestCmdAfcTurtleFlash:
     def test_flashtool_fails(self, tmp_path, monkeypatch):
         unit, gcmd, _, kat = self._setup(tmp_path, monkeypatch)
         self._bootloader_appears(unit, kat)
-        with patch.object(mod.subprocess, "Popen", return_value=FakeProc([b"Flashing\nError: no ack\n"], code=1)):
+        with patch.object(mod.subprocess, "Popen",
+                          return_value=FakeProc([b"Flashing\nError: no ack\n"], code=1)):
             with pytest.raises(Exception, match="Katapult's flashtool failed: Error: no ack"):
                 unit.cmd_AFC_TURTLE_FLASH(gcmd)
         assert unit.flash["state"] == "failed"
@@ -4556,7 +4618,7 @@ class TestTurtleDriveTakesTheCommand:
         assert "gcmd" in inspect.signature(getattr(TurtleDrive, name)).parameters
 
 
-# ── hot swap ──────────────────────────────────────────────────────────────────
+# Hot swap
 
 def port_of(serial):
     return f"/dev/serial/by-id/usb-AFC_BoxTurtle_{serial}-if00"
@@ -4821,8 +4883,17 @@ class TestClaim:
         assert unit.afc.tool_cmds["T4"] == "lane8"
         # The stand-in takes the next T# after the unit's lanes.
         assert stand_in.map == ["T2"]
-        warnings = [m for lvl, m in unit.logger.messages if lvl == "warning"]
-        assert not any("not restored" in m for m in warnings)
+        assert unit.logger.messages == [
+            ("debug", "Turtle_1: lane8 takes back its saved T4 from extruder4, which waits for "
+                      "its own pool lanes"),
+            ("raw", "READY"),
+            ("debug", f"Turtle_1: {a.extruder_obj.name} left standalone mode "
+                      "(claimed lanes attached)"),
+            ("debug", f"Turtle_1: {b.extruder_obj.name} left standalone mode "
+                      "(claimed lanes attached)"),
+            ("debug", f"Turtle_1: {c.extruder_obj.name} left standalone mode "
+                      "(claimed lanes attached)"),
+            ("info", "Turtle_1: BoxTurtle AB12 plugged in, its lanes are in AFC")]
 
     def test_an_extruder_still_holding_its_stand_in_stays_standalone(self, tmp_path):
         unit, lanes = self._unit(tmp_path, {})
@@ -4988,7 +5059,8 @@ class TestRestoreLane:
     def test_a_spoolman_spool_is_looked_up(self):
         lane = self._lane()
         afc = MagicMock(spoolman="http://spoolman")
-        lanes_mod.restore_lane(lane, {"spool_id": 7, "filament_id": "GFA00", "material": "PETG"}, afc, gcmd=GCMD)
+        lanes_mod.restore_lane(lane, {"spool_id": 7, "filament_id": "GFA00", "material": "PETG"},
+                               afc, gcmd=GCMD)
         afc.spool.set_spoolID.assert_called_once_with(lane, 7, save_vars=False, gcmd=GCMD)
         assert (lane.spool_id, lane.filament_id, lane.material) == (7, "GFA00", "")
 
@@ -5105,7 +5177,9 @@ class TestSlotLinkUpKnownBoard:
     def test_the_slots_own_board_is_not_saved_again(self, tmp_path):
         unit = self._up(tmp_path, port_of("AB12"), board="AB12")
         assert unit.board == "AB12"
-        assert not [m for _, m in unit.logger.messages if "takes BoxTurtle" in m]
+        assert unit.logger.messages == [
+            ("info", "Turtle_1: BoxTurtle firmware fw1 on "
+                     "/dev/serial/by-id/usb-AFC_BoxTurtle_AB12-if00 (reset None)")]
         assert unit.claim_timer["when"] == unit.reactor.NOW
 
     def test_a_port_with_no_serial_is_not_saved(self, tmp_path):
@@ -5116,9 +5190,11 @@ class TestSlotLinkUpKnownBoard:
 
     def test_a_new_board_is_logged(self, tmp_path):
         unit = self._up(tmp_path, port_of("AB12"))
-        assert [m for _, m in unit.logger.messages if "takes BoxTurtle" in m] == [
-            "Turtle_1: takes BoxTurtle AB12; this unit is kept for it until "
-            "AFC_TURTLE_FORGET UNIT=Turtle_1"]
+        assert unit.logger.messages == [
+            ("info", "Turtle_1: BoxTurtle firmware fw1 on "
+                     "/dev/serial/by-id/usb-AFC_BoxTurtle_AB12-if00 (reset None)"),
+            ("info", "Turtle_1: takes BoxTurtle AB12; this unit is kept for it until "
+                     "AFC_TURTLE_FORGET UNIT=Turtle_1")]
 
     def test_a_claimed_slot_does_not_claim_again(self, tmp_path):
         unit = self._up(tmp_path, port_of("AB12"), board="AB12",
@@ -5236,8 +5312,11 @@ class TestKeepsBoard:
         assert unit.board == "AB12"
         with open(f"{unit.afc.VarFile}.turtle") as f:
             assert json.load(f) == {"Turtle_1": "AB12"}
-        assert ("info", "Turtle_1: takes BoxTurtle AB12; this unit is kept for it until "
-                        "AFC_TURTLE_FORGET UNIT=Turtle_1") in unit.logger.messages
+        assert unit.logger.messages == [
+            ("info", "Turtle_1: BoxTurtle firmware fw1 on "
+                     "/dev/serial/by-id/usb-AFC_BoxTurtle_AB12-if00 (reset None)"),
+            ("info", "Turtle_1: takes BoxTurtle AB12; this unit is kept for it until "
+                     "AFC_TURTLE_FORGET UNIT=Turtle_1")]
         assert unit.claim_timer["when"] == unit.reactor.NEVER
 
     def test_a_serial_uid_unit_keeps_none(self, tmp_path):
@@ -5310,11 +5389,14 @@ class TestMapLanes:
             "lane8: saved T0 is held by a macro -- not restored", "lane8 is on T1 now"]
 
     def test_a_failed_lane_check_shows_the_error_logo(self, tmp_path):
-        unit, _ = self._unit(tmp_path, {})
+        unit, (a,) = self._unit(tmp_path, {})
         with patch.object(afcBoxTurtleUSB, "system_Test", return_value=False):
             unit._claim(gcmd=GCMD)
-        assert ("raw", "ERROR") in unit.logger.messages
-        assert ("raw", "READY") not in unit.logger.messages
+        assert unit.logger.messages == [
+            ("raw", "ERROR"),
+            ("debug", f"Turtle_1: {a.extruder_obj.name} left standalone mode "
+                      "(claimed lanes attached)"),
+            ("info", "Turtle_1: BoxTurtle AB12 plugged in, its lanes are in AFC")]
 
 
 class TestReleaseOwnedTools:

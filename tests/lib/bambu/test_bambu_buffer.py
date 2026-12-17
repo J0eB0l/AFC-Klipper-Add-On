@@ -176,7 +176,8 @@ def feed_bambu_gate(buf: AFCBambuBuffer, unit: Optional[BambuGateUnit],
     states = []
     t = buf._now_t
     for fps, odom_m in samples:
-        if unit is not None and odom_m is not None:
+        if (unit is not None
+            and odom_m is not None):
             unit.odom_m = odom_m
         t += 0.25
         buf._adc_callback(t, fps)

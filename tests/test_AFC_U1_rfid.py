@@ -54,7 +54,8 @@ class U1Printer(BambuPrinter):
           missing object raises, as klippy's lookup does
         :return Any: the object
         """
-        if name in ("AFC", "gcode") or name in self._objects:
+        if (name in ("AFC", "gcode")
+            or name in self._objects):
             return super().lookup_object(name, default)
         if default is BambuPrinter._NO_DEFAULT:
             error_str = f"Unknown config object '{name}'"
@@ -826,14 +827,16 @@ class TestAFCU1RFIDOpenrfidWrite:
         def poll(self) -> None:
             """Take any request, then write the next result, if any."""
             for name in sorted(os.listdir(self.directory)):
-                if name.startswith("req-") and name.endswith(".json"):
+                if (name.startswith("req-")
+                    and name.endswith(".json")):
                     path = os.path.join(self.directory, name)
                     with open(path) as f:
                         self.requests.append(json.load(f))
                     os.remove(path)
                     self.taken.append(name)
                     self._token = name[len("req-"):-len(".json")]
-            if self._token is not None and self.results:
+            if (self._token is not None
+                and self.results):
                 path = os.path.join(self.directory, f"res-{self._token}.json")
                 with open(path, "w") as f:
                     f.write(self.results.pop(0))

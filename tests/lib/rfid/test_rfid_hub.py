@@ -1,4 +1,5 @@
-"""Unit tests for afc_lib/rfid/hub.py: one unit type's readers, shared by each unit's coordinator."""
+"""Unit tests for afc_lib/rfid/hub.py: one unit type's readers, shared by each unit's
+coordinator."""
 
 from __future__ import annotations
 
@@ -37,7 +38,8 @@ class HubGcode:
     def register_command(self, name: str, func: Any, desc: Optional[str] = None) -> None:
         """Record the command; a second registration is Klipper's error."""
         if name in self.commands:
-            raise RuntimeError(f"gcode command {name} already registered")
+            error_str = f"gcode command {name} already registered"
+            raise RuntimeError(error_str)
         self.commands[name] = func
 
 

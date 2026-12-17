@@ -65,14 +65,16 @@ try: from extras.AFC_respond import AFCprompt
 except:
     error_str = ERROR_STR.format(import_lib="AFC_respond", trace=traceback.format_exc())
     raise error(error_str)
-try: from afc_lib.hub.link import TCP_SCHEME, HubLinkError, bad_tcp_key, open_hub, parse_tcp, stored_link_key
+try: from afc_lib.hub.link import (TCP_SCHEME, HubLinkError, bad_tcp_key, open_hub, parse_tcp,
+                                   stored_link_key)
 except:
     error_str = ERROR_STR.format(import_lib="afc_lib.hub.link", trace=traceback.format_exc())
     raise error(error_str)
 
 try: from afc_lib.sensors.temperature import add_unit_sensor
 except:
-    error_str = ERROR_STR.format(import_lib="afc_lib.sensors.temperature", trace=traceback.format_exc())
+    error_str = ERROR_STR.format(import_lib="afc_lib.sensors.temperature",
+                                 trace=traceback.format_exc())
     raise error(error_str)
 try:
     from afc_lib.rfid.core import (
@@ -95,7 +97,8 @@ except Exception:
         :param color_array: [r, g, b] values
         :return str: '#rrggbb', or '' when the input is not a usable colour
         """
-        if isinstance(color_array, (list, tuple)) and len(color_array) >= 3:
+        if (isinstance(color_array, (list, tuple))
+            and len(color_array) >= 3):
             try:
                 r, g, b = (int(color_array[0]), int(color_array[1]),
                            int(color_array[2]))
@@ -127,21 +130,26 @@ except Exception:
         if material.lower() == "unknown":
             material = ""
         color_hex = info.get("color_hex", "") or ""
-        if not color_hex and color_converter is not None:
+        if (not color_hex
+            and color_converter is not None):
             raw = info.get("color", [0, 0, 0])
             if raw != [0, 0, 0]:
                 color_hex = color_converter(raw)
 
-        if not has_material and material:
+        if (not has_material
+            and material):
             lane.material = material
-        if not has_color and color_hex:
+        if (not has_color
+            and color_hex):
             lane.color = color_hex if color_hex.startswith("#") else "#" + color_hex
-        if not has_ext_temp and info.get("extruder_temp") is not None:
+        if (not has_ext_temp
+            and info.get("extruder_temp") is not None):
             try:
                 lane.extruder_temp = float(info.get("extruder_temp"))
             except (TypeError, ValueError):
                 pass
-        if not has_bed_temp and info.get("bed_temp") is not None:
+        if (not has_bed_temp
+            and info.get("bed_temp") is not None):
             try:
                 lane.bed_temp = float(info.get("bed_temp"))
             except (TypeError, ValueError):
@@ -308,12 +316,14 @@ class afcACE(afcUnit):
         # which AFC gives a link key (see afc_lib.hub.link); tcp_key sets it by hand.
         self.tcp_key = config.get("tcp_key", None)
         if bad_tcp_key(self.tcp_key):
-            raise error(f"[{config.get_name()}] {bad_tcp_key(self.tcp_key)}")
+            error_str = f"[{config.get_name()}] {bad_tcp_key(self.tcp_key)}"
+            raise error(error_str)
         if self.serial_port.startswith(TCP_SCHEME):
             try:
                 parse_tcp(self.serial_port)
             except ValueError as e:
-                raise error(f"[{config.get_name()}] {e}")
+                error_str = f"[{config.get_name()}] {e}"
+                raise error(error_str)
         # Which ACE in cable order this section is (= the firmware's get_info
         # id). Used only when serial_port: auto; harmless otherwise. Defaults to
         # 1 (the head/only unit), matching the firmware's 1-based numbering.
@@ -513,8 +523,9 @@ class afcACE(afcUnit):
                                                self.cmd_AFC_ACE_DRY_STOP_options)
 
         # Temperature (and on an ACE 2 humidity) on the Mainsail/Fluidd card.
-        add_unit_sensor(config, self.name, {"afc_type": self._SENSOR_AFC_TYPE, "ace_unit": self.name,
-                                            "min_temp": 0, "max_temp": self._SENSOR_MAX_TEMP})
+        add_unit_sensor(config, self.name, {"afc_type": self._SENSOR_AFC_TYPE,
+                                            "ace_unit": self.name, "min_temp": 0,
+                                            "max_temp": self._SENSOR_MAX_TEMP})
 
     def handle_connect(self) -> None:
         """
@@ -6052,9 +6063,19 @@ class ACEConnection:
         held = _HeldLog()
         if owner is None:
             def _open() -> Any:
+                """
+                Open the hub link for a unit with no key owner.
+
+                :return Any: open hub link
+                """
                 return open_hub(port, None, "ACE", held)
         else:
             def _open() -> Any:
+                """
+                Open the hub link with the key its owner holds.
+
+                :return Any: open hub link
+                """
                 return open_hub(port, lambda make: owner.link_key(make, held), owner.name,
                                 held, owner.tcp_key)
         try:

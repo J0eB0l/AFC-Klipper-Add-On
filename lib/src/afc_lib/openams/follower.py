@@ -1,10 +1,11 @@
-# AFCProject Automated Filament Changer Software
+# AFCProject Automated Filament Changer
 #
 # Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-# This file include code inspired/modified from OpenAms Project. https://github.com/OpenAMSOrg/klipper_openams
+# This file include code inspired/modified from OpenAms Project.
+# https://github.com/OpenAMSOrg/klipper_openams
 # Originally authored by JR Lomas(aka KnightRadiant) and licensed under the MIT license
 # Full license text available at: https://mit-license.org/
 
@@ -95,7 +96,7 @@ class FollowerController:
         except Exception:
             return False
 
-    # ---- Follower motor control ----
+    # Follower motor control
 
     def enable_follower(
         self, fps_state: Optional[Any], oams: Optional[AFC_OAMS], direction: int,
@@ -156,7 +157,8 @@ class FollowerController:
         state = self.get_follower_state(oams_name)
         new_state = (enable, direction)
 
-        if not force and state.last_state == new_state:
+        if (not force
+            and state.last_state == new_state):
             return
 
         self.logger.debug(
@@ -166,11 +168,12 @@ class FollowerController:
         try:
             oams.set_oams_follower(enable, direction)
             state.last_state = new_state
-            self.logger.debug(f"Follower {'enabled' if enable else 'disabled'} for {oams_name} ({context})")
+            word = "enabled" if enable else "disabled"
+            self.logger.debug(f"Follower {word} for {oams_name} ({context})")
         except Exception as e:
             self.logger.error(f"Failed to set follower on {oams_name}: {e}")
 
-    # ---- LED error control ----
+    # LED error control
 
     def set_led_error_if_changed(
         self, oams: AFC_OAMS, oams_name: str, spool_idx: int, error_state: int, context: str = ""
@@ -210,7 +213,7 @@ class FollowerController:
         """
         self.set_led_error_if_changed(oams, oams_name, spool_idx, 0, context)
 
-    # ---- Rate-limited MCU command queue ----
+    # Rate-limited MCU command queue
 
     def rate_limited_mcu_command(
         self, oams_name: str, command_fn: Callable, *args: Any, **kwargs: Any
@@ -224,7 +227,8 @@ class FollowerController:
         :param kwargs: keyword arguments forwarded to `command_fn`.
         """
         oams = self.oams.get(oams_name)
-        if oams is None or not self.is_mcu_ready(oams):
+        if (oams is None
+            or not self.is_mcu_ready(oams)):
             return
 
         if oams_name not in self._mcu_command_queue:

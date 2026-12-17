@@ -1,6 +1,6 @@
-# Armored Turtle Automated Filament Control
+# AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 Armored Turtle
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -183,7 +183,8 @@ class TN2RLed:
         :param color: r, g, b, w as 0..1
         """
         hex_color = led_hex(color)
-        if hex_color is None or not self.board.link.connected:
+        if (hex_color is None
+            or not self.board.link.connected):
             return
         self.board.link.send("led", i=index, n=1, color=hex_color)
 
@@ -199,7 +200,8 @@ class TN2RLed:
             self.last_led_color[str(index)] = color
         if self.keep_leds_off:
             return
-        if index < 1 or index > self.count:
+        if (index < 1
+            or index > self.count):
             return
         self.colors[index] = color
         self._send(index, color)
@@ -218,7 +220,8 @@ class TN2RLed:
         else:
             colors = [float(c) for c in status.split(',')]
         colors += [0.0] * (4 - len(colors))
-        if isinstance(index, str) and "-" in index:
+        if (isinstance(index, str)
+            and "-" in index):
             start, end = map(int, index.split("-"))
             indexes = list(range(start, end + 1))
         elif isinstance(index, list):

@@ -1,11 +1,11 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# Lookup tables for the RFID tag formats that store ids instead of names,
-# used by AFC_rfid_readers' TigerTag and QIDI decoders.
+# Lookup tables for the RFID tag formats that store ids instead of names, such as
+# TigerTag and QIDI.
 #
 # Sources:
 #   TigerTag: the TigerTag project's id registry (id_material, id_brand,

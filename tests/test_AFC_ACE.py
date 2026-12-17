@@ -12584,7 +12584,8 @@ class TestACEConnectionConnect:
         assert owner.asked[0][0] is True and owner.asked[0][1] is not unit_log
         assert afc_ace_module._ACE_CLAIMED_PORTS == set()
         # The exchange's lines go to the unit's log, on the reactor thread.
-        assert unit_log.messages == [("info", "Ace_2: link key stored on the hub at tcp://10.0.0.5")]
+        assert unit_log.messages == [
+            ("info", "Ace_2: link key stored on the hub at tcp://10.0.0.5")]
         assert set(unit_log.threads) == {main}
         assert serial_log.messages == [
             ("info", "ACE serial connected: tcp://10.0.0.5"),
@@ -12599,7 +12600,8 @@ class TestACEConnectionConnect:
 
         assert calls[0][1:] == ("tcp://10.0.0.5", "ACE", None, None)
         assert conn.connected is True
-        assert serial_log.messages[0] == ("info", "ACE: link key stored on the hub at tcp://10.0.0.5")
+        assert serial_log.messages[0] == (
+            "info", "ACE: link key stored on the hub at tcp://10.0.0.5")
 
     def test_tcp_ace2_connects_the_same_way(self, monkeypatch):
         conn, serial_log, unit_log, calls = self._hub_conn(
@@ -12632,7 +12634,8 @@ class TestACEConnectionConnect:
         assert conn._connecting is False
         assert conn._serial is None
         # What the worker logged before it failed still reaches the unit's log.
-        assert unit_log.messages == [("info", "Ace_2: link key stored on the hub at tcp://10.0.0.5")]
+        assert unit_log.messages == [
+            ("info", "Ace_2: link key stored on the hub at tcp://10.0.0.5")]
 
     def test_tcp_already_connected_after_open_closes_the_new_link(self, monkeypatch):
         # A concurrent reconnect landed while this connect talked to the hub.

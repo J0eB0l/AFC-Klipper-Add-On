@@ -51,7 +51,7 @@ def keys_for(saved: Optional[str] = None, new: Optional[str] = "ab" * 16):
     return link_key, calls
 
 
-# ── parse_tcp ────────────────────────────────────────────────────────────────
+# Parse_tcp
 
 class TestParseTcp:
     @pytest.mark.parametrize("spec, expected", [
@@ -86,7 +86,7 @@ class TestParseTcp:
         assert str(e.value) == f"serial_port {spec} is not tcp://<ip address>[:<port>]"
 
 
-# ── check_link_key / bad_tcp_key ─────────────────────────────────────────────
+# Check_link_key / bad_tcp_key
 
 class TestCheckLinkKey:
     @pytest.mark.parametrize("key", ["a", "x" * 64, "!~#$%&'()*+,-./09:;<=>?@AZ[]^_`az{|}"])
@@ -109,7 +109,7 @@ class TestBadTcpKey:
                                     "quotes or backslashes")
 
 
-# ── the key file ─────────────────────────────────────────────────────────────
+# The key file
 
 class TestLinkKeyFile:
     def test_next_to_var_file(self, tmp_path):
@@ -177,7 +177,7 @@ class TestStoredLinkKey:
                         f"[Errno 2] No such file or directory: '{path}.tmp'")]
 
 
-# ── the exchange's pieces ────────────────────────────────────────────────────
+# The exchange's pieces
 
 class TestAuthLine:
     def test_compact(self):
@@ -256,7 +256,7 @@ class TestIsAuth:
         assert is_auth(msg) is expected
 
 
-# ── HubSocket ────────────────────────────────────────────────────────────────
+# HubSocket
 
 @pytest.fixture
 def pair():
@@ -343,7 +343,7 @@ class TestHubSocket:
         assert a.fileno() == -1
 
 
-# ── open_hub ─────────────────────────────────────────────────────────────────
+# Open_hub
 
 class FakeHub(threading.Thread):
     """
