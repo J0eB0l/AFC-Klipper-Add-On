@@ -3498,7 +3498,7 @@ class afcBambuAMS(afcUnit):
             self._print_claimed_prep()
             self.arriving = False
         self._reconcile_empty_bays()
-        self._restore_untagged_defaults(claimed_live=claimed_live)
+        self._restore_untagged_defaults(claimed_live=claimed_live, gcmd=gcmd)
         # Once only: a reconnect must not bring back a lane the user has cleared.
         if getattr(self, "_held_lanes", None):
             self._held_lanes = {}
@@ -4031,12 +4031,8 @@ class afcBambuAMS(afcUnit):
                 return
             if not why:
                 return
-            post = getattr(reactor, "register_async_callback", None)
-            if callable(post):
-                post(lambda _et: afcBambuAMS._kept_link_contradicted(
-                    self, slot, sid, uid, why, gcmd="callback"))
-            else:
-                afcBambuAMS._kept_link_contradicted(self, slot, sid, uid, why, gcmd="callback")
+            reactor.register_async_callback(lambda _et: afcBambuAMS._kept_link_contradicted(
+                self, slot, sid, uid, why, gcmd="callback"))
 
         run(job)
 
@@ -5768,7 +5764,7 @@ class afcBambuAMS(afcUnit):
                     continue
                 if not self._scan_notag[slot]:
                     self._scan_notag[slot] = True
-                    self._finalize_scan(slot)
+                    self._finalize_scan(slot, gcmd=gcmd)
                 # The bind _finalize_scan sent can still attach a spool owed a measurement.
                 afcBambuAMS._apply_remain_weight(self, lane, info)
                 continue
@@ -6042,12 +6038,13 @@ class afcBambuAMS(afcUnit):
         except Exception:
             pass
 
-    def _restore_untagged_defaults(self, claimed_live: bool = False) -> None:
+    def _restore_untagged_defaults(self, claimed_live: bool = False, *, gcmd: AFCGcmd) -> None:
         """
         At startup, give a bay that is present but carries no tag its defaults.
 
         :param claimed_live: True when this unit was claimed from the pool after PREP ran, so its
         bays may be re-armed for a scan
+        :param gcmd: command context the spool assignment is run through
         """
         # The lane's saved record decides.
         for slot in range(min(len(self._slots), getattr(self, "unit_slots", len(self._slots)))):
@@ -6068,7 +6065,7 @@ class afcBambuAMS(afcUnit):
                     or saved.get("material") not in (None, "")):
                     continue
             # Nothing knows anything about this spool, so it gets AFC's defaults.
-            self._finalize_scan(slot, scanned=False, no_record=True)
+            self._finalize_scan(slot, scanned=False, no_record=True, gcmd=gcmd)
             # The defaults are ours, so a tag the unit hands back later is written over them.
             dfl = getattr(self, "_defaulted_bays", None)
             if dfl is None:
@@ -6186,16 +6183,17 @@ class afcBambuAMS(afcUnit):
             pass
         # For a bridge that stops talking.
         try:
-            self.afc.reactor.register_callback(lambda et, s=slot: self._scan_timeout(s),
+            self.afc.reactor.register_callback(lambda et, s=slot: self._scan_timeout(s, "callback"),
                                                t0[slot] + self.SCAN_VERDICT_CAP + 1.0)
         except Exception:
             pass
 
-    def _scan_timeout(self, slot: int) -> None:
+    def _scan_timeout(self, slot: int, gcmd: AFCGcmd) -> None:
         """
         Resolve a scan that outlived its backstop, for a unit gone silent.
 
         :param slot: 0-based AMS slot index on this unit
+        :param gcmd: command context the spool assignment is run through
         """
         verdict = self._scan_verdict(slot)
         if verdict == "read":
@@ -6203,7 +6201,7 @@ class afcBambuAMS(afcUnit):
         elif (verdict == "notag"
               and not self._scan_notag[slot]):
             self._scan_notag[slot] = True
-            self._finalize_scan(slot)
+            self._finalize_scan(slot, gcmd=gcmd)
 
     def _scan_verdict(self, slot: Optional[int]) -> str:
         """
@@ -7282,7 +7280,7 @@ class afcBambuAMS(afcUnit):
             quiet = getattr(self, "_defaults_quiet", None) or set()
             held = slot in quiet
             quiet.discard(slot)
-            afcBambuAMS._defaults_until_read(self, slot, info, say=not held, blank_ok=True)
+            afcBambuAMS._defaults_until_read(self, slot, info, say=not held, blank_ok=True, gcmd=gcmd)
             if held:
                 try:
                     self._save_lane_vars()
@@ -7339,7 +7337,7 @@ class afcBambuAMS(afcUnit):
         busy = afcBambuAMS._chain_lane_in_toolhead(self)
         if busy is not None:
             self._auto_scanned[slot] = True
-            self._finalize_scan(slot, scanned=False)
+            self._finalize_scan(slot, scanned=False, gcmd=gcmd)
             due = getattr(self, "_defaults_due", None)
             if due is None:
                 due = self._defaults_due = {}
@@ -7366,7 +7364,7 @@ class afcBambuAMS(afcUnit):
                 and 0 <= slot < len(defer)):
                 defer[slot] = True
             # The lane goes on defaults once the bay settles.
-            self._finalize_scan(slot, scanned=False)
+            self._finalize_scan(slot, scanned=False, gcmd=gcmd)
             due = getattr(self, "_defaults_due", None)
             if due is None:
                 due = self._defaults_due = {}
@@ -7591,14 +7589,16 @@ class afcBambuAMS(afcUnit):
         if restore is not None:
             restore(lane)
 
-    def _finalize_scan(self, slot: int, scanned: bool = True, no_record: bool = False) -> None:
+    def _finalize_scan(self, slot: int, scanned: bool = True, no_record: bool = False, *,
+                       gcmd: AFCGcmd) -> None:
         """
         The no-tag outcome: give the lane its AFC defaults.
 
         :param slot: 0-based AMS slot index on this unit
         :param scanned: Whether a read was actually attempted
-        :param no_record: True only from _restore_untagged_defaults: the bay is occupied and the
-        lane, saved record and unit tag are all empty, so defaults are applied even without a scan
+        :param no_record: True at startup when the bay is occupied and the lane, saved record and
+        unit tag are all empty, so defaults are applied even without a scan
+        :param gcmd: command context the spool assignment is run through
         """
 
         if not (0 <= slot < len(self._slots)):
@@ -7644,7 +7644,7 @@ class afcBambuAMS(afcUnit):
             self._unbind_spool(lane, "the scan read no tag, so this link is the previous spool's")
         try:
             afcBambuAMS._apply_lane_defaults(self, lane, info)
-            if afcBambuAMS._give_staged_spool(self, lane, slot):
+            if afcBambuAMS._give_staged_spool(self, lane, slot, gcmd):
                 return
             # The chip UID usually reads when the profile does not.
             _uid = None
@@ -7734,20 +7734,20 @@ class afcBambuAMS(afcUnit):
         self.logger.debug(f"{self.name}: {lane.name} gets spool #{spool_id}, set for the next "
                           f"load, once its bay is read")
 
-    def _give_staged_spool(self, lane: Any, slot: int) -> bool:
+    def _give_staged_spool(self, lane: Any, slot: int, gcmd: AFCGcmd) -> bool:
         """
         Link a lane to the spool kept for its bay's insert, in place of its tag's spool or none.
 
         :param lane: the lane mapped to the bay
         :param slot: 0-based AMS slot index
+        :param gcmd: command context the spool assignment is run through
         :return bool: True when a kept spool was linked
         """
         spool_id = (getattr(self, "_staged_spool", None) or {}).pop(slot, None)
         if spool_id is None:
             return False
         try:
-            self.afc.spool.set_spoolID(lane, spool_id, on_done=self._save_lane_vars,
-                                       gcmd="callback")
+            self.afc.spool.set_spoolID(lane, spool_id, on_done=self._save_lane_vars, gcmd=gcmd)
         except Exception as e:
             self.logger.warning(f"{self.name}: could not link {lane.name} to spool "
                                 f"#{spool_id}: {e}")
@@ -8086,7 +8086,7 @@ class afcBambuAMS(afcUnit):
             return False
 
     def _defaults_until_read(self, slot: int, info: dict, say: bool = True,
-                             blank_ok: bool = False) -> None:
+                             blank_ok: bool = False, *, gcmd: AFCGcmd) -> None:
         """
         A spool put into a bay during a print: lane defaults until it is read.
 
@@ -8098,6 +8098,7 @@ class afcBambuAMS(afcUnit):
         edge into a bay that has been empty since before this connection (nothing on the lane to
         lose), but only from a firmware that publishes preslen, whose frames say whether the unit
         has answered
+        :param gcmd: command context the spool assignment is run through
         """
         try:
             if slot not in (getattr(self, "_removed_bays", None) or ()):
@@ -8126,7 +8127,7 @@ class afcBambuAMS(afcUnit):
             if (not (defer is not None
                      and 0 <= slot < len(defer)
                      and defer[slot])
-                and afcBambuAMS._give_staged_spool(self, lane, slot)):
+                and afcBambuAMS._give_staged_spool(self, lane, slot, gcmd)):
                 return
             if not say:
                 return
@@ -8254,7 +8255,7 @@ class afcBambuAMS(afcUnit):
                 latch = self._spoolman_latched = set()
             if slot_i not in latch:
                 latch.add(slot_i)
-                if not afcBambuAMS._give_staged_spool(self, lane, slot_i):
+                if not afcBambuAMS._give_staged_spool(self, lane, slot_i, gcmd):
                     if slot_i in (getattr(self, "_match_only_bays", None) or ()):
                         self._spoolman_sync(lane, info, restored=True, gcmd=gcmd)
                     else:
@@ -8268,7 +8269,7 @@ class afcBambuAMS(afcUnit):
                 latch = self._spoolman_latched = set()
             if slot_i not in latch:
                 latch.add(slot_i)
-                if not afcBambuAMS._give_staged_spool(self, lane, slot_i):
+                if not afcBambuAMS._give_staged_spool(self, lane, slot_i, gcmd):
                     self._spoolman_sync(lane, info, gcmd=gcmd)
 
         # Nothing else touches the weight.

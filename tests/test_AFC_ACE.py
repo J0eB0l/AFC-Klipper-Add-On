@@ -3529,7 +3529,7 @@ class TestAfcACECalibrateTd1Inner:
 
 class TestAfcACEFeedToHubProbing:
     @staticmethod
-    def _unit(begin: Optional[Callable[[Any, Dict[str, Any]], None]] = None,
+    def _unit(begin: Optional[Callable[[Any, Dict[str, Any], Any], None]] = None,
               slot_status: str = "ready") -> Tuple[afcACE, Any, AceP1Wire]:
         """
         A unit with lane3 in slot 3 and, when given, a stage-read listener.
@@ -3546,7 +3546,7 @@ class TestAfcACEFeedToHubProbing:
 
     @staticmethod
     def _scan(fed: float = 0.0, initial: float = 100.0, done: bool = False,
-              removed: bool = False) -> Callable[[Any, Dict[str, Any]], None]:
+              removed: bool = False) -> Callable[[Any, Dict[str, Any], Any], None]:
         """
         :param fed: mm the scan fed
         :param initial: the mandatory initial load, mm
@@ -3554,10 +3554,11 @@ class TestAfcACEFeedToHubProbing:
         :param removed: the spool was pulled mid-scan
         :return Callable: a stage-read listener reporting that scan
         """
-        def begin(lane: Any, ctx: Dict[str, Any]) -> None:
+        def begin(lane: Any, ctx: Dict[str, Any], gcmd: Any) -> None:
             """
             :param lane: lane being staged
             :param ctx: the stage context to fill in
+            :param gcmd: command context of the load
             """
             ctx.update(active=True, initial=initial, fed=fed)
             if done:
@@ -3578,7 +3579,7 @@ class TestAfcACEFeedToHubProbing:
         unit, lane, wire = self._unit()
         unit._ace = None
 
-        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0) is False
+        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback") is False
 
         assert wire.moves() == []
         assert unit.printer.events == []
@@ -3587,15 +3588,26 @@ class TestAfcACEFeedToHubProbing:
     def test_no_listener_is_plain_dist_hub_feed(self):
         unit, lane, wire = self._unit()
 
-        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0) is True
+        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback") is True
 
         assert wire.moves() == [self._feed(200.0)]
         assert [event for event, _ in unit.printer.events] == [
             "afc_ace:stage_probe_begin", "afc_ace:stage_probe_end"]
         assert unit.logger.messages == []
 
+    def test_listener_gets_the_loads_gcmd(self):
+        gcmd = make_gcmd()
+        unit, lane, wire = self._unit(self._scan())
+
+        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd=gcmd)
+
+        event, params = unit.printer.events[0]
+        assert event == "afc_ace:stage_probe_begin"
+        assert params[0] is lane
+        assert params[2] is gcmd
+
     def test_inactive_with_initial_is_one_plain_feed(self):
-        def begin(lane: Any, ctx: Dict[str, Any]) -> None:
+        def begin(lane: Any, ctx: Dict[str, Any], gcmd: Any) -> None:
             """
             :param lane: lane being staged
             :param ctx: the stage context; only the initial load is set
@@ -3603,7 +3615,7 @@ class TestAfcACEFeedToHubProbing:
             ctx["initial"] = 100.0
         unit, lane, wire = self._unit(begin)
 
-        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert wire.moves() == [self._feed(300.0)]
         assert unit.logger.messages == []
@@ -3611,7 +3623,7 @@ class TestAfcACEFeedToHubProbing:
     def test_read_during_scan_feeds_remainder_in_one_move(self):
         unit, lane, wire = self._unit(self._scan(fed=150.0, done=True))
 
-        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert wire.moves() == [self._feed(150.0)]
         assert unit.logger.messages == []
@@ -3619,7 +3631,7 @@ class TestAfcACEFeedToHubProbing:
     def test_tagless_feeds_remainder_after_full_scan(self):
         unit, lane, wire = self._unit(self._scan(fed=200.0))
 
-        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert wire.moves() == [self._feed(100.0)]
         assert unit.logger.messages == []
@@ -3627,7 +3639,7 @@ class TestAfcACEFeedToHubProbing:
     def test_scan_fed_full_load_needs_no_remainder(self):
         unit, lane, wire = self._unit(self._scan(fed=300.0, done=True))
 
-        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0) is True
+        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback") is True
 
         assert wire.moves() == []
         assert unit.logger.messages == []
@@ -3635,7 +3647,7 @@ class TestAfcACEFeedToHubProbing:
     def test_dist_hub_zero_still_does_initial_load(self):
         unit, lane, wire = self._unit(self._scan())
 
-        unit._feed_to_hub_probing(lane, 3, dist_hub=0.0)
+        unit._feed_to_hub_probing(lane, 3, dist_hub=0.0, gcmd="callback")
 
         assert wire.moves() == [self._feed(100.0)]
         assert unit.logger.messages == []
@@ -3643,7 +3655,7 @@ class TestAfcACEFeedToHubProbing:
     def test_completed_stage_returns_true(self):
         unit, lane, wire = self._unit(self._scan())
 
-        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert result is True
         assert wire.moves() == [self._feed(300.0)]
@@ -3652,7 +3664,7 @@ class TestAfcACEFeedToHubProbing:
     def test_stage_aborts_when_scan_reports_removed(self):
         unit, lane, wire = self._unit(self._scan(fed=120.0, removed=True))
 
-        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert result is False
         assert wire.moves() == []
@@ -3665,7 +3677,7 @@ class TestAfcACEFeedToHubProbing:
     def test_stage_aborts_when_slot_already_empty(self):
         unit, lane, wire = self._unit(self._scan(), slot_status="empty")
 
-        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert result is False
         assert wire.moves() == []
@@ -3677,7 +3689,7 @@ class TestAfcACEFeedToHubProbing:
     def test_recovery_unwind_skipped_when_no_read(self):
         unit, lane, wire = self._unit(self._scan(fed=200.0))
 
-        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert [method for method, _ in wire.moves()] == ["feed_filament"]
         assert unit.logger.messages == []
@@ -3692,20 +3704,21 @@ class TestAfcACEFeedToHubProbing:
     def test_scan_stopped_by_a_jam_stages_nothing_more(self):
         unit, lane, wire = self._unit()
 
-        def begin(staged: Any, ctx: Dict[str, Any]) -> None:
+        def begin(staged: Any, ctx: Dict[str, Any], gcmd: Any) -> None:
             """
             A scan whose feed the unit gave up on; like the real scan, it
             counts the whole window as fed once the slot stops.
 
             :param staged: lane being staged
             :param ctx: the stage context to fill in
+            :param gcmd: command context of the load
             """
             unit._ace.feed_filament(3, 300.0, 50.0)
             ctx.update(active=True, initial=100.0, fed=300.0)
         unit.printer.register_event_handler("afc_ace:stage_probe_begin", begin)
         wire.stall(True)
 
-        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert result is None
         assert wire.moves() == [("feed_filament", {"index": 3, "length": 300.0,
@@ -3722,7 +3735,7 @@ class TestAfcACEFeedToHubProbing:
         unit, lane, wire = self._unit(begin)
         wire.stall(True)
 
-        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert result is None
         assert wire.moves() == [self._feed(feed)]
@@ -3731,7 +3744,7 @@ class TestAfcACEFeedToHubProbing:
     def test_other_slot_error_after_the_scan_has_no_stall_hint(self):
         unit, lane, wire = self._unit(self._scan(fed=300.0), slot_status="stuck_error")
 
-        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert result is None
         assert wire.moves() == []
@@ -3743,7 +3756,7 @@ class TestAfcACEFeedToHubProbing:
         unit, lane, wire = self._unit(self._scan(fed=300.0, done=True))
         unit._ace.set_reply("get_status", RuntimeError("status down"))
 
-        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0)
+        result = unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback")
 
         assert result is True
         # One poll for a pulled spool, one for a slot error; both gave up.
@@ -3756,7 +3769,7 @@ class TestAfcACEFeedToHubProbing:
         unit.printer.register_event_handler(
             "afc_ace:stage_probe_end", Recorder(raises=RuntimeError("end down")))
 
-        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0) is True
+        assert unit._feed_to_hub_probing(lane, 3, dist_hub=200.0, gcmd="callback") is True
 
         assert wire.moves() == [self._feed(200.0)]
         assert unit.logger.messages == [
@@ -3769,7 +3782,7 @@ class TestAfcACEPrepPostLoad:
         unit = ace_p1_unit(LaneSpec("lane3", slot=3, prep=True, values={"dist_hub": 0}))
         lane = unit.lanes["lane3"]
         unit.printer.register_event_handler(
-            "afc_ace:stage_probe_begin", lambda staged, ctx: ctx.update(initial=100.0))
+            "afc_ace:stage_probe_begin", lambda staged, ctx, gcmd: ctx.update(initial=100.0))
         wire = AceP1Wire(unit)
 
         unit.prep_post_load(lane, gcmd="callback")

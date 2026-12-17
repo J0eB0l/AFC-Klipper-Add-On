@@ -1560,8 +1560,8 @@ class TestAFCACE2RFIDStageProbeBegin:
         Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         applied = ace2_rfid_gcmd_spy(monkeypatch, reader, "apply_to_lane")
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(lane, ctx)
-        assert applied == ["callback"]
+        reader._stage_probe_begin(lane, ctx, "sub_command")
+        assert applied == ["sub_command"]               # the load's own gcmd, passed through
         # one 0.1s poll at 25 mm/s before the stop
         assert ctx == {"active": True, "done": True, "initial": 500.0,
                        "fed": pytest.approx(2.5)}
@@ -1589,7 +1589,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         unit._ace.set_reply("get_feed_info", {"feed_info": [{"length": 1.0}]})
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx["fed"] == 1.0                         # a slow start fed less than timed
 
     def test_stage_scan_caps_the_units_count_at_the_scan_window(self, monkeypatch):
@@ -1598,7 +1598,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         unit._ace.set_reply("get_feed_info", {"feed_info": [{"length": 900.0}]})
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx["fed"] == 560.0                       # 500 + dist_hub, never past the hub
 
     @pytest.mark.parametrize("answer", [RuntimeError("down"), {"feed_info": [{"length": 0.0}]}],
@@ -1609,13 +1609,13 @@ class TestAFCACE2RFIDStageProbeBegin:
         Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         unit._ace.set_reply("get_feed_info", answer)
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx["fed"] == pytest.approx(2.5)          # one 0.1s poll at 25 mm/s
 
     def test_stage_begin_disables_identify_with_barrier(self):
         reader, unit, motion = self._rig({"stage_scan_dist": 0.0})   # no scan window
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx == {"active": True, "done": False, "initial": 500.0, "fed": 0.0}
         assert ace2_rfid_sent(unit) == [
             ("set_rfid_enable", {"index": 0, "enable": False}),
@@ -1631,7 +1631,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         reader, unit, motion = self._rig({"stage_scan_dist": 0.0,
                                           "skip_factory_autostage": skip})
         ctx: Dict[str, Any] = {"active": False, "initial": 123.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx == {"active": True, "initial": 123.0, "fed": 0.0}
         assert unit.printer.logger.messages == ace2_rfid_assist_off(0, 1)
 
@@ -1639,7 +1639,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         # No reads, no reader touched: the unit feeds its initial load and dist_hub.
         reader, unit, motion = self._rig({"disable_rfid": True})
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx == {"active": False, "done": False, "initial": 500.0}   # untouched
         assert unit._ace.commands == []
         assert reader._probe is None
@@ -1649,7 +1649,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         reader, unit, motion = self._rig()
         self._field(monkeypatch, [])                     # never a tag
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx == {"active": True, "done": False, "initial": 500.0, "fed": 560.0}
         assert ace2_rfid_sent(unit) == [
             ("set_rfid_enable", {"index": 0, "enable": False}),
@@ -1672,7 +1672,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         unit.printer.afc.lanes["lane1"].material = ""
         self._field(monkeypatch, [])                     # never a tag
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert unit.printer.afc.lanes["lane1"].material == "PLA"
         assert unit.printer.logger.messages[-1] == (
             "info", "ACE2 RFID: lane1 has no readable tag; AFC defaults applied "
@@ -1683,7 +1683,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         lane = unit.printer.afc.lanes["lane1"]
         self._field(monkeypatch, [])
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(lane, ctx)
+        reader._stage_probe_begin(lane, ctx, "callback")
         assert unit._assist_suppressed == {0, 1}         # stopped and held off on both
         assert unit._feed_assist_active == set()
         assert reader._assist_slots == (0, 1)
@@ -1707,7 +1707,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "beef"])       # sibling first, then our tag
         tags = Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane3"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane3"], ctx, "callback")
         assert ctx["done"] is True
         assert reader._slot_uid == {2: "beef", 3: "cafe"}   # ours, not the sibling's
         assert tags.calls[0]["is_excluded"]("cafe") is True
@@ -1722,7 +1722,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         motion.empty_slots = {0}                         # spool pulled mid-scan
         self._field(monkeypatch, [])
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         # 0.1s poll plus two 0.15s confirmation polls at 25 mm/s
         assert ctx == {"active": True, "done": False, "initial": 500.0, "removed": True,
                        "fed": pytest.approx(10.0)}
@@ -1736,7 +1736,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         # the three reads at rest miss; one after a re-center retract succeeds
         Ace2RfidTagScript(monkeypatch, None, None, None, self._decoded("beef"))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx["done"] is True
         assert ctx["fed"] == 0.0                         # 2.5mm fed less the 3mm retract
         assert ace2_rfid_sent(unit)[-4:] == [
@@ -1755,7 +1755,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         Ace2RfidTagScript(monkeypatch, {"uid": "aa", "tag_type": "MifareClassic1k",
                                         "filament": None})
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx == {"active": True, "done": False, "initial": 500.0, "fed": 0.0}
         assert reader._slot_uid == {}
         unwinds = [c for c in unit._ace.commands if c[0] == "unwind_filament"]
@@ -1768,7 +1768,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         reader, unit = ace2_rfid_rig(dict(self.STAGE, lane_slot_map="lane1:0"),
                                      lanes=["lane1", "laneX"])
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["laneX"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["laneX"], ctx, "callback")
         assert ctx == {"active": False, "done": False, "initial": 500.0}
         assert unit._ace.commands == []
         assert unit.printer.logger.messages == []
@@ -1777,7 +1777,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         reader, unit = ace2_rfid_rig(dict(self.STAGE, lane_slot_map="lane1:0",
                                           stage_read=False), lanes=["lane1"])
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert ctx == {"active": False, "done": False, "initial": 500.0}
         assert unit._ace.commands == []
         assert unit.printer.logger.messages == []
@@ -1788,7 +1788,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "beef"])       # sibling dominates, then our tag
         Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(lane2, ctx)
+        reader._stage_probe_begin(lane2, ctx, "callback")
         assert ctx["done"] is True
         assert reader._slot_uid == {2: "beef", 3: "cafe"}
         assert reader._sister_retracted == (3, 75.0, 100.0)
@@ -1816,7 +1816,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "cafe", "cafe"])
         Ace2RfidTagScript(monkeypatch, None)
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx, "callback")
         unwinds = [c for c in unit._ace.commands if c[0] == "unwind_filament"]
         assert unwinds == [("unwind_filament", {"index": 3, "length": 75.0, "speed": 100.0,
                                                 "mode": "normal"})]   # once per stage
@@ -1846,7 +1846,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "cafe"])
         Ace2RfidTagScript(monkeypatch, None)
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx, "callback")
         assert [c for c in unit._ace.commands if c[0] == "unwind_filament"] == []
         assert motion.pos(3) == 0.0
         assert reader._sister_retracted is None
@@ -1871,7 +1871,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "cafe", "cafe"])
         Ace2RfidTagScript(monkeypatch, None)
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx, "callback")
         assert [c for c in unit._ace.commands if c[0] == "unwind_filament"] == []
         assert unit.printer.gcode.messages == [self.HINT]   # once
         assert unit.printer.logger.messages == ace2_rfid_assist_off(2, 3) + [
@@ -1887,7 +1887,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "cafe", "cafe", "cafe"])   # only the sibling
         tags = Ace2RfidTagScript(monkeypatch, self._decoded("cafe"))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx, "callback")
         assert ctx["done"] is False                      # sibling tag not assigned
         assert reader._slot_uid == {}
         assert tags.slots == []                          # never even read at rest
@@ -1907,7 +1907,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         Ace2RfidTagScript(monkeypatch, None)
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
         start = unit.printer.reactor.monotonic()
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx, "callback")
         feed_time = 560.0 / min(float(reader.stage_scan_speed), 90.0)
         assert ctx["done"] is False
         assert motion.pos(2) == 560.0
@@ -1922,7 +1922,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "cafe", ("cafe",), ("cafe", "beef")])
         tags = Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx, "callback")
         assert ctx["done"] is True
         assert reader._slot_uid == {2: "beef"}
         assert unit.printer.gcode.messages == [ace2_rfid_read_out("lane2", "beef")]
@@ -1933,7 +1933,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["cafe", "cafe", "beef"])   # sibling, then our own
         tags = Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane2"], ctx, "callback")
         assert ctx["done"] is True
         assert reader._slot_uid == {2: "beef"}
         assert tags.calls[0]["is_excluded"]("cafe") is True   # the baseline is excluded
@@ -1950,7 +1950,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         self._field(monkeypatch, ["beef"])
         Ace2RfidTagScript(monkeypatch, self._decoded("beef"))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(lane, ctx)
+        reader._stage_probe_begin(lane, ctx, "callback")
         assert ctx["done"] is True
         assert lane.material == "PLA"
         assert unit.printer.gcode.messages == [ace2_rfid_read_out("lane1", "beef")]
@@ -1962,7 +1962,7 @@ class TestAFCACE2RFIDStageProbeBegin:
         unit._ace.set_reply("stop_feed_assist", lambda params: (
             RuntimeError("assist wedged") if params["index"] == 1 else {}))
         ctx: Dict[str, Any] = {"active": False, "done": False, "initial": 500.0}
-        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx)
+        reader._stage_probe_begin(unit.printer.afc.lanes["lane1"], ctx, "callback")
         assert unit._assist_suppressed == {0, 1}         # held off on both all the same
         assert reader._assist_slots == (0, 1)
         logger = unit.printer.logger

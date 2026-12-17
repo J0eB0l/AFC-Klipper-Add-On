@@ -1019,6 +1019,43 @@ class TestBambuBridgeWriter:
         assert bambu_bridge.logger.messages == []
 
 
+class TestBambuBridgeDrainWrites:
+    def test_an_empty_queue_returns_at_once(self, monkeypatch):
+        reactor = FakeReactor()
+        bridge = make_bambu_bridge(monkeypatch, reactor=reactor)
+        assert bridge._drain_writes() is True
+        assert reactor.pauses == []
+
+    def test_a_queue_the_writer_empties_returns_true(self, monkeypatch):
+        reactor = FakeReactor()
+        bridge = make_bambu_bridge(monkeypatch, reactor=reactor)
+        bridge._wq.put(b"x")
+        start = reactor.now
+
+        def _writer_sends(waketime: float) -> float:
+            """
+            :param waketime: when to wake
+            :return float: the time after the pause
+            """
+            bridge._wq.get_nowait()
+            reactor.now = waketime
+            return waketime
+
+        monkeypatch.setattr(reactor, "pause", _writer_sends)
+        assert bridge._drain_writes() is True
+        assert reactor.now == pytest.approx(start + 0.005)
+        assert bridge.logger.messages == []
+
+    def test_a_queue_that_never_drains_times_out_on_the_reactor_clock(self, monkeypatch):
+        reactor = FakeReactor()
+        bridge = make_bambu_bridge(monkeypatch, reactor=reactor)
+        bridge._wq.put(b"x")
+        start = reactor.now
+        assert bridge._drain_writes(timeout=0.012) is False
+        assert reactor.pauses == pytest.approx([start + 0.005, start + 0.010, start + 0.015])
+        assert bridge.logger.messages == []
+
+
 class TestBambuBridgeStop:
     class _GonePort(FakeSerial):
         """A port whose close throws: the device is already gone."""
