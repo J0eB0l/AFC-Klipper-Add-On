@@ -2,7 +2,8 @@
 Unit tests for extras/AFC_OAMS.py
 
 Covers:
-  - OAMSStatus / OAMSOpCode: enum constants and _oams_enum_name helper
+  - OAMSStatus / OAMSOpCode: enum constants (_oams_enum_name is tested in
+    tests/lib/openams/test_openams_protocol.py)
   - RetryState: init / reset
   - AFC_OAMS.__init__: config wiring, AMSHardwareService attach + failure
   - _register_mcu_response: register_response / serial / legacy / error branches
@@ -42,7 +43,7 @@ _mcu_stub.get_printer_mcu = MagicMock()
 sys.modules.setdefault("mcu", _mcu_stub)
 
 from extras.AFC_OAMS import AFC_OAMS, RetryState, load_config_prefix
-from afc_lib.openams.protocol import OAMSStatus, OAMSOpCode, _oams_enum_name
+from afc_lib.openams.protocol import OAMSStatus, OAMSOpCode
 from tests.conftest import MockAFC, MockPrinter, MockReactor, MockLogger, MockConfig
 
 
@@ -108,7 +109,7 @@ def _make_gcmd(values=None):
     return MockGCodeCommand(params=values or {})
 
 
-# ── OAMSStatus / OAMSOpCode / _oams_enum_name ────────────────────────────────
+# ── OAMSStatus / OAMSOpCode ───────────────────────────────────────────────────
 
 class TestEnums:
     def test_oams_status_values(self):
@@ -129,15 +130,6 @@ class TestEnums:
         assert OAMSOpCode.NO_SPOOL_IN_BAY == 4
         assert OAMSOpCode.ERROR_KLIPPER_CALL == 5
         assert OAMSOpCode.CANCEL == 6
-
-    def test_enum_name_known_value(self):
-        assert _oams_enum_name(OAMSStatus, 5, "action") == "stopped"
-
-    def test_enum_name_known_value_with_underscore(self):
-        assert _oams_enum_name(OAMSOpCode, 4, "code") == "no spool in bay"
-
-    def test_enum_name_unknown_value_falls_back(self):
-        assert _oams_enum_name(OAMSStatus, 999, "action") == "action 999"
 
 
 # ── RetryState ────────────────────────────────────────────────────────────────

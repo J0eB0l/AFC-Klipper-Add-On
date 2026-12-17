@@ -640,6 +640,82 @@ def rfidw_command_setup(monkeypatch: pytest.MonkeyPatch, run_name: str,
     return printer, target, runs
 
 
+class TestRfidWriteTargetInit:
+    def test_keeps_every_hook_it_is_given(self):
+        unit = RfidwUnit()
+
+        def hooks(tag: str) -> Callable[..., Any]:
+            def hook(*args: Any) -> str:
+                return tag
+            return hook
+
+        given = {name: hooks(name) for name in (
+            "open_link", "prepare", "release", "write_payload", "stage", "unstage", "exclude",
+            "stage_around", "serves")}
+        target = RfidWriteTarget("bt:reader0", "BoxTurtle reader0", unit, threaded=True,
+                                 **given)
+        assert (target.name, target.label, target.unit) == ("bt:reader0", "BoxTurtle reader0",
+                                                            unit)
+        assert target.threaded is True
+        for name, hook in given.items():
+            assert getattr(target, name) is hook
+
+    def test_defaults_power_the_reader_and_leave_the_rest_unset(self):
+        open_link = RfidwLink
+        target = RfidWriteTarget("bt:reader0", "BoxTurtle reader0", RfidwUnit(), open_link)
+        assert target.open_link is open_link
+        assert target.prepare is rfid_write_mod._default_prepare
+        assert target.release is rfid_write_mod._default_release
+        assert target.threaded is False
+        assert (target.write_payload, target.stage, target.unstage, target.exclude,
+                target.stage_around, target.serves) == (None, None, None, None, None, None)
+
+
+class TestDefaultPrepare:
+    def test_a_powerable_link_is_powered_on(self):
+        link = RfidwLink(powerable=True)
+        assert rfid_write_mod._default_prepare(link) is None
+        assert link.events == [("power", True)]
+
+    def test_a_link_without_power_control_is_left_alone(self):
+        link = RfidwLink(powerable=False)
+        assert rfid_write_mod._default_prepare(link) is None
+        assert link.events == []
+        assert not hasattr(link, "reader_power")
+
+
+class TestServes:
+    @staticmethod
+    def _target(serves: Callable[[str], Any]) -> RfidWriteTarget:
+        return RfidWriteTarget("bt:reader0", "BoxTurtle reader0", RfidwUnit(), RfidwLink,
+                               serves=serves)
+
+    def test_the_units_answer_as_a_bool(self):
+        assert rfid_write_mod._serves(self._target(lambda lane: lane == "lane1"),
+                                      "lane1") is True
+        assert rfid_write_mod._serves(self._target(lambda lane: ["x"]), "lane2") is True
+        assert rfid_write_mod._serves(self._target(lambda lane: 0), "lane2") is False
+
+    def test_a_failing_check_says_no(self):
+        def broken(lane: str) -> bool:
+            raise KeyError(lane)
+
+        assert rfid_write_mod._serves(self._target(broken), "lane1") is False
+
+
+class TestReadKeys:
+    def test_takes_each_key_off_the_unit(self):
+        unit = RfidwUnit(bambu_master_key=b"\x01", creality_key=b"\x02",
+                         creality_encryption_key=b"\x03")
+        assert rfid_write_mod._read_keys(unit) == {
+            "bambu_master_key": b"\x01", "creality_key": b"\x02",
+            "creality_encryption_key": b"\x03"}
+
+    def test_a_unit_without_keys_reads_none(self):
+        assert rfid_write_mod._read_keys(RfidwUnit()) == {
+            "bambu_master_key": None, "creality_key": None, "creality_encryption_key": None}
+
+
 class TestDefaultRelease:
     def test_a_powerable_link_is_powered_off(self):
         link = RfidwLink(powerable=True)
@@ -962,7 +1038,7 @@ class TestSpoolFields:
         assert self._fields({"filament": None, "initial_weight": 250}) == (
             {"spool_id": 3, "weight_g": 250}, "spool 3")
 
-    def test_a_hash_and_alpha_on_the_colour_are_dropped(self):
+    def test_a_hash_and_alpha_on_the_color_are_dropped(self):
         assert self._fields({"filament": {"color_hex": "#0A0B0CFF"}}) == (
             {"spool_id": 3, "color_argb": 0xFF0A0B0C}, "spool 3")
 
@@ -2130,7 +2206,7 @@ class TestFmtTag:
             "density: 1.24", "hotend min: 190", "hotend max: 230", "bed: 60",
             "spool id: 136", "colour: #0A0B0C"])
 
-    def test_empty_values_and_a_zero_colour_are_skipped(self):
+    def test_empty_values_and_a_zero_color_are_skipped(self):
         fil = {"manufacturer": "", "type": "PETG", "sku": None, "weight_g": 0,
                "color_argb": 0}
         tag = {"uid": "04ab", "tag_type": "MifareUltralight", "filament": fil}
@@ -2209,14 +2285,14 @@ class TestOverridesFrom:
         assert gcmd.error.call_args_list == []
         assert gcmd.respond_info.call_args_list == []
 
-    def test_a_colour_gets_an_opaque_alpha(self):
+    def test_a_color_gets_an_opaque_alpha(self):
         gcmd = rfidw_gcmd(COLOR="#00ff80")
         assert rfid_write_mod._overrides_from(gcmd, "AFC_RFID_WRITE") == {
             "color_argb": 0xFF00FF80}
         assert gcmd.error.call_args_list == []
         assert gcmd.respond_info.call_args_list == []
 
-    def test_a_bad_colour_is_a_command_error(self):
+    def test_a_bad_color_is_a_command_error(self):
         gcmd = rfidw_gcmd(COLOR="#zz1122")
         with pytest.raises(CommandError) as exc:
             rfid_write_mod._overrides_from(gcmd, "AFC_RFID_WRITE")
@@ -2225,7 +2301,7 @@ class TestOverridesFrom:
             call("AFC_RFID_WRITE: COLOR=zz1122 is not hex RRGGBB")]
         assert gcmd.respond_info.call_args_list == []
 
-    def test_a_bad_colour_is_reported_under_the_calling_command(self):
+    def test_a_bad_color_is_reported_under_the_calling_command(self):
         gcmd = rfidw_gcmd(COLOR="zz")
         with pytest.raises(CommandError) as exc:
             rfid_write_mod._overrides_from(gcmd, "AFC_RFID_ENROLL")
@@ -2468,7 +2544,7 @@ class TestCmdAFCRFIDWrite:
         msg, _gcmd = self._refused(MockPrinter(), TYPE="PLA")
         assert msg == f"AFC_RFID_WRITE: {RFIDW_NO_READERS}"
 
-    def test_a_bad_colour_is_reported_under_write(self, monkeypatch):
+    def test_a_bad_color_is_reported_under_write(self, monkeypatch):
         printer, _target, runs = self._setup(monkeypatch)
         msg, _gcmd = self._refused(printer, READER="bt:reader0", COLOR="zz")
         assert msg == "AFC_RFID_WRITE: COLOR=zz is not hex RRGGBB"
@@ -3035,7 +3111,7 @@ class TestCmdAFCRFIDEnroll:
     def test_no_reader_is_a_command_error(self):
         assert self._refused(MockPrinter()) == f"AFC_RFID_ENROLL: {RFIDW_NO_READERS}"
 
-    def test_a_bad_colour_is_reported_under_enroll(self, monkeypatch):
+    def test_a_bad_color_is_reported_under_enroll(self, monkeypatch):
         printer, _target, runs = self._setup(monkeypatch)
         assert self._refused(printer, READER="bt:reader0", COLOR="zz") == (
             "AFC_RFID_ENROLL: COLOR=zz is not hex RRGGBB")

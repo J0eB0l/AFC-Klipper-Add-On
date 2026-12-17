@@ -1767,6 +1767,13 @@ class TestAFCautocalFetchKAsync:
         assert cal.logger.messages == [
             ("debug", "AFC autocal: applied K=0.040000 for lane1 on extruder")]
 
+    def test_lane_without_spool(self, autocal_threads):
+        cal = make_autocal({"apply_stored_k": True}, calibrator=True, ready=True)
+        cal.printer.objects["filament_parameters"] = AutocalFilamentParameters(0.02)
+        cal._fetch_k_async(add_autocal_lane(cal, "lane1", None, tool_loaded=True), "callback")
+        assert autocal_threads.started == []
+        assert cal.printer.objects["flow_calibrator"].applied[-1][1] == 0.02
+
 
 class TestAFCautocalKApplied:
     def test_clears_inflight_even_when_lane_gone(self):
@@ -1847,6 +1854,23 @@ class TestAFCautocalKApplied:
         cal._k_applied("lane1", 5, 0.04, "callback")
         assert cal._lane_flow_k == {"lane1": (5, 0.04)}
         assert cal.logger.messages == [("warning", "AFC_autocal: K apply error: z")]
+
+    def test_spool_without_k(self):
+        cal = make_autocal({"apply_stored_k": True}, calibrator=True, ready=True)
+        cal.printer.objects["filament_parameters"] = AutocalFilamentParameters(0.02)
+        add_autocal_lane(cal, "lane1", 5, tool_loaded=True)
+        cal._k_applied("lane1", 5, None, "callback")
+        assert cal.printer.objects["flow_calibrator"].applied[-1][1] == 0.02
+        assert cal._lane_flow_k == {}
+
+    def test_spool_with_k_gets_its_own(self):
+        cal = make_autocal({"apply_stored_k": True}, calibrator=True, ready=True)
+        params = AutocalFilamentParameters(0.02)
+        cal.printer.objects["filament_parameters"] = params
+        add_autocal_lane(cal, "lane1", 5, tool_loaded=True)
+        cal._k_applied("lane1", 5, 0.04, "callback")
+        assert [k for _, k in cal.printer.objects["flow_calibrator"].applied] == [0.04]
+        assert params.lookups == []
 
 
 class TestAFCautocalExtruderLoadInFlight:
@@ -2501,6 +2525,98 @@ class TestAFCautocalCmdCalibrateLaneFlowK:
             ("info", "lane1: flow K 0.0700 stored")]
 
 
+class TestAFCautocalPutK:
+    def test_u1_sets_it_on_the_active_extruder(self):
+        cal = make_autocal(calibrator=True, ready=True, toolhead="extruder1")
+        stepper = add_autocal_stepper(cal, "extruder1")
+        flow = cal.printer.objects["flow_calibrator"]
+        toolhead = cal.printer.objects["toolhead"]
+        assert cal._put_k("lane1", 0.0325, "default K") == (
+            "AFC autocal: applied default K=0.032500 for lane1 on extruder1")
+        assert flow.applied == [(toolhead.extruder, 0.0325)]
+        assert flow._current_k == {"extruder1": 0.0325}
+        assert stepper.applied == []
+        assert cal._managed_extruders == set()
+        assert cal.logger.messages == [
+            ("debug", "AFC autocal: applied default K=0.032500 for lane1 on extruder1")]
+
+    def test_consumer_sets_it_on_the_stepper(self):
+        cal = make_autocal(ready=True)
+        stepper = add_autocal_stepper(cal, "extruder", smooth_time=0.02)
+        assert cal._put_k("lane1", 0.045) == (
+            "AFC autocal: applied K=0.045000 for lane1 on extruder")
+        assert stepper.applied == [(0.045, 0.02)]
+        assert cal._managed_extruders == {"extruder"}
+        assert cal.logger.messages == [
+            ("debug", "AFC autocal: applied K=0.045000 for lane1 on extruder")]
+
+
+class TestAFCautocalApplyKStepper:
+    def test_lanes_own_extruder_with_its_configured_smooth_time(self):
+        cal = make_autocal(ready=True)
+        default = add_autocal_stepper(cal, "extruder")
+        own = add_autocal_stepper(cal, "extruder2", smooth_time=0.03, config_smooth_time=0.015)
+        add_autocal_lane(cal, "lane1", 5, extruder="extruder2")
+        assert cal._apply_k_stepper("lane1", 0.05, "default K") == (
+            "AFC autocal: applied default K=0.050000 for lane1 on extruder2")
+        assert own.applied == [(0.05, 0.015)]
+        assert default.applied == []
+        assert cal._managed_extruders == {"extruder2"}
+        assert cal.logger.messages == [
+            ("debug", "AFC autocal: applied default K=0.050000 for lane1 on extruder2")]
+
+    def test_live_smooth_time_without_a_configured_one(self):
+        cal = make_autocal(ready=True)
+        stepper = add_autocal_stepper(cal, "extruder", smooth_time=0.025)
+        add_autocal_lane(cal, "lane1", 5)
+        assert cal._apply_k_stepper("lane1", 0.04) == (
+            "AFC autocal: applied K=0.040000 for lane1 on extruder")
+        assert stepper.applied == [(0.04, 0.025)]
+
+    def test_before_ready_uses_the_default_extruder(self):
+        # No AFC core yet: the lane's own extruder cannot be looked up.
+        cal = make_autocal()
+        add_autocal_lane(cal, "lane1", 5, extruder="extruder1")
+        own = add_autocal_stepper(cal, "extruder1")
+        default = add_autocal_stepper(cal, "extruder")
+        cal._apply_k_stepper("lane1", 0.04)
+        assert default.applied == [(0.04, 0.04)]
+        assert own.applied == []
+        assert cal._managed_extruders == {"extruder"}
+
+    def test_unknown_lane_uses_the_default_extruder(self):
+        cal = make_autocal(ready=True)
+        own = add_autocal_stepper(cal, "extruder1")
+        default = add_autocal_stepper(cal, "extruder")
+        assert cal._apply_k_stepper("lane9", 0.04) == (
+            "AFC autocal: applied K=0.040000 for lane9 on extruder")
+        assert default.applied == [(0.04, 0.04)]
+        assert own.applied == []
+
+    def test_lane_without_extruder_uses_the_default_extruder(self):
+        cal = make_autocal(ready=True)
+        add_autocal_lane(cal, "lane1", 5, extruder=None)
+        default = add_autocal_stepper(cal, "extruder")
+        cal._apply_k_stepper("lane1", 0.04)
+        assert default.applied == [(0.04, 0.04)]
+
+    def test_extruder_not_found_warns(self):
+        cal = make_autocal(ready=True)
+        add_autocal_lane(cal, "lane1", 5, extruder="gone")
+        assert cal._apply_k_stepper("lane1", 0.04) is None
+        assert cal._managed_extruders == set()
+        assert cal.logger.messages == [("warning", "AFC autocal: extruder gone not found")]
+
+    def test_extruder_without_stepper_warns(self):
+        cal = make_autocal(ready=True)
+        cal.printer.objects["extruder"] = AutocalPrinterExtruder(None)
+        add_autocal_lane(cal, "lane1", 5)
+        assert cal._apply_k_stepper("lane1", 0.04) is None
+        assert cal._managed_extruders == set()
+        assert cal.logger.messages == [
+            ("warning", "AFC autocal: extruder extruder has no extruder_stepper")]
+
+
 class TestAFCautocalDefaultK:
     def test_u1_reads_its_filament_table(self):
         cal = make_autocal(calibrator=True, ready=True)
@@ -2578,32 +2694,6 @@ class TestAFCautocalApplyDefaultK:
         assert cal._apply_default_k(add_autocal_lane(cal, "lane1", None)) is None
         assert cal.logger.messages == [
             ("warning", "AFC autocal: no default K for lane1: 'NoneType' object is not callable")]
-
-
-class TestAFCautocalDefaultKOnLoad:
-    def test_lane_without_spool(self, autocal_threads):
-        cal = make_autocal({"apply_stored_k": True}, calibrator=True, ready=True)
-        cal.printer.objects["filament_parameters"] = AutocalFilamentParameters(0.02)
-        cal._fetch_k_async(add_autocal_lane(cal, "lane1", None, tool_loaded=True), "callback")
-        assert autocal_threads.started == []
-        assert cal.printer.objects["flow_calibrator"].applied[-1][1] == 0.02
-
-    def test_spool_without_k(self):
-        cal = make_autocal({"apply_stored_k": True}, calibrator=True, ready=True)
-        cal.printer.objects["filament_parameters"] = AutocalFilamentParameters(0.02)
-        add_autocal_lane(cal, "lane1", 5, tool_loaded=True)
-        cal._k_applied("lane1", 5, None, "callback")
-        assert cal.printer.objects["flow_calibrator"].applied[-1][1] == 0.02
-        assert cal._lane_flow_k == {}
-
-    def test_spool_with_k_gets_its_own(self):
-        cal = make_autocal({"apply_stored_k": True}, calibrator=True, ready=True)
-        params = AutocalFilamentParameters(0.02)
-        cal.printer.objects["filament_parameters"] = params
-        add_autocal_lane(cal, "lane1", 5, tool_loaded=True)
-        cal._k_applied("lane1", 5, 0.04, "callback")
-        assert [k for _, k in cal.printer.objects["flow_calibrator"].applied] == [0.04]
-        assert params.lookups == []
 
 
 class TestLoadConfig:

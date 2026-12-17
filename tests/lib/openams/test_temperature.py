@@ -93,7 +93,7 @@ def _i2c_read_response(*byte_pairs):
 
 # ── __init__ ──────────────────────────────────────────────────────────────────
 
-class TestInit:
+class TestTemperatureOAMSInit:
     def _config(self, values=None):
         afc = MockAFC()
         printer = MockPrinter(afc=afc)
@@ -181,7 +181,8 @@ class TestInit:
     def test_invalid_temp_resolution_raises(self):
         config, printer = self._config(values={"temp_resolution": 12})
         with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError,
+                               match=r"^Invalid temperature resolution, valid: 14, 11$"):
                 TemperatureOAMS(config)
 
     def test_default_humidity_resolution_is_14(self):
@@ -199,7 +200,8 @@ class TestInit:
     def test_invalid_humidity_resolution_raises(self):
         config, printer = self._config(values={"humidity_resolution": 9})
         with patch("afc_lib.openams.temperature.bus.MCU_I2C_from_config", MagicMock()):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError,
+                               match=r"^Invalid humidity resolution, valid: 14, 11, 8$"):
                 TemperatureOAMS(config)
 
     def test_temp_offset_and_humidity_offset(self):
@@ -236,7 +238,7 @@ class TestInit:
 
 # ── handle_connect ────────────────────────────────────────────────────────────
 
-class TestHandleConnect:
+class TestTemperatureOAMSHandleConnect:
     def test_calls_init_device(self):
         sensor = _make_sensor()
         sensor._init_device = MagicMock()
@@ -255,27 +257,31 @@ class TestHandleConnect:
 
 # ── setup_minmax / setup_callback / get_report_time_delta ────────────────────
 
-class TestSimpleAccessors:
-    def test_setup_minmax_sets_bounds(self):
+class TestTemperatureOAMSSetupMinmax:
+    def test_sets_bounds(self):
         sensor = _make_sensor()
         sensor.setup_minmax(10, 90)
         assert sensor.min_temp == 10
         assert sensor.max_temp == 90
 
-    def test_setup_callback_sets_callback(self):
+
+class TestTemperatureOAMSSetupCallback:
+    def test_sets_callback(self):
         sensor = _make_sensor()
         cb = MagicMock()
         sensor.setup_callback(cb)
         assert sensor._callback is cb
 
-    def test_get_report_time_delta_returns_report_time(self):
+
+class TestTemperatureOAMSGetReportTimeDelta:
+    def test_returns_report_time(self):
         sensor = _make_sensor(report_time=7)
         assert sensor.get_report_time_delta() == 7
 
 
 # ── _read_register_16 ─────────────────────────────────────────────────────────
 
-class TestReadRegister16:
+class TestTemperatureOAMSReadRegister16:
     def test_combines_high_and_low_byte(self):
         sensor = _make_sensor()
         sensor.i2c.i2c_read.return_value = {"response": bytearray([0x12, 0x34])}
@@ -291,7 +297,7 @@ class TestReadRegister16:
 
 # ── _init_device ──────────────────────────────────────────────────────────────
 
-class TestInitDevice:
+class TestTemperatureOAMSInitDevice:
     def test_sends_measurement_mode_config_first(self):
         sensor = _make_sensor()
         sensor.i2c.i2c_read.return_value = {"response": bytearray([0x00, 0x00])}
@@ -345,7 +351,7 @@ class TestInitDevice:
 
 # ── _set_resolution / _set_config_bit ────────────────────────────────────────
 
-class TestSetResolution:
+class TestTemperatureOAMSSetResolution:
     def test_preserves_bits_outside_mask(self):
         sensor = _make_sensor()
         # existing config has an unrelated bit (0x0800) set
@@ -364,7 +370,7 @@ class TestSetResolution:
         assert sensor.reactor.pause.call_count == 2
 
 
-class TestSetConfigBit:
+class TestTemperatureOAMSSetConfigBit:
     def test_enable_true_sets_bit(self):
         sensor = _make_sensor()
         sensor.i2c.i2c_read.return_value = {"response": bytearray([0x00, 0x00])}
@@ -387,7 +393,7 @@ class TestSetConfigBit:
 
 # ── _read_temp / _read_humidity ──────────────────────────────────────────────
 
-class TestReadTemp:
+class TestTemperatureOAMSReadTemp:
     def test_success_converts_raw_to_celsius(self):
         sensor = _make_sensor()
         # raw = 0x8000 (32768) -> (32768/65536)*165 - 40 = 42.5
@@ -417,7 +423,7 @@ class TestReadTemp:
         assert sensor.i2c.i2c_write.call_args_list[0][0][0] == [TEMP_REG]
 
 
-class TestReadHumidity:
+class TestTemperatureOAMSReadHumidity:
     def test_success_converts_raw_to_percent(self):
         sensor = _make_sensor()
         # raw = 0x8000 -> (32768/65536)*100 = 50.0
@@ -449,7 +455,7 @@ class TestReadHumidity:
 
 # ── _sample ───────────────────────────────────────────────────────────────────
 
-class TestSample:
+class TestTemperatureOAMSSample:
     def test_not_init_sent_reschedules_without_reading(self):
         sensor = _make_sensor(init_sent=False, report_time=5)
         sensor._read_temp = MagicMock()
@@ -489,8 +495,11 @@ class TestSample:
 
         sensor._sample(100.0)
 
-        sensor.printer.invoke_shutdown.assert_called_once()
-    
+        # The message joins min_temp and max_temp with no separator.
+        sensor.printer.invoke_shutdown.assert_called_once_with(
+            "temperature_oams oams1: 150.0 outside range "
+            "0.0100.0")
+
     def test_temp_below_min_invokes_shutdown(self):
         sensor = _make_sensor(init_sent=True)
         sensor._read_temp = MagicMock(return_value=(-10.0, True))
@@ -501,7 +510,9 @@ class TestSample:
 
         sensor._sample(100.0)
 
-        sensor.printer.invoke_shutdown.assert_called_once()
+        sensor.printer.invoke_shutdown.assert_called_once_with(
+            "temperature_oams oams1: -10.0 outside range "
+            "0.0100.0")
 
     def test_temp_fail_humi_ok_uses_last_good_temp_no_shutdown_check(self):
         sensor = _make_sensor(init_sent=True)
@@ -606,7 +617,7 @@ class TestSample:
 
 # ── get_status ────────────────────────────────────────────────────────────────
 
-class TestGetStatus:
+class TestTemperatureOAMSGetStatus:
     def test_rounds_temperature_and_humidity(self):
         sensor = _make_sensor()
         sensor.temp = 21.23456

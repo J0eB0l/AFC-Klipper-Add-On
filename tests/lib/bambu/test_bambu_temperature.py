@@ -282,6 +282,18 @@ class TestTemperatureBambuHandleReady:
         assert bambu_temp_log.record_tuples == []
 
 
+class TestTemperatureBambuStart:
+    def test_schedules_the_sample_timer_now(self, bambu_temp_log):
+        # A claimed spare's sensor, made after ready, starts itself.
+        unit = BambuTempUnit({"humidity": 30.0})
+        sensor = build_temperature_bambu(units={"Bambu_AMS_1": unit})
+        sensor.start()
+        assert sensor.printer.reactor.updates == [(sensor.sample_timer, 0.0)]
+        assert sensor.sample_timer.waketime == 0.0
+        assert unit.eventtimes == []
+        assert bambu_temp_log.record_tuples == []
+
+
 class TestTemperatureBambuSetupMinmax:
     def test_stores_the_range(self, bambu_temp_log):
         sensor = build_temperature_bambu()

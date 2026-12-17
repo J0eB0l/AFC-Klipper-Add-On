@@ -663,6 +663,13 @@ class TestAbort:
         assert str(raised.value) == "a print is active"
 
 
+class TestMcIdForIndex:
+    @pytest.mark.parametrize("idx, addr", [(0, 0), (3, 3), (4, 0x80), (5, 0x81), ("2", 2),
+                                           (-1, 0), (131, 0xFF), (132, 0x00)])
+    def test_the_bus_address_of_a_chain_index(self, idx, addr) -> None:
+        assert ams_flash.mc_id_for_index(idx) == addr
+
+
 class TestDeviceOf:
     """device_of: the bus device a unit id is addressed through."""
 
@@ -1227,6 +1234,24 @@ class TestImageFromFile:
         assert str(raised.value) == "it holds 0 images for this unit (no AMS images)"
 
 
+class TestCrc8:
+    @pytest.mark.parametrize("data", [b"", b"\x3d\x00\x00\x00\x10\x00", bytes(range(64))])
+    def test_matches_the_reference(self, data) -> None:
+        assert ams_flash.crc8(data) == _crc8(data)
+
+    def test_no_bytes_leave_the_start_value(self) -> None:
+        assert ams_flash.crc8(b"") == 0x66
+
+
+class TestCrc16:
+    @pytest.mark.parametrize("data", [b"", b"\x3d\x00\x00\x00", bytes(range(64))])
+    def test_matches_the_reference(self, data) -> None:
+        assert ams_flash.crc16(data) == _crc16(data)
+
+    def test_no_bytes_leave_the_start_value(self) -> None:
+        assert ams_flash.crc16(b"") == 0x913D
+
+
 class TestBuildCmd1:
     """build_cmd1: the enter-loader poke, addressed per model."""
 
@@ -1271,6 +1296,18 @@ class TestBuildCmd1:
         assert int.from_bytes(frame[47:49], "little") == _crc16(frame[:47])
 
 
+class TestWrap:
+    def test_a_frame_around_the_body(self) -> None:
+        body = bytes(range(10))
+        assert ams_flash.wrap(0x00, 0x1234, body) == _frame(body, 0x1234)
+
+    def test_the_class_byte_is_kept(self) -> None:
+        frame = ams_flash.wrap(0x05, 1, b"\x01\x02")
+        head = bytes((0x3D, 0x05, 0x01, 0x00, 11, 0x00))
+        assert frame[:7] == head + bytes((_crc8(head),))
+        assert frame[-2:] == _crc16(frame[:-2]).to_bytes(2, "little")
+
+
 class TestLoaderTargetOf:
     """loader_target_of: the (device, AMS id) a packed image's frames are for."""
 
@@ -1306,6 +1343,329 @@ class TestPlan:
             _frame(b"\x01\x02\x03", 0x01FF), _frame(b"\x04\x05", 0x0200), _frame(b"\x06", 0x0201)]
 
 
+class TestFrames:
+    def test_every_whole_frame_in_order(self) -> None:
+        one, two = _frame(b"\x01\x02\x03", 1), _frame(b"\x04", 2)
+        assert ams_flash.frames(b"\x00\x3d" + one + b"\xff" + two) == [one, two]
+
+    def test_a_frame_with_a_bad_crc16_is_skipped(self) -> None:
+        bad = bytearray(_frame(b"\x01\x02\x03"))
+        bad[-1] ^= 0xFF
+        good = _frame(b"\x04", 2)
+        assert ams_flash.frames(bytes(bad) + good) == [good]
+
+    def test_a_frame_cut_short_is_skipped(self) -> None:
+        assert ams_flash.frames(_frame(b"\x01\x02\x03")[:-1]) == []
+
+    def test_a_length_too_short_for_a_frame_is_skipped(self) -> None:
+        head = bytes((0x3D, 0x00, 0x00, 0x00, 0x08, 0x00))
+        assert ams_flash.frames(head + bytes((_crc8(head),)) + b"\x00\x00") == []
+
+    def test_too_few_bytes_for_a_head(self) -> None:
+        assert ams_flash.frames(b"\x3d\x00\x00") == []
+
+
+class _AmsFlashSock:
+    """
+    A TCP socket to the bridge: recv() answers from `script` (bytes, or an exception to raise),
+    and every other call is kept.
+    """
+
+    def __init__(self, script: Optional[List[Any]] = None,
+                 send_error: Optional[BaseException] = None,
+                 close_error: Optional[BaseException] = None) -> None:
+        self.script = list(script or [])
+        self.send_error = send_error
+        self.close_error = close_error
+        self.timeouts: List[float] = []
+        self.sent: List[bytes] = []
+        self.closed = 0
+
+    def settimeout(self, value: float) -> None:
+        self.timeouts.append(value)
+
+    def recv(self, size: int) -> bytes:
+        return _raised(self.script.pop(0))
+
+    def sendall(self, data: bytes) -> None:
+        if self.send_error is not None:
+            raise self.send_error
+        self.sent.append(data)
+
+    def close(self) -> None:
+        self.closed += 1
+        if self.close_error is not None:
+            raise self.close_error
+
+
+def _tcp_link(monkeypatch: pytest.MonkeyPatch, sock: _AmsFlashSock,
+              target: str = "tcp://bridge.invalid:9000", timeout: float = 1.0
+              ) -> Tuple[Any, List[Tuple[Any, ...]]]:
+    """A real Link over `sock`; the connects it made are returned beside it."""
+    connects: List[Tuple[Any, ...]] = []
+
+    def connect(address: Tuple[str, int], timeout: float) -> _AmsFlashSock:
+        connects.append((address, timeout))
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    return ams_flash.Link(target, timeout=timeout), connects
+
+
+def _fd_open(fd: int) -> bool:
+    """Whether `fd` is an open file descriptor."""
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+class TestLinkInit:
+    """Link.__init__: a TCP or USB serial link, opened at once."""
+
+    def test_a_tcp_target_connects(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sock = _AmsFlashSock()
+        link, connects = _tcp_link(monkeypatch, sock, timeout=0.5)
+        assert (link.target, link.tcp, link.timeout) == ("tcp://bridge.invalid:9000", True, 0.5)
+        assert connects == [(("bridge.invalid", 9000), 5)]
+        assert link.sock is sock and sock.timeouts == [0.5]
+        assert (link.buf, link.dead) == (b"", False)
+
+    def test_a_serial_target_opens_the_port(self, ams_flash_pty: _AmsFlashPty) -> None:
+        link = ams_flash.Link(ams_flash_pty.path)
+        assert (link.target, link.tcp, link.timeout) == (ams_flash_pty.path, False, 1.0)
+        assert _fd_open(link.fd)
+        assert not hasattr(link, "sock")
+        assert (link.buf, link.dead) == (b"", False)
+        link.close()
+
+
+class TestLinkOpen:
+    """Link._open: (re)connect, with a fresh buffer."""
+
+    def test_a_tcp_target_without_a_port_uses_8888(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, connects = _tcp_link(monkeypatch, _AmsFlashSock(), target="tcp://bridge.invalid")
+        assert connects == [(("bridge.invalid", 8888), 5)]
+
+    def test_reopening_clears_the_buffer_and_the_dead_mark(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sock = _AmsFlashSock()
+        link, connects = _tcp_link(monkeypatch, sock)
+        link.buf, link.dead = b'{"half', True
+        link._open()
+        assert (link.buf, link.dead) == (b"", False)
+        assert connects == [(("bridge.invalid", 9000), 5)] * 2
+        assert sock.timeouts == [1.0, 1.0]
+
+    def test_the_serial_port_is_raw_local_and_exclusive(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        import termios
+        asked: List[Tuple[int, int]] = []
+        real_ioctl = fcntl.ioctl
+
+        def ioctl(fd: int, request: int, *args: Any) -> Any:
+            asked.append((fd, request))
+            return real_ioctl(fd, request, *args)
+
+        monkeypatch.setattr(fcntl, "ioctl", ioctl)
+        link = ams_flash.Link(ams_flash_pty.path)
+        attrs = termios.tcgetattr(link.fd)
+        assert attrs[2] & termios.CLOCAL and attrs[2] & termios.CREAD
+        assert not attrs[3] & termios.ICANON and not attrs[3] & termios.ECHO
+        assert (link.fd, termios.TIOCEXCL) in asked
+        link.close()
+
+    def test_a_port_that_will_not_be_exclusive_still_opens(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        import termios
+        asked: List[int] = []
+
+        def ioctl(fd: int, request: int, *args: Any) -> Any:
+            asked.append(request)
+            raise OSError("not allowed")
+
+        monkeypatch.setattr(fcntl, "ioctl", ioctl)
+        link = ams_flash.Link(ams_flash_pty.path)
+        assert asked == [termios.TIOCEXCL]
+        assert _fd_open(link.fd) and link.dead is False
+        link.close()
+
+    @staticmethod
+    def _closes(monkeypatch: pytest.MonkeyPatch) -> Tuple[List[int], List[int]]:
+        """Keep the descriptors the updater opens and closes."""
+        opened: List[int] = []
+        closed: List[int] = []
+        real_open, real_close = os.open, os.close
+
+        def keep_open(path: str, flags: int, *args: Any) -> int:
+            fd = real_open(path, flags, *args)
+            opened.append(fd)
+            return fd
+
+        def keep_close(fd: int) -> None:
+            closed.append(fd)
+            real_close(fd)
+
+        monkeypatch.setattr(os, "open", keep_open)
+        monkeypatch.setattr(os, "close", keep_close)
+        return opened, closed
+
+    def test_a_path_that_is_not_a_terminal_is_refused_and_closed(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        port = tmp_path / "not-a-tty"
+        port.write_bytes(b"")
+        opened, closed = self._closes(monkeypatch)
+        with pytest.raises(IOError) as raised:
+            ams_flash.Link(str(port))
+        assert str(raised.value) == (
+            f"cannot set up {port} ((25, 'Inappropriate ioctl for device'))")
+        assert len(opened) == 1 and closed == opened
+
+    def test_any_other_setup_failure_closes_the_port_and_is_raised(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        import tty
+
+        def setraw(fd: int) -> None:
+            raise ValueError("made-up failure")
+
+        monkeypatch.setattr(tty, "setraw", setraw)
+        opened, closed = self._closes(monkeypatch)
+        with pytest.raises(ValueError) as raised:
+            ams_flash.Link(ams_flash_pty.path)
+        assert str(raised.value) == "made-up failure"
+        assert len(opened) == 1 and closed == opened
+
+
+class TestLinkReopen:
+    """Link.reopen: close, then open again while the port comes back."""
+
+    def test_the_link_is_closed_and_opened_again(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock()
+        monkeypatch.setattr(ams_flash, "time", clock)
+        sock = _AmsFlashSock()
+        link, connects = _tcp_link(monkeypatch, sock)
+        link.buf, link.dead = b"stale", True
+        link.reopen()
+        assert sock.closed == 1
+        assert len(connects) == 2
+        assert (link.buf, link.dead) == (b"", False)
+        assert clock.slept == []
+
+    def test_a_port_still_away_is_tried_each_second(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock()
+        monkeypatch.setattr(ams_flash, "time", clock)
+        sock = _AmsFlashSock()
+        link, connects = _tcp_link(monkeypatch, sock)
+        failures = [OSError("gone"), OSError("gone")]
+        real_open = link._open
+
+        def flaky_open() -> None:
+            if failures:
+                raise failures.pop(0)
+            real_open()
+
+        monkeypatch.setattr(link, "_open", flaky_open)
+        link.reopen()
+        assert clock.slept == [1.0, 1.0]
+        assert len(connects) == 2 and sock.closed == 1
+
+    def test_a_port_that_never_comes_back_is_an_error(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock()
+        monkeypatch.setattr(ams_flash, "time", clock)
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock())
+
+        def gone() -> None:
+            raise OSError("no such device")
+
+        monkeypatch.setattr(link, "_open", gone)
+        with pytest.raises(IOError) as raised:
+            link.reopen(wait_s=1.0)
+        assert str(raised.value) == "could not reopen the bridge link (no such device)"
+        # Deadline 1001.25: a try at 1000.5 sleeps, the one at 1001.75 is past it.
+        assert clock.slept == [1.0]
+
+
+class TestLinkSend:
+    """Link.send: one JSON line, over TCP or the serial port."""
+
+    def test_tcp_sends_the_line(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sock = _AmsFlashSock()
+        link, _ = _tcp_link(monkeypatch, sock)
+        link.send({"cmd": "status"})
+        assert sock.sent == [b'{"cmd": "status"}\n']
+        assert link.dead is False
+
+    def test_a_tcp_write_that_times_out_leaves_the_link_alive(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock(send_error=socket.timeout("slow")))
+        with pytest.raises(IOError) as raised:
+            link.send({"cmd": "status"})
+        assert str(raised.value) == "socket write timed out (bridge not draining)"
+        assert link.dead is False
+
+    def test_a_closed_tcp_link_is_dead(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock(send_error=OSError("reset")))
+        with pytest.raises(IOError) as raised:
+            link.send({"cmd": "status"})
+        assert str(raised.value) == "bridge link closed (reset)"
+        assert link.dead is True
+
+    @staticmethod
+    def _writes(monkeypatch: pytest.MonkeyPatch, results: List[Any]) -> List[bytes]:
+        """os.write answers from `results`: a byte count to write that much, or an exception."""
+        asked: List[bytes] = []
+        real_write = os.write
+
+        def write(fd: int, data: bytes) -> int:
+            asked.append(bytes(data))
+            result = _raised(results.pop(0)) if results else len(data)
+            return real_write(fd, data[:result])
+
+        monkeypatch.setattr(os, "write", write)
+        return asked
+
+    def test_a_partial_or_blocked_serial_write_carries_on(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        link = ams_flash.Link(ams_flash_pty.path, timeout=0.05)
+        asked = self._writes(monkeypatch, [5, BlockingIOError()])
+        link.send({"cmd": "info"})
+        assert asked == [b'{"cmd": "info"}\n', b'": "info"}\n', b'": "info"}\n']
+        got = b""
+        while len(got) < 16:
+            got += os.read(ams_flash_pty.master, 100)
+        assert got == b'{"cmd": "info"}\n'
+        assert link.dead is False
+        link.close()
+
+    def test_a_closed_serial_port_is_dead(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        link = ams_flash.Link(ams_flash_pty.path, timeout=0.05)
+        self._writes(monkeypatch, [OSError("I/O error")])
+        with pytest.raises(IOError) as raised:
+            link.send({"cmd": "info"})
+        assert str(raised.value) == "bridge link closed (I/O error)"
+        assert link.dead is True
+        link.close()
+
+    def test_a_serial_port_that_never_drains_times_out(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        link = ams_flash.Link(ams_flash_pty.path, timeout=0.05)
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=5.0))
+        asked = self._writes(monkeypatch, [BlockingIOError()] * 3)
+        with pytest.raises(IOError) as raised:
+            link.send({"cmd": "info"})
+        assert str(raised.value) == "serial write timed out (bridge not draining)"
+        # The deadline is 15 s on; each look at the clock is 5 s on.
+        assert len(asked) == 3
+        assert link.dead is False
+        link.close()
+
+
 class TestLinkRead:
     """Link._read over a real pseudo-terminal."""
 
@@ -1331,6 +1691,60 @@ class TestLinkRead:
         os.write(ams_flash_pty.master, b'{"evt":"info"}\n')
         assert link._read() == b'{"evt":"info"}\n'
         assert link.dead is False
+        link.close()
+
+    def test_tcp_returns_what_arrived(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock([b'{"evt":"info"}\n']))
+        assert link._read() == b'{"evt":"info"}\n'
+        assert link.dead is False
+
+    def test_a_quiet_tcp_link_times_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock([socket.timeout("quiet")]))
+        with pytest.raises(socket.timeout):
+            link._read()
+        assert link.dead is False
+
+    def test_a_tcp_error_is_a_dead_link(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock([OSError("reset")]))
+        with pytest.raises(IOError) as raised:
+            link._read()
+        assert str(raised.value) == "bridge link closed (reset)"
+        assert link.dead is True
+
+    def test_a_tcp_link_closed_by_the_bridge_is_dead(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock([b""]))
+        with pytest.raises(IOError) as raised:
+            link._read()
+        assert str(raised.value) == "bridge link closed"
+        assert link.dead is True
+
+    def test_a_serial_read_that_would_block_is_nothing(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        link = ams_flash.Link(ams_flash_pty.path, timeout=0.05)
+        os.write(ams_flash_pty.master, b"x")
+
+        def read(fd: int, size: int) -> bytes:
+            raise BlockingIOError()
+
+        monkeypatch.setattr(os, "read", read)
+        assert link._read() == b""
+        assert link.dead is False
+        link.close()
+
+    def test_a_serial_read_error_is_a_dead_link(
+            self, ams_flash_pty: _AmsFlashPty, monkeypatch: pytest.MonkeyPatch) -> None:
+        link = ams_flash.Link(ams_flash_pty.path, timeout=0.05)
+        os.write(ams_flash_pty.master, b"x")
+
+        def read(fd: int, size: int) -> bytes:
+            raise OSError("I/O error")
+
+        monkeypatch.setattr(os, "read", read)
+        with pytest.raises(IOError) as raised:
+            link._read()
+        assert str(raised.value) == "bridge link closed (I/O error)"
+        assert link.dead is True
         link.close()
 
 
@@ -1371,6 +1785,43 @@ class TestLinkLines:
         assert next(lines) == '{"c":3}'                  # two lines from one read
         assert link.buf == b""
         link.close()
+
+    def test_a_tcp_timeout_yields_nothing_and_reads_on(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = _tcp_link(monkeypatch, _AmsFlashSock([socket.timeout("quiet"),
+                                                         b'{"a":1}\n']))
+        lines = link.lines()
+        assert next(lines) is None
+        assert next(lines) == '{"a":1}'
+        assert link.buf == b""
+
+
+class TestLinkClose:
+    """Link.close: best effort, never raises."""
+
+    def test_tcp_closes_the_socket(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sock = _AmsFlashSock()
+        link, _ = _tcp_link(monkeypatch, sock)
+        link.close()
+        assert sock.closed == 1
+
+    def test_a_socket_that_fails_to_close_is_let_go(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sock = _AmsFlashSock(close_error=OSError("already gone"))
+        link, _ = _tcp_link(monkeypatch, sock)
+        link.close()
+        assert sock.closed == 1
+
+    def test_serial_closes_the_port(self, ams_flash_pty: _AmsFlashPty) -> None:
+        link = ams_flash.Link(ams_flash_pty.path)
+        link.close()
+        assert not _fd_open(link.fd)
+
+    def test_a_port_already_closed_is_let_go(self, ams_flash_pty: _AmsFlashPty) -> None:
+        link = ams_flash.Link(ams_flash_pty.path)
+        os.close(link.fd)
+        link.close()
+        assert not _fd_open(link.fd)
 
 
 class TestOpenLink:
@@ -1420,6 +1871,142 @@ class TestOpenLink:
         assert opener["tried"] == []
 
 
+class TestAuthenticate:
+    """authenticate: the bridge's link-key handshake on a TCP link."""
+
+    KEY = "made-up-key"
+    NONCE = "00112233445566778899aabbccddeeff"
+    NONCE_LINE = b'{"evt":"auth","nonce":"00112233445566778899aabbccddeeff"}\n'
+
+    def _mac_line(self) -> bytes:
+        """The answer the bridge expects: HMAC-SHA512(key, nonce), its first 32 bytes."""
+        import hashlib
+        import hmac
+        mac = hmac.new(b"made-up-key", bytes.fromhex(self.NONCE), hashlib.sha512).digest()
+        return b'{"cmd":"auth","mac":"' + mac[:32].hex().encode() + b'"}\n'
+
+    @staticmethod
+    def _link(monkeypatch: pytest.MonkeyPatch, script: List[Any],
+              step: float = 0.25) -> Tuple[Any, _AmsFlashSock]:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=step))
+        sock = _AmsFlashSock(script)
+        link, _ = _tcp_link(monkeypatch, sock)
+        return link, sock
+
+    @pytest.mark.parametrize("key, verdict", [("", True), ("made-up-key", False)],
+                             ids=["no-key", "key"])
+    def test_a_serial_link_has_no_handshake(self, ams_flash_pty: _AmsFlashPty, key: str,
+                                            verdict: bool) -> None:
+        link = ams_flash.Link(ams_flash_pty.path)
+        assert ams_flash.authenticate(link, key) is verdict
+        link.close()
+
+    def test_a_quiet_bridge_needs_no_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, sock = self._link(monkeypatch, [socket.timeout("quiet")])
+        assert ams_flash.authenticate(link, "") is True
+        assert sock.timeouts == [1.0, 0.2] and sock.sent == []
+
+    def test_a_quiet_bridge_with_a_key_set_is_not_authenticated(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, sock = self._link(monkeypatch, [TimeoutError()] * 10, step=1.0)
+        assert ams_flash.authenticate(link, self.KEY, timeout=3.0) is False
+        assert sock.sent == []
+
+    def test_a_bridge_that_hangs_up_is_not_authenticated(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = self._link(monkeypatch, [b""])
+        assert ams_flash.authenticate(link, self.KEY) is False
+
+    def test_a_bridge_that_asks_no_nonce_keeps_its_first_line(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, sock = self._link(monkeypatch, [b'{"evt":"in', b'fo"}\n{"x"'])
+        assert ams_flash.authenticate(link, self.KEY) is True
+        assert link.buf == b'{"evt":"info"}\n{"x"'
+        assert sock.sent == []
+
+    def test_a_nonce_without_a_key_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, sock = self._link(monkeypatch, [self.NONCE_LINE])
+        assert ams_flash.authenticate(link, "") is False
+        assert sock.sent == []
+
+    def test_the_right_key_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, sock = self._link(monkeypatch, [self.NONCE_LINE, socket.timeout("slow"),
+                                              b'{"evt":"auth", "ok": 1}\n{"evt":"in'])
+        assert ams_flash.authenticate(link, self.KEY) is True
+        assert sock.sent == [self._mac_line()]
+        assert link.buf == b'{"evt":"in'
+        assert sock.timeouts == [1.0, 0.2, 1.0]
+
+    def test_a_reply_in_the_same_read_as_the_nonce_is_used(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, sock = self._link(monkeypatch, [self.NONCE_LINE + b'{"evt":"auth","ok":1}\n'])
+        assert ams_flash.authenticate(link, self.KEY) is True
+        assert sock.sent == [self._mac_line()]
+        assert link.buf == b""
+
+    def test_a_wrong_key_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, sock = self._link(monkeypatch, [self.NONCE_LINE, b'{"evt":"auth","ok":0}\n'])
+        assert ams_flash.authenticate(link, self.KEY) is False
+        assert sock.sent == [self._mac_line()]
+
+    def test_a_bridge_that_hangs_up_after_the_nonce_is_refused(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        link, _ = self._link(monkeypatch, [self.NONCE_LINE, b""])
+        assert ams_flash.authenticate(link, self.KEY) is False
+
+    def test_a_reply_cut_off_by_the_deadline_is_refused(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Half the answer, then nothing until the deadline: what came is not an "ok".
+        link, sock = self._link(monkeypatch, [self.NONCE_LINE, b'{"evt":"auth","o'] +
+                                [socket.timeout("quiet")] * 10, step=1.0)
+        assert ams_flash.authenticate(link, self.KEY, timeout=4.0) is False
+        assert link.buf == b""
+        assert sock.timeouts == [1.0, 0.2, 1.0]
+
+
+class TestAwait:
+    def test_the_first_line_naming_the_event(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock())
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        link.queue = [None, '{"evt":"other"}', '{"evt":"auth","ok":1}']
+        assert ams_flash._await(link, "auth") == '{"evt":"auth","ok":1}'
+
+    def test_none_after_the_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock(step=1.0)
+        monkeypatch.setattr(ams_flash, "time", clock)
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        assert ams_flash._await(link, "auth", timeout=3.0) is None
+        assert clock.now == 1005.0
+
+    def test_none_when_the_lines_end(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock())
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        monkeypatch.setattr(link, "lines", lambda: iter(['{"evt":"other"}']))
+        assert ams_flash._await(link, "auth") is None
+
+
+class TestAwaitEvt:
+    def test_only_the_exact_event(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock())
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        link.queue = ['{"evt":"chain","raw":"00"}', None, '{"evt": "raw", "rx": "AA"}']
+        assert ams_flash._await_evt(link, "raw") == '{"evt": "raw", "rx": "AA"}'
+
+    def test_none_after_the_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock(step=1.0)
+        monkeypatch.setattr(ams_flash, "time", clock)
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        link.queue = ['{"evt":"chain","raw":"00"}']
+        assert ams_flash._await_evt(link, "raw", timeout=2.0) is None
+        assert clock.now == 1004.0
+
+    def test_none_when_the_lines_end(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock())
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        monkeypatch.setattr(link, "lines", lambda: iter(['{"evt":"other"}']))
+        assert ams_flash._await_evt(link, "auth") is None
+
+
 class TestRxOf:
     """_rx_of: the captured bytes in a raw or txsend reply."""
 
@@ -1430,6 +2017,16 @@ class TestRxOf:
     def test_a_reply_without_captured_bytes_is_no_answer(self) -> None:
         assert ams_flash._rx_of('{"evt":"txsend","crc":"bad"}') == b""
         assert ams_flash._rx_of(None) == b""
+
+
+class TestSeqretry:
+    def test_the_last_report_in_the_reply(self) -> None:
+        rx = (b"[MCU_UP] 3 seq_num: 1a, retry: 0\r\n\x00\x01"
+              b"[MCU_UP] 4 seq_num: 1B, retry: 2\r\n")
+        assert ams_flash._seqretry(rx) == (0x1B, 2)
+
+    def test_no_report(self) -> None:
+        assert ams_flash._seqretry(b"\x3d\x00 nothing here") is None
 
 
 class TestSendFrame:
@@ -1472,6 +2069,28 @@ class TestSendFrame:
         assert capsys.readouterr() == (
             "", "    staged frame arrived damaged -- staging it again (1/2)\n"
                 "    staged frame arrived damaged -- staging it again (2/2)\n")
+
+    def test_an_unacked_staged_line_marks_the_link_dead(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        with pytest.raises(IOError) as raised:
+            ams_flash.send_frame(link, bytes(150))
+        assert str(raised.value) == "txbuf not acked at off 0/150"
+        assert link.sent == [{"cmd": "txbuf", "off": 0, "hex": "00" * 100}]
+        assert link.dead is True
+
+    def test_an_unacked_send_marks_the_link_dead(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        link = _AmsFlashScriptedLink(
+            lambda obj: ['{"evt":"ack","cmd":"txbuf"}'] if obj["cmd"] == "txbuf" else [])
+        with pytest.raises(IOError) as raised:
+            ams_flash.send_frame(link, bytes(10))
+        assert str(raised.value) == "txsend not acked"
+        assert link.sent == [{"cmd": "txbuf", "off": 0, "hex": "00" * 10},
+                             {"cmd": "txsend", "n": 10, "us": 8000}]
+        assert link.dead is True
 
 
 #: An HT's loader answering cmd1, and the same frame as if it came from the printer.
@@ -1648,6 +2267,89 @@ class TestWireOnline:
         assert link.sent == [{"cmd": "status"}] * 3
 
 
+class TestSettle:
+    def test_reads_for_the_time_given(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock(step=1.0)
+        monkeypatch.setattr(ams_flash, "time", clock)
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        link.queue = ['{"evt":"hb"}'] * 10
+        ams_flash.settle(link, 3.0)
+        assert clock.now == 1004.0
+        assert len(link.queue) == 7
+
+    def test_lines_that_end_end_the_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock(step=1.0)
+        monkeypatch.setattr(ams_flash, "time", clock)
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        monkeypatch.setattr(link, "lines", lambda: iter(["a", "b"]))
+        assert ams_flash.settle(link, 60.0) is None
+        assert clock.now == 1003.0
+
+
+class TestResetBridgeMode:
+    @staticmethod
+    def _answers(obj: Dict[str, Any]) -> List[str]:
+        return {"fwreplay": ['{"evt":"fwreplay","on":0}'],
+                "sniff": ['{"evt":"sniff_mode","on":0}']}[obj["cmd"]]
+
+    def test_both_modes_off_then_a_settle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = _AmsFlashClock(step=1.0)
+        monkeypatch.setattr(ams_flash, "time", clock)
+        link = _AmsFlashScriptedLink(self._answers)
+        ams_flash.reset_bridge_mode(link)
+        assert link.sent == [{"cmd": "fwreplay", "on": 0}, {"cmd": "sniff", "on": 0}]
+        # Each answer is the first line, one read of the clock; the settle of 3.5 s reads five.
+        assert clock.now == 1007.0
+
+    def test_a_mode_left_on_is_an_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        link = _AmsFlashScriptedLink(
+            lambda obj: [] if obj["cmd"] == "sniff" else self._answers(obj))
+        with pytest.raises(IOError) as raised:
+            ams_flash.reset_bridge_mode(link)
+        assert str(raised.value) == "bridge did not answer sniff off"
+        assert link.sent == [{"cmd": "fwreplay", "on": 0}, {"cmd": "sniff", "on": 0}]
+
+
+class TestReleaseBridge:
+    def test_both_modes_are_turned_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        ams_flash.release_bridge(link)
+        assert link.sent == [{"cmd": "fwreplay", "on": 0}, {"cmd": "sniff", "on": 0}]
+
+    def test_a_link_gone_stops_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+
+        class GoneLink(_AmsFlashScriptedLink):
+            def send(self, obj: Dict[str, Any]) -> None:
+                self.sent.append(obj)
+                raise OSError("unplugged")
+
+        link = GoneLink(lambda obj: [])
+        ams_flash.release_bridge(link)
+        assert link.sent == [{"cmd": "fwreplay", "on": 0}]
+
+
+class TestWireStatus:
+    def test_online_and_drying_units(self) -> None:
+        status = ('{"evt":"status","units":[{"n":2,"online":true,"dryrem":30},'
+                  '{"n":0,"online":true,"dryrem":0},{"n":1,"online":false,"dryrem":5}]}')
+        link = _AmsFlashScriptedLink(lambda obj: [status])
+        assert ams_flash.wire_status(link) == ([0, 2], [1, 2])
+
+    def test_a_status_with_no_units(self) -> None:
+        link = _AmsFlashScriptedLink(lambda obj: ['{"evt":"status"}'])
+        assert ams_flash.wire_status(link) == ([], [])
+
+    def test_no_answer_is_asked_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        answers = [[], ['{"evt":"status","units":[{"n":1,"online":true}]}']]
+        link = _AmsFlashScriptedLink(lambda obj: answers.pop(0))
+        assert ams_flash.wire_status(link) == ([1], [])
+        assert link.sent == [{"cmd": "status"}] * 2
+
+
 class TestLoaderOnBus:
     """loader_on_bus: whether some unit on the bus sits in its bootloader."""
 
@@ -1688,6 +2390,43 @@ class TestLoaderOnBus:
         assert ams_flash.loader_on_bus(link, exclude=(0x0700, 0x00)) is True
         assert link.sent == self.SNIFF
 
+    def test_lines_that_end_end_the_watch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock())
+        link = _AmsFlashScriptedLink(self._bus(""))
+        monkeypatch.setattr(link, "lines", lambda: iter([]))
+        with pytest.raises(IOError) as raised:
+            ams_flash.loader_on_bus(link)
+        # Nothing heard, and the switch-off went unanswered on the ended lines.
+        assert str(raised.value) == "bridge did not answer sniff off"
+        assert link.sent == self.SNIFF
+
+    @pytest.mark.parametrize("heard", ['"hex":""', '"hex":"0011"', '"n":0'],
+                             ids=["empty", "not-a-loader", "no-hex"])
+    def test_a_capture_with_no_loader_in_it_is_passed_over(
+            self, monkeypatch: pytest.MonkeyPatch, heard: str) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+
+        def answer(obj: Dict[str, Any]) -> List[str]:
+            on = "true" if obj["on"] else "false"
+            out = [f'{{"evt":"sniff_mode","on":{on}}}']
+            if obj["on"]:
+                out.append(f'{{"evt":"sniff","us":1,{heard}}}')
+            return out
+
+        link = _AmsFlashScriptedLink(answer)
+        assert ams_flash.loader_on_bus(link) is False
+        assert link.sent == self.SNIFF
+
+    def test_an_unanswered_switch_off_is_an_error(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        link = _AmsFlashScriptedLink(
+            lambda obj: ['{"evt":"sniff_mode","on":true}'] if obj["on"] else [])
+        with pytest.raises(IOError) as raised:
+            ams_flash.loader_on_bus(link)
+        assert str(raised.value) == "bridge did not answer sniff off"
+        assert link.sent == self.SNIFF
+
 
 class TestLoaderAnswer:
     """loader_answer: the addressed unit's loader answering cmd1."""
@@ -1710,6 +2449,256 @@ class TestLoaderAnswer:
                              ids=["right-device-wrong-id", "right-id-wrong-device"])
     def test_half_the_address_is_another_unit(self, dev: int, ams_id: int) -> None:
         assert ams_flash.loader_answer(HT_LOADER, dev, ams_id) is False
+
+
+#: The made-up AMS 2 Pro's loader answering cmd1 (device 0x0700, id 0).
+AMS2_LOADER = _loader_frame(0x0700, 0x00)
+
+
+def _txsend_bridge(replies: List[bytes],
+                   events: List[str]) -> Callable[[Dict[str, Any]], List[str]]:
+    """
+    A bridge in fwreplay: it acks fwreplay and every staged line, and answers each txsend with the
+    next of `replies`.
+    """
+    def answer(obj: Dict[str, Any]) -> List[str]:
+        events.append(obj["cmd"])
+        if obj["cmd"] == "fwreplay":
+            on = "true" if obj["on"] else "false"
+            return [f'{{"evt":"fwreplay","on":{on}}}']
+        if obj["cmd"] == "txbuf":
+            return ['{"evt":"ack","cmd":"txbuf"}']
+        return [f'{{"evt":"txsend","rx":"{replies.pop(0).hex().upper()}"}}']
+    return answer
+
+
+class TestEnterLoader:
+    """enter_loader: cmd1 until the addressed unit's loader answers."""
+
+    def test_the_first_answer_is_enough(self, capsys: pytest.CaptureFixture[str]) -> None:
+        events: List[str] = []
+        link = _AmsFlashScriptedLink(_txsend_bridge([AMS2_LOADER], events))
+        assert ams_flash.enter_loader(link, _tiny_art(0x0700, 0x00)) is True
+        assert events == ["txbuf", "txsend"]
+        assert link.sent[-1] == {"cmd": "txsend", "n": 49, "us": 600000}
+        assert capsys.readouterr() == ("    loader confirmed after cmd1 #1\n", "")
+
+    def test_silence_and_other_answers_are_passed_over(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        events: List[str] = []
+        link = _AmsFlashScriptedLink(
+            _txsend_bridge([b"", _loader_frame(0x1800, 0x80), AMS2_LOADER], events))
+        assert ams_flash.enter_loader(link, _tiny_art(0x0700, 0x00)) is True
+        assert events == ["txbuf", "txsend"] * 3
+        assert capsys.readouterr() == ("    loader confirmed after cmd1 #3\n", "")
+
+    def test_no_answer_in_all_the_tries_is_false(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        events: List[str] = []
+        link = _AmsFlashScriptedLink(_txsend_bridge([b"", b"\x06"], events))
+        assert ams_flash.enter_loader(link, _tiny_art(0x0700, 0x00), tries=2) is False
+        assert events == ["txbuf", "txsend"] * 2
+        assert capsys.readouterr() == ("", "")
+
+
+class TestProbeCmd1:
+    """probe_cmd1: cmd1 by `raw`, outside fwreplay, until the loader answers."""
+
+    @staticmethod
+    def _bridge(replies: List[bytes]) -> Callable[[Dict[str, Any]], List[str]]:
+        """A bridge answering each raw with the next of `replies`, then nothing."""
+        def answer(obj: Dict[str, Any]) -> List[str]:
+            if not replies:
+                return []
+            return [f'{{"evt":"raw","rx":"{replies.pop(0).hex().upper()}"}}']
+        return answer
+
+    CMD1 = {"cmd": "raw", "hex": ams_flash.build_cmd1(0x0700, 0x00).hex(), "us": 600000}
+
+    def test_silence_and_other_answers_are_passed_over(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        link = _AmsFlashScriptedLink(self._bridge([b"", b"\x06", AMS2_LOADER]))
+        assert ams_flash.probe_cmd1(link, _tiny_art(0x0700, 0x00)) is True
+        assert link.sent == [self.CMD1] * 3
+        assert capsys.readouterr() == ("    loader confirmed after cmd1 #3\n", "")
+
+    def test_no_answer_in_all_the_tries_is_false(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        link = _AmsFlashScriptedLink(self._bridge([b"", b"\x06"]))
+        assert ams_flash.probe_cmd1(link, _tiny_art(0x0700, 0x00), tries=2) is False
+        assert link.sent == [self.CMD1] * 2
+        assert capsys.readouterr() == ("", "")
+
+    def test_a_bridge_that_does_not_answer_raw_is_an_error(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        link = _AmsFlashScriptedLink(self._bridge([]))
+        with pytest.raises(IOError) as raised:
+            ams_flash.probe_cmd1(link, _tiny_art(0x0700, 0x00))
+        assert str(raised.value) == "bridge did not answer raw"
+        assert link.sent == [self.CMD1]
+
+
+class TestOnePass:
+    """_one_pass: one erase and rewrite, driven by what the loader asks for."""
+
+    CONFIRMED = "    loader confirmed after cmd1 #1\n"
+    HEADER = "    header sent, erase triggered; streaming blocks...\n"
+    SUCCESS = "    loader: success! -- image verified, resetting into the app\n"
+    CHUNK_ERROR = "    loader: chunk hash error -- resending the whole pass\n"
+    # fwreplay on, cmd1, the header (two staged lines), then the first data block.
+    OPENING = ["fwreplay", "txbuf", "txsend", "txbuf", "txbuf", "txsend", "txbuf", "txsend"]
+
+    @staticmethod
+    def _pass(replies: List[bytes], blocks: int = 2,
+              link: Optional[_AmsFlashScriptedLink] = None
+              ) -> Tuple[str, _AmsFlashScriptedLink, List[str]]:
+        """One pass over a made-up AMS 2 Pro update of `blocks` blocks."""
+        events: List[str] = []
+        if link is None:
+            link = _AmsFlashScriptedLink(_txsend_bridge(replies, events))
+        art = _tiny_art(0x0700, 0x00, blocks)
+        verdict = ams_flash._one_pass(link, art, list(ams_flash.plan(art)))
+        return verdict, link, events
+
+    def test_an_unanswered_fwreplay_is_a_stall_on_a_dead_link(
+            self, monkeypatch: pytest.MonkeyPatch,
+            capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        link = _AmsFlashScriptedLink(lambda obj: [])
+        verdict, link, _ = self._pass([], link=link)
+        assert verdict == "stall"
+        assert link.sent == [{"cmd": "fwreplay", "on": 1, "confirm": "ERASE-AMS-FW"}]
+        assert link.dead is True
+        assert capsys.readouterr() == (
+            "", "    bridge did not answer fwreplay; reopening the link\n")
+
+    def test_no_loader_erases_nothing(self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, link, events = self._pass([b""] * 6)
+        assert verdict == "stall"
+        assert events == ["fwreplay"] + ["txbuf", "txsend"] * 6 + ["fwreplay"]
+        assert link.sent[-1] == {"cmd": "fwreplay", "on": 0}
+        assert link.dead is False
+        assert capsys.readouterr() == (
+            "", "    no loader response to cmd1 -- NOTHING erased\n")
+
+    def test_an_unacked_header_is_a_stall(self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, link, events = self._pass([AMS2_LOADER, b""])
+        assert verdict == "stall"
+        assert events == self.OPENING[:6] + ["fwreplay"]
+        assert capsys.readouterr() == (
+            self.CONFIRMED, "    header NO ACK -- loader idle; unit left for a re-erase\n")
+
+    def test_a_block_the_steps_do_not_hold_resends_the_pass(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        # Steps planned without the image's last block.
+        events: List[str] = []
+        link = _AmsFlashScriptedLink(_txsend_bridge([AMS2_LOADER, b"\x06", b"\x06"], events))
+        art = _tiny_art(0x0700, 0x00, 2)
+        steps = list(ams_flash.plan(art))[:-1]
+        assert ams_flash._one_pass(link, art, steps) == "badimage"
+        assert events == self.OPENING + ["fwreplay"]
+        assert capsys.readouterr() == (
+            self.CONFIRMED + self.HEADER,
+            "    loader wants seq 1 (outside 0..1) -- resending the whole pass\n")
+
+    def test_an_unacked_block_is_a_stall(self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, _, events = self._pass([AMS2_LOADER, b"\x06", b""])
+        assert verdict == "stall"
+        assert events == self.OPENING + ["fwreplay"]
+        assert capsys.readouterr() == (
+            self.CONFIRMED + self.HEADER,
+            "    data 0: NO ACK -- stopping (unit left in loader)\n")
+
+    def test_too_many_sends_resend_the_pass(self, capsys: pytest.CaptureFixture[str]) -> None:
+        # One block: six sends at most, and seq 0 is asked for again each time.
+        verdict, _, events = self._pass(
+            [AMS2_LOADER, b"\x06"] + [b"seq_num: 0, retry: 1"] * 7, blocks=1)
+        assert verdict == "badimage"
+        assert events == self.OPENING + ["txbuf", "txsend"] * 6 + ["fwreplay"]
+        resent = "".join(f"    loader wants seq 0 resent (#{n}, retry 1)\n" for n in range(1, 7))
+        assert capsys.readouterr() == (
+            self.CONFIRMED + self.HEADER,
+            resent + "    too many block sends this pass -- resending the whole pass\n")
+
+    def test_a_block_that_will_not_take_resends_the_pass(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, _, events = self._pass(
+            [AMS2_LOADER, b"\x06"] + [b"seq_num: 0, retry: 3"] * 9)
+        assert verdict == "badimage"
+        assert events == self.OPENING + ["txbuf", "txsend"] * 8 + ["fwreplay"]
+        resent = "".join(f"    loader wants seq 0 resent (#{n}, retry 3)\n" for n in range(1, 10))
+        assert capsys.readouterr() == (
+            self.CONFIRMED + self.HEADER,
+            resent + "    seq 0 will not take after 8 resends -- resending the whole pass\n")
+
+    def test_success_mid_stream_ends_the_pass(self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, _, events = self._pass([AMS2_LOADER, b"\x06", b"..success!.."])
+        assert verdict == "success"
+        assert events == self.OPENING + ["fwreplay"]
+        assert capsys.readouterr() == (self.CONFIRMED + self.HEADER + self.SUCCESS, "")
+
+    def test_a_chunk_error_mid_stream_resends_the_pass(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, _, events = self._pass([AMS2_LOADER, b"\x06", b"chunk hash"])
+        assert verdict == "badimage"
+        assert events == self.OPENING + ["fwreplay"]
+        assert capsys.readouterr() == (self.CONFIRMED + self.HEADER, self.CHUNK_ERROR)
+
+    def test_the_loader_is_followed_forward(self, capsys: pytest.CaptureFixture[str]) -> None:
+        # 26 blocks: block 0 is told to jump to 0x18 (24), then 0x19 (25), the last.
+        verdict, link, events = self._pass(
+            [AMS2_LOADER, b"\x06", b"seq_num: 18, retry: 0", b"seq_num: 19, retry: 0",
+             b"success!"], blocks=26)
+        assert verdict == "success"
+        assert events == self.OPENING + ["txbuf", "txsend"] * 2 + ["fwreplay"]
+        windows = [obj["us"] for obj in link.sent if obj["cmd"] == "txsend"]
+        assert windows == [600000, 3500000, 400000, 400000, 3000000]
+        assert capsys.readouterr() == (
+            self.CONFIRMED + self.HEADER + "    at block 24/25\n" + self.SUCCESS, "")
+
+    def test_every_block_taken_without_success_resends_the_pass(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, _, events = self._pass([AMS2_LOADER, b"\x06", b"\x06", b"ok\x01"])
+        assert verdict == "badimage"
+        assert events == self.OPENING + ["txbuf", "txsend", "fwreplay"]
+        assert capsys.readouterr() == (
+            self.CONFIRMED + self.HEADER,
+            "    loader: no success! after all blocks (3 B) -- ok.\n")
+
+    def test_an_image_hash_error_after_every_block_is_a_bad_image(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, _, _ = self._pass([AMS2_LOADER, b"\x06", b"\x06", b"img hash error"])
+        assert verdict == "badimg"
+        assert capsys.readouterr() == (
+            self.CONFIRMED + self.HEADER,
+            "    loader: IMG HASH ERROR after all blocks were accepted -- img hash error\n")
+
+    def test_an_image_with_no_blocks_is_judged_on_the_header_reply(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        verdict, _, events = self._pass([AMS2_LOADER, b"success!"], blocks=0)
+        assert verdict == "success"
+        assert events == self.OPENING[:6] + ["fwreplay"]
+        assert capsys.readouterr() == (self.CONFIRMED + self.HEADER + self.SUCCESS, "")
+        verdict, _, _ = self._pass([AMS2_LOADER, b"chunk hash"], blocks=0)
+        assert verdict == "badimage"
+        assert capsys.readouterr() == (self.CONFIRMED + self.HEADER, self.CHUNK_ERROR)
+
+    def test_a_link_lost_on_the_way_out_still_gives_the_verdict(
+            self, capsys: pytest.CaptureFixture[str]) -> None:
+        events: List[str] = []
+        answer = _txsend_bridge([AMS2_LOADER, b"\x06", b"success!"], events)
+
+        def lost_on_off(obj: Dict[str, Any]) -> List[str]:
+            if obj == {"cmd": "fwreplay", "on": 0}:
+                raise OSError("bridge link closed")
+            return answer(obj)
+
+        verdict, link, _ = self._pass([], link=_AmsFlashScriptedLink(lost_on_off))
+        assert verdict == "success"
+        assert events == self.OPENING
+        assert link.sent[-1] == {"cmd": "fwreplay", "on": 0}
+        assert capsys.readouterr() == (self.CONFIRMED + self.HEADER + self.SUCCESS, "")
 
 
 class TestDoFlash:
@@ -1817,9 +2806,89 @@ class TestDoFlash:
             "again. The unit is left in its loader (recoverable): do not power it off; run the "
             "update again with the right image for this model.\n")
 
+    def test_link_stalls_are_retried_until_the_attempts_run_out(
+            self, monkeypatch: pytest.MonkeyPatch,
+            capsys: pytest.CaptureFixture[str]) -> None:
+        # The bridge answers fwreplay but never acks a staged line.
+        monkeypatch.setattr(ams_flash, "time", _AmsFlashClock(step=1.0))
+        events: List[str] = []
+
+        def answer(obj: Dict[str, Any]) -> List[str]:
+            events.append(obj["cmd"])
+            if obj["cmd"] == "fwreplay":
+                on = "true" if obj["on"] else "false"
+                return [f'{{"evt":"fwreplay","on":{on}}}']
+            return []
+
+        link = _AmsFlashScriptedLink(answer)
+        assert ams_flash.do_flash(link, _tiny_art(0x0700, 0x00), retries=1) == 1
+        assert events == ["fwreplay", "txbuf", "fwreplay"] * 2
+        assert link.dead is True
+        assert capsys.readouterr() == (
+            "    up to 2 attempt(s); only a loader 'success!' ends it.\n"
+            "    == flash attempt 1/2 ==\n"
+            "    == flash attempt 2/2 ==\n",
+            "    attempt 1: link stall -- txbuf not acked at off 0/49\n"
+            "    attempt 1: stall -- resending the full flash\n"
+            "    attempt 2: link stall -- txbuf not acked at off 0/49\n"
+            "    out of attempts: the loader never verified success!. The unit is left "
+            "in its loader (recoverable) -- do not power it off; run the same command "
+            "with MODE=go again. If every pass acks but reports chunk hash error, the "
+            "bus/link is dropping bytes.\n")
+
 
 #: A Moonraker that is not there, by a name that cannot resolve.
 MOON_BASE = "http://moonraker.invalid:7125"
+
+
+class TestMoonInit:
+    def test_the_default_moonraker(self) -> None:
+        assert ams_flash.Moon().base == ams_flash.MOON
+
+    def test_another_moonraker(self) -> None:
+        assert ams_flash.Moon("http://printer:7125").base == "http://printer:7125"
+
+
+class TestMoonReq:
+    def test_the_reply_is_parsed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked: List[Tuple[str, str, float]] = []
+
+        def urlopen(req: urllib.request.Request, timeout: float) -> _Response:
+            asked.append((req.get_method(), req.full_url, timeout))
+            return _Response(b'{"result": "ok"}')
+
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        assert ams_flash.Moon(MOON_BASE)._req("POST", "/x", timeout=5) == {"result": "ok"}
+        assert asked == [("POST", f"{MOON_BASE}/x", 5)]
+
+
+class TestMoonObjects:
+    def test_the_object_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        reply = {"result": {"objects": ["webhooks", "AFC_BambuAMS Bambu_AMS_1"]}}
+        monkeypatch.setattr(urllib.request, "urlopen",
+                            lambda req, timeout: _Response(json.dumps(reply).encode()))
+        assert ams_flash.Moon(MOON_BASE).objects() == ["webhooks", "AFC_BambuAMS Bambu_AMS_1"]
+
+
+class TestMoonSettings:
+    def test_klippers_parsed_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        settings = {"mcu": {"serial": "/dev/ttyACM0"}}
+        reply = {"result": {"status": {"configfile": {"settings": settings}}}}
+        asked: List[str] = []
+
+        def urlopen(req: urllib.request.Request, timeout: float) -> _Response:
+            asked.append(req.full_url)
+            return _Response(json.dumps(reply).encode())
+
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        assert ams_flash.Moon(MOON_BASE).settings() == settings
+        assert asked == [f"{MOON_BASE}/printer/objects/query?configfile=settings"]
+
+    def test_no_configfile_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        reply = {"result": {"status": {}}}
+        monkeypatch.setattr(urllib.request, "urlopen",
+                            lambda req, timeout: _Response(json.dumps(reply).encode()))
+        assert ams_flash.Moon(MOON_BASE).settings() == {}
 
 
 class TestMoonQ:
@@ -1929,6 +2998,62 @@ class TestRelaunchDetached:
         [(cmd, kw)] = started
         assert cmd[1:] == [os.path.abspath(str(ams_flash.__file__)), *DETACHED]
         assert (kw["start_new_session"], kw["stdout"]) == (True, subprocess.DEVNULL)
+
+class TestConfigRoot:
+    def test_the_folder_holding_printer_cfg(self, tmp_path: Path) -> None:
+        (tmp_path / "printer.cfg").write_text("")
+        deep = tmp_path / "AFC" / "firmwares"
+        deep.mkdir(parents=True)
+        assert ams_flash.config_root(str(deep)) == str(tmp_path)
+
+    def test_none_found_within_six_levels(self, tmp_path: Path) -> None:
+        (tmp_path / "printer.cfg").write_text("")
+        deep = tmp_path.joinpath("a", "b", "c", "d", "e", "f")
+        deep.mkdir(parents=True)
+        assert ams_flash.config_root(str(deep)) == str(deep)
+
+    def test_none_found_up_to_the_root(self, tmp_path: Path,
+                                       monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(ams_flash.os.path, "exists", lambda path: False)
+        assert ams_flash.config_root("/srv") == "/srv"
+
+
+class TestFindInCfg:
+    def test_the_first_value_without_its_comment(self, tmp_path: Path) -> None:
+        (tmp_path / "printer.cfg").write_text("[mcu]\n  serial: /dev/ttyACM0  # the board\n")
+        assert ams_flash.find_in_cfg(str(tmp_path), "serial") == "/dev/ttyACM0"
+
+    def test_a_semicolon_comment_is_dropped_too(self, tmp_path: Path) -> None:
+        (tmp_path / "printer.cfg").write_text("tcp_key: abc;old\n")
+        assert ams_flash.find_in_cfg(str(tmp_path), "tcp_key") == "abc"
+
+    def test_an_empty_value_is_passed_over(self, tmp_path: Path) -> None:
+        (tmp_path / "a.cfg").write_text("serial:   # none yet\n")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "b.cfg").write_text("serial: /dev/ttyACM1\n")
+        assert ams_flash.find_in_cfg(str(tmp_path), "serial") == "/dev/ttyACM1"
+
+    def test_files_that_are_not_cfg_are_not_read(self, tmp_path: Path) -> None:
+        (tmp_path / "notes.txt").write_text("serial: /dev/ttyACM0\n")
+        assert ams_flash.find_in_cfg(str(tmp_path), "serial") is None
+
+    def test_a_file_that_cannot_be_read_is_passed_over(self, tmp_path: Path) -> None:
+        (tmp_path / "broken.cfg").mkdir()
+        assert ams_flash.find_in_cfg(str(tmp_path), "serial") is None
+
+    def test_a_cfg_that_cannot_be_opened_is_passed_over(self, tmp_path: Path) -> None:
+        (tmp_path / "dangling.cfg").symlink_to(tmp_path / "missing")
+        (tmp_path / "printer.cfg").write_text("serial: /dev/ttyACM2\n")
+        assert ams_flash.find_in_cfg(str(tmp_path), "serial") == "/dev/ttyACM2"
+
+
+class TestCleanKey:
+    @pytest.mark.parametrize("value, key", [(None, None), ("", None), ("  None ", None),
+                                            ("none", None), (" k3y ", "k3y"), (1234, "1234")])
+    def test_a_published_key(self, value, key) -> None:
+        assert ams_flash._clean_key(value) == key
+
 
 class TestBridgeKeys:
     """bridge_keys: every Bambu bridge in the live config, with its link key."""
@@ -2080,6 +3205,42 @@ class TestReadState:
         path = tmp_path / "ams_flash_state.json"
         path.write_text(text)
         assert ams_flash.read_state(str(path)) is None
+
+
+class TestWriteState:
+    def test_the_record_is_written(self, tmp_path: Path) -> None:
+        path = str(tmp_path / "ams_flash_state.json")
+        assert ams_flash.write_state(path, unit="Bambu_AMS_1", dev=0x0700) is True
+        assert json.loads(Path(path).read_text()) == {"unit": "Bambu_AMS_1", "dev": 0x0700}
+        assert not os.path.exists(path + ".tmp")
+
+    def test_a_folder_that_cannot_take_it(self, tmp_path: Path,
+                                          capsys: pytest.CaptureFixture) -> None:
+        path = str(tmp_path / "gone" / "state.json")
+        assert ams_flash.write_state(path, unit="Bambu_AMS_1") is False
+        err = capsys.readouterr().err
+        assert err.startswith(f"    cannot record the unit in {path} (")
+
+
+class TestClearState:
+    def test_the_record_is_removed(self, tmp_path: Path) -> None:
+        path = tmp_path / "state.json"
+        path.write_text("{}")
+        ams_flash.clear_state(str(path))
+        assert not path.exists()
+
+    def test_no_record_is_fine(self, tmp_path: Path) -> None:
+        ams_flash.clear_state(str(tmp_path / "state.json"))
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestBridgeFw:
+    def test_the_first_row_naming_a_version(self) -> None:
+        rows = [{"fw": None}, {"fw": "unknown"}, {"fw": "AFC-2.81"}, {"fw": "AFC-3.0"}]
+        assert ams_flash.bridge_fw(rows) == 281
+
+    def test_no_version(self) -> None:
+        assert ams_flash.bridge_fw([{"fw": ""}, {}]) == -1
 
 
 class TestWriteResult:
@@ -2307,6 +3468,50 @@ class TestGetImage:
             "offline, put the image beside ams_flash.py")
         assert capsys.readouterr() == (f"    downloading {AMS2_FILE} from Bambu\n", "")
         assert not (here / AMS2_FILE).exists()
+
+
+class TestWifiBridge:
+    @staticmethod
+    def _state(usb_port: str, addr: str, key: str = "made-up-key") -> str:
+        return (f"[AFC_BridgeBox Chain_1]\n{ams_flash.STATE_MARK}\n"
+                f"#~# [AFC_BridgeBox Chain_1]\n#~# wifi_key = {key}\n"
+                f"#~# usb_port : {usb_port}\n#~# wifi_addr : {addr}\n")
+
+    def test_the_chain_on_this_usb_port(self, tmp_path: Path) -> None:
+        (tmp_path / "AFC_BridgeBox.cfg").write_text(
+            self._state("/dev/ttyACM0", "tcp://192.0.2.5:8888"))
+        assert ams_flash.wifi_bridge(str(tmp_path), {}, "/dev/ttyACM0") == (
+            "tcp://192.0.2.5:8888", "made-up-key")
+
+    def test_a_state_file_named_by_the_chain(self, tmp_path: Path) -> None:
+        cfg, elsewhere = tmp_path / "cfg", tmp_path / "state"
+        cfg.mkdir()
+        elsewhere.mkdir()
+        (elsewhere / "chain.state").write_text(
+            self._state("/dev/ttyACM0", "tcp://192.0.2.5:8888", key="none"))
+        settings = {"afc_bridgebox chain_1": {"state_file": str(elsewhere / "chain.state")},
+                    "afc_bridgebox chain_2": {}, "mcu": {"state_file": "x"}}
+        assert ams_flash.wifi_bridge(str(cfg), settings, "/dev/ttyACM0") == (
+            "tcp://192.0.2.5:8888", None)
+
+    def test_another_ports_chain(self, tmp_path: Path) -> None:
+        (tmp_path / "AFC_BridgeBox.cfg").write_text(
+            self._state("/dev/ttyACM1", "tcp://192.0.2.5:8888"))
+        assert ams_flash.wifi_bridge(str(tmp_path), None, "/dev/ttyACM0") == (None, None)
+
+    def test_a_chain_not_on_wifi(self, tmp_path: Path) -> None:
+        (tmp_path / "AFC_BridgeBox.cfg").write_text(self._state("/dev/ttyACM0", "usb"))
+        assert ams_flash.wifi_bridge(str(tmp_path), {}, "/dev/ttyACM0") == (None, None)
+
+    def test_files_without_a_state_block_or_unreadable(self, tmp_path: Path) -> None:
+        (tmp_path / "printer.cfg").write_text("[mcu]\n")
+        settings = {"afc_bridgebox chain_1": {"state_file": str(tmp_path / "missing.cfg")}}
+        assert ams_flash.wifi_bridge(str(tmp_path), settings, "/dev/ttyACM0") == (None, None)
+
+    def test_a_damaged_state_block(self, tmp_path: Path) -> None:
+        (tmp_path / "AFC_BridgeBox.cfg").write_text(
+            f"{ams_flash.STATE_MARK}\n#~# no section header here\n")
+        assert ams_flash.wifi_bridge(str(tmp_path), {}, "/dev/ttyACM0") == (None, None)
 
 
 class TestBridgeOf:
@@ -3432,3 +4637,23 @@ class TestMain:
         saved = rig.saved_result()
         assert not saved.get("running")
         assert saved["ok"] is False
+
+    def test_a_check_stopped_by_a_signal_leaves_no_result(
+            self, rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+        def stopped(*args: Any) -> int:
+            raise SystemExit("stopped by signal 15")
+
+        monkeypatch.setattr(ams_flash, "update", stopped)
+        assert rig.main("--unit", "Bambu_AMS_1", "--version", "01.02.03.04") == (
+            "exit", "stopped by signal 15")
+        assert rig.saved_result() is None
+        assert (rig.moon.scripts, rig.moon.state_calls) == ([], 0)
+
+    def test_the_script_runs_main(self, monkeypatch: pytest.MonkeyPatch,
+                                  capsys: pytest.CaptureFixture[str]) -> None:
+        import runpy
+        monkeypatch.setattr(sys, "argv", ["ams_flash.py", "--help"])
+        with pytest.raises(SystemExit) as raised:
+            runpy.run_path(str(AMS_FLASH_DIR / "ams_flash.py"), run_name="__main__")
+        assert raised.value.code == 0
+        assert capsys.readouterr().out.startswith("usage: ams_flash.py [-h]")

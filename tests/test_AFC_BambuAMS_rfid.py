@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import sys
 import threading
+import types
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pytest
@@ -17,7 +18,13 @@ import afc_lib.rfid.core as afc_rfid_mod
 import extras
 import afc_lib.rfid.core
 from afc_lib.bambu.ams import afcBambuAMS
-from afc_lib.bambu.spoolman import _QuietInfo, AFC_BambuAMS_RFID, BambuSpoolman
+from afc_lib.bambu.spoolman import (
+    _profile_landed,
+    _QuietInfo,
+    AFC_BambuAMS_RFID,
+    BambuSpoolman,
+    measurement_only,
+)
 from tests.bambu_helpers import (
     BambuConfig,
     BambuLogger,
@@ -93,6 +100,56 @@ def brfid_spool(spool_id: int, *, uids: Sequence[str] = (),
     spool: Dict[str, Any] = {"id": spool_id, "extra": extra}
     spool.update(fields)
     return spool
+
+
+class BrfidReactor:
+    """The reactor clock a stand-in unit's AFC reads."""
+
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def brfid_stand_in(*, spoolman: bool = True, **unit_attrs: Any) -> BambuSpoolman:
+    """
+    A BambuSpoolman through its real __init__ on a duck-typed unit, as the delegate's own
+    docstrings allow: a name, a logger, an AFC with Spoolman set and a reactor clock, plus
+    ``unit_attrs``.
+    """
+    afc = types.SimpleNamespace(spoolman=BRFID_SPOOLMAN_URL, reactor=BrfidReactor())
+    unit = types.SimpleNamespace(name="Bambu_AMS_1", logger=BambuLogger(), afc=afc)
+    for key, value in unit_attrs.items():
+        setattr(unit, key, value)
+    return BambuSpoolman(unit, spoolman=spoolman)
+
+
+def brfid_lane(name: str = "lane12", **attrs: Any) -> types.SimpleNamespace:
+    """A lane as the delegate reads it: its name and whatever else ``attrs`` sets."""
+    return types.SimpleNamespace(name=name, **attrs)
+
+
+class TestProfileLanded:
+    @pytest.mark.parametrize("info", [
+        {"material": "PLA"}, {"sku": "GFA00"}, {"tray_uid": BRFID_TRAY},
+        {"temp_min": 190}, {"temp_max": 230}])
+    def test_any_profile_field_with_a_value(self, info):
+        assert _profile_landed(info) is True
+
+    @pytest.mark.parametrize("info", [
+        None, {}, {"material": "", "sku": None, "temp_min": 0}, {"rfid_uid": "C32A080A"}])
+    def test_no_profile_field_with_a_value(self, info):
+        assert _profile_landed(info) is False
+
+    def test_a_record_that_cannot_be_read_is_no_profile(self):
+        assert _profile_landed(["PLA"]) is False
+
+
+class TestQuietInfoInit:
+    def test_wraps_the_logger(self):
+        inner = BambuLogger()
+        assert _QuietInfo(inner)._inner is inner
 
 
 class TestQuietInfoGetattr:
@@ -217,7 +274,7 @@ class TestBambuSpoolmanInit:
         assert unit.logger.messages == []
 
 
-class TestBambuSpoolmanSlotInfo:
+class TestBambuSpoolmanSpoolmanSlotInfo:
     """A bay's record in the shape the shared Spoolman sync reads, with a spool's every color."""
 
     @pytest.mark.parametrize("fields, want", [
@@ -247,6 +304,30 @@ class TestBambuSpoolmanSlotInfo:
         unit = brfid_unit(monkeypatch)
         si = unit._spool._spoolman_slot_info(slot_info(0, material="PLA Silk", **fields))
         assert afc_rfid_mod.multi_color_direction(si) == direction
+
+    @pytest.mark.parametrize("weight, want", [
+        (750, 750), ("500", 500), (None, 1000), (0, 1000), ("heavy", 1000), ([750], 1000)],
+        ids=["int", "numeric-text", "none", "zero", "not-a-number", "wrong-type"])
+    def test_the_spool_weight_reaches_the_sync(self, monkeypatch, weight, want):
+        sp = brfid_unit(monkeypatch)._measure
+        si = sp._spoolman_slot_info({"rfid_uid": "aabbccdd", "material": "PLA",
+                                     "weight": weight})
+        assert si["weight_g"] == want
+
+    @pytest.mark.parametrize("fields, want", [
+        ({"color": "ec984c"}, "ec984c"),
+        ({"color": "#ec984c"}, "ec984c"),
+        ({"color_black": True}, "000000"),
+        ({}, None)],
+        ids=["bare", "hashed", "black", "none"])
+    def test_the_color_reaches_the_sync(self, monkeypatch, fields, want):
+        sp = brfid_unit(monkeypatch)._measure
+        si = sp._spoolman_slot_info(dict({"rfid_uid": "aabbccdd"}, **fields))
+        assert si["color_hex"] == want
+        assert si["uid"] == "aabbccdd"
+        assert si["material"] == "" and si["sub_type"] == ""
+        assert si["weight_g"] == 1000
+        assert "tray_uid" not in si and "material_id" not in si
 
 
 class TestBambuSpoolmanForgetSpoolmanMiss:
@@ -291,6 +372,20 @@ class TestBambuSpoolmanForgetSpoolmanMiss:
         sp._forget_spoolman_miss(0)
         assert sp._spoolman_no_match == set()
         assert sp._binding_check == {("87", "AABBCCDD"): False}
+        assert sp._u.logger.messages == []
+
+    def test_a_memo_that_cannot_be_cleared_is_left_as_it_was(self, monkeypatch):
+        class _StuckSet(set):
+            """A memo whose clear() fails."""
+
+            def clear(self) -> None:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("stuck")
+
+        sp = brfid_unit(monkeypatch)._measure
+        sp._spoolman_no_match = _StuckSet({"ECB61CD0"})
+        sp._forget_spoolman_miss(0)
+        assert sp._spoolman_no_match == {"ECB61CD0"}
         assert sp._u.logger.messages == []
 
 
@@ -373,6 +468,35 @@ class TestBambuSpoolmanBindingContradicted:
         assert sp._binding_check == {}
         assert sp._u.logger.messages == []
 
+class TestBambuSpoolmanRememberBoundUid:
+    def test_records_the_uid_for_the_slot(self):
+        sp = brfid_stand_in()
+        sp._remember_bound_uid(2, "C32A080A")
+        assert sp._bound_uid == {2: "C32A080A"}
+
+    def test_no_slot(self):
+        sp = brfid_stand_in()
+        sp._remember_bound_uid(None, "C32A080A")
+        assert sp._bound_uid == {}
+
+    def test_no_uid(self):
+        sp = brfid_stand_in()
+        sp._remember_bound_uid(2, "")
+        assert sp._bound_uid == {}
+
+    def test_a_missing_memo_is_made(self):
+        sp = brfid_stand_in()
+        sp._bound_uid = None
+        sp._remember_bound_uid(2, "C32A080A")
+        assert sp._bound_uid == {2: "C32A080A"}
+
+    def test_a_memo_that_cannot_take_it_is_left(self):
+        sp = brfid_stand_in()
+        sp._bound_uid = ()
+        sp._remember_bound_uid(2, "C32A080A")
+        assert sp._bound_uid == ()
+
+
 class TestBambuSpoolmanSpoolmanBg:
     """Spoolman HTTP runs on the shared worker thread, or inline when off."""
 
@@ -418,6 +542,67 @@ class TestBambuSpoolmanSpoolmanBg:
         assert seen == [threading.current_thread().name]
         assert BambuSpoolman._spool_q is None
         assert BambuSpoolman._spool_t is None
+        assert sp._u.logger.messages == []
+
+    def test_the_worker_queue_is_shared_by_every_unit(self, monkeypatch):
+        # The jobs are HTTP calls kept off the reactor.
+        monkeypatch.setattr(BambuSpoolman, "_spool_q", None)
+        monkeypatch.setattr(BambuSpoolman, "_spool_t", None)
+        printer = make_printer(monkeypatch=monkeypatch)
+        make_spoolman_section(printer)
+        delegates = [
+            make_bambu_spoolman(make_bambu_unit(name, printer=printer),
+                                inline=False)
+            for name in ("Bambu_AMS_1", "Bambu_AMS_2")]
+        assert delegates[0] is not delegates[1]
+        seen: List[str] = []
+        done = threading.Event()
+
+        def job() -> None:
+            """Record the thread the job runs on."""
+            seen.append(threading.current_thread().name)
+            done.set()
+
+        delegates[0]._spoolman_bg(job)
+        assert done.wait(5.0)
+        first = (BambuSpoolman._spool_q, BambuSpoolman._spool_t)
+        done.clear()
+        delegates[1]._spoolman_bg(job)
+        assert done.wait(5.0)
+        assert seen == ["afc_bambu_spool", "afc_bambu_spool"]
+        assert (BambuSpoolman._spool_q, BambuSpoolman._spool_t) == first
+        # Class state, not per-delegate state.
+        assert "_spool_q" not in vars(delegates[0])
+        assert "_spool_q" not in vars(delegates[1])
+
+    def test_a_failing_job_does_not_stop_the_worker(self, monkeypatch):
+        # Nor does a thread-name call the host cannot make.
+        self._fresh_worker(monkeypatch)
+
+        def _no_ffi() -> Any:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("no chelper")
+
+        monkeypatch.setattr(rfid_mod.chelper, "get_ffi", _no_ffi)
+        sp = brfid_unit(monkeypatch, inline=False)._measure
+        ran = threading.Event()
+        seen: List[str] = []
+
+        def bad_job() -> None:
+            """Record the run, then fail."""
+            seen.append("bad")
+            raise RuntimeError("HTTP 500")
+
+        def good_job() -> None:
+            """Record the thread the job runs on."""
+            seen.append(threading.current_thread().name)
+            ran.set()
+
+        sp._spoolman_bg(bad_job)
+        sp._spoolman_bg(good_job)
+        assert ran.wait(5.0)
+        assert seen == ["bad", "afc_bambu_spool"]
+        assert BambuSpoolman._spool_t.is_alive()
         assert sp._u.logger.messages == []
 
 
@@ -747,6 +932,382 @@ class TestBambuSpoolmanBindByUidBg:
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
                       "77 by UID aabbccdd")]
+
+    def test_an_empty_uid_looks_nothing_up(self, monkeypatch):
+        client = FakeSpoolmanClient([brfid_spool(77, uids=["AABBCCDD"])])
+        unit = self._bind_unit(monkeypatch, client, "aabbccdd", tray_uid="")
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "", "", tray_uid="")
+        assert unit.afc.reactor.run_callbacks() == 0
+        assert sp._spoolman_inflight == set() and sp._bind_pending == set()
+        assert client.calls == [] and unit.afc.spool.calls == []
+        assert unit.logger.messages == []
+
+    @staticmethod
+    def _matched(monkeypatch: pytest.MonkeyPatch, spool: Dict[str, Any], by_tray: bool,
+                 dupe_id: Any, merged: Any) -> List[Tuple[Any, ...]]:
+        """
+        Spoolman's match answers ``spool`` (by the roll when ``by_tray``) with ``dupe_id`` as the
+        reel's other record, and a merge answers ``merged``.
+
+        :return list: the merges asked for, as (keep id, dupe id, tray UID, prefix)
+        """
+        merges: List[Tuple[Any, ...]] = []
+
+        def _match(client: Any, uid: Any, tray_uid: Any = "") -> tuple:
+            """:return tuple: the fixed answer"""
+            return spool, by_tray, dupe_id
+
+        def _merge(client: Any, keep: dict, dupe: Any, tray_uid: Any, logger: Any,
+                   prefix: str) -> Any:
+            """:return: the fixed merge answer"""
+            merges.append((keep.get("id"), dupe, tray_uid, prefix))
+            return merged
+
+        monkeypatch.setattr(rfid_mod, "match_spool_for_tag", _match)
+        monkeypatch.setattr(rfid_mod, "merge_duplicate_spool", _merge)
+        return merges
+
+    def test_a_duplicate_record_merged_into_the_roll_match_binds_the_merge(
+            self, monkeypatch):
+        client = FakeSpoolmanClient([])
+        unit = self._bind_unit(monkeypatch, client, "13f56d32")
+        merges = self._matched(monkeypatch, brfid_spool(132, tray_uid=BRFID_TRAY), True, 140,
+                               brfid_spool(133, tray_uid=BRFID_TRAY))
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "13f56d32", "", tray_uid=BRFID_TRAY)
+        unit.afc.reactor.run_callbacks()
+        assert merges == [(132, 140, BRFID_TRAY, "Bambu_AMS_1")]
+        assert unit.afc.spool.calls == [("set_spoolID", (lane, 133), {})]
+        # Matched by the roll, so no roll identity is stamped.
+        assert client.calls == [("write_spool_metadata",
+                                 (133, {"uid": "13f56d32", "tag_format": "bambu"}))]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
+                      "133 by tray UID cf34cf1d212f46b5bc8561e05eb644c8")]
+
+    def test_a_duplicate_record_merged_into_the_chip_match_binds_the_merge(
+            self, monkeypatch):
+        client = FakeSpoolmanClient([])
+        unit = self._bind_unit(monkeypatch, client, "13f56d32")
+        merges = self._matched(monkeypatch, brfid_spool(132), False, 140, brfid_spool(133))
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "13f56d32", "", tray_uid=BRFID_TRAY)
+        unit.afc.reactor.run_callbacks()
+        assert merges == [(132, 140, BRFID_TRAY, "Bambu_AMS_1")]
+        assert unit.afc.spool.calls == [("set_spoolID", (lane, 133), {})]
+        assert client.calls == [
+            ("write_tray_uid", (133, BRFID_TRAY)),
+            ("write_spool_metadata", (133, {"uid": "13f56d32", "tag_format": "bambu"}))]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
+                      "133 by UID 13f56d32")]
+
+    def test_a_duplicate_that_does_not_merge_keeps_the_match(self, monkeypatch):
+        client = FakeSpoolmanClient([])
+        unit = self._bind_unit(monkeypatch, client, "13f56d32")
+        merges = self._matched(monkeypatch, brfid_spool(132, tray_uid=BRFID_TRAY), True, 140,
+                               None)
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "13f56d32", "", tray_uid=BRFID_TRAY)
+        unit.afc.reactor.run_callbacks()
+        assert merges == [(132, 140, BRFID_TRAY, "Bambu_AMS_1")]
+        assert unit.afc.spool.calls == [("set_spoolID", (lane, 132), {})]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
+                      "132 by tray UID cf34cf1d212f46b5bc8561e05eb644c8")]
+
+    def test_a_duplicate_with_no_match_merges_nothing(self, monkeypatch):
+        client = FakeSpoolmanClient([])
+        unit = self._bind_unit(monkeypatch, client, "13f56d32")
+        merges = self._matched(monkeypatch, None, False, 140, brfid_spool(133))
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "13f56d32", "", tray_uid=BRFID_TRAY)
+        unit.afc.reactor.run_callbacks()
+        assert merges == []
+        assert unit.afc.spool.calls == [] and client.calls == []
+        assert sp._spoolman_no_match == {"13f56d32"}
+        assert unit.logger.messages == []
+
+    def test_a_chip_match_already_carrying_this_roll_is_not_restamped(self, monkeypatch):
+        client = FakeSpoolmanClient([])
+        unit = self._bind_unit(monkeypatch, client, "13f56d32")
+        self._matched(monkeypatch, brfid_spool(132, tray_uid=BRFID_TRAY), False, None, None)
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "13f56d32", "", tray_uid=BRFID_TRAY)
+        unit.afc.reactor.run_callbacks()
+        assert client.calls == [("write_spool_metadata",
+                                 (132, {"uid": "13f56d32", "tag_format": "bambu"}))]
+        assert unit.afc.spool.calls == [("set_spoolID", (lane, 132), {})]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
+                      "132 by UID 13f56d32")]
+
+    class _Moonraker:
+        """AFC's Moonraker client, recording each spool fetch; ``fail`` makes them raise."""
+
+        def __init__(self, fail: bool = False) -> None:
+            self.fail = fail
+            self.fetched: List[Any] = []
+
+        def get_spool(self, spool_id: Any, callback: Any) -> None:
+            """Record the fetch, then fail if asked to."""
+            self.fetched.append(spool_id)
+            if self.fail:
+                raise RuntimeError("moonraker down")
+
+    @pytest.mark.parametrize("fail", [False, True], ids=["fetched", "fetch-fails"])
+    def test_a_match_warms_afcs_spool_cache(self, monkeypatch, fail):
+        client = FakeSpoolmanClient([brfid_spool(77, uids=["AABBCCDD"])])
+        unit = self._bind_unit(monkeypatch, client, "aabbccdd", tray_uid="")
+        unit.afc.moonraker = self._Moonraker(fail=fail)
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "aabbccdd", "", tray_uid="")
+        unit.afc.reactor.run_callbacks()
+        assert unit.afc.moonraker.fetched == [77]
+        assert client.calls == [("write_spool_metadata",
+                                 (77, {"uid": "aabbccdd", "tag_format": "bambu"}))]
+        assert unit.afc.spool.calls == [("set_spoolID", (lane, 77), {})]
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
+                      "77 by UID aabbccdd")]
+
+    def test_a_miss_rebuilds_a_lost_miss_memo(self, monkeypatch):
+        client = FakeSpoolmanClient([])
+        unit = self._bind_unit(monkeypatch, client, "aabbccdd", tray_uid="")
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "aabbccdd", "", tray_uid="")
+        sp._spoolman_no_match = None
+        unit.afc.reactor.run_callbacks()
+        assert sp._spoolman_no_match == {"aabbccdd"}
+        assert sp._bind_pending == set() and sp._spoolman_inflight == set()
+        assert unit.logger.messages == []
+
+    def test_a_bind_that_fails_still_drops_the_inflight_marks(self, monkeypatch):
+        class _BrokenSpool(FakeAfcSpool):
+            """AFC_spool whose set_spoolID fails."""
+
+            def set_spoolID(self, *args: Any, **kwargs: Any) -> None:  # type: ignore[override]
+                """:raises RuntimeError: always"""
+                raise RuntimeError("spool fetch failed")
+
+        client = FakeSpoolmanClient([brfid_spool(77, uids=["AABBCCDD"])])
+        unit = self._bind_unit(monkeypatch, client, "aabbccdd", tray_uid="")
+        unit.afc.spool = _BrokenSpool()
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "aabbccdd", "", tray_uid="")
+        unit.afc.reactor.run_callbacks()
+        assert lane.spool_id is None
+        assert sp._bound_uid == {} and sp._spoolman_no_match == set()
+        assert sp._bind_pending == set() and sp._spoolman_inflight == set()
+        assert unit.logger.messages == []
+
+    def test_a_failing_pending_set_still_drops_the_inflight_mark(self, monkeypatch):
+        class _StuckSet(set):
+            """A pending set whose discard() fails."""
+
+            def discard(self, item: Any) -> None:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("stuck")
+
+        client = FakeSpoolmanClient([brfid_spool(77, uids=["AABBCCDD"])])
+        unit = self._bind_unit(monkeypatch, client, "aabbccdd", tray_uid="")
+        sp, lane = unit._measure, unit.lanes["lane14"]
+        sp._bind_by_uid_bg(lane, 2, "aabbccdd", "", tray_uid="")
+        sp._bind_pending = _StuckSet({2})
+        unit.afc.reactor.run_callbacks()
+        assert unit.afc.spool.calls == [("set_spoolID", (lane, 77), {})]
+        assert sp._spoolman_inflight == set()
+        assert sp._bind_pending == {2}
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: matched lane14 to Spoolman spool "
+                      "77 by UID aabbccdd")]
+
+
+class TestBambuSpoolmanSpoolWeighed:
+    def test_a_spool_with_weight_left(self):
+        afc = types.SimpleNamespace(spool=types.SimpleNamespace())
+        assert BambuSpoolman._spool_weighed({"remaining_weight": "12.5"}, afc) is True
+
+    @pytest.mark.parametrize("weight", [0, None, "unknown"])
+    def test_a_spool_without_weight_left(self, weight):
+        afc = types.SimpleNamespace(spool=types.SimpleNamespace())
+        assert BambuSpoolman._spool_weighed({"remaining_weight": weight}, afc) is False
+
+    def test_the_weight_check_off_on_afc_spool(self):
+        afc = types.SimpleNamespace(spool=types.SimpleNamespace(disable_weight_check=True))
+        assert BambuSpoolman._spool_weighed({"remaining_weight": 0}, afc) is True
+
+    def test_the_weight_check_off_on_afc_itself(self):
+        afc = types.SimpleNamespace(disable_weight_check=True)
+        assert BambuSpoolman._spool_weighed({"remaining_weight": 0}, afc) is True
+
+    def test_a_truthy_setting_that_is_not_true_keeps_the_check(self):
+        afc = types.SimpleNamespace(spool=types.SimpleNamespace(disable_weight_check=1))
+        assert BambuSpoolman._spool_weighed({"remaining_weight": 0}, afc) is False
+
+
+class TestBambuSpoolmanLookupUnanswered:
+    UID = "c32a080a"
+
+    def _delegate(self, **unit_attrs: Any) -> BambuSpoolman:
+        """A delegate whose bay 1 holds tag UID."""
+        attrs: Dict[str, Any] = {
+            "_slots": [{}, {"present": True, "rfid_uid": self.UID}],
+            "_spoolman_latched": {1, 2}, "_lookup_retry": {}, "LOOKUP_RETRY_S": 30.0}
+        attrs.update(unit_attrs)
+        return brfid_stand_in(**attrs)
+
+    def test_asks_again_later(self):
+        sp = self._delegate()
+        sp._lookup_unanswered(brfid_lane(), 1, self.UID)
+        assert sp._u._spoolman_latched == {2}
+        assert sp._u._lookup_retry == {1: 130.0}
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: Spoolman did not answer the lookup of C32A080A for "
+                      "lane12; asking again in 30 s")]
+
+    def test_no_slot(self):
+        sp = self._delegate()
+        sp._lookup_unanswered(brfid_lane(), None, self.UID)
+        assert sp._u._lookup_retry == {}
+        assert sp._u._spoolman_latched == {1, 2}
+        assert sp._u.logger.messages == []
+
+    def test_the_tag_has_left_the_bay(self):
+        sp = self._delegate()
+        sp._lookup_unanswered(brfid_lane(), 1, "deadbeef")
+        assert sp._u._lookup_retry == {}
+        assert sp._u.logger.messages == []
+
+    def test_a_unit_without_the_memos_or_a_clock(self):
+        sp = self._delegate(_spoolman_latched=None, _lookup_retry=None, LOOKUP_RETRY_S=45.0)
+        sp._u.afc = None
+        sp._lookup_unanswered("lane12", 1, self.UID)
+        assert sp._u._lookup_retry == {1: 45.0}
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: Spoolman did not answer the lookup of C32A080A for "
+                      "lane12; asking again in 45 s")]
+
+
+class TestBambuSpoolmanLookupRefuse:
+    UID = "c32a080a"
+    SAID = ("Bambu_AMS_1: lane12 -- tag C32A080A matches Spoolman spool 124, which has no "
+            "remaining weight on record, so the lane was not linked to it (AFC clears a lane "
+            "linked to a spool without one). Correct spool 124's weight in Spoolman, then run "
+            "AFC_BAMBU_SCAN LANE=lane12 to link it")
+
+    def _delegate(self, **unit_attrs: Any) -> BambuSpoolman:
+        """A delegate whose bay 1 holds tag UID, owed a measurement for it."""
+        attrs: Dict[str, Any] = {"_slots": [{}, {"present": True, "rfid_uid": self.UID}],
+                                 "_lookup_refused": {}}
+        attrs.update(unit_attrs)
+        sp = brfid_stand_in(**attrs)
+        sp._bind_owed = {1: (80, 1000, None, True), 3: (50, 1000, None, True)}
+        return sp
+
+    def test_the_lane_is_not_linked_and_says_why(self):
+        sp = self._delegate()
+        sp._lookup_refuse(brfid_lane(), 1, self.UID, 124)
+        assert sp._u._lookup_refused == {1: (self.UID, 124)}
+        assert sp._bind_owed == {3: (50, 1000, None, True)}
+        assert sp._u.logger.messages == [("info", self.SAID)]
+
+    def test_the_tag_has_left_the_bay(self):
+        sp = self._delegate()
+        sp._lookup_refuse(brfid_lane(), 1, "deadbeef", 124)
+        assert sp._u._lookup_refused == {}
+        assert 1 in sp._bind_owed
+        assert sp._u.logger.messages == []
+
+    def test_a_unit_without_the_memo_gets_one(self):
+        sp = self._delegate(_lookup_refused=None)
+        sp._lookup_refuse("lane12", 1, self.UID, 124)
+        assert sp._u._lookup_refused == {1: (self.UID, 124)}
+        assert sp._u.logger.messages == [("info", self.SAID)]
+
+    def test_no_slot_is_not_remembered(self):
+        sp = self._delegate()
+        sp._lookup_refuse(brfid_lane(), None, self.UID, 124)
+        assert sp._u._lookup_refused == {}
+        assert sp._u.logger.messages == [("info", self.SAID)]
+
+
+class TestBambuSpoolmanBayCarries:
+    UID = "C32A080A"
+
+    @staticmethod
+    def _delegate(slots: Any) -> BambuSpoolman:
+        return brfid_stand_in(_slots=slots)
+
+    def test_the_bay_holds_the_tag(self):
+        sp = self._delegate([{"present": True, "rfid_uid": "c32a080a"}])
+        assert sp._bay_carries(0, self.UID) is True
+
+    def test_the_bay_holds_another_tag(self):
+        sp = self._delegate([{"present": True, "rfid_uid": "deadbeef"}])
+        assert sp._bay_carries(0, self.UID) is False
+
+    def test_the_bay_is_empty(self):
+        sp = self._delegate([{"present": False, "rfid_uid": "c32a080a"}])
+        assert sp._bay_carries(0, self.UID) is False
+
+    def test_no_record_for_the_bay(self):
+        sp = self._delegate([None])
+        assert sp._bay_carries(0, self.UID) is False
+
+    def test_a_bay_past_the_records_cannot_be_asked(self):
+        sp = self._delegate([{"present": False}])
+        assert sp._bay_carries(1, self.UID) is True
+
+    def test_no_records_at_all(self):
+        assert self._delegate(None)._bay_carries(0, self.UID) is True
+
+    def test_no_slot_cannot_be_asked(self):
+        sp = self._delegate([{"present": False}])
+        assert sp._bay_carries(None, self.UID) is True
+
+
+class TestBambuSpoolmanTagLeft:
+    UID = "C32A080A"
+
+    @staticmethod
+    def _delegate(slots: Any, removed: Any = None) -> BambuSpoolman:
+        return brfid_stand_in(_slots=slots, _removed_bays=removed)
+
+    def test_the_bay_is_empty(self):
+        assert self._delegate([{"present": False}])._tag_left(0, self.UID) is True
+
+    def test_another_tag_is_in_the_bay(self):
+        sp = self._delegate([{"present": True, "rfid_uid": "deadbeef"}])
+        assert sp._tag_left(0, self.UID) is True
+
+    def test_the_same_tag_is_in_the_bay(self):
+        sp = self._delegate([{"present": True, "rfid_uid": "c32a080a"}])
+        assert sp._tag_left(0, self.UID) is False
+
+    def test_an_unread_reel_in_a_bay_seen_emptied(self):
+        sp = self._delegate([{"present": True}], removed={0})
+        assert sp._tag_left(0, self.UID) is True
+
+    def test_an_unread_reel_in_a_bay_never_emptied(self):
+        sp = self._delegate([{"present": True}])
+        assert sp._tag_left(0, self.UID) is False
+
+    def test_no_record_for_the_bay(self):
+        assert self._delegate([None])._tag_left(0, self.UID) is False
+
+    def test_no_slot(self):
+        assert self._delegate([{"present": False}])._tag_left(None, self.UID) is False
+
+    def test_no_records_at_all(self):
+        assert self._delegate(None)._tag_left(0, self.UID) is False
+
+    def test_a_bay_past_the_records(self):
+        assert self._delegate([{"present": False}])._tag_left(1, self.UID) is False
+
+    def test_a_record_that_cannot_be_read(self):
+        assert self._delegate(["present"])._tag_left(0, self.UID) is False
 
 
 class TestBambuSpoolmanBindLanded:
@@ -1112,6 +1673,271 @@ class TestBambuSpoolmanBindLanded:
         assert sp._bound_uid == {} and sp._bind_pending == set()
         assert unit.logger.messages == []
 
+    @staticmethod
+    def _drains(monkeypatch: pytest.MonkeyPatch, fail: bool = False) -> List[Any]:
+        """
+        Record each summary drain the landing asks for (raising after the note when ``fail``).
+
+        :return list: the bays drained
+        """
+        drained: List[Any] = []
+
+        def _drain(self: Any, slot: Any) -> None:
+            """Record the drain."""
+            drained.append(slot)
+            if fail:
+                raise RuntimeError("summary failed")
+
+        monkeypatch.setattr(BambuSpoolman, "_drain_spool_summary", _drain)
+        return drained
+
+    def test_an_unbound_lane_whose_spool_left_is_left_alone(self, monkeypatch):
+        unit = self._landed_unit(monkeypatch, slot_info(3, present=False))
+        sp, lane = unit._measure, unit.lanes["lane15"]
+        lane.spool_id = None
+        drained = self._drains(monkeypatch)
+        sp._bind_landed(lane, 3, self.UID, miss=True, gcmd="callback")
+        assert self._profile(lane) == {
+            "spool_id": None, "material": "PLA", "color": "#0086D6",
+            "sub_type": "Basic", "filament_name": "Bambu PLA Basic",
+            "spool_vendor": "Bambu", "weight": 670.8}
+        # Not recorded as a miss either: the tag is gone.
+        assert sp._spoolman_no_match == set()
+        assert sp._bind_pending == set() and drained == [3]
+        assert unit.afc.save_vars.call_count == 0
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("memo", [None, {"13f56d32"}], ids=["lost-memo", "memo"])
+    def test_an_unbound_answer_is_remembered_as_a_miss(self, monkeypatch, memo):
+        unit = self._landed_unit(monkeypatch, slot_info(3, uid=self.UID))
+        sp, lane = unit._measure, unit.lanes["lane15"]
+        lane.spool_id = None
+        sp._spoolman_no_match = memo
+        sp._bind_owed = {3: (74, 1000, None, True), 1: (50, 1000, None, True)}
+        drained = self._drains(monkeypatch)
+        sp._bind_landed(lane, 3, self.UID, miss=True, gcmd="callback")
+        assert sp._spoolman_no_match == set(memo or ()) | {self.UID}
+        assert sp._bind_owed == {1: (50, 1000, None, True)}
+        assert sp._bound_uid == {}
+        assert sp._bind_pending == set() and drained == [3]
+        assert unit.logger.messages == []
+
+    def test_an_unbound_answer_that_is_not_a_miss_records_none(self, monkeypatch):
+        unit = self._landed_unit(monkeypatch, slot_info(3, uid=self.UID))
+        sp, lane = unit._measure, unit.lanes["lane15"]
+        lane.spool_id = None
+        sp._bind_owed = {3: (74, 1000, None, True)}
+        drained = self._drains(monkeypatch)
+        sp._bind_landed(lane, 3, self.UID, gcmd="callback")
+        assert sp._spoolman_no_match == set()
+        assert sp._bind_owed == {}
+        assert drained == [3]
+        assert unit.logger.messages == []
+
+    def test_a_failing_settle_still_drains_the_summary(self, monkeypatch):
+        class _StuckSet(set):
+            """A pending set whose discard() fails."""
+
+            def discard(self, item: Any) -> None:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("stuck")
+
+        unit = self._landed_unit(monkeypatch, slot_info(3, uid=self.UID))
+        sp, lane = unit._measure, unit.lanes["lane15"]
+        sp._bind_pending = _StuckSet({3})
+        drained = self._drains(monkeypatch)
+        sp._bind_landed(lane, 3, self.UID, gcmd="callback")
+        # The settle stopped before the binding was remembered.
+        assert sp._bound_uid == {}
+        assert sp._bind_pending == {3}
+        assert drained == [3]
+        assert unit.logger.messages == []
+
+    def test_an_unknown_bay_drains_nothing(self, monkeypatch):
+        unit = self._landed_unit(monkeypatch, slot_info(3, uid=self.UID))
+        sp, lane = unit._measure, unit.lanes["lane15"]
+        drained = self._drains(monkeypatch)
+        sp._bind_landed(lane, None, self.UID, gcmd="callback")
+        assert drained == []
+        # A bound lane on no known bay has nothing to remember the tag against.
+        assert sp._bound_uid == {}
+        assert sp._bind_pending == {3}
+        assert unit.logger.messages == []
+
+    def test_a_failing_drain_is_swallowed(self, monkeypatch):
+        unit = self._landed_unit(monkeypatch, slot_info(3, uid=self.UID))
+        sp, lane = unit._measure, unit.lanes["lane15"]
+        drained = self._drains(monkeypatch, fail=True)
+        sp._bind_landed(lane, 3, self.UID, gcmd="callback")
+        assert drained == [3]
+        assert sp._bound_uid == {3: self.UID}
+        assert sp._bind_pending == set()
+        assert unit.logger.messages == []
+
+
+class TestBambuSpoolmanSurfaceReleased:
+    def test_a_scanned_bay(self):
+        assert brfid_stand_in(_scanned_bays={1})._surface_released(1) is True
+
+    def test_a_cleared_bay(self):
+        assert brfid_stand_in(_cleared_bays=[1])._surface_released(1) is True
+
+    def test_a_bay_still_held(self):
+        sp = brfid_stand_in(_scanned_bays={0}, _cleared_bays=None)
+        assert sp._surface_released(1) is False
+
+
+class TestBambuSpoolmanSyncOwed:
+    INFO = {"rfid_uid": "c32a080a"}
+
+    @staticmethod
+    def _delegate(**unit_attrs: Any) -> BambuSpoolman:
+        attrs: Dict[str, Any] = {"_spoolman_latched": set(), "_scanned_bays": {1}}
+        attrs.update(unit_attrs)
+        return brfid_stand_in(**attrs)
+
+    def test_a_released_bay_not_yet_latched_is_owed(self):
+        assert self._delegate()._sync_owed(1, self.INFO) is True
+
+    def test_a_released_bay_already_latched_is_not(self):
+        assert self._delegate(_spoolman_latched={1})._sync_owed(1, self.INFO) is False
+
+    def test_a_held_bay_asks_the_unit(self):
+        seen: List[Tuple[int, dict]] = []
+
+        def coming(slot: int, info: dict) -> bool:
+            seen.append((slot, info))
+            return True
+
+        sp = self._delegate(_scanned_bays=set(), _lookup_coming=coming)
+        assert sp._sync_owed(1, self.INFO) is True
+        assert seen == [(1, self.INFO)]
+
+    def test_a_held_bay_on_a_unit_that_cannot_say(self):
+        assert self._delegate(_scanned_bays=set())._sync_owed(1, self.INFO) is False
+
+    def test_spoolman_off(self):
+        sp = self._delegate()
+        sp.spoolman_on = False
+        assert sp._sync_owed(1, self.INFO) is False
+
+    def test_no_slot(self):
+        assert self._delegate()._sync_owed(None, self.INFO) is False
+
+    def test_no_tag(self):
+        assert self._delegate()._sync_owed(1, {"rfid_uid": ""}) is False
+
+    def test_no_afc(self):
+        sp = self._delegate()
+        sp._u.afc = None
+        assert sp._sync_owed(1, self.INFO) is False
+
+    def test_afc_without_spoolman(self):
+        sp = self._delegate()
+        sp._u.afc.spoolman = None
+        assert sp._sync_owed(1, self.INFO) is False
+
+    def test_a_unit_without_a_latch(self):
+        assert self._delegate(_spoolman_latched=None)._sync_owed(1, self.INFO) is False
+
+    def test_a_record_that_cannot_be_read(self):
+        assert self._delegate()._sync_owed(1, ["rfid_uid"]) is False
+
+
+class TestBambuSpoolmanBindComing:
+    INFO = {"rfid_uid": "c32a080a"}
+
+    @staticmethod
+    def _delegate(**unit_attrs: Any) -> BambuSpoolman:
+        attrs: Dict[str, Any] = {"_spoolman_latched": set(), "_scanned_bays": {1}}
+        attrs.update(unit_attrs)
+        return brfid_stand_in(**attrs)
+
+    def test_a_bind_out_for_the_bay(self):
+        sp = self._delegate(_spoolman_latched=None)
+        sp._bind_pending.add(1)
+        assert sp._bind_coming(1, {}) is True
+
+    def test_a_released_tagged_bay_not_yet_latched(self):
+        assert self._delegate()._bind_coming(1, self.INFO) is True
+
+    def test_a_released_untagged_bay_mid_scan(self):
+        sp = self._delegate(_scan_t0=[None, 95.0])
+        assert sp._bind_coming(1, {}) is True
+
+    def test_a_released_untagged_bay_not_scanning(self):
+        sp = self._delegate(_scan_t0=[95.0, None])
+        assert sp._bind_coming(1, {}) is False
+
+    def test_a_released_untagged_bay_past_the_scan_records(self):
+        sp = self._delegate(_scan_t0=[95.0])
+        assert sp._bind_coming(1, {}) is False
+
+    def test_a_latched_bay_asks_the_unit(self):
+        sp = self._delegate(_spoolman_latched={1}, _lookup_coming=lambda slot, info: 1)
+        assert sp._bind_coming(1, self.INFO) is True
+
+    def test_a_held_bay_on_a_unit_that_cannot_say(self):
+        sp = self._delegate(_scanned_bays=set())
+        assert sp._bind_coming(1, self.INFO) is False
+
+    def test_spoolman_off(self):
+        sp = self._delegate()
+        sp.spoolman_on = False
+        assert sp._bind_coming(1, self.INFO) is False
+
+    def test_no_slot(self):
+        assert self._delegate()._bind_coming(None, self.INFO) is False
+
+    def test_no_afc(self):
+        sp = self._delegate()
+        sp._u.afc = None
+        assert sp._bind_coming(1, self.INFO) is False
+
+    def test_afc_without_spoolman(self):
+        sp = self._delegate()
+        sp._u.afc.spoolman = None
+        assert sp._bind_coming(1, self.INFO) is False
+
+    def test_a_unit_without_a_latch(self):
+        assert self._delegate(_spoolman_latched=None)._bind_coming(1, self.INFO) is False
+
+    def test_a_record_that_cannot_be_read(self):
+        assert self._delegate()._bind_coming(1, ["rfid_uid"]) is False
+
+
+class TestBambuSpoolmanMarkBindSent:
+    def test_an_unsent_claim_is_marked_sent(self):
+        sp = brfid_stand_in()
+        sp._bind_owed = {1: (80, 1000, None, False), 2: (50, 1000, None, False)}
+        sp._mark_bind_sent(1)
+        assert sp._bind_owed == {1: (80, 1000, None, True), 2: (50, 1000, None, False)}
+
+    def test_a_sent_claim_is_left(self):
+        sp = brfid_stand_in()
+        held = (80, 1000, 124, True)
+        sp._bind_owed = {1: held}
+        sp._mark_bind_sent(1)
+        assert sp._bind_owed[1] is held
+
+    def test_no_claim_for_the_bay(self):
+        sp = brfid_stand_in()
+        sp._bind_owed = {2: (50, 1000, None, False)}
+        sp._mark_bind_sent(1)
+        assert sp._bind_owed == {2: (50, 1000, None, False)}
+
+    def test_no_slot(self):
+        sp = brfid_stand_in()
+        sp._bind_owed = {1: (80, 1000, None, False)}
+        sp._mark_bind_sent(None)
+        assert sp._bind_owed == {1: (80, 1000, None, False)}
+
+    def test_nothing_owed(self):
+        sp = brfid_stand_in()
+        sp._bind_owed = None
+        sp._mark_bind_sent(1)
+        assert sp._bind_owed is None
+
 
 class TestBambuSpoolmanSpoolmanSync:
     """The bay's bind follows its tag, and every exit answers the summary."""
@@ -1409,6 +2235,148 @@ class TestBambuSpoolmanSpoolmanSync:
         assert unit._measure._pending_summary == {}
         assert unit.logger.messages == [("info", BRFID_ABS_HELD_LINE)]
 
+    class _UnreadableOwed(dict):
+        """A bind-owed memo that cannot be read."""
+
+        def get(self, key: Any, default: Any = None) -> Any:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("memo unreadable")
+
+    @staticmethod
+    def _drains(monkeypatch: pytest.MonkeyPatch, fail: bool = False) -> List[Any]:
+        """
+        Record each summary drain the pass asks for (raising after the note when ``fail``).
+
+        :return list: the bays drained
+        """
+        drained: List[Any] = []
+
+        def _drain(self: Any, slot: Any) -> None:
+            """Record the drain."""
+            drained.append(slot)
+            if fail:
+                raise RuntimeError("summary failed")
+
+        monkeypatch.setattr(BambuSpoolman, "_drain_spool_summary", _drain)
+        return drained
+
+    def test_an_unreadable_owed_memo_still_drains_the_summary(self, monkeypatch):
+        record = slot_info(0, present=False, uid="0a1882ac")
+        unit = self._sync_unit(monkeypatch, record)
+        sp = unit._measure
+        sp._bind_owed = self._UnreadableOwed({0: (74, 1000, None, False)})
+        drained = self._drains(monkeypatch)
+        self._sync(unit, record)
+        assert dict(sp._bind_owed) == {0: (74, 1000, None, False)}
+        assert drained == [0]
+        assert unit.logger.messages == []
+
+    def test_a_failing_drain_is_swallowed(self, monkeypatch):
+        record = slot_info(0, present=False, uid="0a1882ac")
+        unit = self._sync_unit(monkeypatch, record)
+        sp = unit._measure
+        sp._bind_owed = {0: (74, 1000, None, False)}
+        drained = self._drains(monkeypatch, fail=True)
+        self._sync(unit, record)
+        assert sp._bind_owed == {}
+        assert drained == [0]
+        assert unit.logger.messages == []
+
+
+class TestBambuSpoolmanSpoolmanSyncInner:
+    UID = "c32a080a"
+
+    @staticmethod
+    def _record(**over: Any) -> Dict[str, Any]:
+        """Bay 1's record: present, tag read, a PLA profile."""
+        rec: Dict[str, Any] = {"index": 1, "present": True, "rfid_uid": "c32a080a",
+                               "material": "PLA Basic", "tray_uid": BRFID_TRAY}
+        rec.update(over)
+        return rec
+
+    @staticmethod
+    def _record_lookups(monkeypatch: pytest.MonkeyPatch) -> List[tuple]:
+        """Replace the match-only lookup with a recorder; :return list: its calls"""
+        calls: List[tuple] = []
+
+        def lookup(self: BambuSpoolman, lane: Any, slot: Any, uid: str, note: str,
+                   tray_uid: str = "", restored: bool = False) -> None:
+            calls.append((lane.name, slot, uid, note, tray_uid, restored))
+
+        monkeypatch.setattr(BambuSpoolman, "_bind_by_uid_bg", lookup)
+        return calls
+
+    def test_an_empty_bay_has_nothing_to_bind(self, monkeypatch):
+        calls = self._record_lookups(monkeypatch)
+        sp = brfid_stand_in()
+        sp._spoolman_sync_inner(brfid_lane(spool_id=None), self._record(present=False),
+                                gcmd="callback")
+        assert calls == []
+        assert sp._spoolman_no_match == set()
+
+    def test_no_tag_has_nothing_to_bind(self, monkeypatch):
+        calls = self._record_lookups(monkeypatch)
+        sp = brfid_stand_in()
+        sp._spoolman_sync_inner(brfid_lane(spool_id=None), self._record(rfid_uid=""),
+                                gcmd="callback")
+        assert calls == []
+
+    def test_no_lane_has_nothing_to_bind(self, monkeypatch):
+        calls = self._record_lookups(monkeypatch)
+        sp = brfid_stand_in()
+        sp._spoolman_sync_inner(None, self._record(), gcmd="callback")
+        assert calls == []
+
+    def test_a_missing_miss_memo_is_made_and_the_lookup_goes_out(self, monkeypatch):
+        calls = self._record_lookups(monkeypatch)
+        sp = brfid_stand_in(auto_spoolman_create=False)
+        sp._spoolman_no_match = None
+        sp._spoolman_sync_inner(brfid_lane(spool_id=None), self._record(), gcmd="callback")
+        assert sp._spoolman_no_match == set()
+        assert calls == [("lane12", 1, self.UID, "", BRFID_TRAY, False)]
+
+    def test_a_create_with_no_slot_marks_no_bay_pending(self, monkeypatch):
+        creates: List[Tuple[tuple, dict]] = []
+        monkeypatch.setattr(rfid_mod, "get_auto_spoolman_create", lambda lane, dflt: True)
+        monkeypatch.setattr(rfid_mod, "sync_rfid_to_spoolman",
+                            lambda *a, **k: creates.append((a, k)))
+        sp = brfid_stand_in()
+        sp._bind_pending = None
+        sp._spoolman_sync_inner(brfid_lane(spool_id=None), self._record(index=None),
+                                gcmd="callback")
+        assert sp._bind_pending == set()
+        assert len(creates) == 1
+        assert creates[0][1]["allow_create"] is True
+
+    def test_a_failed_sync_is_logged_with_its_traceback(self, monkeypatch):
+        def broken(*args: Any, **kwargs: Any) -> None:
+            error_str = "spoolman down"
+            raise RuntimeError(error_str)
+
+        monkeypatch.setattr(rfid_mod, "get_auto_spoolman_create", lambda lane, dflt: False)
+        monkeypatch.setattr(BambuSpoolman, "_bind_by_uid_bg", broken)
+        sp = brfid_stand_in()
+        sp._spoolman_sync_inner(brfid_lane(spool_id=None), self._record(), gcmd="callback")
+        assert sp._u.logger.messages == [("debug", "BridgeBox: spoolman sync failed")]
+        assert sp._u.logger.tracebacks[0][1].endswith("RuntimeError: spoolman down\n")
+
+    def test_a_logger_that_takes_no_traceback_still_says_it(self, monkeypatch):
+        class PlainLogger(BambuLogger):
+            """A logger whose debug() has no traceback keyword."""
+
+            def debug(self, message: str) -> None:
+                self.messages.append(("debug", message))
+
+        def broken(*args: Any, **kwargs: Any) -> None:
+            error_str = "spoolman down"
+            raise RuntimeError(error_str)
+
+        monkeypatch.setattr(rfid_mod, "get_auto_spoolman_create", lambda lane, dflt: False)
+        monkeypatch.setattr(BambuSpoolman, "_bind_by_uid_bg", broken)
+        sp = brfid_stand_in(logger=PlainLogger())
+        sp._spoolman_sync_inner(brfid_lane(spool_id=None), self._record(), gcmd="callback")
+        assert sp._u.logger.messages == [("debug", "BridgeBox: spoolman sync failed")]
+
 
 class TestBambuSpoolmanApplyRemainWeight:
     """A measurement is written once; only what it still owes is finished."""
@@ -1596,6 +2564,321 @@ class TestBambuSpoolmanApplyRemainWeight:
         assert client.calls == [] and unit.logger.messages == []
 
 
+class TestBambuSpoolmanSettleBindOwed:
+    @staticmethod
+    def _delegate(**unit_attrs: Any) -> Tuple[BambuSpoolman, List[str]]:
+        """A delegate whose unit records each save; :return tuple: it and the saves"""
+        saves: List[str] = []
+        attrs: Dict[str, Any] = {"_slots": [], "_save_lane_vars": lambda: saves.append("save"),
+                                 "sync_measured_to_spoolman": True}
+        attrs.update(unit_attrs)
+        sp = brfid_stand_in(**attrs)
+        sp.SPOOLMAN_BG = False
+        return sp, saves
+
+    def test_an_unbound_lane_keeps_waiting(self):
+        sp, saves = self._delegate()
+        owed = {1: (80, 1000, None, True)}
+        sp._settle_bind_owed(brfid_lane(spool_id=None, weight=800), 1, owed)
+        assert owed == {1: (80, 1000, None, True)}
+        assert saves == []
+
+    def test_an_unbound_lane_with_spoolman_off_drops_the_claim(self):
+        sp, _saves = self._delegate()
+        sp.spoolman_on = False
+        owed = {1: (80, 1000, None, True)}
+        sp._settle_bind_owed(brfid_lane(spool_id=None), 1, owed)
+        assert owed == {}
+
+    def test_an_unbound_lane_with_no_afc_drops_the_claim(self):
+        sp, _saves = self._delegate()
+        sp._u.afc = None
+        owed = {1: (80, 1000, None, True)}
+        sp._settle_bind_owed(brfid_lane(spool_id=""), 1, owed)
+        assert owed == {}
+
+    def test_an_unbound_lane_without_spoolman_drops_the_claim(self):
+        sp, _saves = self._delegate()
+        sp._u.afc.spoolman = None
+        owed = {1: (80, 1000, None, True)}
+        sp._settle_bind_owed(brfid_lane(spool_id=0), 1, owed)
+        assert owed == {}
+
+    def test_the_spool_it_was_written_to_with_the_bind_answered(self):
+        sp, saves = self._delegate()
+        owed = {1: (80, 1000, 124, True)}
+        sp._settle_bind_owed(brfid_lane(spool_id=124), 1, owed)
+        assert owed == {}
+        assert saves == []
+
+    def test_the_spool_it_was_written_to_with_the_bind_still_out(self):
+        sp, _saves = self._delegate()
+        sp._bind_pending.add(1)
+        owed = {1: (80, 1000, 124, True)}
+        sp._settle_bind_owed(brfid_lane(spool_id=124), 1, owed)
+        assert owed == {1: (80, 1000, 124, True)}
+
+    def test_the_spool_it_was_written_to_before_the_bind_was_sent(self):
+        sp, _saves = self._delegate()
+        owed = {1: (80, 1000, 124, False)}
+        sp._settle_bind_owed(brfid_lane(spool_id=124), 1, owed)
+        assert owed == {1: (80, 1000, 124, False)}
+
+    def test_another_spool_bound_by_no_bind_of_ours_takes_nothing(self):
+        sp, saves = self._delegate()
+        owed = {1: (80, 1000, None, False)}
+        lane = brfid_lane(spool_id=136, weight=500)
+        sp._settle_bind_owed(lane, 1, owed)
+        assert owed == {}
+        assert lane.weight == 500
+        assert saves == []
+
+    def test_the_spool_our_bind_attached_takes_the_measurement(self, monkeypatch):
+        client = FakeSpoolmanClient()
+        use_spoolman_client(monkeypatch, client)
+        sp, saves = self._delegate()
+        monkeypatch.setattr(sp, "_grams_for", lambda slot, lane, pct, nominal: 790)
+        owed = {1: (80, 1000, None, True)}
+        lane = brfid_lane(spool_id=136, weight=500)
+        sp._settle_bind_owed(lane, 1, owed)
+        assert owed == {}
+        assert lane.weight == 790
+        assert client.calls == [("set_remaining_weight", (136, 790.0))]
+        assert saves == ["save"]
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane12 bound to spool 136 after its measurement; handing "
+                      "the measured 790 g to it"),
+            ("debug", "Bambu_AMS_1: wrote 790.0 g remaining to Spoolman spool 136 "
+                      "(physical AMS measurement)")]
+
+    def test_a_conversion_still_owed_is_settled_when_the_density_is_known(self, monkeypatch):
+        use_spoolman_client(monkeypatch, FakeSpoolmanClient())
+        sp, _saves = self._delegate()
+        monkeypatch.setattr(sp, "_grams_for", lambda slot, lane, pct, nominal: 790)
+        monkeypatch.setattr(sp, "_density_of", lambda slot, lane: 1.24)
+        sp._convert_owed = {1: (80, 1000, 800)}
+        sp._settle_bind_owed(brfid_lane(spool_id=136), 1, {1: (80, 1000, None, True)})
+        assert sp._convert_owed == {}
+
+    def test_a_conversion_still_owed_waits_for_its_density(self, monkeypatch):
+        use_spoolman_client(monkeypatch, FakeSpoolmanClient())
+        sp, _saves = self._delegate()
+        monkeypatch.setattr(sp, "_grams_for", lambda slot, lane, pct, nominal: 790)
+        monkeypatch.setattr(sp, "_density_of", lambda slot, lane: None)
+        sp._convert_owed = {1: (80, 1000, 800)}
+        sp._settle_bind_owed(brfid_lane(spool_id=136), 1, {1: (80, 1000, None, True)})
+        assert sp._convert_owed == {1: (80, 1000, 790)}
+
+    def test_a_unit_that_cannot_save(self, monkeypatch):
+        use_spoolman_client(monkeypatch, FakeSpoolmanClient())
+        sp, _saves = self._delegate(_save_lane_vars=None)
+        sp._convert_owed = None
+        monkeypatch.setattr(sp, "_grams_for", lambda slot, lane, pct, nominal: 790)
+        lane = brfid_lane(spool_id=136)
+        sp._settle_bind_owed(lane, 1, {1: (80, 1000, None, True)})
+        assert lane.weight == 790
+
+
+class TestBambuSpoolmanSettleConvertOwed:
+    @staticmethod
+    def _delegate(monkeypatch: pytest.MonkeyPatch, density: Any = 1.24,
+                  grams: int = 790, **unit_attrs: Any) -> Tuple[BambuSpoolman, List[str]]:
+        """A delegate whose capacity model answers ``grams`` at ``density``."""
+        use_spoolman_client(monkeypatch, FakeSpoolmanClient())
+        saves: List[str] = []
+        attrs: Dict[str, Any] = {"_slots": [], "_save_lane_vars": lambda: saves.append("save")}
+        attrs.update(unit_attrs)
+        sp = brfid_stand_in(**attrs)
+        sp.SPOOLMAN_BG = False
+        monkeypatch.setattr(sp, "_density_of", lambda slot, lane: density)
+        monkeypatch.setattr(sp, "_grams_for", lambda slot, lane, pct, nominal: grams)
+        return sp, saves
+
+    def test_a_lane_weight_changed_since_drops_the_claim(self, monkeypatch):
+        sp, saves = self._delegate(monkeypatch)
+        conv = {1: (80, 1000, 800)}
+        lane = brfid_lane(spool_id=136, weight=640)
+        sp._settle_convert_owed(lane, 1, conv)
+        assert conv == {}
+        assert lane.weight == 640
+        assert saves == []
+
+    def test_an_unreadable_lane_weight_drops_the_claim(self, monkeypatch):
+        sp, _saves = self._delegate(monkeypatch)
+        conv = {1: (80, 1000, 800)}
+        sp._settle_convert_owed(brfid_lane(weight="heavy"), 1, conv)
+        assert conv == {}
+
+    def test_no_density_yet_keeps_waiting(self, monkeypatch):
+        sp, _saves = self._delegate(monkeypatch, density=None)
+        conv = {1: (80, 1000, 800)}
+        sp._settle_convert_owed(brfid_lane(weight=800.0), 1, conv)
+        assert conv == {1: (80, 1000, 800)}
+
+    def test_the_same_grams_at_the_density_change_nothing(self, monkeypatch):
+        sp, saves = self._delegate(monkeypatch, grams=800)
+        conv = {1: (80, 1000, 800)}
+        lane = brfid_lane(spool_id=136, weight=800)
+        sp._settle_convert_owed(lane, 1, conv)
+        assert conv == {}
+        assert saves == []
+        assert sp._u.logger.messages == []
+
+    def test_the_grams_at_the_density_are_written(self, monkeypatch):
+        sp, saves = self._delegate(monkeypatch)
+        sp._pending_summary = {1: (80, 800, 1000, 145.0)}
+        conv = {1: (80, 1000, 800)}
+        lane = brfid_lane(spool_id=136, weight=800)
+        sp._settle_convert_owed(lane, 1, conv)
+        assert conv == {}
+        assert lane.weight == 790
+        assert sp._pending_summary == {1: (80, 790, 1000, 145.0)}
+        assert saves == ["save"]
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: lane12 -- 80% weighed at its material now it is known: "
+                      "790 g, not the 800 g written before the tag landed"),
+            ("debug", "Bambu_AMS_1: wrote 790.0 g remaining to Spoolman spool 136 "
+                      "(physical AMS measurement)")]
+
+    def test_no_summary_held_and_a_unit_that_cannot_save(self, monkeypatch):
+        sp, _saves = self._delegate(monkeypatch, _save_lane_vars=None)
+        conv = {1: (80, 1000, 800)}
+        lane = brfid_lane(spool_id=136, weight=800)
+        sp._settle_convert_owed(lane, 1, conv)
+        assert lane.weight == 790
+        assert sp._pending_summary == {}
+
+
+class TestBambuSpoolmanGramsNow:
+    def test_through_the_capacity_model(self, monkeypatch):
+        sp = brfid_stand_in()
+        monkeypatch.setattr(sp, "_grams_for", lambda slot, lane, pct, nominal: 777)
+        assert sp._grams_now(1, brfid_lane(), 80, 1000) == 777
+
+    def test_without_the_model_the_percent_of_nominal(self):
+        sp = brfid_stand_in()
+        sp._grams_for = None
+        assert sp._grams_now(1, brfid_lane(), 80, 1000) == 800
+
+    def test_without_the_model_capped_at_nominal(self):
+        sp = brfid_stand_in()
+        sp._grams_for = None
+        assert sp._grams_now(1, brfid_lane(), 138, 1000) == 1000
+
+    def test_without_the_model_never_below_one_gram(self):
+        sp = brfid_stand_in()
+        sp._grams_for = None
+        assert sp._grams_now(1, brfid_lane(), 0, 250) == 1
+
+
+class TestBambuSpoolmanDensityKnown:
+    def test_a_density(self, monkeypatch):
+        sp = brfid_stand_in()
+        monkeypatch.setattr(sp, "_density_of", lambda slot, lane: 1.24)
+        assert sp._density_known(1, brfid_lane()) is True
+
+    def test_no_density(self, monkeypatch):
+        sp = brfid_stand_in()
+        monkeypatch.setattr(sp, "_density_of", lambda slot, lane: None)
+        assert sp._density_known(1, brfid_lane()) is False
+
+    def test_no_model(self):
+        sp = brfid_stand_in()
+        sp._density_of = None
+        assert sp._density_known(1, brfid_lane()) is False
+
+    def test_a_model_that_fails(self, monkeypatch):
+        def broken(slot: int, lane: Any) -> float:
+            error_str = "no table"
+            raise RuntimeError(error_str)
+
+        sp = brfid_stand_in()
+        monkeypatch.setattr(sp, "_density_of", broken)
+        assert sp._density_known(1, brfid_lane()) is False
+
+
+class TestBambuSpoolmanPushMeasuredToSpoolman:
+    @staticmethod
+    def _delegate(monkeypatch: pytest.MonkeyPatch, client: Any,
+                  **unit_attrs: Any) -> BambuSpoolman:
+        use_spoolman_client(monkeypatch, client)
+        sp = brfid_stand_in(**unit_attrs)
+        sp.SPOOLMAN_BG = False
+        return sp
+
+    def test_the_weight_is_written(self, monkeypatch):
+        client = FakeSpoolmanClient()
+        sp = self._delegate(monkeypatch, client)
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 790, "capscan", pct=80,
+                                      nominal=1000)
+        assert client.calls == [("set_remaining_weight", (136, 790.0))]
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: wrote 790.0 g remaining to Spoolman spool 136 (capscan)")]
+
+    def test_a_capped_weight_names_the_measured_percent(self, monkeypatch):
+        client = FakeSpoolmanClient()
+        sp = self._delegate(monkeypatch, client)
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 1000, pct=138, nominal=1000)
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: wrote 1000.0 g remaining to Spoolman spool 136 "
+                      "(physical AMS measurement) -- measured 138%, capped to the spool's "
+                      "1000 g nominal")]
+
+    def test_over_100_percent_with_no_nominal_is_not_called_capped(self, monkeypatch):
+        sp = self._delegate(monkeypatch, FakeSpoolmanClient())
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 1000, pct=138)
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: wrote 1000.0 g remaining to Spoolman spool 136 "
+                      "(physical AMS measurement)")]
+
+    def test_a_failed_write_is_logged(self, monkeypatch):
+        class RefusingClient(FakeSpoolmanClient):
+            def set_remaining_weight(self, spool_id: int, grams: float) -> None:
+                error_str = "HTTP 500"
+                raise RuntimeError(error_str)
+
+        sp = self._delegate(monkeypatch, RefusingClient())
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 790)
+        assert sp._u.logger.messages == [
+            ("debug", "Bambu_AMS_1: Spoolman weight write failed: HTTP 500")]
+
+    def test_a_measurement_only_delegate_writes_nothing(self, monkeypatch):
+        client = FakeSpoolmanClient()
+        sp = self._delegate(monkeypatch, client)
+        sp.spoolman_on = False
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 790)
+        assert client.calls == []
+
+    def test_sync_measured_to_spoolman_off_writes_nothing(self, monkeypatch):
+        client = FakeSpoolmanClient()
+        sp = self._delegate(monkeypatch, client, sync_measured_to_spoolman=False)
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 790)
+        assert client.calls == []
+
+    def test_no_lane(self, monkeypatch):
+        client = FakeSpoolmanClient()
+        sp = self._delegate(monkeypatch, client)
+        sp._push_measured_to_spoolman(None, 790)
+        assert client.calls == []
+
+    @pytest.mark.parametrize("spool_id", [None, "", 0])
+    def test_an_unbound_lane(self, monkeypatch, spool_id):
+        client = FakeSpoolmanClient()
+        sp = self._delegate(monkeypatch, client)
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=spool_id), 790)
+        assert client.calls == []
+
+    def test_spoolman_unreachable(self, monkeypatch):
+        sp = self._delegate(monkeypatch, None)
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 790)
+        assert sp._u.logger.messages == []
+
+    def test_a_client_that_cannot_write_weights(self, monkeypatch):
+        sp = self._delegate(monkeypatch, types.SimpleNamespace(set_remaining_weight=None))
+        sp._push_measured_to_spoolman(brfid_lane(spool_id=136), 790)
+        assert sp._u.logger.messages == []
+
+
 class TestBambuSpoolmanQueueSpoolSummary:
     """The summary waits for the record it describes, then speaks."""
 
@@ -1693,6 +2976,40 @@ class TestBambuSpoolmanQueueSpoolSummary:
         sp._queue_spool_summary(0, 25, 250, 1000)
         assert sp._spoolman_no_match == (
             {"84EA7601", "13f56d32"} if latched else {"13f56d32"})
+        assert unit.logger.messages == []
+
+    def test_a_clock_that_cannot_be_read_says_the_line_at_once(self, monkeypatch):
+        # No deadline can be set, so nothing holds the line.
+        unit = self._queue_unit(monkeypatch)
+
+        def _no_clock() -> float:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("no clock")
+
+        monkeypatch.setattr(unit.afc.reactor, "monotonic", _no_clock)
+        unit._measure._queue_spool_summary(0, 25, 250, 1000)
+        assert unit._measure._pending_summary == {}
+        assert unit.logger.messages == [
+            ("info", "BambuAMS_1 lane16: no tag on this spool. Measured "
+                     "about 25% left -- roughly 250 g of a 1000 g spool; not "
+                     "linked to a Spoolman spool, so this is kept on the "
+                     "lane only.")]
+
+    def test_a_miss_memo_that_cannot_be_voided_still_holds_the_line(self, monkeypatch):
+        class _StuckSet(set):
+            """A miss memo whose discard() fails."""
+
+            def discard(self, item: Any) -> None:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("stuck")
+
+        unit = self._queue_unit(monkeypatch, uid="84ea7601")
+        unit._scan_t0[0] = 100.0                 # held, so nothing is said
+        sp = unit._measure
+        sp._spoolman_no_match = _StuckSet({"84EA7601"})
+        sp._queue_spool_summary(0, 25, 250, 1000)
+        assert sp._spoolman_no_match == {"84EA7601"}
+        assert sp._pending_summary == {0: (25, 250, 1000, 145.0)}
         assert unit.logger.messages == []
 
 
@@ -1941,6 +3258,139 @@ class TestBambuSpoolmanDrainSpoolSummary:
                      "than a reference full spool); a Spoolman lookup for "
                      "C32A080A is in progress; the measurement is on the "
                      "lane for now.")]
+
+    def test_nothing_held_says_nothing(self, monkeypatch):
+        unit = self._matte_unit(monkeypatch)
+        sp = unit._measure
+        sp._pending_summary = {}
+        sp._drain_spool_summary(0)
+        assert sp._pending_summary == {}
+        assert unit.logger.messages == []
+
+    def test_an_unreadable_inflight_set_does_not_hold_the_line(self, monkeypatch):
+        class _Unlistable(set):
+            """An in-flight set that cannot be walked."""
+
+            def __iter__(self) -> Iterator[Any]:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("unreadable")
+
+        unit = self._matte_unit(monkeypatch)
+        sp = unit._measure
+        sp._spoolman_inflight = _Unlistable({"ecb61cd0"})
+        sp._drain_spool_summary(0)
+        assert sp._pending_summary == {}
+        assert unit.logger.messages == [("info", self.MATTE_UNASKED)]
+
+    def test_a_clock_that_cannot_be_read_ends_the_wait(self, monkeypatch):
+        unit = self._matte_unit(monkeypatch, inflight=["ecb61cd0"])
+
+        def _no_clock() -> float:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("no clock")
+
+        monkeypatch.setattr(unit.afc.reactor, "monotonic", _no_clock)
+        unit._measure._drain_spool_summary(0)
+        assert unit._measure._pending_summary == {}
+        assert unit.logger.messages == [("info", self.MATTE_IN_PROGRESS)]
+
+    def test_a_failing_density_conversion_keeps_the_held_grams(self, monkeypatch):
+        def _no_convert(self: Any, lane: Any, idx: int, conv: dict) -> None:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("no density")
+
+        monkeypatch.setattr(BambuSpoolman, "_settle_convert_owed", _no_convert)
+        unit = self._matte_unit(monkeypatch)
+        sp = unit._measure
+        sp._convert_owed = {0: (91, 1000, 910)}
+        sp._drain_spool_summary(0)
+        assert sp._pending_summary == {}
+        assert sp._convert_owed == {0: (91, 1000, 910)}
+        assert unit.logger.messages == [("info", self.MATTE_UNASKED)]
+
+    def test_a_delegate_with_no_dispatch_check_does_not_wait_for_one(self, monkeypatch):
+        unit = self._abs_unit(monkeypatch)
+        sp = unit._measure
+        sp._sync_owed = None
+        sp._drain_spool_summary(0)
+        assert sp._pending_summary == {}
+        assert unit.logger.messages == [("info", self.ABS_UNASKED)]
+
+
+class TestBambuSpoolmanLookupOpen:
+    INFO = {"rfid_uid": "C32A080A"}
+
+    @staticmethod
+    def _delegate(**unit_attrs: Any) -> BambuSpoolman:
+        sp = brfid_stand_in(**unit_attrs)
+        sp._sync_owed = lambda slot, info: False
+        return sp
+
+    def test_a_lookup_in_flight_for_the_tag(self):
+        sp = self._delegate()
+        sp._spoolman_inflight.add("c32a080a")
+        assert sp._lookup_open(1, self.INFO) is True
+
+    def test_a_bind_out_for_the_bay(self):
+        sp = self._delegate()
+        sp._bind_pending.add(1)
+        assert sp._lookup_open(1, {}) is True
+
+    def test_a_bind_owed(self):
+        sp = self._delegate()
+        sp._sync_owed = lambda slot, info: True
+        assert sp._lookup_open(1, self.INFO) is True
+
+    def test_a_retry_the_unit_will_send(self):
+        sp = self._delegate(_lookup_retry={1: 130.0}, _lookup_coming=lambda s, i: True)
+        assert sp._lookup_open(1, self.INFO) is True
+
+    def test_a_retry_the_unit_will_not_send(self):
+        sp = self._delegate(_lookup_retry={1: 130.0}, _lookup_coming=lambda s, i: False)
+        assert sp._lookup_open(1, self.INFO) is False
+
+    def test_a_retry_on_a_unit_that_cannot_say_counts(self):
+        sp = self._delegate(_lookup_retry={1: 130.0})
+        assert sp._lookup_open(1, self.INFO) is True
+
+    def test_a_sent_bind_not_bound_yet(self):
+        sp = self._delegate()
+        sp._bind_owed = {1: (80, 1000, None, True)}
+        assert sp._lookup_open(1, self.INFO) is True
+
+    def test_a_claim_whose_bind_was_never_sent(self):
+        sp = self._delegate()
+        sp._bind_owed = {1: (80, 1000, None, False)}
+        assert sp._lookup_open(1, self.INFO) is False
+
+    def test_nothing_to_come(self):
+        sp = self._delegate()
+        sp._sync_owed = None
+        assert sp._lookup_open(1, self.INFO) is False
+
+    def test_a_record_that_cannot_be_read(self):
+        assert self._delegate()._lookup_open(1, ["rfid_uid"]) is False
+
+
+class TestBambuSpoolmanLookupRefusedFor:
+    def test_the_refused_spool_for_this_tag(self):
+        sp = brfid_stand_in(_lookup_refused={1: ("c32a080a", 124)})
+        assert sp._lookup_refused_for(1, "C32A080A") == 124
+
+    def test_another_tag(self):
+        sp = brfid_stand_in(_lookup_refused={1: ("c32a080a", 124)})
+        assert sp._lookup_refused_for(1, "deadbeef") is None
+
+    def test_no_refusal_for_the_bay(self):
+        sp = brfid_stand_in(_lookup_refused={2: ("c32a080a", 124)})
+        assert sp._lookup_refused_for(1, "C32A080A") is None
+
+    def test_no_memo(self):
+        assert brfid_stand_in()._lookup_refused_for(1, "C32A080A") is None
+
+    def test_a_memo_that_cannot_be_read(self):
+        sp = brfid_stand_in(_lookup_refused={1: "x"})
+        assert sp._lookup_refused_for(1, "x") is None
 
 
 class TestBambuSpoolmanSaySpoolSummary:
@@ -2441,6 +3891,41 @@ class TestBambuSpoolmanSaySpoolSummary:
                      "for 4B8E44F6, so the measurement stays on the lane only "
                      "-- run AFC_BAMBU_SCAN LANE=lane28 to link it.")]
 
+    def test_a_bay_with_no_record_is_named_by_its_index(self, monkeypatch):
+        unit = self._basic(monkeypatch, spool_id=None)
+        self._said(unit, None, 5, 73, 730)
+        assert unit.logger.messages == [
+            ("info", "BambuAMS_2 bay 5: no tag on this spool. Measured about "
+                     "73% left -- roughly 730 g of a 1000 g spool; not linked "
+                     "to a Spoolman spool, so this is kept on the lane only.")]
+
+    def test_an_unreadable_read_memo_drops_the_held_note(self, monkeypatch):
+        class _Unreadable(dict):
+            """A read memo that cannot be read."""
+
+            def get(self, key: Any, default: Any = None) -> Any:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("memo unreadable")
+
+        unit = self._basic(monkeypatch)
+        unit._measure._summary_read = _Unreadable({2: 80})
+        self._said(unit, "lane20", 2, 73, 730)
+        assert unit.logger.messages == [
+            ("info", "BambuAMS_2 lane20: tag read: Bambu PLA Basic (0080FF). "
+                     "Measured about 73% left -- roughly 730 g of a 1000 g "
+                     "spool; updated Spoolman spool 87.")]
+
+    def test_a_reading_held_down_says_so(self, monkeypatch):
+        unit = self._basic(monkeypatch)
+        unit._measure._summary_read = {2: 80}
+        self._said(unit, "lane20", 2, 73, 730)
+        assert unit.logger.messages == [
+            ("info", "BambuAMS_2 lane20: tag read: Bambu PLA Basic (0080FF). "
+                     "Measured about 73% left -- roughly 730 g of a 1000 g "
+                     "spool (the AMS read 80% this time against 73% before "
+                     "it; filament does not grow, so the lower reading "
+                     "stands); updated Spoolman spool 87.")]
+
 
 class TestBambuSpoolmanMaterialKey:
     """The most specific name on the reel is what the density is looked up by."""
@@ -2465,6 +3950,24 @@ class TestBambuSpoolmanMaterialKey:
         assert sp._material_key(None, {"material": "ABS"}) == "ABS"
         assert sp._material_key(None, None) == ""
         assert unit.logger.messages == []
+
+
+class TestBambuSpoolmanDensityOf:
+    def test_the_lanes_own_density_wins(self):
+        sp = brfid_stand_in(_slots=[{"index": 1, "material": "PETG HF"}])
+        assert sp._density_of(1, brfid_lane(density=1.31)) == 1.31
+
+    def test_the_material_table_for_the_bays_material(self):
+        sp = brfid_stand_in(_slots=[{"index": 0}, {"index": 1, "material": "PETG HF"}])
+        assert sp._density_of(1, brfid_lane(density=None)) == 1.27
+
+    def test_nothing_named_is_unknown(self):
+        sp = brfid_stand_in(_slots=None)
+        assert sp._density_of(1, None) is None
+
+    def test_a_zero_lane_density_falls_back_to_the_table(self):
+        sp = brfid_stand_in(_slots=[{"index": 1, "material": "PLA"}])
+        assert sp._density_of(1, brfid_lane(density=0)) == 1.24
 
 
 class TestBambuSpoolmanGramsFor:
@@ -2564,6 +4067,40 @@ class TestBambuSpoolmanGramsFor:
         assert sp._grams_for(0, lane, 87, 1000) == grams
         assert sp._u.logger.messages == []
 
+    def test_a_bridge_that_cannot_answer_uses_the_percent(self, monkeypatch):
+        rec = {"pct_raw": 82, "radius_m": 0.077, "save_radius_m": 0.077357}
+        sp, lane = self._grams_unit(monkeypatch, "PLA", rec=rec)
+
+        def _no_record(addr: int) -> Any:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("bridge gone")
+
+        monkeypatch.setattr(sp._u._bridge, "last_cap_measure", _no_record)
+        # 1.24 x 663 x 82% = 674.1, not the radius's 671.
+        assert sp._grams_for(0, lane, 82, 1000) == 674
+        assert sp._u.logger.messages == []
+
+    def test_no_bridge_uses_the_percent(self, monkeypatch):
+        rec = {"pct_raw": 82, "radius_m": 0.077, "save_radius_m": 0.077357}
+        sp, lane = self._grams_unit(monkeypatch, "PLA", rec=rec)
+        sp._u._bridge = None
+        assert sp._grams_for(0, lane, 82, 1000) == 674
+        assert sp._u.logger.messages == []
+
+    def test_a_radius_inside_the_hub_uses_the_percent(self, monkeypatch):
+        # 40 mm is inside the 47.5 mm hub: no filament radius to weigh.
+        rec = {"pct_raw": 82, "radius_m": 0.040, "save_radius_m": 0.040}
+        sp, lane = self._grams_unit(monkeypatch, "PLA", rec=rec)
+        assert sp._grams_for(0, lane, 82, 1000) == 674
+        assert sp._u.logger.messages == []
+
+    def test_no_span_between_hub_and_full_uses_the_percent(self, monkeypatch):
+        rec = {"pct_raw": 82, "radius_m": 0.077, "save_radius_m": 0.077357}
+        sp, lane = self._grams_unit(monkeypatch, "PLA", rec=rec)
+        monkeypatch.setattr(sp, "CAP_FULL_MM", sp.CAP_HUB_MM)
+        assert sp._grams_for(0, lane, 82, 1000) == 674
+        assert sp._u.logger.messages == []
+
 
 class TestBambuSpoolmanPctFor:
     """The inverse of _grams_for: the percent a lane's grams stand for."""
@@ -2590,6 +4127,23 @@ class TestBambuSpoolmanPctFor:
         lane.material, lane.sub_type = None, ""
         unit._slots[1]["material"] = None
         assert sp._pct_for(1, lane, 500, 1000) == pytest.approx(50.0)
+        assert unit.logger.messages == []
+
+    def test_a_density_lookup_that_fails_reads_against_the_nominal(self, monkeypatch):
+        unit = brfid_unit(
+            monkeypatch, section=None,
+            lanes=[LaneSpec("lane8", 1, material="PLA")],
+            slots=[slot_info(0, present=False),
+                   slot_info(1, material="PLA Basic", weight=1000)])
+        sp, lane = unit._measure, unit.lanes["lane8"]
+
+        def _no_density(slot: Any, lane: Any) -> Any:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("no table")
+
+        monkeypatch.setattr(sp, "_density_of", _no_density)
+        # 411.06 g of 1000 g is 41.106%, where PLA's density would read it as 50%.
+        assert sp._pct_for(1, lane, 411.06, 1000) == pytest.approx(41.106)
         assert unit.logger.messages == []
 
 
@@ -2651,6 +4205,130 @@ class TestBambuSpoolmanLogCapacitySample:
     def test_older_firmware_leaves_an_honest_gap(self, monkeypatch):
         logged = self._sample(monkeypatch, slot_info(0, mpct=144), None)
         assert logged == [self._row("None", "None", "None", "none")]
+
+    def test_a_bridge_that_cannot_answer_logs_no_radius(self, monkeypatch):
+        rec = {"pct_raw": 144, "radius_m": 0.094, "circumference_m": 0.592,
+               "save_radius_m": 0.093643}
+        bridge = FakeBridge(cap={0x0700: rec})
+
+        def _no_record(addr: int) -> Any:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("bridge gone")
+
+        monkeypatch.setattr(bridge, "last_cap_measure", _no_record)
+        unit = brfid_unit(monkeypatch, "AMS", bridge=bridge,
+                          slots=[slot_info(0, mpct=144, mrad=94)])
+        unit._measure._log_capacity_sample(0, None, 144, 1000, 1000, "capscan")
+        assert unit.logger.messages == [self._row("None", "None", "None", "none")]
+
+    def test_no_bridge_falls_to_the_slot_record(self, monkeypatch):
+        unit = brfid_unit(monkeypatch, "AMS", slots=[slot_info(0, mpct=144, mrad=94)])
+        unit._bridge = None
+        unit._measure._log_capacity_sample(0, None, 144, 1000, 1000, "capscan")
+        assert unit.logger.messages == [self._row("0.094", "None", "None", "slotrec")]
+
+    def test_a_zero_reading_models_no_grams(self, monkeypatch):
+        unit = brfid_unit(monkeypatch, "AMS", slots=[slot_info(0)])
+        unit._bridge = None
+        unit._measure._log_capacity_sample(0, None, 0, 0, 1000, "capscan")
+        assert unit.logger.messages == [
+            ("debug", "capsample unit=AMS slot=0 lane=? spool=None "
+                      "material='' density=1.24 pct_raw=0 "
+                      "radius_m=None circ_m=None save_r_m=None "
+                      "radius_src=none source='capscan' nominal=1000 "
+                      "grams_written=0 grams_modelled=None")]
+
+    def test_no_density_models_no_grams(self, monkeypatch):
+        monkeypatch.setattr(rfid_mod, "density_for_material", lambda material: None)
+        unit = brfid_unit(monkeypatch, "AMS", slots=[slot_info(0)])
+        unit._bridge = None
+        unit._measure._log_capacity_sample(0, None, 144, 1000, 1000, "capscan")
+        assert unit.logger.messages == [
+            ("debug", "capsample unit=AMS slot=0 lane=? spool=None "
+                      "material='' density=None pct_raw=144 "
+                      "radius_m=None circ_m=None save_r_m=None "
+                      "radius_src=none source='capscan' nominal=1000 "
+                      "grams_written=1000 grams_modelled=None")]
+
+    def test_the_lanes_own_density_and_spool_are_logged(self, monkeypatch):
+        # 1.32 x 663 x 50% = 437.6.
+        unit = brfid_unit(monkeypatch, "AMS", slots=[slot_info(0, material="PLA")],
+                          lanes=[LaneSpec("lane3", 0, spool_id=41, material="PLA",
+                                          extras={"density": 1.32})])
+        unit._bridge = None
+        unit._measure._log_capacity_sample(0, unit.lanes["lane3"], 50, 500, 1000, "capscan")
+        assert unit.logger.messages == [
+            ("debug", "capsample unit=AMS slot=0 lane=lane3 spool=41 "
+                      "material='PLA' density=1.32 pct_raw=50 "
+                      "radius_m=None circ_m=None save_r_m=None "
+                      "radius_src=none source='capscan' nominal=1000 "
+                      "grams_written=500 grams_modelled=438")]
+
+    def test_a_failing_row_is_swallowed(self, monkeypatch):
+        unit = brfid_unit(monkeypatch, "AMS", slots=[slot_info(0)])
+
+        def _no_key(lane: Any, info: dict) -> str:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("no material")
+
+        monkeypatch.setattr(unit._measure, "_material_key", _no_key)
+        unit._measure._log_capacity_sample(0, None, 144, 1000, 1000, "capscan")
+        assert unit.logger.messages == []
+
+
+class TestBambuSpoolmanRemainFloorPct:
+    def test_a_lower_reading_before_holds(self):
+        sp = brfid_stand_in()
+        sp._remain_floor = {"c32a080a": 72}
+        assert sp._remain_floor_pct("C32A080A", 80) == 72
+
+    def test_a_lower_reading_now_stands(self):
+        sp = brfid_stand_in()
+        sp._remain_floor = {"c32a080a": 72}
+        assert sp._remain_floor_pct("C32A080A", 65) == 65
+
+    def test_a_reel_never_measured(self):
+        assert brfid_stand_in()._remain_floor_pct("C32A080A", 80) == 80
+
+    def test_no_tag(self):
+        sp = brfid_stand_in()
+        sp._remain_floor = {"": 10}
+        assert sp._remain_floor_pct("", 80) == 80
+
+    def test_a_record_that_cannot_be_read(self):
+        sp = brfid_stand_in()
+        sp._remain_floor = {"c32a080a": "low"}
+        assert sp._remain_floor_pct("C32A080A", 80) == 80
+
+
+class TestBambuSpoolmanRecordRemainFloor:
+    def test_the_first_reading_is_kept(self):
+        sp = brfid_stand_in()
+        sp._record_remain_floor("C32A080A", 80)
+        assert sp._remain_floor == {"c32a080a": 80}
+
+    def test_a_lower_reading_replaces_it(self):
+        sp = brfid_stand_in()
+        sp._remain_floor = {"c32a080a": 80}
+        sp._record_remain_floor("C32A080A", "72")
+        assert sp._remain_floor == {"c32a080a": 72}
+
+    def test_a_higher_reading_does_not(self):
+        sp = brfid_stand_in()
+        sp._remain_floor = {"c32a080a": 72}
+        sp._record_remain_floor("C32A080A", 80)
+        assert sp._remain_floor == {"c32a080a": 72}
+
+    def test_no_tag(self):
+        sp = brfid_stand_in()
+        sp._record_remain_floor("", 80)
+        assert not hasattr(sp, "_remain_floor")
+
+    def test_a_reading_that_is_no_number(self):
+        sp = brfid_stand_in()
+        sp._remain_floor = {"c32a080a": 72}
+        sp._record_remain_floor("C32A080A", "full")
+        assert sp._remain_floor == {"c32a080a": 72}
 
 
 class TestBambuSpoolmanAdoptMeasuredRemain:
@@ -3215,6 +4893,96 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
         assert unit.afc.save_vars.call_count == 1
         assert unit.logger.messages == []
 
+    def test_a_delegate_without_the_floor_helpers_adopts_the_raw_reading(
+            self, monkeypatch):
+        unit = self._reel(monkeypatch)
+        sp = unit._measure
+        sp._remain_floor = {"c32a080a": 120}
+        sp._remain_floor_pct = None
+        sp._record_remain_floor = None
+        assert sp._adopt_measured_remain(0, 138, "physical AMS measurement", seq=1) is True
+        # Not held at 120, and the floor is not moved.
+        assert sp._pending_summary == {0: (138, 1000, 1000, 145.0)}
+        assert sp._remain_floor == {"c32a080a": 120}
+        assert unit.logger.messages == [self._measured(138)]
+
+    def test_a_fresh_insert_memo_that_fails_still_adopts(self, monkeypatch):
+        class _Stuck(dict):
+            """A fresh-insert memo whose pop() fails."""
+
+            def pop(self, *args: Any) -> Any:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("stuck")
+
+        unit = self._reel(monkeypatch)
+        unit._fresh_insert = _Stuck({0: 99.0})
+        sp = unit._measure
+        assert sp._adopt_measured_remain(0, 138, "physical AMS measurement", seq=1) is True
+        assert dict(unit._fresh_insert) == {0: 99.0}
+        assert sp._measured_remain == {0: 138}
+        assert sp._pending_summary == {0: (138, 1000, 1000, 145.0)}
+        assert unit.logger.messages == [self._measured(138)]
+
+    def test_a_delegate_without_the_sampler_logs_no_row(self, monkeypatch):
+        unit = self._reel(monkeypatch)
+        sp = unit._measure
+        sp._log_capacity_sample = None
+        assert sp._adopt_measured_remain(0, 138, "physical AMS measurement", seq=1) is True
+        assert sp._pending_summary == {0: (138, 1000, 1000, 145.0)}
+        assert unit.logger.messages == []
+
+    def test_a_read_memo_that_fails_still_holds_the_summary(self, monkeypatch):
+        class _Stuck(dict):
+            """A read memo that refuses writes."""
+
+            def __setitem__(self, key: Any, value: Any) -> None:
+                """:raises RuntimeError: always"""
+                raise RuntimeError("stuck")
+
+        unit = self._reel(monkeypatch)
+        sp = unit._measure
+        sp._summary_read = _Stuck()
+        assert sp._adopt_measured_remain(0, 138, "physical AMS measurement", seq=1) is True
+        assert dict(sp._summary_read) == {}
+        assert sp._pending_summary == {0: (138, 1000, 1000, 145.0)}
+        assert unit.logger.messages == [self._measured(138)]
+
+    @pytest.mark.parametrize("spool_id, owed_sid", [(87, 87), (None, None)],
+                             ids=["bound", "unbound"])
+    def test_a_bind_still_out_is_owed_the_measurement(self, monkeypatch, spool_id,
+                                                      owed_sid):
+        unit = brfid_unit(monkeypatch, "AMS", client=FakeSpoolmanClient(),
+                          slots=[slot_info(0, weight=1000)],
+                          lanes=[LaneSpec("lane15", 0, spool_id=spool_id)])
+        sp = unit._measure
+        sp._bind_pending = {0}
+        assert sp._adopt_measured_remain(0, 63, "capscan", seq=1) is True
+        assert sp._bind_owed == {0: (63, 1000, owed_sid, True)}
+        assert unit.lanes["lane15"].weight == 630
+        # 1.24 x 663 x 63% = 517.9 modelled; the record names no material, so 630 g tag-linear.
+        row = self._capsample("AMS", 0, "lane15", str(spool_id), "''", "1.24", 63,
+                              "capscan", 1000, 630, "518")
+        assert unit.logger.messages == (
+            [row, self._wrote("AMS", "630.0", 87)] if spool_id else [row])
+
+    def test_a_bind_check_that_fails_owes_nothing(self, monkeypatch):
+        def _no_check(self: Any, slot: Any, info: dict) -> bool:
+            """:raises RuntimeError: always"""
+            raise RuntimeError("no check")
+
+        monkeypatch.setattr(BambuSpoolman, "_bind_coming", _no_check)
+        unit = brfid_unit(monkeypatch, "AMS", client=FakeSpoolmanClient(),
+                          slots=[slot_info(0, weight=1000)],
+                          lanes=[LaneSpec("lane15", 0)])
+        sp = unit._measure
+        sp._bind_pending = {0}
+        sp._bind_owed = {0: (50, 1000, None, True)}
+        assert sp._adopt_measured_remain(0, 63, "capscan", seq=1) is True
+        assert sp._bind_owed == {}
+        assert unit.logger.messages == [
+            self._capsample("AMS", 0, "lane15", "None", "''", "1.24", 63,
+                            "capscan", 1000, 630, "518")]
+
 
 class TestAFCBambuAMSRFIDInit:
     """The shared object starts serving no unit."""
@@ -3256,6 +5024,65 @@ class TestAFCBambuAMSRFIDForUnit:
             """:raises RuntimeError: always"""
             raise RuntimeError("not configured yet")
 
+    def test_for_unit_hands_back_a_delegate_for_that_unit(self, monkeypatch):
+        printer = make_printer(monkeypatch=monkeypatch)
+        section = make_spoolman_section(printer)
+        unit = make_bambu_unit("Bambu_AMS_1", printer=printer)
+        unit.logger.messages.clear()
+        sp = section.for_unit(unit)
+        assert isinstance(sp, BambuSpoolman)
+        assert sp._u is unit and sp.spoolman_on is True
+        assert section._units == {"Bambu_AMS_1"}
+        # Every call builds a delegate.
+        again = section.for_unit(unit)
+        assert again is not sp and again._u is unit
+        assert section._units == {"Bambu_AMS_1"}
+        assert unit.logger.messages == []
+
+    def test_a_unit_that_cannot_be_named_is_still_served(self, monkeypatch):
+        # Listing the unit is bookkeeping: it never costs the unit Spoolman.
+        section = make_spoolman_section(make_printer(monkeypatch=monkeypatch))
+        unit = self._Nameless()
+        sp = section.for_unit(unit)
+        assert isinstance(sp, BambuSpoolman) and sp._u is unit
+        assert section._units == set()
+
+class TestMeasurementOnly:
+    def test_a_delegate_with_spoolman_off(self):
+        unit = types.SimpleNamespace(name="Bambu_AMS_1")
+        sp = measurement_only(unit)
+        assert isinstance(sp, BambuSpoolman)
+        assert sp._u is unit
+        assert sp.spoolman_on is False
+
+
+class TestAttach:
+    """A unit with rfid: True makes the shared object once, and every such unit gets it."""
+
+    def test_the_first_unit_makes_the_object_and_the_next_shares_it(self, monkeypatch):
+        printer = make_printer(monkeypatch=monkeypatch)
+        first = rfid_mod.attach(object(), BambuConfig("AFC_BambuAMS AMS_1", printer, {}))
+        assert isinstance(first, AFC_BambuAMS_RFID)
+        assert printer.lookup_object("AFC_BambuAMS_rfid") is first
+        assert rfid_mod.attach(object(), BambuConfig("AFC_BambuAMS AMS_2", printer, {})) is first
+        assert first.get_status() == {"units": []}
+
+    def test_a_unit_with_rfid_true_gets_the_object(self, monkeypatch):
+        printer = make_printer(monkeypatch=monkeypatch)
+        unit = make_bambu_unit("Bambu_AMS_1", printer=printer, values={"rfid": True})
+        assert unit.rfid is printer.lookup_object("AFC_BambuAMS_rfid")
+
+    def test_a_unit_without_rfid_gets_no_spoolman(self, monkeypatch):
+        printer = make_printer(monkeypatch=monkeypatch)
+        make_bambu_unit("Bambu_AMS_1", printer=printer, values={"rfid": True})
+        # Another unit's rfid: True does not reach this one.
+        other = make_bambu_unit("Bambu_AMS_2", printer=printer, ams_index=1,
+                                values={"rfid": False})
+        assert other.rfid is None
+        assert other._spool is None
+
+
+class TestModuleImport:
     class _NoAfcRfid:
         """An import hook that makes afc_lib.rfid.core unimportable."""
 
@@ -3285,7 +5112,7 @@ class TestAFCBambuAMSRFIDForUnit:
                        if hasattr(extras, n.rsplit(".", 1)[1])}
         for n in names:
             sys.modules.pop(n, None)
-        blocker = TestAFCBambuAMSRFIDForUnit._NoAfcRfid()
+        blocker = TestModuleImport._NoAfcRfid()
         sys.meta_path.insert(0, blocker)
         try:
             yield importlib.import_module("afc_lib.bambu.spoolman")
@@ -3296,29 +5123,6 @@ class TestAFCBambuAMSRFIDForUnit:
             sys.modules.update(saved)
             for n, mod in saved_attrs.items():
                 setattr(extras, n.rsplit(".", 1)[1], mod)
-
-    def test_for_unit_hands_back_a_delegate_for_that_unit(self, monkeypatch):
-        printer = make_printer(monkeypatch=monkeypatch)
-        section = make_spoolman_section(printer)
-        unit = make_bambu_unit("Bambu_AMS_1", printer=printer)
-        unit.logger.messages.clear()
-        sp = section.for_unit(unit)
-        assert isinstance(sp, BambuSpoolman)
-        assert sp._u is unit and sp.spoolman_on is True
-        assert section._units == {"Bambu_AMS_1"}
-        # Every call builds a delegate.
-        again = section.for_unit(unit)
-        assert again is not sp and again._u is unit
-        assert section._units == {"Bambu_AMS_1"}
-        assert unit.logger.messages == []
-
-    def test_a_unit_that_cannot_be_named_is_still_served(self, monkeypatch):
-        # Listing the unit is bookkeeping: it never costs the unit Spoolman.
-        section = make_spoolman_section(make_printer(monkeypatch=monkeypatch))
-        unit = self._Nameless()
-        sp = section.for_unit(unit)
-        assert isinstance(sp, BambuSpoolman) and sp._u is unit
-        assert section._units == set()
 
     def test_with_afc_rfid_absent_the_module_refuses_to_load(self):
         # A broken install is reported the way AFC core reports one.
@@ -3338,64 +5142,3 @@ class TestAFCBambuAMSRFIDForUnit:
             spec.loader.exec_module(importlib.util.module_from_spec(spec))
         assert str(exc_info.value).startswith(
             "Error when trying to import afc_lib.utils.ERROR_STR")
-
-
-class TestAttach:
-    """A unit with rfid: True makes the shared object once, and every such unit gets it."""
-
-    def test_the_first_unit_makes_the_object_and_the_next_shares_it(self, monkeypatch):
-        printer = make_printer(monkeypatch=monkeypatch)
-        first = rfid_mod.attach(object(), BambuConfig("AFC_BambuAMS AMS_1", printer, {}))
-        assert isinstance(first, AFC_BambuAMS_RFID)
-        assert printer.lookup_object("AFC_BambuAMS_rfid") is first
-        assert rfid_mod.attach(object(), BambuConfig("AFC_BambuAMS AMS_2", printer, {})) is first
-        assert first.get_status() == {"units": []}
-
-    def test_a_unit_with_rfid_true_gets_the_object(self, monkeypatch):
-        printer = make_printer(monkeypatch=monkeypatch)
-        unit = make_bambu_unit("Bambu_AMS_1", printer=printer, values={"rfid": True})
-        assert unit.rfid is printer.lookup_object("AFC_BambuAMS_rfid")
-
-    def test_a_unit_without_rfid_gets_no_spoolman(self, monkeypatch):
-        printer = make_printer(monkeypatch=monkeypatch)
-        make_bambu_unit("Bambu_AMS_1", printer=printer, values={"rfid": True})
-        # Another unit's rfid: True does not reach this one.
-        other = make_bambu_unit("Bambu_AMS_2", printer=printer, ams_index=1,
-                                values={"rfid": False})
-        assert other.rfid is None
-        assert other._spool is None
-
-
-class TestBambuSpoolmanClass:
-    """One Spoolman worker serves every unit on the printer."""
-
-    def test_the_worker_queue_is_shared_by_every_unit(self, monkeypatch):
-        # The jobs are HTTP calls kept off the reactor.
-        monkeypatch.setattr(BambuSpoolman, "_spool_q", None)
-        monkeypatch.setattr(BambuSpoolman, "_spool_t", None)
-        printer = make_printer(monkeypatch=monkeypatch)
-        make_spoolman_section(printer)
-        delegates = [
-            make_bambu_spoolman(make_bambu_unit(name, printer=printer),
-                                inline=False)
-            for name in ("Bambu_AMS_1", "Bambu_AMS_2")]
-        assert delegates[0] is not delegates[1]
-        seen: List[str] = []
-        done = threading.Event()
-
-        def job() -> None:
-            """Record the thread the job runs on."""
-            seen.append(threading.current_thread().name)
-            done.set()
-
-        delegates[0]._spoolman_bg(job)
-        assert done.wait(5.0)
-        first = (BambuSpoolman._spool_q, BambuSpoolman._spool_t)
-        done.clear()
-        delegates[1]._spoolman_bg(job)
-        assert done.wait(5.0)
-        assert seen == ["afc_bambu_spool", "afc_bambu_spool"]
-        assert (BambuSpoolman._spool_q, BambuSpoolman._spool_t) == first
-        # Class state, not per-delegate state.
-        assert "_spool_q" not in vars(delegates[0])
-        assert "_spool_q" not in vars(delegates[1])

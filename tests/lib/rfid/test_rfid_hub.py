@@ -90,17 +90,91 @@ T1 = SimpleNamespace(name="Turtle_1", lanes={"lane1": None, "lane2": None})
 T2 = SimpleNamespace(name="Turtle_2", lanes={"lane5": None})
 
 
-class TestHub:
-    def test_the_hub_is_the_type_object_and_made_once(self):
+class TestRfidHubInit:
+    def test_starts_with_no_members_and_no_commands(self):
         printer = HubPrinter()
-        hub = hub_for(printer, "AFC_BoxTurtle_rfid", "BoxTurtle")
-        assert printer.lookup_object("AFC_BoxTurtle_rfid") is hub
-        assert hub_for(printer, "AFC_BoxTurtle_rfid", "BoxTurtle") is hub
+        hub = RfidHub(printer, "AFC_BoxTurtle_rfid", "BoxTurtle")
+        assert hub.printer is printer
+        assert hub.name == "AFC_BoxTurtle_rfid"
+        assert hub.kind == "BoxTurtle"
+        assert hub.members == []
+        assert hub._commands == {}
+        assert hub._gcode is None
 
+
+class TestRfidHubAdd:
+    def test_members_keep_config_order(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        first, second = HubCoordinator({}), HubCoordinator({})
+        hub.add(first, T1)
+        hub.add(second, T2)
+        assert hub.members == [(first, T1), (second, T2)]
+
+
+class TestRfidHubRegisterCommand:
     def test_a_command_registers_with_klipper_once(self):
         hub = _hub(T1, T2)
-        assert list(hub.printer.lookup_object("gcode").commands) == ["BT_READ"]
+        gcode = hub.printer.lookup_object("gcode")
+        assert list(gcode.commands) == ["BT_READ"]
+        assert hub._gcode is gcode
+        assert hub._commands["BT_READ"] == [hub.members[0][0].cmd_READ,
+                                            hub.members[1][0].cmd_READ]
 
+    def test_a_second_command_reuses_the_looked_up_gcode(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        coordinator = HubCoordinator({})
+        hub.add(coordinator, T1)
+        hub.register_command("BT_READ", coordinator.cmd_READ)
+        gcode = hub._gcode
+        hub.printer.objects["gcode"] = None
+        hub.register_command("BT_STATUS", coordinator.cmd_READ)
+        assert hub._gcode is gcode
+        assert list(gcode.commands) == ["BT_READ", "BT_STATUS"]
+
+    def test_the_registered_handler_routes_through_the_hub(self):
+        hub = _hub(T1, T2)
+        gcmd = HubCmd(UNIT="Turtle_2")
+        hub.printer.lookup_object("gcode").commands["BT_READ"](gcmd)
+        assert [c.calls for c, _u in hub.members] == [[], [gcmd]]
+
+
+class TestRfidHubUnitName:
+    def test_names_the_unit_of_the_handlers_coordinator(self):
+        hub = _hub(T1, T2)
+        assert hub._unit_name(hub.members[1][0].cmd_READ) == "Turtle_2"
+
+    def test_a_handler_of_no_member_has_no_name(self):
+        hub = _hub(T1)
+        assert hub._unit_name(HubCoordinator({}).cmd_READ) == ""
+
+    def test_a_unit_without_a_name_is_blank(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        coordinator = HubCoordinator({})
+        hub.add(coordinator, SimpleNamespace(lanes={}))
+        assert hub._unit_name(coordinator.cmd_READ) == ""
+
+
+class TestRfidHubServes:
+    def test_the_coordinators_unit_has_the_lane(self):
+        hub = _hub(T1, T2)
+        assert hub._serves(hub.members[0][0].cmd_READ, "lane2") is True
+
+    def test_the_coordinators_unit_lacks_the_lane(self):
+        hub = _hub(T1, T2)
+        assert hub._serves(hub.members[0][0].cmd_READ, "lane5") is False
+
+    def test_a_unit_without_lanes_serves_none(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        coordinator = HubCoordinator({})
+        hub.add(coordinator, SimpleNamespace(name="Turtle_9", lanes=None))
+        assert hub._serves(coordinator.cmd_READ, "lane1") is False
+
+    def test_a_handler_of_no_member_serves_nothing(self):
+        hub = _hub(T1)
+        assert hub._serves(HubCoordinator({}).cmd_READ, "lane1") is False
+
+
+class TestRfidHubRun:
     def test_lane_picks_the_unit_with_that_lane(self):
         hub = _hub(T1, T2)
         gcmd = HubCmd(LANE="lane5")
@@ -125,6 +199,7 @@ class TestHub:
             hub._run("BT_READ", HubCmd())
         assert str(raised.value) == ("BT_READ: more than one BoxTurtle has RFID (Turtle_1, "
                                      "Turtle_2); name one with LANE= or UNIT=")
+        assert [c.calls for c, _u in hub.members] == [[], []]
 
     def test_a_lane_no_unit_has_is_refused(self):
         hub = _hub(T1, T2)
@@ -144,6 +219,8 @@ class TestHub:
         hub._run("AFC_BT_RFID_STATUS", gcmd)
         assert [c.calls for c, _u in hub.members] == [[gcmd], [gcmd]]
 
+
+class TestRfidHubGetStatus:
     def test_status_merges_every_unit(self):
         hub = _hub(T1, T2)
         assert hub.get_status() == {
@@ -151,3 +228,50 @@ class TestHub:
             "readers": ["Turtle_1", "Turtle_2"],
             "online": True,
             "units": ["Turtle_1", "Turtle_2"]}
+
+    def test_the_first_units_maps_and_lists_are_copied(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        status = {"map": {"lane1": 1}, "list": ["r0"]}
+        hub.add(HubCoordinator(status), T1)
+        merged = hub.get_status()
+        merged["map"]["lane9"] = 9
+        merged["list"].append("r9")
+        assert status == {"map": {"lane1": 1}, "list": ["r0"]}
+
+    def test_a_scalar_keeps_the_first_units_value(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        hub.add(HubCoordinator({"online": True}), T1)
+        hub.add(HubCoordinator({"online": False}), T2)
+        assert hub.get_status() == {"online": True, "units": ["Turtle_1", "Turtle_2"]}
+
+    def test_a_map_onto_a_list_is_not_merged(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        hub.add(HubCoordinator({"readers": ["r0"]}), T1)
+        hub.add(HubCoordinator({"readers": {"r1": 1}}), T2)
+        assert hub.get_status()["readers"] == ["r0"]
+
+    def test_a_list_onto_a_map_is_not_merged(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        hub.add(HubCoordinator({"readers": {"r0": 0}}), T1)
+        hub.add(HubCoordinator({"readers": ["r1"]}), T2)
+        assert hub.get_status()["readers"] == {"r0": 0}
+
+    def test_a_list_onto_a_scalar_is_not_merged(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        hub.add(HubCoordinator({"readers": "r0"}), T1)
+        hub.add(HubCoordinator({"readers": ["r1"]}), T2)
+        assert hub.get_status()["readers"] == "r0"
+
+    def test_no_members_lists_no_units(self):
+        hub = RfidHub(HubPrinter(), "AFC_BoxTurtle_rfid", "BoxTurtle")
+        assert hub.get_status(5.0) == {"units": []}
+
+
+class TestHubFor:
+    def test_the_hub_is_the_type_object_and_made_once(self):
+        printer = HubPrinter()
+        hub = hub_for(printer, "AFC_BoxTurtle_rfid", "BoxTurtle")
+        assert type(hub) is RfidHub
+        assert (hub.name, hub.kind) == ("AFC_BoxTurtle_rfid", "BoxTurtle")
+        assert printer.lookup_object("AFC_BoxTurtle_rfid") is hub
+        assert hub_for(printer, "AFC_BoxTurtle_rfid", "BoxTurtle") is hub

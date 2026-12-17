@@ -21,15 +21,24 @@ from afc_lib.bambu.ams import _BambuBufferChip, afcBambuAMS, DEFAULT_BOWDEN_MM
 from afc_lib.bambu.protocol import BambuBridge, TcpPort
 from extras.AFC_BridgeBox import (
     _ChildCommand,
+    _dry_ceiling,
     _is_tool,
+    _lane_number,
+    _learned_length,
     _needs_pack,
     _norm_model,
+    _norm_uid,
     _pack_moves,
     _pack_plan,
     _parse_map,
     _plan_lane_map,
+    _pool_laneno,
     _SLOTS_BY_MODEL,
     _SweptSection,
+    _tcmd_free,
+    _tcmd_handlers,
+    _tcmd_holder,
+    _tcmd_is_ours,
     activate_from_pool,
     afcBridgeBox,
     assign_pool_tcmd,
@@ -43,6 +52,7 @@ from extras.AFC_BridgeBox import (
     unset_tool_loaded,
 )
 from extras.AFC_lane import AFCLane, AFCLaneState
+from tests.conftest import CommandError
 from tests.bambu_helpers import (
     add_buffer,
     add_extruder,
@@ -55,6 +65,7 @@ from tests.bambu_helpers import (
     drain_var_writes,
     FakeBridge,
     FakeGcmd,
+    FakeIdleTimeout,
     LaneSpec,
     live_bridges,
     LogLine,
@@ -144,7 +155,6 @@ def _record_roster(tmp_path: pathlib.Path, recorded: str) -> None:
     afcBridgeBox._write_state(stub, state)
 
 
-
 HT_UID = "0123456789ABCDEF00003331"
 
 
@@ -153,6 +163,11 @@ FOUR = f"boxed:{A}, boxed:{B}, boxed:{C}, boxed:{D}, ht:{H}"
 
 #: The pool most bay tests start: four AMS bays and two HT bays.
 POOL = {"pool_ams": 4, "pool_ht": 2}
+
+#: The lanes, heater and dry_max_temp each model's fabricated unit gets.
+SLOTS_BUILT = {"ams1": (4, None, None), "ams2": (4, "True", "65"),
+               "boxed": (4, None, None), "lite": (4, None, None),
+               "ht": (1, "True", "85")}
 
 
 def _bbx_boot(tmp_path: pathlib.Path, printer: Optional[BambuPrinter] = None,
@@ -1253,6 +1268,39 @@ class TestActivateFromPool:
         assert lane._afc_prep_done is registered
         self._quiet(printer)
 
+    def test_a_hub_that_refuses_the_lane_does_not_stop_the_claim(self):
+        printer, unit, lane = self._pool_lane()
+        unit.hub_obj.lanes = None
+        activate_from_pool(lane)
+        assert unit.hub_obj.lanes is None
+        assert (unit.lanes, lane.buffer_obj.lanes) == ({"lane28": lane}, {"lane28": lane})
+        assert lane.unassigned is False
+        self._quiet(printer)
+
+    def test_an_extruder_check_that_raises_does_not_stop_the_claim(self):
+        printer, _unit, lane = self._pool_lane()
+        ext = lane.extruder_obj
+
+        def boom() -> None:
+            """The extruder's check fails."""
+            raise RuntimeError("check failed")
+
+        ext.check_lanes = boom
+        activate_from_pool(lane)
+        assert ext.lanes == {"lane28": lane}
+        assert lane.buffer_obj.lanes == {"lane28": lane}
+        assert lane.unassigned is False
+        self._quiet(printer)
+
+    def test_a_buffer_that_refuses_the_lane_still_lends_its_name(self):
+        printer, _unit, lane = self._pool_lane()
+        lane.buffer_obj.lanes = None
+        activate_from_pool(lane)
+        assert lane.buffer_obj.lanes is None
+        assert lane.buffer_name == "Bambu_AMS_Buffer"
+        assert lane.unassigned is False
+        self._quiet(printer)
+
 
 class TestParseMap:
     """A saved lane map as the T# commands PREP reads from it."""
@@ -1619,6 +1667,45 @@ class TestDeactivateToPool:
             empty_spool_weight=250.0, filament_density=1.3,
             filament_diameter=2.85)
         lane._config = None
+        deactivate_to_pool(lane)
+        assert (lane.empty_spool_weight, lane.filament_density,
+                lane.filament_diameter) == (250.0, 1.3, 2.85)
+        assert (lane.spool_id, lane.unassigned) == (None, True)
+        self._quiet(printer)
+
+    def test_a_registry_that_refuses_the_pop_does_not_stop_the_release(self):
+        class Stuck(dict):
+            """A registry that cannot drop a lane."""
+
+            def pop(self, *args: Any) -> Any:
+                raise RuntimeError("stuck")
+
+        printer, unit, lane = self._live_lane()
+        stuck = Stuck({"lane28": lane})
+        unit.hub_obj.lanes = stuck
+        deactivate_to_pool(lane)
+        assert stuck == {"lane28": lane}
+        assert (unit.lanes, printer.afc.lanes) == ({}, {})
+        assert (lane.spool_id, lane.unassigned) == (None, True)
+        self._quiet(printer)
+
+    def test_a_field_that_cannot_be_set_is_skipped(self, monkeypatch):
+        printer, _unit, lane = self._live_lane(sub_type="Matte", spool_vendor="Bambu Lab")
+        monkeypatch.setattr(type(lane), "sub_type", property(lambda _self: "Fixed"),
+                            raising=False)
+        deactivate_to_pool(lane)
+        assert lane.sub_type == "Fixed"
+        assert (lane.spool_vendor, lane.unassigned) == ("", True)
+        self._quiet(printer)
+
+    def test_a_config_that_raises_keeps_the_profile(self):
+        def broken(key: str, default: float) -> float:
+            """The config cannot be read."""
+            raise RuntimeError(f"no {key}")
+
+        printer, _unit, lane = self._live_lane(
+            empty_spool_weight=250.0, filament_density=1.3, filament_diameter=2.85)
+        lane._config = types.SimpleNamespace(getfloat=broken)
         deactivate_to_pool(lane)
         assert (lane.empty_spool_weight, lane.filament_density,
                 lane.filament_diameter) == (250.0, 1.3, 2.85)
@@ -5015,6 +5102,141 @@ class TestAfcBridgeBoxInit:
         assert notes == [self._held_note(1)]
         _bbx_quiet(m1.printer)
 
+    def test_the_fence_covers_the_masters_identity_options(self, tmp_path):
+        printer = make_printer()
+        m = make_bridgebox(tmp_path, printer=printer, ams_names="Alpha",
+                           ht_names="Hot", pool_ams=1, pool_ht=1,
+                           lane_base=24, buffer="Bamb_1",
+                           measure_on_insert="False")
+        # Only the one option the master does not consume is a default.
+        assert m._chain_defaults == {"measure_on_insert": "False"}
+        # The named buffer is the chain's, so none is fabricated for it.
+        assert [s for s, _w in printer.loaded
+                if s.startswith("AFC_buffer ")] == []
+        sections = {s: dict(w.fileconfig.items(s))
+                    for s, w in printer.loaded
+                    if s.startswith("AFC_BambuAMS ")}
+        assert sorted(sections) == ["AFC_BambuAMS Alpha", "AFC_BambuAMS Hot"]
+        for keys in sections.values():
+            assert (keys["measure_on_insert"], keys["buffer"]) == ("False",
+                                                                   "Bamb_1")
+            for opt in ("pool_ams", "pool_ht", "ams_names", "ht_names",
+                        "roster", "state_file", "lane_base"):
+                assert opt not in keys, opt
+        assert (printer.afc.logger.messages, printer.gcode.messages) == (
+            [], [])
+
+    def test_bridgebox_tables_follow_the_unit_model_table(self, tmp_path):
+        # One unit of each model the unit module knows, so a model added there and not built here
+        # fails.
+        models = sorted(AFC_BambuAMS._AMS_MODELS)
+        printer = make_printer()
+        make_bridgebox(tmp_path, printer=printer, roster=", ".join(
+            f"{model}:{n:04X}" for n, model in enumerate(models, 1)))
+        units = {s.split(" ", 1)[1]: dict(w.fileconfig.items(s))
+                 for s, w in printer.loaded
+                 if s.startswith("AFC_BambuAMS ")}
+        lanes = {name: [s for s, w in printer.loaded
+                        if s.startswith("AFC_lane ")
+                        and w.fileconfig.get(s, "unit").startswith(
+                            f"{name}:")]
+                 for name in units}
+        built = {keys["ams_model"]: (len(lanes[name]), keys.get("heater"),
+                                     keys.get("dry_max_temp"))
+                 for name, keys in units.items()}
+        assert set(built) == set(AFC_BambuAMS._AMS_MODELS)
+        assert built == SLOTS_BUILT
+        assert (printer.afc.logger.messages, printer.gcode.messages) == (
+            [], [])
+
+    def test_connection_defaults_to_usb(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        assert m.connection == "usb"
+        assert (m.wifi_ssid, m._wifi_password) == (None, "")
+
+    def test_connection_wifi_and_the_network_are_read(self, tmp_path,
+                                                      monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch, connection="wifi",
+                         wifi_ssid="Shop", wifi_password="hunter22")
+        assert m.connection == "wifi"
+        assert (m.wifi_ssid, m._wifi_password) == ("Shop", "hunter22")
+
+    def test_an_unknown_connection_is_refused(self, tmp_path, monkeypatch):
+        with pytest.raises(configparser.Error) as err:
+            _wifi_master(tmp_path, monkeypatch, connection="radio")
+        assert str(err.value) == (
+            "Choice 'radio' for option 'connection' is not valid")
+
+    def test_the_wifi_options_are_not_handed_to_the_units(self, tmp_path,
+                                                          monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch, connection="wifi",
+                         wifi_ssid="Shop", wifi_password="hunter22",
+                         pool_ams=1)
+        assert not {"connection", "wifi_ssid", "wifi_password"} & set(
+            m._chain_defaults)
+
+    def test_auto_with_no_saved_board_stands_in_with_its_key(self, tmp_path,
+                                                             monkeypatch):
+        m = _auto_master(tmp_path, monkeypatch)
+        assert (m._auto, m.serial_port) == (True, "auto:chain1")
+        assert bridge_mod._AUTO_FINDERS == {"auto:chain1": m._find_board}
+        assert (m._auto_board, m._auto_probed, m._auto_said,
+                m._board_forgotten) == (None, {}, False, False)
+
+    def test_auto_is_read_in_any_case(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bridge_mod, "_AUTO_FINDERS", {})
+        m = _wifi_master(tmp_path, monkeypatch, serial_port=" Auto ")
+        assert (m._auto, m.serial_port) == (True, "auto:chain1")
+
+    def test_a_named_port_is_not_auto(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(bridge_mod, "_AUTO_FINDERS", {})
+        m = _wifi_master(tmp_path, monkeypatch)
+        assert (m._auto, m.serial_port) == (False, WIFI_USB)
+        assert bridge_mod._AUTO_FINDERS == {}
+
+    def test_connection_wifi_keys_its_link_on_the_stand_in(self, tmp_path,
+                                                           monkeypatch):
+        m = _auto_master(tmp_path, monkeypatch, connection="wifi")
+        link = bridge_mod._WIFI_LINKS["auto:chain1"]
+        assert (link.usb_path, link.addr) == ("auto:chain1", None)
+        assert m.serial_port == "auto:chain1"
+
+    # Defensive paths, reached by patching the master's own helpers
+
+    def test_a_scout_sweep_that_fails_still_builds_the_master(self, tmp_path, monkeypatch):
+        (tmp_path / "AFC_auto_vars.cfg").write_text("[AFC_lane lane3]\ndist_hub = 7\n")
+        swept: List[List[str]] = []
+
+        def sweep(master: afcBridgeBox, config: Any, autov: Any) -> bool:
+            """The sweep cannot run."""
+            swept.append(autov.sections())
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(afcBridgeBox, "_sweep_orphans", sweep)
+        printer = make_printer()
+        m = make_bridgebox(tmp_path, printer=printer, roster="", pool_ams=0, pool_ht=0)
+        assert swept == [["AFC_lane lane3"]]
+        assert (m._roster_source, m.units, printer.loaded) == ("scout", [], [])
+        assert (tmp_path / "AFC_auto_vars.cfg").read_text() == "[AFC_lane lane3]\ndist_hub = 7\n"
+        _bbx_quiet(printer)
+
+    def test_two_bays_on_one_lane_halt_the_start(self, tmp_path, monkeypatch):
+        # Names give every bay its own rank, so only two names read as one rank overlap.
+        monkeypatch.setattr(afcBridgeBox, "_rank_of", lambda self, family, name: 0)
+        _p3_seed(tmp_path, {SEC: {"name_map": f"{H}:Bambu_AMS_HT_1, GGGG:Bambu_AMS_HT_2"}})
+        printer = make_printer()
+        with pytest.raises(configparser.Error) as err:
+            make_bridgebox(tmp_path, printer=printer, roster=f"ht:{H}, ht:GGGG",
+                           pool_ams=0, pool_ht=0)
+        assert str(err.value) == (
+            f"[AFC_BridgeBox chain1] bays Bambu_AMS_HT_1 (lane24) and Bambu_AMS_HT_2 (lane24) "
+            f"overlap: their lanes follow from the unit names the #~# block of "
+            f"{tmp_path}/AFC_BridgeBox.cfg records for HHHH and GGGG. AFC_BRIDGEBOX_FORGET and "
+            f"AFC_BRIDGEBOX_UNASSIGN need Klipper running, so remove the name_map and lane_map "
+            f"entries of HHHH or GGGG there by hand and RESTART; that unit then draws a free "
+            f"bay.")
+        assert printer.loaded == []
+
 
 class TestAfcBridgeBoxRosterSections:
     """The sections, and their keys, a master's roster and pool imply."""
@@ -5648,6 +5870,20 @@ class TestAfcBridgeBoxRosterSections:
             "ams2": common | {"heater", "dry_max_temp"},
             "boxed": common}
 
+    def test_a_spare_with_no_name_left_to_draw_is_not_built(self, tmp_path, monkeypatch):
+        # Every AMS rank reads as one name, so the second spare finds it held.
+        real = afcBridgeBox._name_for_index
+        monkeypatch.setattr(
+            afcBridgeBox, "_name_for_index",
+            lambda self, family, i: "Same" if family == "ams" else real(self, family, i))
+        printer = make_printer()
+        m = make_bridgebox(tmp_path, printer=printer, roster="", pool_ams=2, pool_ht=0)
+        assert [(pu["name"], pu["lanes"]) for pu in m._pool_units] == [
+            ("Same", ["lane24", "lane25", "lane26", "lane27"])]
+        assert [s for s, _w in printer.loaded] == [
+            "AFC_BambuAMS Same", "AFC_lane lane24", "AFC_lane lane25", "AFC_lane lane26",
+            "AFC_lane lane27", "AFC_hub Same", "AFC_buffer Bambu_AMS_Buffer"]
+
 
 #: A pool's bays behind a two-AMS, one-HT roster, as _roster_sections names them.
 _SWITCH_ROSTER = f"boxed:{A}, boxed:{B}, ht:{C}"
@@ -6111,6 +6347,14 @@ class TestAfcBridgeBoxLaterChains:
         _bbx_quiet(printer)
 
 
+    def test_a_config_that_cannot_be_read_names_none(self, tmp_path):
+        printer = _bbx_steppers(make_printer())
+        config = BambuConfig(SEC, printer)
+        m1 = _bbx_chain(tmp_path, printer, "chain1")
+        config.fileconfig = _BrokenFileConfig()
+        assert m1._later_chains(config) == []
+        _bbx_quiet(printer)
+
 class TestAfcBridgeBoxLaterChainSections:
     """What the config and the saved state say about each later chain."""
 
@@ -6364,6 +6608,16 @@ class TestAfcBridgeBoxOverlapError:
             self._bay("Z", None, 26, 1, spare=True)) == (
             "bays X (lane24-lane27) and Z (lane26) overlap.")
         _bbx_quiet(m.printer)
+
+
+#: The auto_vars file of a forget test: Bambu_AMS_1's and lane25's sections go, lane3's stays.
+AUTO_SEEDED = ("[AFC_BambuAMS Bambu_AMS_1]\nafc_bowden_length = 3\n\n"
+               "[AFC_lane lane25]\ndist_hub = 5\n\n[AFC_lane lane3]\ndist_hub = 7\n")
+
+#: What forgetting Alpha's released AAAA says.
+FORGOT_ALPHA = ("chain1: forgot AAAA -- lanes 24-27 and the name Alpha freed for reuse, saved "
+                "lane records erased -- slot freed to the pool LIVE; the next same-family unit "
+                "claims it with no reboot.")
 
 
 class TestAfcBridgeBoxCmdAFCBridgeboxForget:
@@ -7216,6 +7470,132 @@ class TestAfcBridgeBoxCmdAFCBridgeboxForget:
         assert _p3_log(m) == []
         assert _p3_console(m) == []
 
+    def test_the_picker_with_nothing_recorded_says_so(self, tmp_path, monkeypatch):
+        m = _p3_chain(tmp_path, monkeypatch, roster="")
+        _p3_quiet(m)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_FORGET(cmd)
+        assert _p3_console(m) == _p3_popup(
+            "Forget a Bambu AMS unit", ["No recorded units to forget."])
+        assert cmd.messages == [
+            ("respond_info", "chain1: forget picker -- nothing recorded")]
+        assert _p3_log(m) == []
+
+    def test_the_picker_stops_adding_buttons_at_its_limit(self, tmp_path, monkeypatch):
+        m = _p3_chain(tmp_path, monkeypatch, roster="")
+        m._state_set({SEC: {"lane_map": f"{A}:24:4,{B}:28:4",
+                            "name_map": f"{A}:Bambu_AMS_1"}})
+        monkeypatch.setattr(m, "_MAX_BAY_BUTTONS", 1)
+        _p3_quiet(m)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_FORGET(cmd)
+        assert _p3_console(m) == _p3_popup(
+            "Forget a Bambu AMS unit",
+            ["Bambu_AMS_1  [AAAA\u2026]", "(unnamed)  [BBBB\u2026]"],
+            ["Forget Bambu_AMS_1|AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=AAAA|error"])
+        assert cmd.messages == [
+            ("respond_info", "chain1: forget picker -- Bambu_AMS_1, BBBB")]
+        assert _p3_log(m) == []
+
+    def test_a_scout_chain_with_no_maps_or_state_section_forgets(self, tmp_path,
+                                                                 monkeypatch):
+        # A scout start with no pool keeps no in-memory maps, and the state file has no chain
+        # section until the forget writes one.
+        m = _p3_chain(tmp_path, monkeypatch, roster="")
+        assert not hasattr(m, "_lane_map")
+        m._state_set({m._learned_section(A): {"afc_bowden_length": "3"}})
+        assert not m._read_state().has_section(SEC)
+        _p3_quiet(m)
+        cmd = _p3_cmd(UID=A)
+        m.cmd_AFC_BRIDGEBOX_FORGET(cmd)
+        assert cmd.messages == [
+            ("respond_info", "chain1: forgot AAAA -- learned values erased.")]
+        state = m._read_state()
+        assert state.sections() == [SEC]
+        assert dict(state.items(SEC)) == {"lane_map": "", "name_map": "", "bay_owner": ""}
+        assert not hasattr(m, "_lane_map")
+        assert _p3_log(m) == []
+        assert _p3_console(m) == [END]
+
+    @staticmethod
+    def _auto_vars_seeded(tmp_path: pathlib.Path,
+                          monkeypatch: pytest.MonkeyPatch) -> afcBridgeBox:
+        """The seeded chain with Bambu_AMS_1, lane25 and lane3 in its auto_vars file."""
+        m = TestAfcBridgeBoxCmdAFCBridgeboxForget._seeded(tmp_path, monkeypatch)
+        with open(m.auto_vars_file, "w") as fh:
+            fh.write(AUTO_SEEDED)
+        _p3_quiet(m)
+        return m
+
+    def test_forget_erases_the_units_auto_vars_sections(self, tmp_path, monkeypatch):
+        m = self._auto_vars_seeded(tmp_path, monkeypatch)
+        cmd = _p3_cmd(UID=A)
+        m.cmd_AFC_BRIDGEBOX_FORGET(cmd)
+        assert cmd.messages == [("respond_info", (
+            "chain1: forgot AAAA -- lanes 24-27 and the name Bambu_AMS_1 freed for reuse, "
+            "learned values erased. Applies at the next RESTART."))]
+        with open(m.auto_vars_file) as fh:
+            assert fh.read() == (
+                "# This file is autogenerated and updated when variables are not in your "
+                "normal AFC config files\n\n[AFC_lane lane3]\ndist_hub : 7\n\n")
+        assert _p3_log(m) == []
+
+    def test_an_auto_vars_file_that_cannot_be_written_is_left(self, tmp_path, monkeypatch):
+        m = self._auto_vars_seeded(tmp_path, monkeypatch)
+        real = builtins.open
+
+        def refuse(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            """The auto_vars file cannot be written."""
+            if path == m.auto_vars_file and "w" in mode:
+                raise OSError("read-only")
+            return real(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", refuse)
+        cmd = _p3_cmd(UID=A)
+        m.cmd_AFC_BRIDGEBOX_FORGET(cmd)
+        monkeypatch.setattr(builtins, "open", real)
+        assert cmd.messages == [("respond_info", (
+            "chain1: forgot AAAA -- lanes 24-27 and the name Bambu_AMS_1 freed for reuse, "
+            "learned values erased. Applies at the next RESTART."))]
+        with open(m.auto_vars_file) as fh:
+            assert fh.read() == AUTO_SEEDED
+        assert _p3_log(m) == []
+
+    @staticmethod
+    def _released(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> afcBridgeBox:
+        """Alpha claimed by AAAA and released, its lane records held for it."""
+        m = _p3_named(tmp_path, monkeypatch)
+        assert m._claim_pool_unit(A, "boxed", "callback") is not None
+        m._release_pool_unit(A, "callback")
+        assert m._held["Alpha"]["uid"] == A
+        _p3_quiet(m)
+        return m
+
+    def test_held_records_with_no_afc_object_are_dropped_unsaved(self, tmp_path,
+                                                                 monkeypatch):
+        m = self._released(tmp_path, monkeypatch)
+        monkeypatch.setattr(m.printer, "_afc", None)
+        cmd = _p3_cmd(UID=A)
+        m.cmd_AFC_BRIDGEBOX_FORGET(cmd)
+        assert m._held == {}
+        assert cmd.messages == [("respond_info", FORGOT_ALPHA)]
+
+    def test_a_save_that_fails_still_forgets(self, tmp_path, monkeypatch):
+        m = self._released(tmp_path, monkeypatch)
+        saves: List[int] = []
+
+        def boom() -> None:
+            """AFC cannot save its vars."""
+            saves.append(1)
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(m.printer.afc, "save_vars", boom)
+        cmd = _p3_cmd(UID=A)
+        m.cmd_AFC_BRIDGEBOX_FORGET(cmd)
+        assert (saves, m._held) == ([1], {})
+        assert cmd.messages == [("respond_info", FORGOT_ALPHA)]
+        assert _p3_log(m) == []
+
 
 class TestAfcBridgeBoxBridgeForget:
     """_bridge_forget asks the chain's bridge to forget a uid its table holds."""
@@ -7282,6 +7662,23 @@ class TestAfcBridgeBoxDropPin:
         m._persist_bay_owner()
         assert m._state_get(SEC, "bay_owner") == "AAAA:Alpha, DDDD:Bravo"
         assert m._bay_owner_pending is False
+        assert _p3_log(m) == []
+
+    def test_a_state_file_without_the_chain_section_is_left_alone(self, tmp_path,
+                                                                  monkeypatch):
+        m = _p3_chain(tmp_path, monkeypatch, roster=f"boxed:{A}")
+        cp = m._read_state()
+        cp.remove_section(SEC)
+        m._write_state(cp)
+        state = _p3_state(tmp_path)
+        # The owners are already kept, so nothing writes the chain section back first.
+        kept: List[int] = []
+        monkeypatch.setattr(m, "_keep_guessed_owners", lambda: kept.append(1))
+        _p3_quiet(m)
+        m._drop_pin(A)
+        assert kept == [1]
+        assert _p3_state(tmp_path) == state
+        assert (m._lane_map, m._name_map) == ({}, {})
         assert _p3_log(m) == []
 
 
@@ -8349,6 +8746,24 @@ class TestAfcBridgeBoxCmdAFCBridgeboxUnassign:
                      "lane29 from the toolhead")]
         assert _p3_console(m) == [("respond_raw", "// action:prompt_end")]
 
+    @pytest.mark.parametrize("params, said", [
+        ({"NAME": "Nope"},
+         "AFC_BRIDGEBOX_UNASSIGN: no pool bay named 'Nope' (bays: Alpha, Bravo, Charlie, Hot)"),
+        ({"NAME": "Bravo"}, "AFC_BRIDGEBOX_UNASSIGN: bay 'Bravo' has no unit assigned"),
+        ({}, "AFC_BRIDGEBOX_UNASSIGN: give UID=<unit_uid> or NAME=<bay name>"),
+        ({"UID": "EEEE"}, "AFC_BRIDGEBOX_UNASSIGN: nothing assigned for uid EEEE")])
+    def test_what_it_cannot_unassign_is_refused(self, tmp_path, monkeypatch, params, said):
+        m = _p3_named(tmp_path, monkeypatch)
+        _p3_quiet(m)
+        state = _p3_state(tmp_path)
+        cmd = _p3_cmd(**params)
+        with pytest.raises(CommandError) as err:
+            m.cmd_AFC_BRIDGEBOX_UNASSIGN(cmd)
+        assert str(err.value) == said
+        assert cmd.messages == []
+        assert _p3_state(tmp_path) == state
+        assert _p3_log(m) == []
+
 
 class TestAfcBridgeBoxCmdAFCBridgeboxStatus:
     """STATUS lists every chain: board, link, extruder, units and lanes."""
@@ -8699,6 +9114,16 @@ class TestAfcBridgeBoxCmdAFCBridgeboxBays:
         assert cmd.messages == [("respond_info", (
             "chain1: bay manager --\n  Bambu_AMS_1 [AMS]: "
             "AAAA (live)"))]
+        assert _p3_log(m) == []
+
+    def test_a_chain_with_no_pool_says_so(self, tmp_path, monkeypatch):
+        m = _p3_chain(tmp_path, monkeypatch, roster="")
+        _p3_quiet(m)
+        cmd = _p3_cmd()
+        m.cmd_AFC_BRIDGEBOX_BAYS(cmd)
+        none = "No pool units configured (set pool_ams / pool_ht)."
+        assert _p3_console(m) == _p3_popup("Bambu AMS Units", [none])
+        assert cmd.messages == [("respond_info", f"chain1: bay manager --\n  {none}")]
         assert _p3_log(m) == []
 
 
@@ -9546,6 +9971,19 @@ class TestAfcBridgeBoxCmdAFCBridgeboxReplace:
         assert cmd.messages == [self.PICKER]
         assert _p3_log(m) == []
 
+    def test_a_status_read_that_fails_counts_as_no_status(self, tmp_path, monkeypatch):
+        m = self._ready(tmp_path, monkeypatch)
+
+        def boom() -> Any:
+            """The bridge's status cannot be read."""
+            raise RuntimeError("serial error")
+
+        monkeypatch.setattr(_p3_bridge(m), "latest_status", boom)
+        refusal = _p3_refused(m, tmp_path, "REPLACE", _p3_cmd(UID=E, OLD=D, FORCE=1))
+        assert refusal == (
+            "AFC_BRIDGEBOX_REPLACE: cannot tell whether DDDD is offline: "
+            "the bridge has not reported the chain yet -- run this again once it has")
+
 
 class TestAfcBridgeBoxFoldAndSweep:
     """The fold: learned values, chain defaults and operator overrides."""
@@ -9806,6 +10244,13 @@ class TestAfcBridgeBoxFoldAndSweep:
                         "by that name, so its keys are ignored. Models: "
                         "ams1, ams2, boxed, ht, lite.")]
 
+    def test_a_saved_lane_record_cannot_move_the_lane(self, tmp_path, monkeypatch):
+        # A structural key in a saved lane section is never folded; what the lane learned is.
+        m = self._boot(tmp_path, monkeypatch)
+        m._state_set({"AFC_lane lane24": {"unit": "Other:9", "dist_hub": "55"}})
+        assert self._fold(m)["AFC_lane lane24"] == {
+            "unit": "Bambu_AMS_HT_1:1", "unassigned": True, "dist_hub": "55"}
+
 
 class TestAfcBridgeBoxLearnedSection:
     """A learned record is scoped by chain as well as by uid."""
@@ -10052,6 +10497,47 @@ class TestAfcBridgeBoxPersistLearned:
         assert m._read_state().has_section("AFC_BambuAMS Bambu_AMS_2") is (
             False)
 
+    @pytest.mark.parametrize("unit, key", [("", "afc_bowden_length"),
+                                           ("Bambu_AMS_HT_1", "")])
+    def test_a_missing_unit_or_key_saves_nothing(self, tmp_path, monkeypatch, unit, key):
+        m = self._ht(tmp_path, monkeypatch)
+        assert self._refused(m, tmp_path, unit, key, 3627.0) == []
+
+    def test_a_unit_lookup_that_raises_files_under_the_bay(self, tmp_path, monkeypatch):
+        m = self._ht(tmp_path, monkeypatch)
+        real = m.printer.lookup_object
+
+        def lookup(name: str, default: Any = None) -> Any:
+            """The unit object cannot be looked up."""
+            if name == "AFC_BambuAMS Bambu_AMS_HT_1":
+                raise RuntimeError("no such object")
+            return real(name, default)
+
+        monkeypatch.setattr(m.printer, "lookup_object", lookup)
+        assert m.persist_learned("Bambu_AMS_HT_1", "afc_bowden_length", 3627.0) is True
+        assert m._learned_for(H) == {"afc_bowden_length": "3627.0"}
+        assert _p3_log(m) == []
+
+    def test_a_new_value_replaces_the_saved_one(self, tmp_path, monkeypatch):
+        m = self._ht(tmp_path, monkeypatch)
+        assert m.persist_learned("Bambu_AMS_HT_1", "afc_bowden_length", 3627.0) is True
+        assert m.persist_learned("Bambu_AMS_HT_1", "afc_bowden_length", 3700.0) is True
+        assert m._learned_for(H) == {"afc_bowden_length": "3700.0"}
+        assert _p3_log(m) == []
+
+    def test_a_write_that_fails_is_warned_of(self, tmp_path, monkeypatch):
+        m = self._ht(tmp_path, monkeypatch)
+
+        def boom(updates: Any) -> None:
+            """The state file cannot be written."""
+            raise OSError("disk full")
+
+        monkeypatch.setattr(m, "_state_set", boom)
+        assert self._refused(m, tmp_path, "Bambu_AMS_HT_1", "afc_bowden_length",
+                             3627.0) == [
+            ("warning", "chain1: could not persist afc_bowden_length for "
+                        "Bambu_AMS_HT_1: disk full")]
+
 
 class TestAfcBridgeBoxMigrateNameLearned:
     """Values stored under a bay name go to the uid that wore it."""
@@ -10155,6 +10641,23 @@ class TestAfcBridgeBoxMigrateNameLearned:
             False, "learned values stored under Bambu_AMS_3 dropped -- "
             "T1T1, T2T2 were all recorded with that name and another unit "
             "took it over")]
+        assert _p3_log(m) == []
+
+    def test_values_that_are_no_bowden_length_are_dropped_with_a_note(self, tmp_path,
+                                                                     monkeypatch):
+        # Nothing worth keeping, so the owner gets no record; an empty section goes silently.
+        m = self._bare(tmp_path, monkeypatch)
+        m._state_set({"AFC_BambuAMS Bambu_AMS_5": {"afc_bowden_length": "-3", "foo": "1"}})
+        cp = m._read_state()
+        cp.add_section("AFC_BambuAMS Bambu_AMS_6")
+        m._write_state(cp)
+        m._name_map = {}
+        m._migrate_name_learned({"XXXX": "Bambu_AMS_5", "YYYY": "Bambu_AMS_6"})
+        assert m._read_state().sections() == []
+        assert (m._learned_for("XXXX"), m._learned_for("YYYY")) == ({}, {})
+        assert m._learned_notes == [
+            (False, "values stored under Bambu_AMS_5: afc_bowden_length, foo dropped -- only a "
+                    "bowden length that is a positive number is kept")]
         assert _p3_log(m) == []
 
 
@@ -10288,6 +10791,25 @@ class TestAfcBridgeBoxRegisterScoutChip:
             "pico_b_inlet_b": ("pico_b_inlet_b", "pico_b_inlet_b", True, None, [])}
         assert m.buffer_chip_name == "pico_b"
         _bbx_quiet(m.printer)
+
+
+class _RecordingLogger:
+    """A logger of its own, to tell it from AFC's; its debug can fail."""
+
+    def __init__(self, fail_debug: bool = False) -> None:
+        self.messages: List[LogLine] = []
+        self.fail_debug = fail_debug
+
+    def debug(self, msg: str) -> None:
+        if self.fail_debug:
+            raise RuntimeError("logger closed")
+        self.messages.append(("debug", msg))
+
+    def info(self, msg: str) -> None:
+        self.messages.append(("info", msg))
+
+    def warning(self, msg: str) -> None:
+        self.messages.append(("warning", msg))
 
 
 class TestAfcBridgeBoxScoutReady:
@@ -10502,6 +11024,57 @@ class TestAfcBridgeBoxScoutReady:
         assert m._held == {}
         assert _p3_log(m) == []
         assert _p3_console(m) == []
+
+    def test_without_an_afc_object_it_keeps_its_logger_and_holds_nothing(self, tmp_path,
+                                                                          monkeypatch):
+        m = _p3_named(tmp_path, monkeypatch, var=self.VAR, owners="AAAA:Alpha", ready=False)
+        own = _RecordingLogger()
+        m.logger = own
+        monkeypatch.setattr(m.printer, "_afc", None)
+        m._scout_ready()
+        assert m.logger is own
+        assert (m._held, m._prep_wait) == ({}, m._PREP_WAIT)
+        assert own.messages == []
+
+    @staticmethod
+    def _boom() -> None:
+        """The saved lane records cannot be read."""
+        raise RuntimeError("boom")
+
+    def test_records_that_cannot_be_held_are_logged(self, tmp_path, monkeypatch):
+        m = _p3_named(tmp_path, monkeypatch, ready=False)
+        monkeypatch.setattr(m, "_capture_boot_records", self._boom)
+        _p3_quiet(m)
+        m._scout_ready()
+        assert _p3_log(m) == [("debug", "chain1: no saved lane records held (boom)")]
+
+    def test_a_logger_that_fails_too_is_passed_over(self, tmp_path, monkeypatch):
+        m = _p3_named(tmp_path, monkeypatch, ready=False)
+        monkeypatch.setattr(m, "_capture_boot_records", self._boom)
+        own = _RecordingLogger(fail_debug=True)
+        monkeypatch.setattr(m.printer.afc, "logger", own)
+        m._scout_ready()
+        assert own.messages == []
+        assert m._scout_timer is not None
+
+    def test_a_clock_that_fails_leaves_no_ready_time(self, tmp_path, monkeypatch):
+        m = _p3_named(tmp_path, monkeypatch, ready=False)
+        reactor = m.printer.get_reactor()
+        real = reactor.monotonic
+        calls: List[int] = []
+
+        def monotonic() -> float:
+            """The first read of the clock fails."""
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("no clock")
+            return real()
+
+        monkeypatch.setattr(reactor, "monotonic", monotonic)
+        _p3_quiet(m)
+        m._scout_ready()
+        assert (m._ready_at, len(calls)) == (None, 2)
+        assert _p3_log(m) == []
 
 
 class TestAfcBridgeBoxCaptureBootRecords:
@@ -15651,6 +16224,110 @@ class TestAfcBridgeBoxScoutTick:
                 raise configparser.Error(error_str)
             self.chips[name] = chip
 
+    # Faults the chain watch rides out
+
+    @staticmethod
+    def _watched(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+                 ) -> Tuple[afcBridgeBox, FakeBridge]:
+        """
+        :return tuple: AAAA online on Alpha, watched once at 99s, then logs and sends cleared
+        """
+        master = _p3_named(tmp_path, monkeypatch, online=(A,), uids=(A,))
+        bridge = _p3_bridge(master)
+        _p3_tick(master, 99, 99)
+        _p3_quiet(master)
+        bridge.sent.clear()
+        master.printer.reactor.now = 100.0
+        return master, bridge
+
+    @staticmethod
+    def _boom(*args: Any) -> None:
+        """A step of the tick fails."""
+        raise RuntimeError("boom")
+
+    @staticmethod
+    def _closed_log(master: afcBridgeBox, monkeypatch: pytest.MonkeyPatch) -> List[str]:
+        """:return list: the warnings tried, each raising as a closed log would"""
+        tried: List[str] = []
+
+        def warning(msg: str) -> None:
+            tried.append(msg)
+            raise RuntimeError("log closed")
+
+        monkeypatch.setattr(master.logger, "warning", warning)
+        return tried
+
+    def test_an_owner_save_that_fails_is_tried_again_later(self, tmp_path, monkeypatch):
+        master, bridge = self._watched(tmp_path, monkeypatch)
+        master._bay_owner_pending = True
+        monkeypatch.setattr(master, "_persist_bay_owner", self._boom)
+        assert master._scout_tick(100.0) == 101.0
+        assert master._bay_owner_pending is True
+        assert (master._watch_state, bridge.sent) == ("watching", [{"cmd": "chain"}])
+        assert _p3_log(master) == []
+
+    def test_a_u1_feeder_fault_does_not_stop_the_tick(self, tmp_path, monkeypatch):
+        master, bridge = self._watched(tmp_path, monkeypatch)
+        monkeypatch.setattr(master, "_quiet_u1_feeders", self._boom)
+        assert master._scout_tick(100.0) == 101.0
+        assert (master._watch_state, bridge.sent) == ("watching", [{"cmd": "chain"}])
+        assert _p3_log(master) == []
+
+    def test_a_loaded_lane_warning_that_cannot_be_logged_is_passed_over(self, tmp_path,
+                                                                         monkeypatch):
+        master, bridge = self._watched(tmp_path, monkeypatch)
+        monkeypatch.setattr(master, "_check_moved_loaded", self._boom)
+        tried = self._closed_log(master, monkeypatch)
+        assert master._scout_tick(100.0) == 101.0
+        assert tried == ["chain1: loaded-lane check failed (RuntimeError: boom); the chain "
+                         "watch carries on."]
+        assert master._moved_err_logged == "RuntimeError: boom"
+        assert (master._watch_state, bridge.sent) == ("watching", [{"cmd": "chain"}])
+
+    def test_a_silence_reading_that_fails_still_asks_the_chain(self, tmp_path, monkeypatch):
+        master, bridge = self._watched(tmp_path, monkeypatch)
+        monkeypatch.setattr(bridge, "silent_for", self._boom)
+        assert master._scout_tick(100.0) == 101.0
+        assert (master._watch_state, bridge.sent) == ("watching", [{"cmd": "chain"}])
+        assert _p3_log(master) == []
+
+    def test_a_tick_failure_that_cannot_be_logged_is_kept(self, tmp_path, monkeypatch):
+        master, bridge = self._watched(tmp_path, monkeypatch)
+        monkeypatch.setattr(bridge, "latest_status", self._boom)
+        tried = self._closed_log(master, monkeypatch)
+        assert master._scout_tick(100.0) == 101.0
+        assert tried == ["chain1: chain watch tick failed (RuntimeError: boom); will keep "
+                         "retrying."]
+        assert (master._watch_state, master._tick_err_logged) == (
+            "error: RuntimeError: boom", "RuntimeError: boom")
+
+    def test_new_units_that_all_have_no_bay_are_not_called_new(self, tmp_path, monkeypatch):
+        bridge = FakeBridge(uids=[B_p5, C_p5], online=[True, True])
+        master = self._recorded_watch(tmp_path, monkeypatch, bridge)
+        told: List[Dict[str, Any]] = []
+        monkeypatch.setattr(master, "_new_ams_with_no_bay",
+                            lambda new: {e: [("Bambu_AMS_9", "9999")] for e in new})
+        monkeypatch.setattr(master, "_tell_no_bay", told.append)
+        self._tick(master, 100.0, 116.0)
+        assert self._roster(master) == "boxed:AAAA, boxed:BBBB, boxed:CCCC"
+        assert told == [{"boxed:CCCC": [("Bambu_AMS_9", "9999")]}]
+        assert self._log(master) == [
+            ("info",
+             "chain1: Bambu_AMS_1 (AAAA) is offline on a live chain -- if it "
+             "stays gone 120s it will be recorded as removed (takes effect at the next "
+             "RESTART).")]
+
+    def test_an_empty_chain_and_a_roster_entry_with_no_uid_claim_nothing(self, tmp_path,
+                                                                         monkeypatch):
+        master = _p3_named(tmp_path, monkeypatch, online=(), uids=())
+        master._state_set({SEC: {"roster": f"boxed:{A}, junk"}})
+        _p3_quiet(master)
+        _p3_tick(master, 100, 100)
+        assert master._watch_state == "watching"
+        assert [pu["bound"] for pu in master._pool_units] == [None, None, None, None]
+        assert master._state_get(SEC, "roster") == "boxed:AAAA, junk"
+        assert _p3_log(master) == []
+
 
 class TestAfcBridgeBoxPrompt:
     """Each popup's auto-dismiss closes that popup only."""
@@ -15710,6 +16387,18 @@ class TestAfcBridgeBoxPrompt:
         assert m._prompt_gen == 1
         assert _p6_log(m) == []
 
+    def test_a_console_that_fails_is_warned_of(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch)
+
+        def respond_raw(msg: str) -> None:
+            """The console is gone."""
+            raise RuntimeError("console closed")
+
+        monkeypatch.setattr(m.printer.gcode, "respond_raw", respond_raw)
+        m._prompt("Pick one", ["Either will do."], [])
+        assert m._prompt_gen == 1
+        assert _p6_log(m) == [("warning", "chain1: prompt error: console closed")]
+
 
 class TestAfcBridgeBoxPromptNewUnit:
     """The bay picker of a unit that already sits on a bay."""
@@ -15743,6 +16432,14 @@ class TestAfcBridgeBoxPromptNewUnit:
             ["UID CCCC is on 'Bambu_AMS_2' (its T# and lanes are live).",
              "roster: is set and does not list it. Add boxed:CCCC to "
              "roster: to pin it to a named bay."])
+        assert _p6_log(m) == []
+
+    def test_a_unit_on_no_bay_gets_no_popup(self, tmp_path, monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch, ready=False)
+        _p6_quiet(m)
+        m._prompt_new_unit("FFFF")
+        assert getattr(m, "_prompt_gen", 0) == 0
+        assert _p6_console(m) == []
         assert _p6_log(m) == []
 
 
@@ -16032,6 +16729,32 @@ class TestAfcBridgeBoxQuietU1Feeders:
         assert m._claim_pool_unit(C, "boxed", "callback") is not None
         m.printer.reactor.run_callbacks()
         assert "FEED_AUTO MODULE=left CHANNEL=0 AUTO=0" in m.printer.gcode.scripts
+
+    def test_a_head_with_no_feeder_channel_is_passed_over(self, tmp_path, monkeypatch):
+        m, _feeder = self._fed(tmp_path, monkeypatch)
+        monkeypatch.setattr(m, "_u1_feeder", lambda ext: None)
+        _p6_quiet(m)
+        m._quiet_u1_feeders()
+        m.printer.reactor.run_callbacks()
+        assert (m.printer.gcode.scripts, m._feed_auto_pending) == ([], set())
+        assert _p6_log(m) == []
+
+    def test_a_command_that_fails_is_tried_again(self, tmp_path, monkeypatch):
+        m, _feeder = self._fed(tmp_path, monkeypatch)
+
+        def run_script(cmd: str, gcmd: Any) -> None:
+            """The feeder refuses the command."""
+            raise RuntimeError("busy")
+
+        monkeypatch.setattr(m.printer.afc, "run_script", run_script)
+        _p6_quiet(m)
+        m._quiet_u1_feeders()
+        assert m._feed_auto_pending == {("left", 0)}
+        m.printer.reactor.run_callbacks()
+        assert (m.printer.gcode.scripts, m._feed_auto_pending) == ([], set())
+        assert _p6_log(m) == [
+            ("debug", "chain1: FEED_AUTO MODULE=left CHANNEL=0 AUTO=0 failed (busy); "
+                      "trying again shortly")]
 
 
 class TestAfcBridgeBoxPumpPopups:
@@ -16354,6 +17077,16 @@ class TestAfcBridgeBoxAnnounceEnrolled:
             "chain1: NEW unit(s) on the chain: boxed:CCCC -- "
             "recorded.")]
 
+    def test_several_units_waiting_for_a_bay_are_named_together(self, tmp_path,
+                                                                monkeypatch):
+        m = _p6_named(tmp_path, monkeypatch)
+        _p6_quiet(m)
+        m._announce_enrolled([f"boxed:{E}", "boxed:FFFF"])
+        assert _p6_log(m) == [(
+            "info",
+            "chain1: NEW unit(s) on the chain: boxed:EEEE, boxed:FFFF -- recorded. EEEE, "
+            "FFFF have no bay yet and take the next free ones of their family.")]
+
 
 class TestAfcBridgeBoxPinRecordedUnits:
     """Saving the bay a recorded unit holds."""
@@ -16618,6 +17351,95 @@ class TestAfcBridgeBoxReleasePoolUnit:
         assert m._held["Alpha"]["uid"] == A
         assert _p6_bay(m, "Alpha")["bound"] is None
         assert _p6_log(m) == [self.RELEASED]
+
+    # Faults a release rides out
+
+    @staticmethod
+    def _released_alpha(master: afcBridgeBox) -> None:
+        """Alpha is free, its lanes' records held, and the release logged."""
+        assert _p6_bay(master, "Alpha")["bound"] is None
+        assert sorted(master._held["Alpha"]["lanes"]) == [
+            "lane24", "lane25", "lane26", "lane27"]
+        assert master.logger.messages == [
+            TestAfcBridgeBoxReleasePoolUnit.RELEASED]
+
+    @staticmethod
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        """A step of the release fails."""
+        raise RuntimeError("boom")
+
+    def test_without_an_afc_object_the_tool_table_is_left(self, tmp_path, monkeypatch):
+        m = self._loaded(tmp_path, monkeypatch)
+        afc = m.printer.afc
+        monkeypatch.setattr(m.printer, "_afc", None)
+        _p6_quiet(m)
+        m._release_pool_unit(A, "callback")
+        assert afc.tool_cmds == {"T0": "lane24", "T1": "lane25", "T2": "lane26",
+                                 "T3": "lane27"}
+        assert self._tools(m) == []
+        self._released_alpha(m)
+
+    def test_an_empty_or_none_map_is_not_unregistered(self, tmp_path, monkeypatch):
+        m = self._loaded(tmp_path, monkeypatch)
+        _p6_lane(m, "lane24").map = ["T0", "NONE", ""]
+        dropped: List[Tuple[str, Any]] = []
+        monkeypatch.setattr(m.printer.gcode, "register_command",
+                            lambda cmd, handler: dropped.append((cmd, handler)))
+        _p6_quiet(m)
+        m._release_pool_unit(A, "callback")
+        assert sorted(dropped) == [("T0", None), ("T1", None), ("T2", None), ("T3", None)]
+        self._released_alpha(m)
+
+    def test_without_a_gcode_object_nothing_is_unregistered(self, tmp_path, monkeypatch):
+        m = self._loaded(tmp_path, monkeypatch)
+        gcode = m.printer.gcode
+        monkeypatch.setattr(m.printer, "_gcode", None)
+        m.logger.messages.clear()
+        m._release_pool_unit(A, "callback")
+        assert sorted(cmd for cmd in gcode.ready_gcode_handlers
+                      if cmd[:1] == "T" and cmd[1:].isdigit()) == ["T0", "T1", "T2", "T3"]
+        assert m.printer.afc.tool_cmds == {}
+        self._released_alpha(m)
+
+    def test_a_command_that_cannot_be_unregistered_stays(self, tmp_path, monkeypatch):
+        m = self._loaded(tmp_path, monkeypatch)
+        monkeypatch.setattr(m.printer.gcode, "register_command", self._boom)
+        _p6_quiet(m)
+        m._release_pool_unit(A, "callback")
+        assert self._tools(m) == ["T0", "T1", "T2", "T3"]
+        assert m.printer.afc.tool_cmds == {}
+        self._released_alpha(m)
+
+    def test_a_toolhead_clear_that_fails_is_passed_over(self, tmp_path, monkeypatch):
+        m = self._loaded(tmp_path, monkeypatch)
+        monkeypatch.setattr(bb_module, "unset_tool_loaded", self._boom)
+        _p6_quiet(m)
+        m._release_pool_unit(A, "callback")
+        assert _p6_lane(m, "lane24").unassigned is True
+        self._released_alpha(m)
+
+    def test_a_lane_that_cannot_go_back_to_the_pool_is_passed_over(self, tmp_path,
+                                                                   monkeypatch):
+        m = self._loaded(tmp_path, monkeypatch)
+        monkeypatch.setattr(bb_module, "deactivate_to_pool", self._boom)
+        _p6_quiet(m)
+        m._release_pool_unit(A, "callback")
+        assert _p6_lane(m, "lane24").unassigned is False
+        self._released_alpha(m)
+
+    def test_a_bay_whose_unit_object_is_gone_is_still_released(self, tmp_path, monkeypatch):
+        m = self._loaded(tmp_path, monkeypatch)
+        unit = _p6_unit(m, "Alpha")
+        real = m.printer.lookup_object
+        monkeypatch.setattr(
+            m.printer, "lookup_object",
+            lambda name, default=None: (default if name == "AFC_BambuAMS Alpha"
+                                        else real(name, default)))
+        _p6_quiet(m)
+        m._release_pool_unit(A, "callback")
+        # Nothing told the unit object it was released.
+        assert unit.unit_uid == A
+        self._released_alpha(m)
 
 
 class TestAfcBridgeBoxLiveAccessTracking:
@@ -18243,6 +19065,96 @@ class TestAfcBridgeBoxClaimPoolUnit:
         assert sent == [["T1"]]
         assert _p6_log(m) == _p6_claim_log(A, "Alpha")
 
+    # Claims refused, and faults a claim rides out
+
+    #: The claim of AAAA onto Alpha, as logged.
+    CLAIM_A = [
+        ("debug", "Alpha: chain index not resolved yet (UID AAAA); holding this unit's "
+                  "registrations until the chain map arrives"),
+        ("debug", "Alpha: claimed UID AAAA as boxed and brought online live (ams_index=0)."),
+        ("info", "chain1: CLAIMED AAAA as boxed onto Alpha (4 lanes) -- live, no restart.")]
+
+    @staticmethod
+    def _boom(*args: Any, **kwargs: Any) -> None:
+        """A step of the claim fails."""
+        raise RuntimeError("boom")
+
+    @staticmethod
+    def _alpha(tmp_path: pathlib.Path,
+               monkeypatch: pytest.MonkeyPatch) -> Tuple[afcBridgeBox, Any]:
+        """:return tuple: the named chain, AAAA owning Alpha, and Alpha's unit; logs cleared"""
+        m = _p6_named(tmp_path, monkeypatch)
+        unit = _p6_unit(m, "Alpha")
+        _p6_quiet(m)
+        return m, unit
+
+    @staticmethod
+    def _assigned(master: afcBridgeBox) -> List[bool]:
+        """:return list: whether each of Alpha's lanes is in the pool"""
+        return [_p6_lane(master, f"lane{n}").unassigned for n in range(24, 28)]
+
+    def test_a_blank_uid_claims_nothing(self, tmp_path, monkeypatch):
+        m, _unit = self._alpha(tmp_path, monkeypatch)
+        assert m._claim_pool_unit("  ", "boxed", "callback") is None
+        assert (_p6_bay(m, "Alpha")["uid"], _p6_bay(m, "Alpha")["bound"]) == (A, None)
+        assert self._assigned(m) == [True] * 4
+        assert _p6_log(m) == []
+
+    def test_a_unit_already_on_a_bay_is_not_claimed_again(self, tmp_path, monkeypatch):
+        m, unit = self._alpha(tmp_path, monkeypatch)
+        assert m._claim_pool_unit(A, "boxed", "callback") is unit
+        _p6_quiet(m)
+        assert m._claim_pool_unit(A, "boxed", "callback") is None
+        assert _p6_bay(m, "Alpha")["bound"] == A
+        assert _p6_log(m) == []
+
+    def test_an_owned_bay_whose_unit_is_not_a_pool_unit_keeps_its_owner(self, tmp_path,
+                                                                        monkeypatch):
+        m, unit = self._alpha(tmp_path, monkeypatch)
+        unit.pool = False
+        assert m._claim_pool_unit(A, "boxed", "callback") is None
+        assert (_p6_bay(m, "Alpha")["uid"], _p6_bay(m, "Alpha")["bound"]) == (A, None)
+        assert self._assigned(m) == [True] * 4
+        assert _p6_log(m) == []
+
+    def test_a_lane_that_fails_to_activate_is_warned_of(self, tmp_path, monkeypatch):
+        m, unit = self._alpha(tmp_path, monkeypatch)
+        monkeypatch.setattr(bb_module, "activate_from_pool", self._boom)
+        assert m._claim_pool_unit(A, "boxed", "callback") is unit
+        assert self._assigned(m) == [True] * 4
+        assert _p6_log(m) == [
+            ("warning", f"chain1: pool lane lane{n} activate failed: boom")
+            for n in range(24, 28)] + [
+            *self.CLAIM_A[:2],
+            ("info", "chain1: CLAIMED AAAA as boxed onto Alpha (0 lanes) -- live, no restart.")]
+
+    def test_a_master_link_that_fails_does_not_stop_the_claim(self, tmp_path, monkeypatch):
+        m, unit = self._alpha(tmp_path, monkeypatch)
+        monkeypatch.setattr(unit, "set_master", self._boom)
+        assert m._claim_pool_unit(A, "boxed", "callback") is unit
+        assert self._assigned(m) == [False] * 4
+        assert _p6_log(m) == self.CLAIM_A
+
+    def test_a_refused_claim_rides_out_a_failing_undo(self, tmp_path, monkeypatch):
+        m, unit = self._alpha(tmp_path, monkeypatch)
+        monkeypatch.setattr(unit, "claim", lambda uid, model, gcmd: False)
+        monkeypatch.setattr(bb_module, "deactivate_to_pool", self._boom)
+        holds: List[Dict[str, Any]] = []
+
+        def hold_lanes(held: Dict[str, Any]) -> None:
+            """The unit cannot take lane records."""
+            holds.append(held)
+            raise RuntimeError("no records")
+
+        monkeypatch.setattr(unit, "hold_lanes", hold_lanes)
+        assert m._claim_pool_unit(A, "boxed", "callback") is None
+        assert holds == [{}, {}]
+        assert m._claim_plans == {}
+        assert (_p6_bay(m, "Alpha")["uid"], _p6_bay(m, "Alpha")["bound"]) == (A, None)
+        # The undo could not put the lanes back in the pool.
+        assert self._assigned(m) == [False] * 4
+        assert _p6_log(m) == []
+
 
 class TestAfcBridgeBoxPackAtStart:
     """The T#s saved for the Bambu lanes packing down, once a start."""
@@ -19339,6 +20251,63 @@ class TestAfcBridgeBoxReapplyModelOverride:
         assert bridge.sent[-1] == {"cmd": "idsave"}
         assert _p6_log(m) == applied
 
+    @staticmethod
+    def _claimed(tmp_path: pathlib.Path,
+                 monkeypatch: pytest.MonkeyPatch) -> Tuple[afcBridgeBox, Any]:
+        """:return tuple: a chain with an [AFC_BridgeBox ams1] section, and its claimed unit"""
+        a24 = "A" * 24
+        m = _p6_chain(tmp_path, monkeypatch, roster=f"boxed:{a24}",
+                      uids=(a24,), online=(a24,),
+                      sections={"AFC_BridgeBox ams1": {"measure_on_insert": "False"}})
+        unit = m._claim_pool_unit(a24, "boxed", "callback")
+        _p6_quiet(m)
+        return m, unit
+
+    def test_a_model_with_no_section_changes_nothing(self, tmp_path, monkeypatch):
+        m, unit = self._claimed(tmp_path, monkeypatch)
+        m._reapply_model_override(unit, "ams2")
+        assert unit.measure_on_insert is True
+        assert _p6_log(m) == []
+
+    def test_a_flag_push_that_fails_keeps_the_setting(self, tmp_path, monkeypatch):
+        m, unit = self._claimed(tmp_path, monkeypatch)
+        unit._id_resolved = True
+        pushed: List[Any] = []
+
+        def send_ht_flag(bridge: Any, persist: bool = True) -> None:
+            """The bridge refuses the flag."""
+            pushed.append(persist)
+            raise RuntimeError("link down")
+
+        monkeypatch.setattr(unit, "_send_ht_flag", send_ht_flag)
+        m._reapply_model_override(unit, "ams1")
+        assert (unit.measure_on_insert, pushed) == (False, [True])
+        assert _p6_log(m) == [(
+            "debug",
+            "chain1: Bambu_AMS_1 is a ams1; applied measure_on_insert=False from "
+            "[AFC_BridgeBox ams1] (the bay was fabricated as a spare, before its model was "
+            "known)")]
+
+    def test_a_unit_already_set_that_way_is_left(self, tmp_path, monkeypatch):
+        m, unit = self._claimed(tmp_path, monkeypatch)
+        unit.measure_on_insert = False
+        m._reapply_model_override(unit, "ams1")
+        assert unit.measure_on_insert is False
+        assert _p6_log(m) == []
+
+    @pytest.mark.parametrize("overrides", [
+        {"model:ams1": {"measure_on_insert": "False"},
+         "AFC_BambuAMS Bambu_AMS_1": {"measure_on_insert": "True"}},
+        {"model:ams1": {"heater": "False"}}],
+        ids=["unit-section-wins", "no-late-key"])
+    def test_a_key_the_unit_sets_or_the_model_lacks_is_left(self, tmp_path, monkeypatch,
+                                                            overrides):
+        m, unit = self._claimed(tmp_path, monkeypatch)
+        m._overrides = overrides
+        m._reapply_model_override(unit, "ams1")
+        assert unit.measure_on_insert is True
+        assert _p6_log(m) == []
+
 
 class TestAfcBridgeBoxGetStatus:
     """The chain as the status API reports it."""
@@ -19410,6 +20379,19 @@ class TestAfcBridgeBoxGetStatus:
             "chain": [{"i": 0, "uid": a24, "online": True, "ht": False,
                        "answered_3702": False, "asks_3702": 2}]}
         assert bridge.snapshots == 1
+        assert _p6_log(m) == []
+
+    def test_a_chain_read_that_fails_is_reported_as_the_error(self, tmp_path, monkeypatch):
+        m = _p6_chain(tmp_path, monkeypatch, online=(A,), uids=(A,), ready=False,
+                      recorded=f"boxed:{A}")
+
+        def snapshot(bridge: Any) -> Dict[str, Any]:
+            """The chain reply cannot be read."""
+            raise RuntimeError("torn reply")
+
+        monkeypatch.setattr(m, "_chain_snapshot", snapshot)
+        _p6_quiet(m)
+        assert m.get_status()["dialect"] == {"error": "torn reply"}
         assert _p6_log(m) == []
 
     def test_status_reports_pool_absences_until_release_grace(
@@ -19490,66 +20472,6 @@ class TestLoadConfigPrefix:
             [], [])
 
 
-class TestMasterOptions:
-    """The master's own options never reach a unit as chain defaults."""
-
-    def test_the_fence_covers_the_masters_identity_options(self, tmp_path):
-        printer = make_printer()
-        m = make_bridgebox(tmp_path, printer=printer, ams_names="Alpha",
-                           ht_names="Hot", pool_ams=1, pool_ht=1,
-                           lane_base=24, buffer="Bamb_1",
-                           measure_on_insert="False")
-        # Only the one option the master does not consume is a default.
-        assert m._chain_defaults == {"measure_on_insert": "False"}
-        # The named buffer is the chain's, so none is fabricated for it.
-        assert [s for s, _w in printer.loaded
-                if s.startswith("AFC_buffer ")] == []
-        sections = {s: dict(w.fileconfig.items(s))
-                    for s, w in printer.loaded
-                    if s.startswith("AFC_BambuAMS ")}
-        assert sorted(sections) == ["AFC_BambuAMS Alpha", "AFC_BambuAMS Hot"]
-        for keys in sections.values():
-            assert (keys["measure_on_insert"], keys["buffer"]) == ("False",
-                                                                   "Bamb_1")
-            for opt in ("pool_ams", "pool_ht", "ams_names", "ht_names",
-                        "roster", "state_file", "lane_base"):
-                assert opt not in keys, opt
-        assert (printer.afc.logger.messages, printer.gcode.messages) == (
-            [], [])
-
-
-class TestSlotsByModel:
-    """The lanes, heater and ceiling each roster model is built with."""
-
-    #: The lanes, heater and dry_max_temp each model's fabricated unit gets.
-    BUILT = {"ams1": (4, None, None), "ams2": (4, "True", "65"),
-             "boxed": (4, None, None), "lite": (4, None, None),
-             "ht": (1, "True", "85")}
-
-    def test_bridgebox_tables_follow_the_unit_model_table(self, tmp_path):
-        # One unit of each model the unit module knows, so a model added there and not built here
-        # fails.
-        models = sorted(AFC_BambuAMS._AMS_MODELS)
-        printer = make_printer()
-        make_bridgebox(tmp_path, printer=printer, roster=", ".join(
-            f"{model}:{n:04X}" for n, model in enumerate(models, 1)))
-        units = {s.split(" ", 1)[1]: dict(w.fileconfig.items(s))
-                 for s, w in printer.loaded
-                 if s.startswith("AFC_BambuAMS ")}
-        lanes = {name: [s for s, w in printer.loaded
-                        if s.startswith("AFC_lane ")
-                        and w.fileconfig.get(s, "unit").startswith(
-                            f"{name}:")]
-                 for name in units}
-        built = {keys["ams_model"]: (len(lanes[name]), keys.get("heater"),
-                                     keys.get("dry_max_temp"))
-                 for name, keys in units.items()}
-        assert set(built) == set(AFC_BambuAMS._AMS_MODELS)
-        assert built == self.BUILT
-        assert (printer.afc.logger.messages, printer.gcode.messages) == (
-            [], [])
-
-
 # WiFi setup: connection, the config network, the self-made key
 
 WIFI_USB = "/dev/serial/by-id/usb-chain1-if00"
@@ -19574,34 +20496,6 @@ def _wifi_master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
 def _wifi_state(master: afcBridgeBox) -> Dict[str, Optional[str]]:
     """:return dict: the chain's saved wifi_key and wifi_addr"""
     return {k: master._state_get(SEC, k) for k in ("wifi_key", "wifi_addr")}
-
-
-class TestAfcBridgeBoxInitConnection:
-    def test_connection_defaults_to_usb(self, tmp_path, monkeypatch):
-        m = _wifi_master(tmp_path, monkeypatch)
-        assert m.connection == "usb"
-        assert (m.wifi_ssid, m._wifi_password) == (None, "")
-
-    def test_connection_wifi_and_the_network_are_read(self, tmp_path,
-                                                      monkeypatch):
-        m = _wifi_master(tmp_path, monkeypatch, connection="wifi",
-                         wifi_ssid="Shop", wifi_password="hunter22")
-        assert m.connection == "wifi"
-        assert (m.wifi_ssid, m._wifi_password) == ("Shop", "hunter22")
-
-    def test_an_unknown_connection_is_refused(self, tmp_path, monkeypatch):
-        with pytest.raises(configparser.Error) as err:
-            _wifi_master(tmp_path, monkeypatch, connection="radio")
-        assert str(err.value) == (
-            "Choice 'radio' for option 'connection' is not valid")
-
-    def test_the_wifi_options_are_not_handed_to_the_units(self, tmp_path,
-                                                          monkeypatch):
-        m = _wifi_master(tmp_path, monkeypatch, connection="wifi",
-                         wifi_ssid="Shop", wifi_password="hunter22",
-                         pool_ams=1)
-        assert not {"connection", "wifi_ssid", "wifi_password"} & set(
-            m._chain_defaults)
 
 
 class TestAfcBridgeBoxWifiText:
@@ -20624,34 +21518,6 @@ def _auto_usb(monkeypatch: pytest.MonkeyPatch, master: afcBridgeBox,
     return probed
 
 
-class TestAfcBridgeBoxInitAuto:
-    def test_auto_with_no_saved_board_stands_in_with_its_key(self, tmp_path,
-                                                             monkeypatch):
-        m = _auto_master(tmp_path, monkeypatch)
-        assert (m._auto, m.serial_port) == (True, "auto:chain1")
-        assert bridge_mod._AUTO_FINDERS == {"auto:chain1": m._find_board}
-        assert (m._auto_board, m._auto_probed, m._auto_said,
-                m._board_forgotten) == (None, {}, False, False)
-
-    def test_auto_is_read_in_any_case(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(bridge_mod, "_AUTO_FINDERS", {})
-        m = _wifi_master(tmp_path, monkeypatch, serial_port=" Auto ")
-        assert (m._auto, m.serial_port) == (True, "auto:chain1")
-
-    def test_a_named_port_is_not_auto(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(bridge_mod, "_AUTO_FINDERS", {})
-        m = _wifi_master(tmp_path, monkeypatch)
-        assert (m._auto, m.serial_port) == (False, WIFI_USB)
-        assert bridge_mod._AUTO_FINDERS == {}
-
-    def test_connection_wifi_keys_its_link_on_the_stand_in(self, tmp_path,
-                                                           monkeypatch):
-        m = _auto_master(tmp_path, monkeypatch, connection="wifi")
-        link = bridge_mod._WIFI_LINKS["auto:chain1"]
-        assert (link.usb_path, link.addr) == ("auto:chain1", None)
-        assert m.serial_port == "auto:chain1"
-
-
 class TestAfcBridgeBoxResolveAutoPort:
     def test_a_saved_board_is_the_port(self, tmp_path, monkeypatch):
         record_chain_state(tmp_path, usb_port=AUTO_BOARD)
@@ -21055,3 +21921,3668 @@ class TestNextFreeTool:
     def test_none_free(self):
         assert next_free_tool(self._afc(), {f"T{n}" for n in range(99)}) is None
 
+
+class TestNormUid:
+    def test_a_uid_is_trimmed_and_upper_cased(self):
+        assert _norm_uid("  ab12cd ") == "AB12CD"
+
+    def test_none_is_the_empty_uid(self):
+        assert _norm_uid(None) == ""
+
+
+class TestPoolLaneno:
+    def test_the_first_lanes_number(self):
+        assert _pool_laneno({"lanes": ["lane27", "lane28"]}) == 27
+
+    def test_a_unit_with_no_lanes_sorts_as_lane_zero(self):
+        assert _pool_laneno({"lanes": []}) == 0
+        assert _pool_laneno({}) == 0
+
+    def test_an_unnumbered_first_lane_sorts_last(self):
+        assert _pool_laneno({"lanes": ["spare"]}) == 2 ** 30
+
+
+class TestLearnedLength:
+    def test_a_positive_number_as_written(self):
+        assert _learned_length(" 1234.5 ") == 1234.5
+        assert _learned_length(800) == 800.0
+
+    @pytest.mark.parametrize("value", ["abc", "", None])
+    def test_what_is_no_number_is_none(self, value):
+        assert _learned_length(value) is None
+
+    @pytest.mark.parametrize("value", ["0", "-5", "inf", "nan"])
+    def test_a_number_that_is_no_length_is_none(self, value):
+        assert _learned_length(value) is None
+
+
+class TestDryCeiling:
+    def test_an_unset_chain_maximum_leaves_the_models_own(self):
+        assert _dry_ceiling(0, "ht") == 85
+        assert _dry_ceiling(0, "ams2") == 65
+
+    def test_the_chain_maximum_lowers_the_ceiling(self):
+        assert _dry_ceiling(70, "ht") == 70
+
+    def test_the_chain_maximum_never_raises_it(self):
+        assert _dry_ceiling(90, "ams2") == 65
+
+
+def _tcmd_afc(tool_cmds: Optional[Dict[str, str]] = None,
+              lanes: Optional[Dict[str, Any]] = None,
+              handlers: Optional[Dict[str, Any]] = None, force: bool = False) -> Any:
+    """:return object: an AFC with only what the T# helpers read"""
+    def change_tool(gcmd: Any) -> None:
+        pass
+    return types.SimpleNamespace(
+        tool_cmds=tool_cmds or {}, lanes=lanes or {}, cmd_CHANGE_TOOL=change_tool,
+        force_assign_map=force,
+        gcode=types.SimpleNamespace(ready_gcode_handlers=handlers))
+
+
+class TestTcmdHandlers:
+    def test_the_handlers_klipper_registered(self):
+        handlers = {"T0": object()}
+        assert _tcmd_handlers(_tcmd_afc(handlers=handlers)) is handlers
+
+    def test_an_afc_with_no_gcode_or_no_table_has_none(self):
+        assert _tcmd_handlers(types.SimpleNamespace()) == {}
+        assert _tcmd_handlers(_tcmd_afc(handlers=None)) == {}
+
+
+class TestTcmdIsOurs:
+    def test_afcs_change_tool_is_ours(self):
+        afc = _tcmd_afc()
+        assert _tcmd_is_ours(afc, afc.cmd_CHANGE_TOOL) is True
+
+    def test_a_bound_change_tool_is_compared_by_its_function(self):
+        class _Afc:
+            def cmd_CHANGE_TOOL(self, gcmd: Any) -> None:
+                pass
+        afc = _Afc()
+        assert _tcmd_is_ours(afc, afc.cmd_CHANGE_TOOL) is True
+        assert _tcmd_is_ours(afc, _Afc().cmd_CHANGE_TOOL) is True
+
+    def test_a_macro_is_not_ours(self):
+        assert _tcmd_is_ours(_tcmd_afc(), lambda gcmd: None) is False
+
+    def test_no_handler_is_not_ours(self):
+        assert _tcmd_is_ours(_tcmd_afc(), None) is False
+
+    def test_an_afc_with_no_change_tool_owns_nothing(self):
+        assert _tcmd_is_ours(types.SimpleNamespace(), None) is False
+        assert _tcmd_is_ours(types.SimpleNamespace(), lambda gcmd: None) is False
+
+
+class TestTcmdHolder:
+    def test_the_lane_the_tool_table_names_while_its_map_lists_the_tool(self):
+        lane = types.SimpleNamespace(map=["T3"])
+        assert _tcmd_holder(_tcmd_afc({"T3": "lane3"}, {"lane3": lane}), "T3") == "lane3"
+
+    def test_a_tool_the_table_does_not_name(self):
+        assert _tcmd_holder(_tcmd_afc(), "T3") is None
+        assert _tcmd_holder(types.SimpleNamespace(), "T3") is None
+
+    def test_a_named_lane_afc_does_not_have(self):
+        assert _tcmd_holder(_tcmd_afc({"T3": "lane3"}), "T3") is None
+
+    def test_a_lane_whose_map_moved_on(self):
+        lane = types.SimpleNamespace(map=["T4"])
+        assert _tcmd_holder(_tcmd_afc({"T3": "lane3"}, {"lane3": lane}), "T3") is None
+        lane.map = None
+        assert _tcmd_holder(_tcmd_afc({"T3": "lane3"}, {"lane3": lane}), "T3") is None
+
+
+class TestTcmdFree:
+    @staticmethod
+    def _held(handlers: Optional[Dict[str, Any]] = None, force: bool = False) -> Any:
+        """:return object: an AFC whose lane3 holds T3"""
+        return _tcmd_afc({"T3": "lane3"}, {"lane3": types.SimpleNamespace(map=["T3"])},
+                         handlers, force)
+
+    def test_a_tool_another_lane_holds_is_not_free(self):
+        assert _tcmd_free(self._held(), "lane4", "T3") is False
+
+    def test_a_tool_the_lane_holds_itself_is_free(self):
+        assert _tcmd_free(self._held(), "lane3", "T3") is True
+
+    def test_an_unregistered_tool_nobody_holds_is_free(self):
+        assert _tcmd_free(_tcmd_afc(), "lane4", "T3") is True
+
+    def test_a_tool_afc_registered_itself_is_free(self):
+        afc = _tcmd_afc()
+        afc.gcode.ready_gcode_handlers = {"T3": afc.cmd_CHANGE_TOOL}
+        assert _tcmd_free(afc, "lane4", "T3") is True
+
+    def test_a_macro_is_free_only_with_force_assign_map(self):
+        macro = {"T3": lambda gcmd: None}
+        assert _tcmd_free(_tcmd_afc(handlers=macro), "lane4", "T3") is False
+        assert _tcmd_free(_tcmd_afc(handlers=macro, force=True), "lane4", "T3") is True
+
+    def test_a_macro_is_kept_when_macros_are_not_to_be_taken(self):
+        macro = {"T3": lambda gcmd: None}
+        assert _tcmd_free(_tcmd_afc(handlers=macro, force=True), "lane4", "T3",
+                          take_macros=False) is False
+
+
+class TestLaneNumber:
+    def test_the_number_a_name_carries(self):
+        assert _lane_number("lane27") == 27
+
+    def test_a_name_without_a_number(self):
+        assert _lane_number("spare") is None
+
+    def test_no_name(self):
+        assert _lane_number(None) is None
+
+
+class TestLaneInToolhead:
+    def test_a_lane_that_says_it_is_loaded(self):
+        lane = types.SimpleNamespace(name="lane1", tool_loaded=True, afc=None)
+        assert lane_in_toolhead(lane) is True
+
+    def test_an_extruder_of_the_lanes_afc_that_holds_it(self):
+        tools = {"extruder": types.SimpleNamespace(lane_loaded="lane1")}
+        lane = types.SimpleNamespace(name="lane1", tool_loaded=False,
+                                     afc=types.SimpleNamespace(tools=tools))
+        assert lane_in_toolhead(lane) is True
+
+    def test_the_afc_given_is_read_and_not_the_lanes(self):
+        held = types.SimpleNamespace(tools={"e": types.SimpleNamespace(lane_loaded="lane1")})
+        empty = types.SimpleNamespace(tools={"e": types.SimpleNamespace(lane_loaded=None)})
+        lane = types.SimpleNamespace(name="lane1", tool_loaded=False, afc=held)
+        assert lane_in_toolhead(lane, empty) is False
+        lane.afc = empty
+        assert lane_in_toolhead(lane, held) is True
+
+    def test_a_lane_no_extruder_holds(self):
+        tools = {"extruder": types.SimpleNamespace(lane_loaded="lane2")}
+        lane = types.SimpleNamespace(name="lane1", afc=types.SimpleNamespace(tools=tools))
+        assert lane_in_toolhead(lane) is False
+
+    def test_a_lane_with_no_afc(self):
+        assert lane_in_toolhead(types.SimpleNamespace(name="lane1")) is False
+
+
+class TestChildCommandInit:
+    def test_the_parameters_are_kept_as_text(self):
+        parent = FakeGcmd({})
+        child = _ChildCommand(parent, UID="DDDD", FORCE=1, LEN=2.5)
+        assert child.get_command_parameters() == {"UID": "DDDD", "FORCE": "1", "LEN": "2.5"}
+        assert child.respond_info == parent.respond_info
+
+
+class TestChildCommandGet:
+    def test_a_given_parameter_is_parsed(self):
+        child = _ChildCommand(FakeGcmd({}), N="7")
+        assert child.get("N") == "7"
+        assert child.get("N", parser=int) == 7
+
+    def test_a_missing_parameter_is_the_default(self):
+        child = _ChildCommand(FakeGcmd({"N": "7"}))
+        assert child.get("N", "none", parser=int, minval=1) == "none"
+
+
+class TestChildCommandGetInt:
+    def test_a_given_parameter_is_an_int(self):
+        assert _ChildCommand(FakeGcmd({}), N="7").get_int("N", 0, minval=1) == 7
+
+    def test_a_missing_parameter_is_the_default(self):
+        assert _ChildCommand(FakeGcmd({"N": "7"})).get_int("N", 3) == 3
+
+
+class TestChildCommandGetFloat:
+    def test_a_given_parameter_is_a_float(self):
+        assert _ChildCommand(FakeGcmd({}), L="2.5").get_float("L", 0.0, above=0.0) == 2.5
+
+    def test_a_missing_parameter_is_the_default(self):
+        assert _ChildCommand(FakeGcmd({"L": "2.5"})).get_float("L", 1.0) == 1.0
+
+
+class TestChildCommandGetCommandParameters:
+    def test_a_copy_of_its_own_parameters(self):
+        child = _ChildCommand(FakeGcmd({"OTHER": "1"}), UID="DDDD")
+        params = child.get_command_parameters()
+        assert params == {"UID": "DDDD"}
+        params["UID"] = "EEEE"
+        assert child.get_command_parameters() == {"UID": "DDDD"}
+
+
+class TestBridgeBoxOverrideHolderInit:
+    def test_every_option_is_read_and_the_name_kept(self):
+        printer = make_printer()
+        config = BambuConfig("AFC_BridgeBox Bambu_AMS_1", printer,
+                             {"measure_on_insert": "True", "buffer": "Bamb_1"})
+        read: List[str] = []
+        real_get = config.get
+
+        def get(opt: str, *args: Any, **kwargs: Any) -> Any:
+            read.append(opt)
+            return real_get(opt, *args, **kwargs)
+
+        config.get = get
+        held = BridgeBoxOverrideHolder(config)
+        assert held.name == "Bambu_AMS_1"
+        assert sorted(read) == ["buffer", "measure_on_insert"]
+
+    def test_a_section_that_cannot_be_read_is_still_held(self):
+        printer = make_printer()
+        config = BambuConfig("AFC_BridgeBox Bambu_AMS_2", printer, {"x": "1"})
+
+        def broken(prefix: str) -> List[str]:
+            raise RuntimeError("unreadable")
+
+        config.get_prefix_options = broken
+        assert BridgeBoxOverrideHolder(config).name == "Bambu_AMS_2"
+
+
+def _bbx_config(master: afcBridgeBox, **values: Any) -> BambuConfig:
+    """:return BambuConfig: the master's section over its printer's merged config"""
+    return BambuConfig(SEC, master.printer, values)
+
+
+class _NoFileConfig:
+    """A section wrapper with no merged config behind it."""
+
+    def __init__(self, **values: Any) -> None:
+        self._values = values
+
+    def get(self, option: str, default: Any = None) -> Any:
+        return self._values.get(option, default)
+
+
+class _BrokenFileConfig:
+    """A merged config that cannot list its sections."""
+
+    def sections(self) -> List[str]:
+        raise RuntimeError("unreadable")
+
+    def has_option(self, section: str, option: str) -> bool:
+        raise RuntimeError("unreadable")
+
+
+class TestAfcBridgeBoxParseRoster:
+    def test_entries_are_read_normalized(self):
+        assert afcBridgeBox._parse_roster(" BOXED : aaaa , ht:bbbb ,, ") == [
+            {"model": "boxed", "uid": "AAAA"}, {"model": "ht", "uid": "BBBB"}]
+
+    @pytest.mark.parametrize("entry", ["boxed", "boxed:", "boxed: "])
+    def test_an_entry_without_a_uid_is_refused(self, entry):
+        with pytest.raises(ValueError) as err:
+            afcBridgeBox._parse_roster(f"ht:BBBB, {entry}")
+        assert str(err.value) == f"roster entry {entry.strip()!r} is not <model>:<unit_uid>"
+
+    def test_an_unknown_model_is_refused(self):
+        with pytest.raises(ValueError) as err:
+            afcBridgeBox._parse_roster("x1:AAAA")
+        assert str(err.value) == ("roster entry 'x1:AAAA': unknown model 'x1' (one of "
+                                  "['ams1', 'ams2', 'boxed', 'ht', 'lite'])")
+
+    def test_a_uid_listed_twice_is_refused(self):
+        with pytest.raises(ValueError) as err:
+            afcBridgeBox._parse_roster("boxed:AAAA, ht:aaaa")
+        assert str(err.value) == "roster lists uid AAAA twice"
+
+    def test_an_empty_roster_is_refused(self):
+        with pytest.raises(ValueError) as err:
+            afcBridgeBox._parse_roster(" , ")
+        assert str(err.value) == "roster is empty -- nothing to fabricate"
+
+
+class TestAfcBridgeBoxFindChipBuffer:
+    def test_the_buffer_on_the_chains_chip(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.add_section("AFC_buffer Other", {"adc_pin": "mcu:PA0"})
+        m.printer.add_section("AFC_buffer Mine", {"adc_pin": " Bambu_Buffer:ADC "})
+        assert m.buffer_chip_name == "bambu_buffer"
+        assert m._find_chip_buffer(_bbx_config(m)) == "Mine"
+
+    def test_a_chip_named_is_looked_for_instead(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.add_section("AFC_buffer Mine", {"adc_pin": "bambu_buffer:ADC"})
+        m.printer.add_section("AFC_buffer Theirs", {"adc_pin": "other_chip:ADC"})
+        assert m._find_chip_buffer(_bbx_config(m), "other_chip") == "Theirs"
+
+    def test_other_sections_and_buffers_without_a_pin_are_passed_over(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.add_section("AFC_buffer Pinless", {})
+        m.printer.add_section("AFC_stepper lane9", {"adc_pin": "bambu_buffer:ADC"})
+        assert m._find_chip_buffer(_bbx_config(m)) is None
+
+    def test_no_merged_config_finds_none(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._find_chip_buffer(_NoFileConfig()) is None
+
+    def test_a_config_that_cannot_be_read_finds_none(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        config = _bbx_config(m)
+        config.fileconfig = _BrokenFileConfig()
+        assert m._find_chip_buffer(config) is None
+
+
+class TestAfcBridgeBoxOverrideSections:
+    def test_each_override_lands_on_its_target(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        p = m.printer
+        p.add_section("AFC_BridgeBox Alpha", {"measure_on_insert": "False"})
+        p.add_section("AFC_BridgeBox HT", {"dry_max_temp": "70"})
+        p.add_section("AFC_BridgeBox AFC_lane lane30", {"map": "T9"})
+        p.add_section("AFC_BridgeBox chain2", {"serial_port": "/dev/x"})
+        p.add_section("AFC_buffer Bamb_1", {"adc_pin": "x"})
+        assert m._override_sections(_bbx_config(m)) == {
+            "AFC_BambuAMS Alpha": {"measure_on_insert": "False"},
+            "model:ht": {"dry_max_temp": "70"},
+            "AFC_lane lane30": {"map": "T9"}}
+        assert m._override_written == {
+            "AFC_BambuAMS Alpha": ["AFC_BridgeBox Alpha"],
+            "model:ht": ["AFC_BridgeBox HT"],
+            "AFC_lane lane30": ["AFC_BridgeBox AFC_lane lane30"]}
+
+    def test_two_sections_on_one_target_merge(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.add_section("AFC_BridgeBox ht", {"a": "1"})
+        m.printer.add_section("AFC_BridgeBox  HT ", {"b": "2"})
+        assert m._override_sections(_bbx_config(m)) == {"model:ht": {"a": "1", "b": "2"}}
+        assert m._override_written == {"model:ht": ["AFC_BridgeBox ht", "AFC_BridgeBox  HT "]}
+
+    def test_no_merged_config_or_an_unreadable_one_has_none(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._override_sections(_NoFileConfig()) == {}
+        assert m._override_written == {}
+        config = _bbx_config(m)
+        config.fileconfig = _BrokenFileConfig()
+        assert m._override_sections(config) == {}
+        assert m._override_written == {}
+
+
+def _bbx_later_chain(master: afcBridgeBox, name: str = "chain9", **opts: Any) -> None:
+    """Declare a chain section below the master's in its printer's merged config."""
+    master.printer.add_section(f"AFC_BridgeBox {name}",
+                               dict({"serial_port": f"/dev/{name}"}, **opts))
+
+
+class TestAfcBridgeBoxResolveUnitPrefix:
+    @staticmethod
+    def _unset(tmp_path: pathlib.Path, register: bool = False) -> afcBridgeBox:
+        """:return afcBridgeBox: a master whose state block saves no unit_prefix"""
+        m = _bbx_restart(tmp_path, register=register)
+        m._state_set({SEC: {"unit_prefix": ""}})
+        return m
+
+    @staticmethod
+    def _above(master: afcBridgeBox, tmp_path: pathlib.Path, **opts: Any) -> None:
+        """Register chain0, built on a printer of its own, as a chain above the master's."""
+        above = _bbx_restart(tmp_path / "above", name="chain0", **opts)
+        master.printer.add_object("AFC_BridgeBox chain0", above)
+
+    def test_the_option_wins(self, tmp_path):
+        m = self._unset(tmp_path, register=True)
+        m._state_set({SEC: {"unit_prefix": "Stored"}})
+        m._resolved_prefix = "before"
+        assert m._resolve_unit_prefix(_bbx_config(m, unit_prefix="Given")) == "Given"
+        assert m._resolved_prefix == "before"
+
+    def test_a_saved_prefix_is_kept(self, tmp_path):
+        m = self._unset(tmp_path, register=True)
+        m._state_set({SEC: {"unit_prefix": "Stored"}})
+        m._resolved_prefix = "before"
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Stored"
+        assert m._resolved_prefix == "before"
+
+    def test_a_lone_chain_takes_the_plain_prefix(self, tmp_path):
+        m = self._unset(tmp_path)
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Bambu_AMS"
+        assert m._resolved_prefix == "Bambu_AMS"
+
+    def test_a_chain_above_that_builds_under_the_plain_prefix_takes_it(self, tmp_path):
+        m = self._unset(tmp_path)
+        self._above(m, tmp_path)
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Bambu_AMS_chain1"
+        assert m._resolved_prefix == "Bambu_AMS_chain1"
+
+    def test_a_chain_above_that_builds_nothing_leaves_it(self, tmp_path):
+        m = self._unset(tmp_path)
+        self._above(m, tmp_path, pool_ams=0, pool_ht=0)
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Bambu_AMS"
+
+    def test_a_chain_above_under_another_prefix_leaves_it(self, tmp_path):
+        m = self._unset(tmp_path)
+        self._above(m, tmp_path, unit_prefix="Other")
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Bambu_AMS"
+
+    def test_a_chain_below_that_names_the_plain_prefix_takes_it(self, tmp_path):
+        m = self._unset(tmp_path)
+        _bbx_later_chain(m, unit_prefix="Bambu_AMS")
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Bambu_AMS_chain1"
+
+    def test_a_chain_below_that_saved_the_plain_prefix_takes_it(self, tmp_path):
+        m = self._unset(tmp_path)
+        state = str(tmp_path / "chain9.cfg")
+        record_chain_state(tmp_path, "chain9", state_file=state, unit_prefix="Bambu_AMS")
+        _bbx_later_chain(m, state_file=state)
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Bambu_AMS_chain1"
+
+    def test_a_chain_below_under_another_prefix_leaves_it(self, tmp_path):
+        m = self._unset(tmp_path)
+        _bbx_later_chain(m, unit_prefix="Other")
+        assert m._resolve_unit_prefix(_bbx_config(m)) == "Bambu_AMS"
+
+
+class TestAfcBridgeBoxResolveLaneBase:
+    def test_a_saved_base_is_kept_and_marked_stored(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"lane_base": "40"}})
+        m._base_stored = False
+        assert m._resolve_lane_base(_bbx_config(m)) == 40
+        assert m._base_stored is True
+
+    def test_a_saved_zero_base_is_kept(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"lane_base": "0"}})
+        m._base_stored = False
+        assert m._resolve_lane_base(_bbx_config(m)) == 0
+        assert m._base_stored is True
+
+    @pytest.mark.parametrize("saved", ["-3", "many"])
+    def test_a_saved_base_that_is_none_is_computed_again(self, tmp_path, saved):
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=0)
+        m._state_set({SEC: {"lane_base": saved}})
+        m._base_stored = False
+        _bbx_steppers(m.printer)
+        assert m._resolve_lane_base(_bbx_config(m)) == 5
+        assert m._base_stored is False
+        assert m._resolved_base == 5
+
+    def test_with_no_saved_base_it_is_one_past_the_declared_lanes(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=0)
+        m._state_set({SEC: {"lane_base": ""}})
+        _bbx_steppers(m.printer)
+        assert m._resolve_lane_base(_bbx_config(m)) == 5
+        assert m._resolved_base == 5
+
+    def test_with_no_declared_lane_it_is_zero(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=0)
+        m._state_set({SEC: {"lane_base": ""}})
+        assert m._resolve_lane_base(_bbx_config(m)) == 0
+        assert m._resolved_base == 0
+
+    def test_the_lanes_the_master_built_count(self, tmp_path):
+        # The pool's lane24..lane41 are loaded.
+        m = _bbx_restart(tmp_path, register=False)
+        m._state_set({SEC: {"lane_base": ""}})
+        assert m._resolve_lane_base(_NoFileConfig()) == 42
+
+    def test_lanes_that_cannot_be_counted_leave_it_zero(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path, register=False)
+        m._state_set({SEC: {"lane_base": ""}})
+
+        def broken(config: Any) -> Set[int]:
+            raise RuntimeError("unreadable")
+
+        monkeypatch.setattr(m, "_declared_lane_numbers", broken)
+        assert m._resolve_lane_base(_bbx_config(m)) == 0
+        assert m._resolved_base == 0
+
+
+class TestAfcBridgeBoxVarUnitPath:
+    def test_afcs_var_file(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._var_unit_path(_bbx_config(m)) == f"{tmp_path}/AFC.var.unit"
+
+    def test_the_config_names_it_while_afc_does_not(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.afc.VarFile = ""
+        m.printer.add_section("AFC", {"VarFile": "~/cfg/AFC.var"})
+        assert m._var_unit_path(_bbx_config(m)) == os.path.expanduser("~/cfg/AFC.var.unit")
+
+    def test_the_default_when_neither_names_it(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.afc.VarFile = None
+        assert m._var_unit_path(_bbx_config(m)) == "../printer_data/config/AFC/AFC.var.unit"
+        assert m._var_unit_path(_NoFileConfig()) == "../printer_data/config/AFC/AFC.var.unit"
+
+
+class TestAfcBridgeBoxReadVarUnit:
+    def test_the_saved_records(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        write_unit_vars(m.printer, {"Alpha": {"lane24": {"map": "T24"}}})
+        assert m._read_var_unit(_bbx_config(m)) == {"Alpha": {"lane24": {"map": "T24"}}}
+
+    def test_a_missing_or_broken_file_is_empty(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._read_var_unit(_bbx_config(m)) == {}
+        write_unit_vars(m.printer, "{not json")
+        assert m._read_var_unit(_bbx_config(m)) == {}
+
+    def test_a_file_that_is_no_table_is_empty(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        write_unit_vars(m.printer, "[1, 2]")
+        assert m._read_var_unit(_bbx_config(m)) == {}
+
+
+class TestAfcBridgeBoxRenumberStep:
+    @staticmethod
+    def _saved(tmp_path: pathlib.Path) -> afcBridgeBox:
+        """
+        :return afcBridgeBox: a master that built nothing, holding one pool unit on lane24,
+        lane25 and an unnumbered lane, from a saved lane_base 24
+        """
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=0)
+        m._pool_units = [{"lanes": ["lane24", "lane25", "spare"]}]
+        m._base_stored = True
+        assert m.lane_base == 24
+        return m
+
+    def test_a_base_not_saved_never_moves(self, tmp_path):
+        m = self._saved(tmp_path)
+        m._base_stored = False
+        m.printer.add_section("AFC_stepper lane24", {})
+        assert m._renumber_step(_bbx_config(m)) == 0
+
+    def test_a_saved_base_clear_of_other_lanes_stays(self, tmp_path):
+        m = self._saved(tmp_path)
+        _bbx_steppers(m.printer)
+        assert m._renumber_step(_bbx_config(m)) == 0
+
+    def test_a_saved_base_another_unit_grew_into_moves_past_it(self, tmp_path):
+        m = self._saved(tmp_path)
+        m.printer.add_section("AFC_stepper lane25", {})
+        m.printer.add_section("AFC_stepper lane30", {})
+        # lane24 + 7 = lane31, one past the last declared lane.
+        assert m._renumber_step(_bbx_config(m)) == 7
+
+
+class TestAfcBridgeBoxRenumberRecords:
+    @staticmethod
+    def _moved(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+               ) -> Tuple[afcBridgeBox, List[Tuple[str, Dict[str, str], bool]]]:
+        """
+        :return tuple: a master whose one AMS bay moved from lane24 to lane30 (a step of 6),
+        holding AAAA there, and the stand-ins it makes, recorded
+        """
+        m = _bbx_restart(tmp_path, register=False, pool_ams=1, pool_ht=0)
+        m.lane_base = 30
+        m._pool_units[0]["lanes"] = ["lane30", "lane31", "lane32", "lane33"]
+        m._lane_map = {A: (30, 4)}
+        m._name_map = {A: "Bambu_AMS_1"}
+        m._learned_notes = []
+        stood: List[Tuple[str, Dict[str, str], bool]] = []
+
+        def stand_in(config: Any, name: str, keys: Dict[str, str], hold: bool = True) -> None:
+            stood.append((name, keys, hold))
+
+        monkeypatch.setattr(m, "_stand_in", stand_in)
+        return m, stood
+
+    @staticmethod
+    def _auto_vars(master: afcBridgeBox, sections: Dict[str, Dict[str, str]]) -> None:
+        """Write the master's auto_vars file with these sections."""
+        cp = configparser.RawConfigParser()
+        for section, keys in sections.items():
+            cp.add_section(section)
+            for key, value in keys.items():
+                cp.set(section, key, value)
+        master._write_auto_vars(cp)
+
+    def test_no_lane_moved_changes_nothing(self, tmp_path, monkeypatch):
+        m, stood = self._moved(tmp_path, monkeypatch)
+        state = (tmp_path / "AFC_BridgeBox.cfg").read_bytes()
+        m._renumber_records(_bbx_config(m), 6, {"Bambu_AMS_1": ["spare"]}, {})
+        assert (tmp_path / "AFC_BridgeBox.cfg").read_bytes() == state
+        assert (m._learned_notes, stood) == ([], [])
+
+    def test_records_maps_and_learned_values_move_with_the_lanes(self, tmp_path,
+                                                                monkeypatch):
+        m, stood = self._moved(tmp_path, monkeypatch)
+        write_unit_vars(m.printer, {
+            "Bambu_AMS_1": {"lane24": {"map": "T24", "runout_lane": "lane25"},
+                            "lane25": "junk"},
+            "Turtle_1": {"lane1": {"runout_lane": "lane26"}, "lane2": "x"},
+            "bogus": [1, 2],
+            "system": {"current_load": "lane24",
+                       "extruders": {"extruder": {"lane_loaded": "lane27"},
+                                     "e2": {"lane_loaded": "lane99"}, "e3": "junk"}}})
+        m._state_set({"AFC_lane lane24": {"dist_hub": "100"},
+                      "AFC_lane lane25": {"dist_hub": "55"},
+                      "AFC_lane lane31": {"dist_hub": "77"}})
+        self._auto_vars(m, {"AFC_lane lane24": {"dist_hub": "101"},
+                            "AFC_lane lane26": {"dist_hub": "66"},
+                            "AFC_lane lane27": {"dist_hub": "70"}})
+        # lane27 is written by hand too, so its auto_vars section is not this chain's to move.
+        m.printer.add_section("AFC_lane lane27", {"unit": "Turtle_1:1"})
+        m._renumber_records(_bbx_config(m), 6,
+                            {"Bambu_AMS_1": ["lane24", "lane25", "lane26", "lane27"]}, {})
+        with open(f"{tmp_path}/AFC.var.unit") as fh:
+            assert json.load(fh) == {
+                "Bambu_AMS_1": {"lane30": {"map": "T24", "runout_lane": "lane31"},
+                                "lane31": "junk"},
+                "Turtle_1": {"lane1": {"runout_lane": "lane32"}, "lane2": "x"},
+                "bogus": [1, 2],
+                "system": {"current_load": "lane30",
+                           "extruders": {"extruder": {"lane_loaded": "lane33"},
+                                         "e2": {"lane_loaded": "lane99"}, "e3": "junk"}}}
+        state = m._read_state()
+        lanes = {s: dict(state.items(s)) for s in state.sections()
+                 if s.startswith("AFC_lane ")}
+        assert lanes == {"AFC_lane lane30": {"dist_hub": "101"},
+                         "AFC_lane lane31": {"dist_hub": "77"},
+                         "AFC_lane lane32": {"dist_hub": "66"}}
+        assert (state.get(SEC, "lane_base"), state.get(SEC, "lane_map"),
+                state.get(SEC, "name_map")) == ("30", "AAAA:30:4", "AAAA:Bambu_AMS_1")
+        autov = m._read_ini(m.auto_vars_file)
+        assert autov.sections() == ["AFC_lane lane27"]
+        assert stood == [("AFC_lane lane24", {"dist_hub": "101"}, True),
+                         ("AFC_lane lane26", {"dist_hub": "66"}, True)]
+        assert m._learned_notes == [
+            (False, "[AFC_lane lane31] in AFC_BridgeBox.cfg is another chain's, so the values "
+                    "learned for the lane that moved onto it are dropped"),
+            (False, "Other units now hold lane numbers among this chain's lanes, so its lanes "
+                    "moved up past the highest of those (29): lane24-lane27 became "
+                    "lane30-lane33, with their saved lane records, T# maps and learned "
+                    "values.")]
+
+    def test_a_system_record_that_is_not_a_table_is_left_alone(self, tmp_path, monkeypatch):
+        m, _stood = self._moved(tmp_path, monkeypatch)
+        write_unit_vars(m.printer, {
+            "Bambu_AMS_1": {"lane24": {"map": "T24"}}, "system": "junk"})
+        m._renumber_records(_bbx_config(m), 6, {"Bambu_AMS_1": ["lane24"]}, {})
+        with open(f"{tmp_path}/AFC.var.unit") as fh:
+            assert json.load(fh) == {
+                "Bambu_AMS_1": {"lane30": {"map": "T24"}}, "system": "junk"}
+
+    def test_one_lane_with_no_saved_records_is_named_alone(self, tmp_path, monkeypatch):
+        m, stood = self._moved(tmp_path, monkeypatch)
+        cp = m._read_state()
+        cp.remove_section(SEC)
+        m._write_state(cp)
+        m._renumber_records(_bbx_config(m), 6, {}, {B: (40, 1)})
+        assert not os.path.exists(f"{tmp_path}/AFC.var.unit")
+        assert not os.path.exists(m.auto_vars_file)
+        state = m._read_state()
+        assert state.sections() == [SEC]
+        assert dict(state.items(SEC)) == {"lane_base": "30", "lane_map": "AAAA:30:4",
+                                          "name_map": "AAAA:Bambu_AMS_1"}
+        assert stood == []
+        assert m._learned_notes == [
+            (False, "Other units now hold lane numbers among this chain's lanes, so its lanes "
+                    "moved up past the highest of those (29): lane40 became lane46, with their "
+                    "saved lane records, T# maps and learned values.")]
+
+    def test_a_learned_only_section_in_the_config_moves_and_a_lane_kept_is_not_held(
+            self, tmp_path, monkeypatch):
+        m, stood = self._moved(tmp_path, monkeypatch)
+        m._pool_units[0]["lanes"] = ["lane24"]
+        self._auto_vars(m, {"AFC_lane lane24": {"dist_hub": "101"}})
+        m.printer.add_section("AFC_lane lane24", {"dist_hub": "90"})
+        m._renumber_records(_bbx_config(m), 6, {"Bambu_AMS_1": ["lane24"]}, {})
+        assert dict(m._read_state().items("AFC_lane lane30")) == {"dist_hub": "101"}
+        assert m._read_ini(m.auto_vars_file).sections() == []
+        assert stood == [("AFC_lane lane24", {"dist_hub": "101"}, False)]
+
+    def test_a_var_file_that_cannot_be_written_still_moves_the_state(self, tmp_path,
+                                                                     monkeypatch):
+        m, _stood = self._moved(tmp_path, monkeypatch)
+        monkeypatch.setattr(m, "_read_var_unit", lambda config: {
+            "system": {"current_load": "lane99", "extruders": None}})
+        monkeypatch.setattr(m, "_var_unit_path", lambda config: f"{tmp_path}/none/AFC.var.unit")
+        m._state_set({"AFC_lane lane24": {"dist_hub": "100"}})
+        m._renumber_records(_bbx_config(m), 6, {"Bambu_AMS_1": ["lane24"]}, {})
+        assert not os.path.exists(f"{tmp_path}/none")
+        assert dict(m._read_state().items("AFC_lane lane30")) == {"dist_hub": "100"}
+
+
+class TestAfcBridgeBoxDeclaredLaneNumbers:
+    def test_loaded_lanes_and_declared_sections_count(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=1)
+        m.printer.add_section("AFC_lane lane3", {"unit": "Turtle_1:1"})
+        m.printer.add_section("afc_stepper LANE7", {})
+        m.printer.add_section("AFC_lane spare", {})
+        m.printer.add_section("AFC_hub lane9", {})
+        # The pool's HT bay is lane24.
+        assert m._declared_lane_numbers(_bbx_config(m)) == {3, 7, 24}
+
+    def test_a_section_only_auto_vars_writes_does_not_count(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=0)
+        TestAfcBridgeBoxRenumberRecords._auto_vars(m, {"AFC_lane lane5": {"dist_hub": "9"}})
+        m.printer.add_section("AFC_lane lane5", {"dist_hub": "9"})
+        assert m._declared_lane_numbers(_bbx_config(m)) == set()
+
+    def test_with_no_merged_config_only_the_loaded_lanes(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=1)
+        m.printer.add_section("AFC_lane lane3", {})
+        assert m._declared_lane_numbers(_NoFileConfig()) == {24}
+
+    def test_a_config_that_cannot_be_listed_keeps_the_loaded_lanes(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False, pool_ams=0, pool_ht=1)
+        config = _bbx_config(m)
+        config.fileconfig = _BrokenFileConfig()
+        assert m._declared_lane_numbers(config) == {24}
+
+
+class TestAfcBridgeBoxLearnedOnly:
+    @staticmethod
+    def _ini(sections: Dict[str, Dict[str, str]]) -> configparser.RawConfigParser:
+        """:return RawConfigParser: these sections"""
+        cp = configparser.RawConfigParser()
+        cp.read_dict(sections)
+        return cp
+
+    def test_a_section_whose_keys_auto_vars_all_holds(self):
+        fc = self._ini({"AFC_lane lane5": {"dist_hub": "9"}})
+        autov = self._ini({"AFC_lane lane5": {"dist_hub": "9", "td1": "1"}})
+        assert afcBridgeBox._learned_only(fc, autov, "AFC_lane lane5") is True
+
+    def test_a_key_written_by_hand_makes_it_the_configs(self):
+        fc = self._ini({"AFC_lane lane5": {"dist_hub": "9", "unit": "T:1"}})
+        autov = self._ini({"AFC_lane lane5": {"dist_hub": "9"}})
+        assert afcBridgeBox._learned_only(fc, autov, "AFC_lane lane5") is False
+
+    def test_a_section_auto_vars_does_not_hold(self):
+        fc = self._ini({"AFC_lane lane5": {"dist_hub": "9"}})
+        assert afcBridgeBox._learned_only(fc, self._ini({}), "AFC_lane lane5") is False
+
+    def test_no_auto_vars(self):
+        fc = self._ini({"AFC_lane lane5": {"dist_hub": "9"}})
+        assert afcBridgeBox._learned_only(fc, None, "AFC_lane lane5") is False
+
+
+class TestAfcBridgeBoxCollisionError:
+    @staticmethod
+    def _below(tmp_path: pathlib.Path, **opts: Any) -> afcBridgeBox:
+        """
+        :return afcBridgeBox: chain2, with chain1 (which builds its own sections) above it,
+        both with ``opts``
+        """
+        printer = make_printer()
+        first = _bbx_restart(tmp_path / "one", printer=printer, **opts)
+        second = _bbx_restart(tmp_path / "two", name="chain2", register=False,
+                              unit_prefix="Other", **opts)
+        second.printer = printer
+        assert "AFC_lane lane24" in first._fabricated_names
+        return second
+
+    def test_a_section_no_chain_above_builds_is_in_the_config(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False)
+        assert m._collision_error("AFC_lane lane9") == (
+            "[AFC_BridgeBox chain1] would fabricate [AFC_lane lane9] but it already exists in "
+            "the config -- remove one")
+
+    def test_a_lane_from_a_lane_base_set_in_the_section(self, tmp_path):
+        m = self._below(tmp_path)
+        assert m._lane_base_set is True
+        assert m._collision_error("AFC_lane lane24") == (
+            "[AFC_BridgeBox chain2] would fabricate [AFC_lane lane24], but [AFC_BridgeBox "
+            "chain1] above it in the config already builds it: this chain's lane_base 24 (set "
+            "by lane_base: in this section) falls inside that chain's lanes. Set lane_base: in "
+            "one chain's section past the other chain's last lane.")
+
+    def test_a_lane_from_a_computed_lane_base(self, tmp_path):
+        m = self._below(tmp_path)
+        m._lane_base_set = False
+        m._resolved_base = 24
+        assert m._collision_error("AFC_lane lane24") == (
+            "[AFC_BridgeBox chain2] would fabricate [AFC_lane lane24], but [AFC_BridgeBox "
+            "chain1] above it in the config already builds it: this chain's lane_base 24 "
+            "(computed past the lanes loaded before this chain) falls inside that chain's "
+            "lanes. Set lane_base: in one chain's section past the other chain's last lane.")
+
+    def test_a_lane_from_a_saved_lane_base(self, tmp_path):
+        m = self._below(tmp_path)
+        m._lane_base_set = False
+        if hasattr(m, "_resolved_base"):
+            del m._resolved_base
+        assert m._collision_error("AFC_lane lane24") == (
+            f"[AFC_BridgeBox chain2] would fabricate [AFC_lane lane24], but [AFC_BridgeBox "
+            f"chain1] above it in the config already builds it: this chain's lane_base 24 "
+            f"(saved in the #~# block of {tmp_path}/two/AFC_BridgeBox.cfg, used while "
+            f"lane_base: is unset or 0) falls inside that chain's lanes. Set lane_base: in one "
+            f"chain's section past the other chain's last lane.")
+
+    def test_a_buffer(self, tmp_path):
+        m = self._below(tmp_path, buffer=None)
+        assert m._collision_error("AFC_buffer Bambu_AMS_Buffer") == (
+            "[AFC_BridgeBox chain2] would fabricate [AFC_buffer Bambu_AMS_Buffer], but "
+            "[AFC_BridgeBox chain1] above it in the config already builds it. Give one chain "
+            "its own buffer: name.")
+
+    def test_a_unit(self, tmp_path):
+        m = self._below(tmp_path)
+        assert m._collision_error("AFC_BambuAMS Bambu_AMS_1") == (
+            "[AFC_BridgeBox chain2] would fabricate [AFC_BambuAMS Bambu_AMS_1], but "
+            "[AFC_BridgeBox chain1] above it in the config already builds it. Give one chain "
+            "its own unit_prefix, or its own ams_names / ht_names.")
+
+
+class TestAfcBridgeBoxLaterChainLanes:
+    def test_each_later_chain_claims_its_band_and_its_saved_lanes(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False)
+        state = str(tmp_path / "later.cfg")
+        record_chain_state(tmp_path, "chain8", state_file=state, lane_base="100",
+                           roster="ht:YYYY", ams_band="2",
+                           lane_map="X:60:4, V:120:1, bad, Y:90:3, Z:-1:1, W:a:1")
+        _bbx_later_chain(m, "chain7", lane_base="50", roster="boxed:XXXX, ht:YYYY")
+        _bbx_later_chain(m, "chain8", state_file=state, pool_ams="1", pool_ht="1")
+        # chain7: four AMS bays and eight HT bays from lane50. chain8: the two AMS bays its
+        # state keeps and one HT bay from lane100, and the bays its lane_map saves at lane120
+        # and at lane60, which chain7, first, keeps.
+        expected = {n: "chain7" for n in range(50, 74)}
+        expected.update({n: "chain8" for n in range(100, 109)})
+        expected[120] = "chain8"
+        assert m._later_chain_lanes(_bbx_config(m)) == expected
+
+    def test_a_chain_with_no_base_or_with_options_that_are_no_numbers_claims_nothing(
+            self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False)
+        _bbx_later_chain(m, "chain7", lane_base="0")
+        _bbx_later_chain(m, "chain8", lane_base="50", pool_ams="many")
+        assert m._later_chain_lanes(_bbx_config(m)) == {}
+
+
+class TestAfcBridgeBoxForeignUnitNames:
+    def test_the_units_lanes_and_steppers_name(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False)
+        p = m.printer
+        p.add_section("AFC_lane lane1", {"unit": "Turtle_1:1"})
+        p.add_section("AFC_stepper drive", {"unit": " Box_2 "})
+        p.add_section("AFC_lane lane5", {})
+        p.add_section("AFC_lane lane6", {"unit": ""})
+        p.add_section("AFC_hub Hub_1", {"unit": "Hub"})
+        assert m._foreign_unit_names(_bbx_config(m)) == {"Turtle_1", "Box_2"}
+
+    def test_no_merged_config_names_none(self, tmp_path):
+        m = _bbx_restart(tmp_path, register=False)
+        assert m._foreign_unit_names(_NoFileConfig()) == set()
+
+    def test_a_section_that_cannot_be_read_names_none(self, tmp_path):
+        class _Unreadable:
+            def sections(self) -> List[str]:
+                return ["AFC_lane lane1"]
+
+            def items(self, section: str) -> List[Tuple[str, str]]:
+                raise RuntimeError("unreadable")
+
+        m = _bbx_restart(tmp_path, register=False)
+        config = _bbx_config(m)
+        config.fileconfig = _Unreadable()
+        assert m._foreign_unit_names(config) == set()
+
+
+class TestAfcBridgeBoxReadIni:
+    def test_a_missing_file_is_none(self, tmp_path):
+        assert afcBridgeBox._read_ini(str(tmp_path / "none.cfg")) is None
+
+    def test_a_file_is_read(self, tmp_path):
+        path = tmp_path / "x.cfg"
+        path.write_text("[AFC_lane lane1]\ndist_hub: 9\nmap = T1\n")
+        cp = afcBridgeBox._read_ini(str(path))
+        assert {s: dict(cp.items(s)) for s in cp.sections()} == {
+            "AFC_lane lane1": {"dist_hub": "9", "map": "T1"}}
+
+    def test_a_file_that_is_no_ini_is_none(self, tmp_path):
+        path = tmp_path / "x.cfg"
+        path.write_text("dist_hub: 9\n")
+        assert afcBridgeBox._read_ini(str(path)) is None
+
+
+class TestAfcBridgeBoxLoadLaneMap:
+    def test_entries_that_are_spans_of_a_bay(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"lane_map": "aaaa:24:4, bad, B:30:3, C:-1:1, D:40:1, E:x:1"}})
+        assert m._load_lane_map() == {"AAAA": (24, 4), "D": (40, 1)}
+
+    def test_no_map(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"lane_map": ""}})
+        assert m._load_lane_map() == {}
+
+
+class TestAfcBridgeBoxLoadNameMap:
+    def test_entries_with_a_uid_and_a_name(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"name_map": "aaaa:Alpha, :X, B:, C, D: Delta "}})
+        assert m._load_name_map() == {"AAAA": "Alpha", "D": "Delta"}
+
+    def test_no_map(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"name_map": ""}})
+        assert m._load_name_map() == {}
+
+
+class TestAfcBridgeBoxLoadBayOwner:
+    def test_an_unwritten_owner_list(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._state_get(SEC, "bay_owner") is None
+        assert m._load_bay_owner() == ({}, False)
+
+    def test_an_empty_owner_list_was_written(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"bay_owner": ""}})
+        assert m._load_bay_owner() == ({}, True)
+
+    def test_entries_with_a_uid_and_a_bay(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"bay_owner": "aaaa: Alpha , bad, :B, C: "}})
+        assert m._load_bay_owner() == ({"Alpha": "AAAA"}, True)
+
+
+class TestAfcBridgeBoxOwners:
+    def test_the_owners_are_read_once_and_kept(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"bay_owner": f"{A}:Alpha"}})
+        m._bay_owner = None
+        assert m._owners() == {"Alpha": A}
+        assert m._bay_owner == {"Alpha": A}
+        m._state_set({SEC: {"bay_owner": f"{B}:Bravo"}})
+        assert m._owners() == {"Alpha": A}
+
+
+class TestAfcBridgeBoxSerBayOwner:
+    def test_owners_in_pool_lane_order_then_by_name(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        owners = {"Bambu_AMS_2": B, "Zed": C, "Bambu_AMS_1": A, "Alpha": D}
+        assert m._ser_bay_owner(owners) == (
+            "AAAA:Bambu_AMS_1, BBBB:Bambu_AMS_2, DDDD:Alpha, CCCC:Zed")
+
+    def test_with_no_pool_by_name(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = None
+        assert m._ser_bay_owner({"Bambu_AMS_2": B, "Bambu_AMS_1": A}) == (
+            "AAAA:Bambu_AMS_1, BBBB:Bambu_AMS_2")
+
+
+class TestAfcBridgeBoxKeepGuessedOwners:
+    def test_the_guess_is_written_when_no_list_was(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._bay_owner = {"Bambu_AMS_1": A}
+        m._keep_guessed_owners()
+        assert m._state_get(SEC, "bay_owner") == f"{A}:Bambu_AMS_1"
+
+    def test_a_written_list_is_kept(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"bay_owner": f"{B}:Bambu_AMS_2"}})
+        m._bay_owner = {"Bambu_AMS_1": A}
+        m._keep_guessed_owners()
+        assert m._state_get(SEC, "bay_owner") == f"{B}:Bambu_AMS_2"
+
+    def test_a_state_that_cannot_be_read_is_left(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        m._bay_owner = {"Bambu_AMS_1": A}
+
+        def broken() -> Tuple[Dict[str, str], bool]:
+            raise RuntimeError("unreadable")
+
+        monkeypatch.setattr(m, "_load_bay_owner", broken)
+        m._keep_guessed_owners()
+        assert m._state_get(SEC, "bay_owner") is None
+
+
+class TestAfcBridgeBoxFileOwners:
+    @staticmethod
+    def _held(tmp_path: pathlib.Path) -> afcBridgeBox:
+        """:return afcBridgeBox: a master with an owner and two held bays, one of no uid"""
+        m = _bbx_restart(tmp_path)
+        m._bay_owner = {"Bambu_AMS_1": A}
+        m._held = {"Bambu_AMS_2": {"uid": "bbbb"}, "Bambu_AMS_3": {"uid": None}}
+        return m
+
+    def test_after_prep_the_owners(self, tmp_path):
+        m = self._held(tmp_path)
+        m.printer.afc.prep_done = True
+        owners = m._file_owners()
+        assert owners == {"Bambu_AMS_1": A}
+        owners["x"] = B
+        assert m._bay_owner == {"Bambu_AMS_1": A}
+
+    def test_with_no_afc_the_owners(self, tmp_path):
+        m = self._held(tmp_path)
+        m.printer._afc = None
+        assert m._file_owners() == {"Bambu_AMS_1": A}
+
+    def test_before_prep_the_held_records(self, tmp_path):
+        m = self._held(tmp_path)
+        m.printer.afc.prep_done = False
+        assert m._file_owners() == {"Bambu_AMS_2": B}
+
+
+class TestAfcBridgeBoxNameForIndex:
+    def test_an_ht_bay_ht_names_names(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Hot")
+        assert m._name_for_index("ht", 0) == "Hot"
+
+    def test_an_ht_bay_past_ht_names_takes_its_default(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Hot")
+        assert m._name_for_index("ht", 2) == "Bambu_AMS_HT_3"
+
+    def test_a_default_an_ht_entry_holds_takes_a_suffix(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Bambu_AMS_HT_2")
+        assert m._name_for_index("ht", 1) == "Bambu_AMS_HT_2_2"
+
+    def test_a_default_an_ams_bay_holds_takes_the_next_free_suffix(self, tmp_path,
+                                                                    monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_given_names", lambda: (
+            ["Bambu_AMS_HT_2", "Bambu_AMS_HT_2_2"], [], {}, {}))
+        assert m._name_for_index("ht", 1) == "Bambu_AMS_HT_2_3"
+
+    def test_an_ams_bay_of_the_given_names(self, tmp_path):
+        m = _bbx_restart(tmp_path, ams_names="A1, A2")
+        assert m._name_for_index("ams", 1) == "A2"
+        assert m._name_for_index("ams", 3) == "Bambu_AMS_4"
+
+    def test_an_ams_past_the_four_bays_takes_its_entry_or_its_default(self, tmp_path):
+        m = _bbx_restart(tmp_path, ams_names="A1, A2, A3, A4, A5")
+        assert m._name_for_index("ams", 4) == "A5"
+        assert m._name_for_index("ams", 5) == "Bambu_AMS_6"
+
+
+class TestAfcBridgeBoxNameNote:
+    def test_a_note_the_given_names_made(self, tmp_path):
+        m = _bbx_restart(tmp_path, ams_names="X, X")
+        assert m._name_note("ams", 1) == (
+            "ams_names entry 2 (X) is also ams_names entry 1, so AMS bay 2 is named "
+            "Bambu_AMS_2 -- give each bay a name of its own.")
+
+    def test_an_ams_bay_or_a_named_ht_bay_has_none(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Hot")
+        assert m._name_note("ams", 0) is None
+        assert m._name_note("ht", 0) is None
+
+    def test_an_ht_bay_on_its_default_has_none(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Hot")
+        assert m._name_note("ht", 1) is None
+
+    def test_an_ht_bay_whose_default_an_ht_entry_holds(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Bambu_AMS_HT_2")
+        assert m._name_note("ht", 1) == (
+            "the default name of HT bay 2 (Bambu_AMS_HT_2) is ht_names entry 1, so HT bay 2 "
+            "is named Bambu_AMS_HT_2_2.")
+
+    def test_an_ht_bay_whose_default_an_ams_bay_holds(self, tmp_path, monkeypatch):
+        # The given names keep an AMS entry off every HT default, so only a list made by hand
+        # reaches this.
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_given_names", lambda: (["Bambu_AMS_HT_2"], [], {}, {}))
+        assert m._name_note("ht", 1) == (
+            "the default name of HT bay 2 (Bambu_AMS_HT_2) is the name of an AMS bay, so HT "
+            "bay 2 is named Bambu_AMS_HT_2_2.")
+
+
+class TestAfcBridgeBoxDropNameHolders:
+    def test_every_other_holder_of_the_name_loses_it_and_its_lanes(self):
+        name_map = {A: "X", B: "X", C: "Y", D: "X"}
+        lane_map = {A: (24, 4), B: (28, 4), C: (32, 4)}
+        assert afcBridgeBox._drop_name_holders(name_map, lane_map, "X", {B}) == [A, D]
+        assert name_map == {B: "X", C: "Y"}
+        assert lane_map == {B: (28, 4), C: (32, 4)}
+
+    def test_a_name_nobody_else_holds(self):
+        name_map = {A: "X"}
+        assert afcBridgeBox._drop_name_holders(name_map, {}, "X", {A}) == []
+        assert name_map == {A: "X"}
+
+
+class TestAfcBridgeBoxNameIndex:
+    def test_a_given_name(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Hot")
+        assert m._name_index("ams", "Bambu_AMS_2") == 1
+        assert m._name_index("ht", "Hot") == 0
+
+    def test_an_entry_past_the_given_names(self, tmp_path):
+        m = _bbx_restart(tmp_path, ams_names="A1, A2, A3, A4, A5, A6")
+        assert m._name_index("ams", "A6") == 5
+
+    def test_a_default_past_the_entries(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._name_index("ams", "Bambu_AMS_7") == 6
+        assert m._name_index("ht", "Bambu_AMS_HT_3") == 2
+
+    def test_a_default_with_a_suffix_it_would_not_get(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._name_index("ams", "Bambu_AMS_7_2") is None
+
+    def test_a_default_inside_the_entries(self, tmp_path):
+        m = _bbx_restart(tmp_path, ams_names="A1, A2, A3, A4, A5")
+        assert m._name_index("ams", "Bambu_AMS_3") is None
+
+    @pytest.mark.parametrize("name", ["Bambu_AMS_x", "Other"])
+    def test_a_name_that_is_no_default(self, tmp_path, name):
+        m = _bbx_restart(tmp_path)
+        assert m._name_index("ams", name) is None
+
+
+class TestAfcBridgeBoxLanesText:
+    def test_one_lane(self):
+        assert afcBridgeBox._lanes_text(24, 1) == "lane24"
+
+    def test_a_span(self):
+        assert afcBridgeBox._lanes_text(24, 4) == "lane24-lane27"
+
+
+def _bbx_bay(name: str, uid: Optional[str], lane: int, slots: int = 4,
+             **fields: Any) -> Dict[str, Any]:
+    """:return dict: a bay as the layout pass holds it"""
+    return dict({"name": name, "uid": uid, "family": "ams" if slots == 4 else "ht",
+                 "lane": lane, "slots": slots, "spare": uid is None}, **fields)
+
+
+class TestAfcBridgeBoxLayoutNote:
+    #: What every note on a renamed unit ends with, after the unit's names.
+    TAIL = (" (spool, material, colour, T# map) do not carry over to {now}; a tagged spool is "
+            "read again from its tag. Its learned bowden lengths stay with the unit.")
+
+    def _tail(self, now: str) -> str:
+        return self.TAIL.replace("{now}", now)
+
+    def test_a_bay_with_no_lanes_before_or_the_same_lanes_says_nothing(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._layout_note(_bbx_bay("Alpha", A, 24)) is None
+        assert m._layout_note(_bbx_bay("Alpha", A, 24, had=[24, 4])) is None
+
+    def test_a_bay_that_keeps_its_name_and_moves(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._layout_note(_bbx_bay("Alpha", A, 28, had=(24, 4))) == (
+            "chain1: AMS AAAA (Alpha) keeps its name, and its lanes changed: lane24-lane27 -> "
+            "lane28-lane31.")
+
+    def test_a_name_another_unit_holds(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        bay = _bbx_bay("Bambu_AMS_2", A, 28, had=(24, 4), was=("Alpha", "BBBB"))
+        assert m._layout_note(bay) == (
+            "chain1: AMS AAAA was recorded as Alpha, which BBBB also holds. It is now "
+            "Bambu_AMS_2, and its lanes changed: lane24-lane27 -> lane28-lane31. Lane records "
+            "saved under Alpha" + self._tail("Bambu_AMS_2"))
+
+    def test_an_ams_name_past_the_four_bays(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        bay = _bbx_bay("Bambu_AMS_2", A, 28, had=(28, 4), was=("Bambu_AMS_5", None))
+        assert m._layout_note(bay) == (
+            "chain1: AMS AAAA was recorded as Bambu_AMS_5, past the 4 AMS bays a Bambu bus "
+            "addresses. It is now Bambu_AMS_2, and its lanes stay lane28-lane31. Lane records "
+            "saved under Bambu_AMS_5" + self._tail("Bambu_AMS_2"))
+
+    def test_a_name_whose_entry_gave_way(self, tmp_path):
+        m = _bbx_restart(tmp_path, ams_names="Bambu_AMS_HT_2")
+        bay = _bbx_bay("Bambu_AMS_1", A, 24, was=("Bambu_AMS_HT_2", None))
+        assert m._layout_note(bay) == (
+            "chain1: AMS AAAA was recorded as Bambu_AMS_HT_2, whose ams_names entry 1 gives "
+            "way to the default name of HT bay 2. It is now Bambu_AMS_1, and its lanes are now "
+            "lane24-lane27. Lane records saved under Bambu_AMS_HT_2" + self._tail("Bambu_AMS_1"))
+
+    def test_a_default_an_entry_replaces(self, tmp_path):
+        m = _bbx_restart(tmp_path, ht_names="Hot")
+        bay = _bbx_bay("Hot", H, 40, slots=1, was=("Bambu_AMS_HT_1", None))
+        assert m._layout_note(bay) == (
+            "chain1: HT HHHH was recorded as Bambu_AMS_HT_1, which no ht_names entry or "
+            "default name gives an HT (ht_names replaces the first 1 default names). It is now "
+            "Hot, and its lanes are now lane40. Lane records saved under Bambu_AMS_HT_1"
+            + self._tail("Hot"))
+
+    @pytest.mark.parametrize("saved", ["Gone", "Bambu_AMS_HT_2"])
+    def test_a_name_nothing_gives(self, tmp_path, saved):
+        m = _bbx_restart(tmp_path, ht_names="Hot")
+        bay = _bbx_bay("Hot", H, 40, slots=1, was=(saved, None))
+        assert m._layout_note(bay) == (
+            f"chain1: HT HHHH was recorded as {saved}, which no ht_names entry or default name "
+            f"gives an HT. It is now Hot, and its lanes are now lane40. Lane records saved "
+            f"under {saved}" + self._tail("Hot"))
+
+
+class TestAfcBridgeBoxBandNote:
+    @staticmethod
+    def _held(tmp_path: pathlib.Path, *uids: str, **opts: Any) -> Tuple[afcBridgeBox,
+                                                                         List[Dict[str, Any]]]:
+        """:return tuple: a master, and HT bays held for ``uids`` on lane40 on"""
+        m = _bbx_restart(tmp_path, **opts)
+        held = []
+        for rank, uid in enumerate(uids):
+            m._lane_map[uid] = (40 + rank, 1)
+            held.append({"uid": uid, "name": f"Hot{rank + 1}", "rank": rank})
+        return m, held
+
+    def test_a_lane_a_later_chain_builds(self, tmp_path):
+        m, held = self._held(tmp_path, H)
+        assert m._band_note(held, 4, 2, [40], {40: "chain9"}) == (
+            "chain1: HT HHHH (Hot1) on lane40 cannot keep its lanes: [AFC_BridgeBox chain9] "
+            "further down the config builds lane40. The AMS band is 2 bays, what pool_ams and "
+            "the recorded AMS need, and the HT lanes follow it.")
+
+    def test_a_lane_outside_the_chain(self, tmp_path):
+        m, held = self._held(tmp_path, H, E)
+        assert m._band_note(held, 4, 2, [41]) == (
+            "chain1: HT HHHH (Hot1) on lane40, HT EEEE (Hot2) on lane41 cannot keep their "
+            "lanes: [AFC_lane lane41] already exists outside this chain. The AMS band is 2 "
+            "bays, what pool_ams and the recorded AMS need, and the HT lanes follow it.")
+
+    def test_one_held_ht_that_moves(self, tmp_path):
+        m, held = self._held(tmp_path, H)
+        m.pool_ams, m.pool_ht = 1, 0
+        assert m._band_note(held, 3, 1, []) == (
+            "chain1: HT HHHH (Hot1) on lane40 holds the AMS band at 3 bays although pool_ams "
+            "and the recorded AMS need only 1. Hot1 moves to lane36, past those 3 bays. Set "
+            "pool_ams: 3 to silence this. AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=HHHH lets the "
+            "band shrink to 1 at the next RESTART, and erases what it learned.")
+
+    def test_held_hts_that_keep_their_lanes_with_no_pool(self, tmp_path):
+        m, held = self._held(tmp_path, H, E)
+        m.pool_ams, m.pool_ht = 0, 0
+        assert m._band_note(held, 4, 1, []) == (
+            "chain1: HT HHHH (Hot1) on lane40, HT EEEE (Hot2) on lane41 keep their lanes, so "
+            "the AMS band stays 4 bays although pool_ams and the recorded AMS need only 1. "
+            "AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=<uid> for each lets the band shrink to 1 at "
+            "the next RESTART, and erases what they learned.")
+
+    def test_one_held_ht_that_keeps_its_lanes_with_ht_bays_only(self, tmp_path):
+        m, held = self._held(tmp_path, H)
+        m.pool_ams, m.pool_ht = 0, 2
+        assert m._band_note(held, 4, 1, []) == (
+            "chain1: HT HHHH (Hot1) on lane40 keeps its lanes, so the AMS band stays 4 bays "
+            "although pool_ams and the recorded AMS need only 1. Set pool_ams: 4 to silence "
+            "this. AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=HHHH lets the band shrink to 1 at the "
+            "next RESTART, and erases what it learned.")
+
+
+class TestAfcBridgeBoxMovedLanes:
+    def test_the_lanes_a_unit_left_and_who_has_them_now(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        bays = [_bbx_bay("Alpha", A, 24, had=(28, 4)),
+                _bbx_bay("Bambu_AMS_2", None, 28, had=(24, 4)),
+                _bbx_bay("Hot", H, 32, slots=1, had=(32, 1)),
+                _bbx_bay("Bravo", B, 36),
+                _bbx_bay("Shadow", C, 24)]
+        waiting = [{"uid": D, "family": "ht", "name": "Gone", "was": ("Old", None),
+                    "had": (40, 1)},
+                   {"uid": E, "family": "ht", "had": None}]
+        assert m._moved_lanes(bays, waiting) == {
+            f"lane{n}": {"uid": A, "family": "ams", "name": "Alpha", "now": "Bambu_AMS_2"}
+            for n in (28, 29, 30, 31)} | {
+            "lane40": {"uid": D, "family": "ht", "name": "Old", "now": None}}
+
+    def test_nothing_moved(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._moved_lanes([_bbx_bay("Alpha", A, 24, had=(24, 4))], []) == {}
+
+
+class TestAfcBridgeBoxAllAmsBaysHeld:
+    HOLDERS = [("Alpha", A), ("", B), ("Gamma", C), ("Delta", D)]
+    HEAD = ("all 4 AMS bays belong to other units (Alpha (AAAA), BBBB, Gamma (CCCC), Delta "
+            "(DDDD)), and a Bambu bus addresses at most 4 AMS, so neither pool_ams nor RESTART "
+            "adds one.")
+
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                online: Iterable[str] = (), unlisted: bool = False,
+                pool: Tuple[int, int] = (4, 2), source: str = "scout",
+                grace: float = 120.0) -> afcBridgeBox:
+        """
+        :return afcBridgeBox: a master whose helpers answer simply: ``online`` uids are online,
+        AAAA's bay is a loaded AMS, BBBB's an HT, the others have none
+        """
+        m = _bbx_restart(tmp_path)
+        m.pool_ams, m.pool_ht = pool
+        m._roster_source = source
+        m.removal_grace = grace
+        bays = {A: {"name": "bay_A", "family": "ams"}, B: {"name": "bay_B", "family": "ht"}}
+        monkeypatch.setattr(m, "_uid_online_now", lambda u: u in set(online))
+        monkeypatch.setattr(m, "_bay_of_uid", lambda u: bays.get(u))
+        monkeypatch.setattr(m, "_loaded_clause", lambda pu: " [loaded]" if pu else "")
+        monkeypatch.setattr(m, "_unlisted", lambda u: unlisted)
+        monkeypatch.setattr(m, "_roster_entry", lambda u: f"boxed:{u}")
+        monkeypatch.setattr(m, "_replace_text", lambda u, pus: (
+            f" <replace {u}: {[pu['name'] for pu in pus]}>"))
+        return m
+
+    def test_not_live_a_pool_claims_the_freed_bay(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch)
+        assert m._all_ams_bays_held(E, self.HOLDERS, False) == (
+            self.HEAD + " If this AMS replaces one of them, AFC_BRIDGEBOX_FORGET CHAIN=chain1 "
+            "UID=<that unit's uid> frees that bay and this AMS claims it live. <replace EEEE: "
+            "[]>")
+
+    def test_an_ht_pool_alone_claims_it_too(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, pool=(0, 2))
+        assert m._all_ams_bays_held(E, self.HOLDERS, False).endswith(
+            "frees that bay and this AMS claims it live. <replace EEEE: []>")
+
+    def test_one_offline_unit_is_named_with_its_forget(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, online=(B, C, D), pool=(0, 0),
+                         source="option")
+        assert m._all_ams_bays_held(E, self.HOLDERS, True) == (
+            self.HEAD + " Alpha (AAAA) is offline: if this AMS replaces it, "
+            "AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=AAAA [loaded] frees that bay for it at the "
+            "next RESTART; remove it from roster: too. <replace EEEE: ['bay_A']>")
+
+    def test_several_offline_units_with_no_pool_and_a_recorded_roster(self, tmp_path,
+                                                                      monkeypatch):
+        m = self._master(tmp_path, monkeypatch, online=(C,), pool=(0, 0))
+        assert m._all_ams_bays_held(E, self.HOLDERS, True) == (
+            self.HEAD + " Offline: Alpha (AAAA), BBBB, Delta (DDDD). If this AMS replaces one "
+            "of them, AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=<that unit's uid> frees that bay "
+            "for it at the next RESTART. <replace EEEE: ['bay_A']> An AMS offline on a live "
+            "chain for 120s is removed from the recorded roster, which frees its bay at the "
+            "next RESTART too.")
+
+    def test_no_removal_grace_says_nothing_of_it(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, online=(A, B, C, D), pool=(0, 0), grace=0)
+        assert m._all_ams_bays_held(E, self.HOLDERS, True) == (
+            self.HEAD + " If this AMS replaces one of them, AFC_BRIDGEBOX_FORGET CHAIN=chain1 "
+            "UID=<that unit's uid> frees that bay for it at the next RESTART. <replace EEEE: "
+            "[]>")
+
+    def test_an_unlisted_uid_is_told_to_take_the_entry_of_the_one_offline(self, tmp_path,
+                                                                         monkeypatch):
+        m = self._master(tmp_path, monkeypatch, online=(B, C, D), unlisted=True)
+        assert m._all_ams_bays_held(E, self.HOLDERS, True) == (
+            self.HEAD + " Alpha (AAAA) is offline: if this AMS replaces it, replace its entry "
+            "in roster: with boxed:EEEE, run AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=AAAA "
+            "[loaded], and RESTART.")
+
+    def test_an_unlisted_uid_with_several_offline(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, unlisted=True)
+        assert m._all_ams_bays_held(E, self.HOLDERS, False) == (
+            self.HEAD + " If this AMS replaces one of them, replace that unit's entry in "
+            "roster: with boxed:EEEE, run AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=<that unit's "
+            "uid>, and RESTART.")
+
+
+class TestAfcBridgeBoxSerMaps:
+    def test_the_maps_in_lane_order(self):
+        lane_map = {B: (28, 4), A: (24, 4)}
+        name_map = {C: "Spare", B: "Bravo", A: "Alpha"}
+        assert afcBridgeBox._ser_maps(lane_map, name_map) == {
+            "lane_map": "AAAA:24:4, BBBB:28:4",
+            "name_map": "AAAA:Alpha, BBBB:Bravo, CCCC:Spare"}
+
+    def test_empty_maps(self):
+        assert afcBridgeBox._ser_maps({}, {}) == {"lane_map": "", "name_map": ""}
+
+
+class TestAfcBridgeBoxFlushMaps:
+    def test_changed_maps_are_written_once(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._lane_map, m._name_map = {A: (24, 4)}, {A: "Alpha"}
+        m._maps_dirty = True
+        m._flush_maps()
+        assert (m._state_get(SEC, "lane_map"), m._state_get(SEC, "name_map")) == (
+            "AAAA:24:4", "AAAA:Alpha")
+        assert m._maps_dirty is False
+
+    def test_unchanged_maps_are_not_written(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        before = (tmp_path / "AFC_BridgeBox.cfg").read_bytes()
+        m._lane_map = {A: (24, 4)}
+        m._maps_dirty = False
+        m._flush_maps()
+        assert (tmp_path / "AFC_BridgeBox.cfg").read_bytes() == before
+
+
+class TestAfcBridgeBoxRegisterMux:
+    def test_the_command_takes_the_chain_and_a_default(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        gcode = m.printer._gcode = RecordingGcode()
+        handler = lambda gcmd: None  # noqa: E731
+        m._register_mux("X_CMD", handler, "help")
+        assert gcode.mux_commands == {"X_CMD": ("CHAIN", {"chain1": handler, None: handler})}
+
+    def test_a_second_chain_leaves_the_default_to_the_first(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        gcode = m.printer._gcode = RecordingGcode()
+        first, second = (lambda gcmd: 1), (lambda gcmd: 2)
+        m._register_mux("X_CMD", first, "help")
+        m.name = "chain2"
+        m._register_mux("X_CMD", second, "help")
+        assert gcode.mux_commands == {
+            "X_CMD": ("CHAIN", {"chain1": first, None: first, "chain2": second})}
+
+    def test_no_gcode_registers_nothing(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        gcode = m.printer.gcode
+        before = dict(gcode.mux_commands)
+        m.printer._gcode = None
+        m._register_mux("X_CMD", lambda gcmd: None, "help")
+        assert gcode.mux_commands == before
+
+
+class TestAfcBridgeBoxRegisterCommands:
+    MUX = ["AFC_BRIDGEBOX_ASSIGN", "AFC_BRIDGEBOX_BAYS", "AFC_BRIDGEBOX_FORGET",
+           "AFC_BRIDGEBOX_FORGET_BOARD", "AFC_BRIDGEBOX_REPLACE", "AFC_BRIDGEBOX_RESET_WIFI",
+           "AFC_BRIDGEBOX_SWITCH", "AFC_BRIDGEBOX_SWITCH_ADD", "AFC_BRIDGEBOX_SWITCH_FORGET",
+           "AFC_BRIDGEBOX_UNASSIGN"]
+
+    def test_every_command_is_registered(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        gcode = m.printer._gcode = RecordingGcode()
+        m._register_commands()
+        assert sorted(gcode.mux_commands) == self.MUX
+        assert gcode.mux_commands["AFC_BRIDGEBOX_FORGET"][1] == {
+            "chain1": m.cmd_AFC_BRIDGEBOX_FORGET, None: m.cmd_AFC_BRIDGEBOX_FORGET}
+        assert sorted(gcode.ready_gcode_handlers) == sorted(
+            self.MUX + ["AFC_BRIDGEBOX_PACK", "AFC_BRIDGEBOX_STATUS"])
+        assert gcode.ready_gcode_handlers["AFC_BRIDGEBOX_STATUS"] == m.cmd_AFC_BRIDGEBOX_STATUS
+        assert gcode.ready_gcode_handlers["AFC_BRIDGEBOX_PACK"] == m.cmd_AFC_BRIDGEBOX_PACK
+
+    def test_a_second_chain_leaves_status_and_pack_to_the_first(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        gcode = m.printer._gcode = RecordingGcode()
+        gcode.register_command("AFC_BRIDGEBOX_STATUS", print)
+        m._register_commands()
+        assert gcode.ready_gcode_handlers["AFC_BRIDGEBOX_STATUS"] is print
+        # The failed STATUS stopped PACK, and the commands after it are still registered.
+        assert "AFC_BRIDGEBOX_PACK" not in gcode.ready_gcode_handlers
+        assert sorted(gcode.mux_commands) == self.MUX
+
+    def test_no_gcode_registers_nothing(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer._gcode = None
+        m._register_commands()
+        assert m.printer.lookup_object("gcode", None) is None
+
+
+class TestAfcBridgeBoxDropWatchState:
+    def test_every_watch_record_of_the_uid_goes(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._missing_since = {A: 1.0, B: 2.0}
+        m._last_online = {A: 3.0, B: 4.0}
+        m._online_run = {A: 5.0}
+        m._no_bay = {A: ["x"], B: ["y"]}
+        m._no_bay_told = {A, B}
+        m._unbayed = {A: 1, B: 2}
+        m._replace_offered = {A, B}
+        m._popup_queue = [("new", A), ("gone", B), ("new", A)]
+        m._announce_pending = ["boxed:aaaa", "ht:BBBB"]
+        m._drop_watch_state(A)
+        assert (m._missing_since, m._last_online, m._online_run) == (
+            {B: 2.0}, {B: 4.0}, {})
+        assert (m._no_bay, m._no_bay_told, m._unbayed, m._replace_offered) == (
+            {B: ["y"]}, {B}, {B: 2}, {B})
+        assert m._popup_queue == [("gone", B)]
+        assert m._announce_pending == ["ht:BBBB"]
+
+    def test_records_that_were_never_kept_are_passed_over(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._missing_since = {B: 2.0}
+        m._last_online = None
+        m._online_run = None
+        m._no_bay, m._no_bay_told, m._replace_offered = {}, set(), set()
+        m._unbayed = None
+        m._popup_queue = []
+        m._announce_pending = []
+        m._drop_watch_state(A)
+        assert m._missing_since == {B: 2.0}
+        assert (m._last_online, m._online_run, m._unbayed) == (None, None, None)
+        assert (m._popup_queue, m._announce_pending) == ([], [])
+
+
+class TestAfcBridgeBoxModelForUid:
+    def test_the_rosters_model(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}, ht:{H}")
+        assert m._model_for_uid("hhhh") == "ht"
+        assert m._model_for_uid(A) == "boxed"
+
+    def test_a_boxed_entry_the_record_names_more_closely(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        m._state_set({SEC: {"roster": f"ams2:{A}, ht:{B}"}})
+        assert m._model_for_uid(A) == "ams2"
+
+    def test_a_listed_model_wins_over_another_recorded_one(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"lite:{A}")
+        m._state_set({SEC: {"roster": f"ams2:{A}"}})
+        assert m._model_for_uid(A) == "lite"
+
+    def test_a_recorded_uid_the_roster_does_not_list(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        m._state_set({SEC: {"roster": f"ht:{B}, ams1:{C}"}})
+        assert m._model_for_uid(C) == "ams1"
+
+    def test_a_uid_nothing_knows(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        m._state_set({SEC: {"roster": ""}})
+        assert m._model_for_uid(C) is None
+
+
+class TestAfcBridgeBoxUnlisted:
+    def test_a_uid_roster_does_not_list(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        assert m._roster_source == "option"
+        assert m._unlisted(B) is True
+        assert m._unlisted("aaaa") is False
+
+    def test_with_a_recorded_roster_no_uid_is_unlisted(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._roster_source != "option"
+        assert m._unlisted(B) is False
+
+
+class TestAfcBridgeBoxRecordedUids:
+    def test_with_roster_set_its_uids(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}, ht:{H}")
+        m._state_set({SEC: {"roster": f"boxed:{B}"}})
+        assert m._recorded_uids() == {A, H}
+
+    def test_otherwise_the_recorded_rosters(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": f"boxed:aaaa, ht:, bad, ht:{H}"}})
+        assert m._recorded_uids() == {A, H}
+
+    def test_no_recorded_roster(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": ""}})
+        assert m._recorded_uids() == set()
+
+
+class TestAfcBridgeBoxBayHeld:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path) -> afcBridgeBox:
+        """:return afcBridgeBox: a master that records AAAA on Bambu_AMS_1"""
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": f"boxed:{A}"}})
+        m._name_map = {A: "Bambu_AMS_1", B: "Bambu_AMS_2"}
+        return m
+
+    def test_a_bay_its_recorded_unit_holds(self, tmp_path):
+        m = self._master(tmp_path)
+        assert m._bay_held({"name": "Bambu_AMS_1", "uid": "aaaa"}) is True
+
+    def test_a_bay_with_no_uid(self, tmp_path):
+        m = self._master(tmp_path)
+        assert m._bay_held({"name": "Bambu_AMS_1", "uid": None}) is False
+
+    def test_a_uid_named_for_another_bay(self, tmp_path):
+        m = self._master(tmp_path)
+        assert m._bay_held({"name": "Bambu_AMS_3", "uid": A}) is False
+
+    def test_a_uid_the_roster_does_not_record(self, tmp_path):
+        m = self._master(tmp_path)
+        assert m._bay_held({"name": "Bambu_AMS_2", "uid": B}) is False
+
+
+class TestAfcBridgeBoxNameHolder:
+    def test_another_recorded_uid_holding_the_name(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._name_map = {A: "X", B: "X", C: "Y"}
+        assert m._name_holder("X", "bbbb", {A, B}) == A
+
+    def test_the_uid_itself_or_an_unrecorded_holder_is_none(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._name_map = {A: "X", B: "X"}
+        assert m._name_holder("X", A, {A}) is None
+
+    def test_the_recorded_roster_is_read_when_not_given(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": f"boxed:{B}"}})
+        m._name_map = {A: "X", B: "X"}
+        assert m._name_holder("X", C) == B
+
+
+class TestAfcBridgeBoxRosterEntry:
+    def test_a_known_model(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"lite:{A}")
+        assert m._roster_entry("aaaa") == "lite:AAAA"
+
+    def test_an_unknown_uid_on_an_ht_bay(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_bay_of_uid", lambda u: {"family": "ht"})
+        assert m._roster_entry(E) == "ht:EEEE"
+
+    def test_an_unknown_uid_on_an_ams_bay(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_bay_of_uid", lambda u: {"family": "ams"})
+        m._name_map = {E: "Bambu_AMS_HT_1"}
+        assert m._roster_entry(E) == "boxed:EEEE"
+
+    def test_an_unknown_uid_on_no_bay_named_for_an_ht(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_bay_of_uid", lambda u: None)
+        m._name_map = {E: "Bambu_AMS_HT_1"}
+        assert m._roster_entry(E) == "ht:EEEE"
+
+    def test_an_unknown_uid_on_no_bay_named_for_an_ams_or_unnamed(self, tmp_path,
+                                                                  monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_bay_of_uid", lambda u: None)
+        m._name_map = {E: "Bambu_AMS_2"}
+        assert m._roster_entry(E) == "boxed:EEEE"
+        m._name_map = {}
+        assert m._roster_entry(E) == "boxed:EEEE"
+
+
+class TestAfcBridgeBoxPersistPin:
+    def test_the_pin_is_saved_and_kept_and_the_roster_grows(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": f"boxed:{B}", "lane_map": f"{C}:24:4",
+                            "name_map": f"{C}:Bambu_AMS_1"}})
+        m._lane_map, m._name_map = {C: (24, 4), B: (28, 4)}, {C: "Bambu_AMS_1", B: "Bravo"}
+        m._forget_suppressed = {A, B}
+        m._bay_owner = {"Bambu_AMS_1": A}
+        m._persist_pin(A, 24, 4, "Bambu_AMS_1", "ams2")
+        assert m._state_get(SEC, "lane_map") == "AAAA:24:4"
+        assert m._state_get(SEC, "name_map") == "AAAA:Bambu_AMS_1"
+        assert m._state_get(SEC, "roster") == "boxed:BBBB, ams2:AAAA"
+        assert m._lane_map == {A: (24, 4), B: (28, 4)}
+        assert m._name_map == {A: "Bambu_AMS_1", B: "Bravo"}
+        assert m._forget_suppressed == {B}
+        # The owner list nobody had written is written as guessed first.
+        assert m._state_get(SEC, "bay_owner") == f"{A}:Bambu_AMS_1"
+
+    def test_a_uid_the_roster_records_is_not_added_again(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": f"ht:{A}"}})
+        m._persist_pin(A, 40, 1, "Hot", "ht")
+        assert m._state_get(SEC, "roster") == f"ht:{A}"
+        assert m._state_get(SEC, "lane_map") == "AAAA:40:1"
+
+    def test_a_state_without_the_chains_section_gets_it(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        (tmp_path / "AFC_BridgeBox.cfg").write_text("")
+        if hasattr(m, "_forget_suppressed"):
+            del m._forget_suppressed
+        monkeypatch.setattr(m, "_keep_guessed_owners", lambda: None)
+        m._persist_pin(A, 40, 1, "Hot", "ht")
+        assert {k: m._state_get(SEC, k) for k in ("lane_map", "name_map", "roster")} == {
+            "lane_map": "AAAA:40:1", "name_map": "AAAA:Hot", "roster": "ht:AAAA"}
+        assert not hasattr(m, "_forget_suppressed")
+
+
+class TestAfcBridgeBoxChainBridge:
+    def test_the_bridge_on_the_chains_port(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        bridge = FakeBridge()
+        use_bridges(monkeypatch, {WIFI_USB: bridge, "/dev/other": FakeBridge()})
+        assert m._chain_bridge() is bridge
+
+    def test_no_bridge_yet(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        use_bridges(monkeypatch, {"/dev/other": FakeBridge()})
+        assert m._chain_bridge() is None
+
+
+class TestAfcBridgeBoxUidOnlineNow:
+    @staticmethod
+    def _bridge(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> FakeBridge:
+        """:return FakeBridge: the chain's bridge, AAAA online at index 0 and BBBB offline"""
+        bridge = FakeBridge(uids=["aaaa", B], online=[True, False], **kwargs)
+        use_bridges(monkeypatch, {WIFI_USB: bridge})
+        return bridge
+
+    def test_a_uid_that_answers(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        self._bridge(monkeypatch)
+        assert m._uid_online_now(A) is True
+
+    def test_a_uid_that_is_offline_or_not_on_the_bus(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        self._bridge(monkeypatch)
+        assert m._uid_online_now(B) is False
+        assert m._uid_online_now(C) is False
+
+    def test_the_masters_own_bridge_while_the_table_has_none(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        use_bridges(monkeypatch, {})
+        m._bridge = FakeBridge(uids=[A], online=[True])
+        assert m._uid_online_now(A) is True
+
+    def test_no_bridge_or_one_that_is_not_open(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        use_bridges(monkeypatch, {})
+        m._bridge = None
+        assert m._uid_online_now(A) is False
+        self._bridge(monkeypatch, connected=False)
+        assert m._uid_online_now(A) is False
+
+    def test_no_status_yet(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        bridge = self._bridge(monkeypatch)
+        bridge.status = None
+        assert m._uid_online_now(A) is False
+
+    def test_a_bridge_that_fails(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        self._bridge(monkeypatch, raising={"chain_uids": RuntimeError("gone")})
+        assert m._uid_online_now(A) is False
+
+
+def _bbx_ini(sections: Dict[str, Dict[str, str]]) -> configparser.RawConfigParser:
+    """:return RawConfigParser: these sections"""
+    cp = configparser.RawConfigParser()
+    cp.read_dict(sections)
+    return cp
+
+
+class TestAfcBridgeBoxFormerNames:
+    def test_the_lanes_and_bays_the_chain_could_have_built_and_the_saved_sections(
+            self, tmp_path):
+        m = _bbx_restart(tmp_path, pool_ams=1, pool_ht=1)
+        m.units = [{"model": "ht", "uid": H}]
+        m._pool_ams_asked = 1
+        m._lanes_at_boot = {E: (40, 1)}
+        m._pins_at_boot = {A: "Pinned"}
+        store = _bbx_ini({"AFC_lane lane99": {}, "AFC_hub Old": {},
+                          "temperature_sensor T": {}, "AFC_stepper lane5": {},
+                          "AFC_BambuAMS X": {}})
+        bays = ("Pinned", "Bambu_AMS_1", "Bambu_AMS_HT_1")
+        assert m._former_names(store) == (
+            {f"AFC_lane lane{n}" for n in (24, 25, 26, 27, 28, 40, 99)}
+            | {f"{kind} {bay}" for bay in bays for kind in ("AFC_hub", "temperature_sensor")}
+            | {"AFC_hub Old", "temperature_sensor T"})
+
+    def test_a_chain_that_builds_nothing_names_only_the_saved_sections(self, tmp_path):
+        m = _bbx_restart(tmp_path, pool_ams=0, pool_ht=0)
+        m.units = None
+        m._pool_ams_asked = 0
+        m._lanes_at_boot = None
+        m._pins_at_boot = None
+        store = _bbx_ini({"AFC_lane lane99": {}})
+        assert m._former_names(store) == {"AFC_lane lane99"}
+
+
+class TestAfcBridgeBoxSweepOrphans:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path,
+                monkeypatch: pytest.MonkeyPatch) -> Tuple[afcBridgeBox, List[str]]:
+        """:return tuple: a lone master with leftovers, and the stand-ins it makes"""
+        m = _bbx_restart(tmp_path, register=False)
+        m._leftover_names = {"AFC_lane lane80", "AFC_lane lane81", "AFC_lane lane82"}
+        m._learned_notes = []
+        stood: List[str] = []
+        monkeypatch.setattr(m, "_stand_in", lambda config, name, keys: stood.append(name))
+        return m, stood
+
+    def test_no_auto_vars_sweeps_nothing(self, tmp_path, monkeypatch):
+        m, stood = self._master(tmp_path, monkeypatch)
+        assert m._sweep_orphans(_bbx_config(m), None) is False
+        assert stood == []
+
+    def test_a_chain_further_down_leaves_the_sweep_to_it(self, tmp_path, monkeypatch):
+        m, stood = self._master(tmp_path, monkeypatch)
+        _bbx_later_chain(m)
+        autov = _bbx_ini({"AFC_lane lane80": {"dist_hub": "9"}})
+        assert m._sweep_orphans(_bbx_config(m), autov) is False
+        assert autov.sections() == ["AFC_lane lane80"]
+
+    def test_leftovers_move_to_the_state_and_dead_unit_sections_go(self, tmp_path,
+                                                                  monkeypatch):
+        m, stood = self._master(tmp_path, monkeypatch)
+        autov = _bbx_ini({"AFC_lane lane24": {"dist_hub": "1"},
+                          "AFC_lane lane90": {"dist_hub": "2"},
+                          "AFC_BambuAMS Gone": {"x": "3"},
+                          "AFC_lane lane80": {"dist_hub": "4"},
+                          "AFC_lane lane81": {"dist_hub": "5"}})
+        m.printer.add_section("AFC_lane lane81", {"unit": "Turtle_1:1"})
+        assert m._sweep_orphans(_bbx_config(m), autov) is True
+        assert autov.sections() == ["AFC_lane lane24", "AFC_lane lane90", "AFC_lane lane81"]
+        assert dict(m._read_state().items("AFC_lane lane80")) == {"dist_hub": "4"}
+        assert not m._read_state().has_section("AFC_BambuAMS Gone")
+        assert stood == ["AFC_lane lane80"]
+        assert m._learned_notes == [
+            (False, "auto_vars [AFC_lane lane80] moved to AFC_BridgeBox.cfg: no chain builds "
+                    "that section now")]
+
+    def test_a_section_the_config_cannot_read_is_kept(self, tmp_path, monkeypatch):
+        m, stood = self._master(tmp_path, monkeypatch)
+        config = _bbx_config(m)
+
+        class _Unreadable:
+            def sections(self) -> List[str]:
+                return []
+
+            def has_section(self, section: str) -> bool:
+                raise RuntimeError("unreadable")
+
+        config.fileconfig = _Unreadable()
+        autov = _bbx_ini({"AFC_lane lane82": {"dist_hub": "6"}})
+        assert m._sweep_orphans(config, autov) is False
+        assert autov.sections() == ["AFC_lane lane82"]
+        assert stood == []
+
+    def test_a_section_with_no_merged_config_is_swept(self, tmp_path, monkeypatch):
+        m, stood = self._master(tmp_path, monkeypatch)
+        autov = _bbx_ini({"AFC_BambuAMS Gone": {"x": "3"}})
+        assert m._sweep_orphans(_NoFileConfig(), autov) is True
+        assert autov.sections() == []
+        assert (stood, m._learned_notes) == ([], [])
+
+
+class TestAfcBridgeBoxStandIn:
+    @staticmethod
+    def _config() -> Tuple[Any, List[Tuple[str, str]]]:
+        """:return tuple: a config whose sections record the options read, and that record"""
+        read: List[Tuple[str, str]] = []
+
+        class _Section:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def get(self, opt: str, default: Any = None) -> Any:
+                read.append((self.name, opt))
+                return default
+
+        return types.SimpleNamespace(getsection=_Section), read
+
+    def test_a_held_section_gets_a_stand_in_and_its_options_are_read(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        config, read = self._config()
+        m._stand_in(config, "AFC_lane lane90", {"dist_hub": "9", "td1": "1"})
+        assert isinstance(m.printer.lookup_object("AFC_lane lane90"), _SweptSection)
+        assert read == [("AFC_lane lane90", "dist_hub"), ("AFC_lane lane90", "td1")]
+
+    def test_a_section_something_built_is_left_to_it(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        config, read = self._config()
+        built = object()
+        m.printer.add_object("AFC_lane lane90", built)
+        m._stand_in(config, "AFC_lane lane90", {"dist_hub": "9"})
+        assert m.printer.lookup_object("AFC_lane lane90") is built
+        assert read == []
+
+    def test_a_section_not_held_is_only_read(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        config, read = self._config()
+        m._stand_in(config, "AFC_lane lane90", {"dist_hub": "9"}, hold=False)
+        assert m.printer.lookup_object("AFC_lane lane90", None) is None
+        assert read == [("AFC_lane lane90", "dist_hub")]
+
+    def test_a_printer_that_refuses_the_stand_in_reads_nothing(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        config, read = self._config()
+
+        def refuse(name: str, obj: Any) -> None:
+            raise RuntimeError("no")
+
+        monkeypatch.setattr(m.printer, "add_object", refuse)
+        m._stand_in(config, "AFC_lane lane90", {"dist_hub": "9"})
+        assert read == []
+
+    def test_a_section_that_cannot_be_read_is_left(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+
+        def broken(name: str) -> Any:
+            raise RuntimeError("unreadable")
+
+        m._stand_in(types.SimpleNamespace(getsection=broken), "AFC_lane lane90", {"x": "1"})
+        assert isinstance(m.printer.lookup_object("AFC_lane lane90"), _SweptSection)
+
+
+class TestAfcBridgeBoxNoteLearned:
+    def test_the_first_note_starts_the_list(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._learned_notes = None
+        m._note_learned("one")
+        assert m._learned_notes == [(False, "one")]
+
+    def test_later_notes_are_added_with_their_warn_flag(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._learned_notes = [(False, "one")]
+        m._note_learned("two", warn=True)
+        assert m._learned_notes == [(False, "one"), (True, "two")]
+
+
+class TestAfcBridgeBoxUnlistedFloaters:
+    def test_recorded_uids_roster_no_longer_lists(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        m._name_map = {C: "Charlie"}
+        m._state_set({SEC: {"roster": (
+            f"boxed:{A}, ht:{E}, lite:{G}, bad, x1:ZZZZ, ht:, ht:{E}, boxed:{B}, ams1:{C}")}})
+        assert m._unlisted_floaters({B: "Bravo"}) == {"ht": [E], "ams": [G]}
+
+    def test_with_a_recorded_roster_none(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": f"ht:{E}"}})
+        assert m._unlisted_floaters({}) == {}
+
+
+class TestAfcBridgeBoxHandleSaveVars:
+    def test_the_held_bays_are_filled(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        seen: List[Dict[str, Any]] = []
+        monkeypatch.setattr(m, "_fill_held_bays", seen.append)
+        m._handle_save_vars({"x": 1})
+        assert seen == [{"x": 1}]
+
+    def test_a_fill_that_fails_does_not_stop_the_save(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+
+        def broken(data: Dict[str, Any]) -> None:
+            data["touched"] = True
+            raise RuntimeError("broken")
+
+        monkeypatch.setattr(m, "_fill_held_bays", broken)
+        data: Dict[str, Any] = {}
+        m._handle_save_vars(data)
+        assert data == {"touched": True}
+
+
+class TestAfcBridgeBoxUnmappedMaps:
+    def test_a_claimed_lane_with_no_map_takes_its_plan(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._claim_plans = {"lane24": ("T5", "T5"), "lane25": None, "lane26": ("T6", "T6"),
+                          "lane28": ("T7", "T7")}
+        recs: Dict[str, Any] = {"lane24": {"map": None}, "lane25": {"map": "", "current_map": "T1"},
+                                "lane26": {"map": "T9"}, "lane27": {"map": None},
+                                "lane28": "junk"}
+        m._unmapped_maps(recs)
+        assert recs == {"lane24": {"map": "T5", "current_map": "T5"}, "lane25": {},
+                        "lane26": {"map": "T9"}, "lane27": {"map": None}, "lane28": "junk"}
+
+    def test_with_no_plans_nothing_changes(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._claim_plans = None
+        recs = {"lane24": {"map": None}}
+        m._unmapped_maps(recs)
+        assert recs == {"lane24": {"map": None}}
+
+
+class TestAfcBridgeBoxHeldFor:
+    def test_a_copy_of_the_records_held_for_the_uid(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        lanes = {"lane24": {"map": "T24"}}
+        m._held = {"Alpha": {"uid": "aaaa", "lanes": lanes}}
+        got = m._held_for(A, "Alpha")
+        assert got == {"lane24": {"map": "T24"}}
+        got["lane24"]["map"] = "T1"
+        assert lanes == {"lane24": {"map": "T24"}}
+
+    def test_another_uid_no_uid_or_no_record(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._held = {"Alpha": {"uid": A, "lanes": {"lane24": {}}}, "Bravo": {"uid": B}}
+        assert m._held_for(B, "Alpha") == {}
+        assert m._held_for("", "Alpha") == {}
+        assert m._held_for(C, "Charlie") == {}
+        assert m._held_for(B, "Bravo") == {}
+        m._held = None
+        assert m._held_for(A, "Alpha") == {}
+
+
+class TestAfcBridgeBoxIsPrinting:
+    @pytest.mark.parametrize("state", ["printing", "paused"])
+    def test_a_print_that_runs_or_is_paused(self, tmp_path, state):
+        m = _bbx_restart(tmp_path)
+        m.printer.set_print_state(state)
+        assert m._is_printing() is True
+
+    def test_idle_timeout_printing_with_no_print_stats(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        del m.printer._objects["print_stats"]
+        m.printer._objects["idle_timeout"] = FakeIdleTimeout("Printing")
+        assert m._is_printing() is True
+
+    def test_standby_and_idle(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer._objects["idle_timeout"] = FakeIdleTimeout("Ready")
+        assert m._is_printing() is False
+
+    def test_objects_that_fail_and_a_reactor_that_fails_read_as_not_printing(
+            self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+
+        class _Broken:
+            def get_status(self, eventtime: float) -> Dict[str, Any]:
+                raise RuntimeError("gone")
+
+        m.printer._objects["print_stats"] = _Broken()
+        m.printer._objects["idle_timeout"] = _Broken()
+
+        def no_reactor() -> Any:
+            raise RuntimeError("no reactor")
+
+        monkeypatch.setattr(m.printer, "get_reactor", no_reactor)
+        assert m._is_printing() is False
+
+    def test_the_status_is_read_at_the_reactors_time(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        times: List[float] = []
+
+        class _Stats:
+            def get_status(self, eventtime: float) -> Dict[str, Any]:
+                times.append(eventtime)
+                return {"state": "standby"}
+
+        m.printer._objects["print_stats"] = _Stats()
+        m._is_printing()
+        assert times == [100.0]
+
+
+class TestAfcBridgeBoxClosePrompt:
+    def test_the_prompt_is_ended_and_its_generation_moves_on(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._prompt_gen = 3
+        m._close_prompt()
+        assert m._prompt_gen == 4
+        assert m.printer.gcode.messages == [END]
+
+    def test_the_first_close_starts_the_generation(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        if hasattr(m, "_prompt_gen"):
+            del m._prompt_gen
+        m._close_prompt()
+        assert m._prompt_gen == 1
+
+    def test_no_gcode_closes_nothing(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._prompt_gen = 3
+        m.printer._gcode = None
+        m._close_prompt()
+        assert m._prompt_gen == 3
+
+    def test_a_console_that_fails_still_moves_the_generation_on(self, tmp_path,
+                                                                 monkeypatch):
+        m = _bbx_restart(tmp_path)
+        m._prompt_gen = 3
+
+        def broken(msg: str) -> None:
+            raise RuntimeError("gone")
+
+        monkeypatch.setattr(m.printer.gcode, "respond_raw", broken)
+        m._close_prompt()
+        assert m._prompt_gen == 4
+
+
+class TestAfcBridgeBoxBayOfUid:
+    def test_the_bay_bound_to_the_uid_comes_first(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [{"name": "One", "uid": A, "bound": None},
+                         {"name": "Two", "uid": B, "bound": "aaaa"}]
+        assert m._bay_of_uid(A)["name"] == "Two"
+
+    def test_else_the_bay_saved_for_it(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [{"name": "One", "uid": "aaaa", "bound": None}]
+        assert m._bay_of_uid(A)["name"] == "One"
+
+    def test_no_bay(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [{"name": "One", "uid": B, "bound": None}]
+        assert m._bay_of_uid(A) is None
+
+
+class TestAfcBridgeBoxBackOnSavedBay:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, **pu: Any) -> afcBridgeBox:
+        """:return afcBridgeBox: a master with one bay, Alpha, saved for AAAA"""
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [dict({"name": "Alpha", "uid": A, "bound": A}, **pu)]
+        m._name_map = {A: "Alpha"}
+        return m
+
+    def test_a_uid_bound_to_the_bay_saved_for_it(self, tmp_path):
+        assert self._master(tmp_path)._back_on_saved_bay("aaaa") is True
+
+    def test_a_uid_bound_to_no_bay(self, tmp_path):
+        assert self._master(tmp_path, bound=None)._back_on_saved_bay(A) is False
+
+    def test_a_bay_saved_for_another_uid(self, tmp_path):
+        assert self._master(tmp_path, uid=B)._back_on_saved_bay(A) is False
+
+    def test_a_bay_under_another_name(self, tmp_path):
+        assert self._master(tmp_path, name="Bravo")._back_on_saved_bay(A) is False
+
+    def test_a_uid_roster_does_not_list(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path)
+        monkeypatch.setattr(m, "_unlisted", lambda uid: True)
+        assert m._back_on_saved_bay(A) is False
+
+
+class TestAfcBridgeBoxReactorNow:
+    def test_the_reactors_time(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.reactor.advance(5.0)
+        assert m._reactor_now() == 105.0
+
+    def test_no_reactor_is_zero(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+
+        def no_reactor() -> Any:
+            raise RuntimeError("no reactor")
+
+        monkeypatch.setattr(m.printer, "get_reactor", no_reactor)
+        assert m._reactor_now() == 0.0
+
+
+class TestAfcBridgeBoxFamilyOfUid:
+    def test_from_the_model(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}, ht:{H}")
+        assert (m._family_of_uid(A), m._family_of_uid("hhhh")) == ("ams", "ht")
+
+    def test_from_the_model_a_unit_with_no_bay_answered(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        m._no_bay = {E: "ht", G: "lite"}
+        assert (m._family_of_uid(E), m._family_of_uid(G)) == ("ht", "ams")
+
+    def test_from_its_bay(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        m._pool_units = [{"name": "Hot", "uid": E, "bound": None, "family": "ht"}]
+        assert m._family_of_uid(E) == "ht"
+
+    def test_unknown(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}")
+        assert m._family_of_uid(E) is None
+
+
+class TestAfcBridgeBoxHeldOffline:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path) -> afcBridgeBox:
+        """:return afcBridgeBox: a master with AMS bays for AAAA and BBBB, a spare, an HT"""
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [
+            {"name": "Two", "uid": B, "family": "ams", "lanes": ["lane28"]},
+            {"name": "One", "uid": A, "family": "ams", "lanes": ["lane24"]},
+            {"name": "Spare", "uid": None, "family": "ams", "lanes": ["lane32"]},
+            {"name": "Hot", "uid": H, "family": "ht", "lanes": ["lane40"]}]
+        return m
+
+    def test_the_held_bays_of_the_family_whose_unit_is_not_online_in_lane_order(
+            self, tmp_path):
+        m = self._master(tmp_path)
+        assert [pu["name"] for pu in m._held_offline("ams", set())] == ["One", "Two"]
+        assert [pu["name"] for pu in m._held_offline("ams", {A})] == ["Two"]
+        assert [pu["name"] for pu in m._held_offline("ht", set())] == ["Hot"]
+
+    def test_with_no_online_set_the_bus_is_asked(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path)
+        monkeypatch.setattr(m, "_uid_online_now", lambda uid: uid == B)
+        assert [pu["name"] for pu in m._held_offline("ams")] == ["One"]
+
+    def test_no_pool(self, tmp_path):
+        m = self._master(tmp_path)
+        m._pool_units = None
+        assert m._held_offline("ams", set()) == []
+
+
+class TestAfcBridgeBoxReplaceCandidates:
+    def test_offline_long_enough(self, tmp_path):
+        m = TestAfcBridgeBoxHeldOffline._master(tmp_path)
+        m.release_grace = 30.0
+        m._missing_since = {A: 100.0, B: 80.0}
+        # BBBB has been offline for 30s, AAAA for 10s; HHHH was never seen missing.
+        assert [pu["name"] for pu in m._replace_candidates("ams", 110.0, set())] == ["Two"]
+        assert m._replace_candidates("ht", 110.0, set()) == []
+
+
+class TestAfcBridgeBoxBayLoaded:
+    def test_a_bound_bays_toolhead_lanes(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        lane = types.SimpleNamespace(name="lane24")
+        monkeypatch.setattr(m, "_toolhead_lanes", lambda uid: [lane] if uid == A else [])
+        assert m._bay_loaded({"bound": A, "lanes": ["lane99"]}) == ["lane24"]
+
+    def test_an_unbound_bays_lanes_afc_or_the_lane_records_loaded(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.afc.tools = {"extruder": types.SimpleNamespace(lane_loaded="lane25")}
+        m.printer._objects["AFC_lane lane26"] = types.SimpleNamespace(tool_loaded=True)
+        m.printer._objects["AFC_lane lane27"] = types.SimpleNamespace(tool_loaded=False)
+        pu = {"bound": None, "lanes": ["lane24", "lane25", "lane26", "lane27"]}
+        assert m._bay_loaded(pu) == ["lane25", "lane26"]
+
+    def test_no_afc(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer._afc = None
+        m.printer._objects["AFC_lane lane26"] = types.SimpleNamespace(tool_loaded=True)
+        assert m._bay_loaded({"lanes": ["lane25", "lane26"]}) == ["lane26"]
+
+
+class TestAfcBridgeBoxClearBayToolhead:
+    def test_every_record_of_a_loaded_lane_is_cleared_and_saved(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        afc = m.printer.afc
+        ext = types.SimpleNamespace(lane_loaded="lane25")
+        other = types.SimpleNamespace(lane_loaded="lane9")
+        afc.tools = {"extruder": ext, "extruder1": other}
+        lane26 = types.SimpleNamespace(tool_loaded=True, loaded_to_hub=True)
+        lane27 = types.SimpleNamespace(tool_loaded=False, loaded_to_hub=True)
+        m.printer._objects["AFC_lane lane26"] = lane26
+        m.printer._objects["AFC_lane lane27"] = lane27
+        saves = afc.save_vars.call_count
+        assert m._clear_bay_toolhead({"lanes": ["lane25", "lane26", "lane27"]}) == [
+            "lane25", "lane26"]
+        assert (ext.lane_loaded, other.lane_loaded) == (None, "lane9")
+        assert (lane26.tool_loaded, lane26.loaded_to_hub) == (False, False)
+        assert (lane27.tool_loaded, lane27.loaded_to_hub) == (False, True)
+        assert afc.save_vars.call_count == saves + 1
+
+    def test_nothing_loaded_saves_nothing(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        saves = m.printer.afc.save_vars.call_count
+        assert m._clear_bay_toolhead({"lanes": ["lane90"]}) == []
+        assert m.printer.afc.save_vars.call_count == saves
+
+    def test_with_no_afc_the_lane_is_still_cleared(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer._afc = None
+        lane = types.SimpleNamespace(tool_loaded=True, loaded_to_hub=True)
+        m.printer._objects["AFC_lane lane26"] = lane
+        assert m._clear_bay_toolhead({"lanes": ["lane26"]}) == ["lane26"]
+        assert lane.tool_loaded is False
+
+    def test_a_save_that_fails_still_answers(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        m.printer.afc.tools = {"extruder": types.SimpleNamespace(lane_loaded="lane25")}
+
+        def broken() -> None:
+            raise RuntimeError("disk")
+
+        monkeypatch.setattr(m.printer.afc, "save_vars", broken)
+        assert m._clear_bay_toolhead({"lanes": ["lane25"]}) == ["lane25"]
+
+
+class TestAfcBridgeBoxTrackAbsence:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path) -> afcBridgeBox:
+        """:return afcBridgeBox: a master holding bays for AAAA and BBBB"""
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [{"uid": A}, {"uid": B}, {"uid": None}]
+        m.release_settle = 10.0
+        return m
+
+    def test_a_bus_that_is_down_or_silent_forgets_every_absence(self, tmp_path):
+        m = self._master(tmp_path)
+        m._missing_since = {A: 1.0}
+        m._track_absence(50.0, FakeBridge(connected=False), set(), {0}, {})
+        assert m._missing_since == {}
+        m._missing_since = {A: 1.0}
+        m._track_absence(50.0, FakeBridge(), set(), set(), {})
+        assert m._missing_since == {}
+
+    def test_a_held_unit_missing_is_timed_from_when_it_went(self, tmp_path):
+        m = self._master(tmp_path)
+        m._missing_since = {A: 20.0, C: 5.0}
+        m._track_absence(50.0, FakeBridge(), set(), {0}, {})
+        assert m._missing_since == {A: 20.0, B: 50.0}
+
+    def test_a_unit_back_long_enough_is_no_longer_missing(self, tmp_path):
+        m = self._master(tmp_path)
+        m._missing_since = {A: 20.0, B: 20.0}
+        m._track_absence(50.0, FakeBridge(), {A, B}, {0, 1}, {A: 40.0, B: 45.0})
+        # AAAA has answered for 10s, BBBB for 5s.
+        assert m._missing_since == {B: 20.0}
+
+
+class TestAfcBridgeBoxPromptReplaceUnit:
+    INTRO = ("Replace a unit that is offline: the new one takes its bay and lanes now, and the "
+             "old one is forgotten (its learned values and saved lane records, spools "
+             "included, are erased).")
+
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                bays: Sequence[Tuple[Dict[str, Any], List[str]]], fam: Optional[str] = "ams",
+                printing: bool = False) -> Tuple[afcBridgeBox, List[Tuple[Any, ...]]]:
+        """
+        :param bays: the candidate bays, each with the lanes AFC records as loaded on it
+        :return tuple: a master whose helpers answer that, and the popups it opened
+        """
+        m = _bbx_restart(tmp_path)
+        loaded = {pu["name"]: names for pu, names in bays}
+        popups: List[Tuple[Any, ...]] = []
+        monkeypatch.setattr(m, "_family_of_uid", lambda uid: fam)
+        monkeypatch.setattr(m, "_replace_candidates", lambda f, now: [pu for pu, _l in bays])
+        monkeypatch.setattr(m, "_bay_loaded", lambda pu: loaded[pu["name"]])
+        monkeypatch.setattr(m, "_is_printing", lambda: printing)
+        monkeypatch.setattr(m, "_unset_hint", lambda lanes: "UNSET")
+        monkeypatch.setattr(m, "_prompt", lambda title, lines, buttons, timeout: popups.append(
+            (title, lines, buttons, timeout)))
+        m._missing_since = {A: 70.0, B: -200.0}
+        m._unbayed = {}
+        return m, popups
+
+    @staticmethod
+    def _bay(name: str, uid: str, lane: int, bound: Optional[str] = None) -> Dict[str, Any]:
+        return {"name": name, "uid": uid, "bound": bound,
+                "lanes": [f"lane{lane + i}" for i in range(4)]}
+
+    def test_a_uid_of_no_known_family_opens_nothing(self, tmp_path, monkeypatch):
+        m, popups = self._master(tmp_path, monkeypatch, [(self._bay("One", A, 24), [])],
+                                 fam=None)
+        assert m._prompt_replace_unit(E, 100.0) is False
+        assert popups == []
+
+    def test_no_candidate_opens_nothing(self, tmp_path, monkeypatch):
+        m, popups = self._master(tmp_path, monkeypatch, [])
+        assert m._prompt_replace_unit(E, 100.0) is False
+        assert popups == []
+
+    def test_an_automatic_offer_with_no_bay_to_replace_now_opens_nothing(self, tmp_path,
+                                                                         monkeypatch):
+        m, popups = self._master(tmp_path, monkeypatch,
+                                 [(self._bay("One", A, 24), ["lane24"])])
+        assert m._prompt_replace_unit(E, 100.0, auto=True) is False
+        assert popups == []
+
+    def test_each_offline_bay_with_why_a_loaded_one_has_no_button(self, tmp_path,
+                                                                 monkeypatch):
+        bays = [(self._bay("One", A, 24), []),
+                (self._bay("Two", B, 28, bound=B), ["lane28"]),
+                (self._bay("Three", C, 32), ["lane32", "lane33"])]
+        m, popups = self._master(tmp_path, monkeypatch, bays)
+        assert m._prompt_replace_unit(E, 100.0, timeout=30.0) is True
+        force = "AFC_BRIDGEBOX_REPLACE CHAIN=chain1 UID=EEEE OLD={} FORCE=1"
+        assert popups == [(
+            "No free bay for new AMS",
+            ["UID EEEE has no free bay: every AMS bay is taken.", self.INTRO,
+             "One: AAAA, lane24-lane27, offline 30s",
+             "Two: BBBB, lane28-lane31, offline 5 min -- AFC records lane28 as loaded to the "
+             f"toolhead: unload it (UNSET if the filament is already out), or "
+             f"{force.format(B)} clears it",
+             "Three: CCCC, lane32-lane35, offline 0s -- AFC records lane32, lane33 as loaded "
+             "to the toolhead: plug CCCC back in and unload it, or take the filament out by "
+             f"hand and {force.format(C)} clears the record",
+             "Dismiss leaves it waiting; AFC_BRIDGEBOX_REPLACE CHAIN=chain1 UID=EEEE opens "
+             "this again."],
+            [("Replace One", "AFC_BRIDGEBOX_REPLACE CHAIN=chain1 UID=EEEE OLD=AAAA", "error")],
+            30.0)]
+
+    def test_in_a_print_a_loaded_bay_waits_for_its_end(self, tmp_path, monkeypatch):
+        m, popups = self._master(tmp_path, monkeypatch,
+                                 [(self._bay("Two", B, 28, bound=B), ["lane28"])],
+                                 fam="ht", printing=True)
+        m._unbayed = {E: ""}
+        assert m._prompt_replace_unit(E, 100.0) is True
+        title, lines, buttons, timeout = popups[0]
+        assert (title, buttons, timeout) == ("No bay for AMS HT EEEE", [], 45.0)
+        assert lines[0] == "UID EEEE is recorded but has no bay: every AMS HT bay is taken."
+        assert lines[2] == (
+            "Two: BBBB, lane28-lane31, offline 5 min -- AFC records lane28 as loaded to the "
+            "toolhead, and a print is active: replace it once the print ends")
+
+    def test_a_recorded_unit_whose_saved_bay_is_past_the_four(self, tmp_path, monkeypatch):
+        m, popups = self._master(tmp_path, monkeypatch, [(self._bay("One", A, 24), [])])
+        m._unbayed = {E: "Bambu_AMS_5"}
+        m._prompt_replace_unit(E, 100.0)
+        assert popups[0][0] == "No bay for AMS EEEE"
+        assert popups[0][1][0] == (
+            "UID EEEE is recorded but has no bay: every AMS bay is taken. A Bambu bus addresses "
+            "at most 4 AMS, and its saved bay Bambu_AMS_5 is not one of the 4 AMS bays.")
+
+    def test_at_most_eight_buttons(self, tmp_path, monkeypatch):
+        bays = [(self._bay(f"B{n}", f"{n:04d}", 24 + 4 * n), []) for n in range(10)]
+        m, popups = self._master(tmp_path, monkeypatch, bays)
+        m._prompt_replace_unit(E, 100.0)
+        assert [label for label, _cmd, _style in popups[0][2]] == [
+            f"Replace B{n}" for n in range(8)]
+        assert len(popups[0][1]) == 13
+
+
+class TestAfcBridgeBoxNoCandidateText:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                bays: Sequence[Tuple[Dict[str, Any], List[str]]], printing: bool = False,
+                settled: bool = True) -> afcBridgeBox:
+        """:return afcBridgeBox: a master whose helpers answer with these held bays"""
+        m = _bbx_restart(tmp_path)
+        loaded = {pu["name"]: names for pu, names in bays}
+        monkeypatch.setattr(m, "_held_offline", lambda family: [pu for pu, _l in bays])
+        monkeypatch.setattr(m, "_bay_loaded", lambda pu: loaded[pu["name"]])
+        monkeypatch.setattr(m, "_is_printing", lambda: printing)
+        monkeypatch.setattr(m, "_prep_settled", lambda: settled)
+        monkeypatch.setattr(m, "_unset_hint", lambda lanes: "UNSET")
+        m._missing_since = {A: 90.0}
+        m.release_grace = 60.0
+        return m
+
+    def test_no_bay_held_for_an_offline_unit(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, [])
+        assert m._no_candidate_text(E, "ht", 100.0) == (
+            "no HT bay is held for a unit that is offline, so EEEE has none to take over -- "
+            "unplug the unit it replaces, or AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=<its uid> "
+            "frees that unit's bay now.")
+
+    def test_each_bay_says_what_it_waits_for(self, tmp_path, monkeypatch):
+        bays = [({"name": "One", "uid": A, "bound": None}, []),
+                ({"name": "Two", "uid": B, "bound": B}, ["lane28"]),
+                ({"name": "Three", "uid": C, "bound": None}, ["lane32"])]
+        m = self._master(tmp_path, monkeypatch, bays)
+        force = "AFC_BRIDGEBOX_REPLACE CHAIN=chain1 UID=EEEE OLD={} FORCE=1"
+        assert m._no_candidate_text(E, "ams", 100.0) == (
+            f"no AMS bay is held for a unit offline 60s or longer: One (AAAA, offline 10s) -- "
+            f"{force.format('One')} skips the wait; Two (BBBB, no absence counted) -- AFC "
+            f"records lane28 as loaded to the toolhead: unload it (UNSET if the filament is "
+            f"already out), or {force.format('Two')} clears it and skips the wait; Three "
+            f"(CCCC, no absence counted) -- AFC records lane32 as loaded to the toolhead: plug "
+            f"CCCC back in and unload it, or take the filament out by hand and "
+            f"{force.format('Three')} clears the record and skips the wait.")
+
+    def test_a_print_or_no_prep_comes_first(self, tmp_path, monkeypatch):
+        bays = [({"name": "Two", "uid": B, "bound": B}, ["lane28"])]
+        m = self._master(tmp_path, monkeypatch, bays, printing=True, settled=False)
+        assert m._no_candidate_text(E, "ams", 100.0) == (
+            "no AMS bay is held for a unit offline 60s or longer: Two (BBBB, no absence "
+            "counted) -- a print is active: run this again once it ends.")
+        m = self._master(tmp_path, monkeypatch, bays, settled=False)
+        assert m._no_candidate_text(E, "ams", 100.0) == (
+            "no AMS bay is held for a unit offline 60s or longer: Two (BBBB, no absence "
+            "counted) -- PREP has not run yet: run this again once it has.")
+
+
+class TestAfcBridgeBoxReplaceText:
+    def test_one_bay(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._replace_text(E, [{"name": "Alpha"}]) == (
+            " AFC_BRIDGEBOX_REPLACE CHAIN=chain1 UID=EEEE OLD=Alpha does both in one step.")
+
+    def test_several_bays_with_ht_bays_only(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.pool_ams, m.pool_ht = 0, 2
+        assert m._replace_text(E, [{"name": "Alpha"}, {"name": "Bravo"}]) == (
+            " AFC_BRIDGEBOX_REPLACE CHAIN=chain1 UID=EEEE OLD=<that unit's bay> does both in "
+            "one step.")
+
+    def test_no_bay_a_listed_roster_or_no_pool_says_nothing(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._replace_text(E, []) == ""
+        m.pool_ams, m.pool_ht = 0, 0
+        assert m._replace_text(E, [{"name": "Alpha"}]) == ""
+        m = _bbx_restart(tmp_path / "listed", roster=f"boxed:{A}")
+        assert m._roster_source == "option"
+        assert m._replace_text(E, [{"name": "Alpha"}]) == ""
+
+
+class TestAfcBridgeBoxToolheadLanes:
+    def test_the_registered_lanes_of_the_bound_bay_afc_records_loaded(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        objs = m.printer._objects
+        lanes = {n: types.SimpleNamespace(name=f"lane{n}", unassigned=u, tool_loaded=t)
+                 for n, u, t in ((25, True, True), (26, False, True), (27, False, False))}
+        for n, lane in lanes.items():
+            objs[f"AFC_lane lane{n}"] = lane
+        m._pool_units = [{"bound": B, "lanes": ["lane26"]},
+                         {"bound": A, "lanes": ["lane90", "lane25", "lane26", "lane27"]}]
+        assert m._toolhead_lanes("aaaa") == [lanes[26]]
+
+    def test_no_bay_bound_to_the_uid(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [{"bound": B, "lanes": ["lane26"]}]
+        assert m._toolhead_lanes(A) == []
+
+
+class TestAfcBridgeBoxRefuseToolheadRelease:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, held: List[str],
+                printing: bool = False) -> afcBridgeBox:
+        """:return afcBridgeBox: a master whose AAAA bay holds ``held`` in the toolhead"""
+        m = _bbx_restart(tmp_path)
+        lanes = [types.SimpleNamespace(name=n) for n in held]
+        monkeypatch.setattr(m, "_toolhead_lanes", lambda uid: lanes)
+        monkeypatch.setattr(m, "_unset_hint", lambda names: f"UNSET {names}")
+        monkeypatch.setattr(m, "_is_printing", lambda: printing)
+        return m
+
+    def test_a_loaded_lane_refuses(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24", "lane25"])
+        with pytest.raises(CommandError) as err:
+            m._refuse_toolhead_release(FakeGcmd({}), "UNASSIGN", A)
+        assert str(err.value) == (
+            "UNASSIGN: AFC records lane24, lane25 on AAAA as loaded to the toolhead -- unload "
+            "it first (UNSET ['lane24', 'lane25'] if the filament is already out), or FORCE=1 "
+            "to clear it from the toolhead and release anyway")
+
+    def test_in_a_print_it_says_force_pulls_the_lane(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24"], printing=True)
+        with pytest.raises(CommandError) as err:
+            m._refuse_toolhead_release(FakeGcmd({}), "UNASSIGN", A)
+        assert str(err.value).endswith(
+            "release anyway (a print is active, and FORCE=1 also pulls the lane out from under "
+            "it)")
+
+    def test_force_or_nothing_loaded_lets_it_through(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24"])
+        assert m._refuse_toolhead_release(FakeGcmd({"FORCE": 1}), "UNASSIGN", A) is None
+        m = self._master(tmp_path, monkeypatch, [])
+        assert m._refuse_toolhead_release(FakeGcmd({}), "UNASSIGN", A) is None
+
+
+class TestAfcBridgeBoxUnsetHint:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, tools: Dict[str, Optional[str]],
+                current: Optional[str]) -> afcBridgeBox:
+        """:return afcBridgeBox: a master whose AFC has these tools, ``current`` active"""
+        m = _bbx_restart(tmp_path)
+        afc = m.printer.afc
+        afc.tools = {n: types.SimpleNamespace(lane_loaded=ln) for n, ln in tools.items()}
+        afc.function.get_current_extruder = lambda: current
+        return m
+
+    def test_the_active_tool_holds_the_lane(self, tmp_path):
+        m = self._master(tmp_path, {"extruder": "lane24", "extruder1": None}, "extruder")
+        assert m._unset_hint(["lane24"]) == "UNSET_LANE_LOADED"
+
+    def test_another_tool_holds_it(self, tmp_path):
+        m = self._master(tmp_path, {"extruder": None, "extruder1": "lane24",
+                                    "extruder2": "lane25"}, "extruder")
+        assert m._unset_hint(["lane24", "lane25"]) == (
+            "UNSET_LANE_LOADED with extruder1 and extruder2 as the active tool")
+
+    def test_one_tool_with_no_active_one(self, tmp_path):
+        m = self._master(tmp_path, {"extruder": "lane24"}, None)
+        assert m._unset_hint(["lane24"]) == "UNSET_LANE_LOADED"
+
+    def test_several_tools_with_none_active(self, tmp_path):
+        m = self._master(tmp_path, {"extruder": "lane24", "extruder1": None}, None)
+        assert m._unset_hint(["lane24"]) == (
+            "UNSET_LANE_LOADED with extruder as the active tool")
+
+    def test_no_afc(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer._afc = None
+        assert m._unset_hint(["lane24"]) == "UNSET_LANE_LOADED"
+
+
+class TestAfcBridgeBoxUnclaimedLoadedText:
+    def test_the_refusal(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._unclaimed_loaded_text("FORGET", "Alpha", A, ["lane24", "lane25"],
+                                        "forgets it") == (
+            "FORGET: AFC records lane24, lane25 on Alpha as loaded to the toolhead, from "
+            "AAAA. While Alpha is unclaimed its lanes are not registered, so no unload or "
+            "UNSET_LANE_LOADED reaches them -- plug AAAA back in and unload it, or take the "
+            "filament out by hand and FORCE=1 clears the record and forgets it")
+
+
+class TestAfcBridgeBoxRefuseUnclaimedRelease:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, loaded: List[str],
+                settled: bool = True) -> afcBridgeBox:
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_bay_loaded", lambda pu: loaded)
+        monkeypatch.setattr(m, "_prep_settled", lambda: settled)
+        return m
+
+    PU = {"name": "Alpha", "uid": "aaaa"}
+
+    def test_force_answers_the_loaded_lanes(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24"], settled=False)
+        assert m._refuse_unclaimed_release(FakeGcmd({"FORCE": 1}), "FORGET", self.PU,
+                                           "forgets it") == ["lane24"]
+
+    def test_before_prep_it_refuses(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, [], settled=False)
+        with pytest.raises(CommandError) as err:
+            m._refuse_unclaimed_release(FakeGcmd({}), "FORGET", self.PU, "forgets it")
+        assert str(err.value) == (
+            "FORGET: PREP has not run yet, so which lane AFC records as loaded to the toolhead "
+            "is not known -- run this again once it has")
+
+    def test_a_loaded_lane_refuses(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24"])
+        with pytest.raises(CommandError) as err:
+            m._refuse_unclaimed_release(FakeGcmd({}), "FORGET", self.PU, "forgets it")
+        assert str(err.value) == m._unclaimed_loaded_text("FORGET", "Alpha", A, ["lane24"],
+                                                          "forgets it")
+        assert str(err.value).startswith("FORGET: AFC records lane24 on Alpha as loaded")
+
+    def test_nothing_loaded_answers_none(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, [])
+        assert m._refuse_unclaimed_release(FakeGcmd({}), "FORGET", self.PU, "x") == []
+
+
+class TestAfcBridgeBoxLoadedClause:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                loaded: List[str]) -> afcBridgeBox:
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_bay_loaded", lambda pu: loaded)
+        monkeypatch.setattr(m, "_unset_hint", lambda lanes: "UNSET")
+        return m
+
+    def test_no_bay_or_nothing_loaded(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24"])
+        assert m._loaded_clause(None) == ""
+        m = self._master(tmp_path, monkeypatch, [])
+        assert m._loaded_clause({"bound": A}) == ""
+
+    def test_a_bound_bay(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24", "lane25"])
+        assert m._loaded_clause({"bound": A}) == (
+            " (AFC records lane24, lane25 as loaded to the toolhead: unload it first, UNSET if "
+            "the filament is already out)")
+
+    def test_an_unclaimed_bay(self, tmp_path, monkeypatch):
+        m = self._master(tmp_path, monkeypatch, ["lane24"])
+        assert m._loaded_clause({"bound": None}) == (
+            " (AFC records lane24 as loaded to the toolhead: plug it back in and unload it, or "
+            "take the filament out by hand and add FORCE=1, which clears the record)")
+
+
+class TestAfcBridgeBoxNewAmsWithNoBay:
+    def test_an_ams_with_four_ahead_of_it_and_no_bay(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        four = [("W", A), ("X", B), ("Y", C), ("Z", D)]
+        monkeypatch.setattr(m, "_bay_of_uid", lambda u: {"name": "Bay"} if u == G else None)
+        monkeypatch.setattr(m, "_ams_ahead", lambda u: four if u == E else four[:3])
+        entries = [f"ht:{H}", f"boxed:{G}", f"boxed:{E}", "boxed:ffff"]
+        assert m._new_ams_with_no_bay(entries) == {f"boxed:{E}": four}
+
+
+class TestAfcBridgeBoxTellNoBay:
+    def test_each_new_ams_is_told_once(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        _p3_quiet(m)
+        monkeypatch.setattr(m, "_all_ams_bays_held",
+                            lambda u, ahead, live: f"held {u} {len(ahead)} {live}")
+        m._no_bay_told = {G}
+        m._tell_no_bay({f"boxed:{G}": [], "boxed:eeee": [("W", A)]})
+        assert m._no_bay_told == {G, E}
+        assert _p3_log(m) == [("info", "chain1: NEW AMS on the chain: boxed:eeee -- "
+                                       "recorded, but it has no bay: held EEEE 1 True")]
+
+
+class TestAfcBridgeBoxSaveRefusal:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path) -> afcBridgeBox:
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}, ht:{H}")
+        m._pool_units = [{"name": "Alpha", "family": "ams"}, {"name": "Bravo", "family": "ams"},
+                         {"name": "Hot", "family": "ht"}]
+        return m
+
+    def test_a_unit_saved_on_another_bay(self, tmp_path):
+        m = self._master(tmp_path)
+        m._name_map = {A: "Bravo"}
+        assert m._save_refusal(m._pool_units[0], A) == (
+            "elsewhere", "AAAA is on Alpha this session, not on Bravo, the bay it is saved on; "
+            "it comes back to Bravo after a restart.", False)
+
+    def test_a_unit_saved_on_a_bay_that_is_gone_is_judged_on_this_one(self, tmp_path):
+        m = self._master(tmp_path)
+        m._name_map = {A: "Gone"}
+        assert m._save_refusal(m._pool_units[0], A) is None
+
+    def test_a_unit_of_the_other_family(self, tmp_path):
+        m = self._master(tmp_path)
+        m._name_map = {}
+        assert m._save_refusal(m._pool_units[0], H) == (
+            "family", "HHHH is recorded as ht but is on AMS bay Alpha; not saving it. "
+            "AFC_BRIDGEBOX_UNASSIGN CHAIN=chain1 UID=HHHH FORCE=1 re-homes it.", True)
+
+    def test_a_bay_saved_for_another_unit(self, tmp_path):
+        m = self._master(tmp_path)
+        m._name_map = {B: "Alpha"}
+        assert m._save_refusal(m._pool_units[0], E, {B}) == (
+            "holder", "Alpha is saved for BBBB, so EEEE is not saved on it. "
+            "AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=BBBB or AFC_BRIDGEBOX_UNASSIGN CHAIN=chain1 "
+            "UID=BBBB, or AFC_BRIDGEBOX_ASSIGN CHAIN=chain1 UID=EEEE NAME=<other bay> moves "
+            "EEEE to another bay.", True)
+
+    def test_an_unknown_unit_takes_the_bays_family_and_saves(self, tmp_path):
+        m = self._master(tmp_path)
+        m._name_map = {E: "Hot"}
+        assert m._save_refusal(m._pool_units[2], E, set()) is None
+
+
+class TestAfcBridgeBoxBayRecords:
+    def test_the_saved_records_of_the_bays_registered_lanes(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        rec = {"map": "T24", "spool_id": 5}
+
+        class _Lane:
+            unassigned = False
+
+            def __init__(self, status: Any) -> None:
+                self.status = status
+
+            def get_status(self, save_to_file: bool = False) -> Any:
+                assert save_to_file is True
+                if isinstance(self.status, Exception):
+                    raise self.status
+                return self.status
+
+        objs = m.printer._objects
+        objs["AFC_lane lane24"] = _Lane(rec)
+        objs["AFC_lane lane25"] = _Lane({})
+        objs["AFC_lane lane26"] = _Lane(RuntimeError("broken"))
+        objs["AFC_lane lane27"] = types.SimpleNamespace(unassigned=True)
+        objs["AFC_lane lane28"] = _Lane("junk")
+        got = m._bay_records({"lanes": ["lane24", "lane25", "lane26", "lane27", "lane28",
+                                        "lane90"]})
+        assert got == {"lane24": {"map": "T24", "spool_id": 5}}
+        got["lane24"]["map"] = "T1"
+        assert rec["map"] == "T24"
+
+
+class TestAfcBridgeBoxLastBay:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path) -> afcBridgeBox:
+        m = _bbx_restart(tmp_path)
+        m._bay_owner = {"One": A, "Two": A, "Hot": A, "Four": B}
+        m._pool_units = [{"name": "One", "bound": A, "uid": A, "family": "ams"},
+                         {"name": "Two", "bound": None, "uid": B, "family": "ams"},
+                         {"name": "Hot", "bound": None, "uid": None, "family": "ht"},
+                         {"name": "Four", "bound": None, "uid": None, "family": "ams"},
+                         {"name": "Five", "bound": None, "uid": None, "family": "ams"}]
+        return m
+
+    def test_the_free_bay_the_uid_last_owned(self, tmp_path):
+        m = self._master(tmp_path)
+        assert m._last_bay("aaaa")["name"] == "Hot"
+        assert m._last_bay(B)["name"] == "Four"
+
+    def test_of_a_family(self, tmp_path):
+        m = self._master(tmp_path)
+        assert m._last_bay(A, "ams") is None
+        assert m._last_bay(A, "ht")["name"] == "Hot"
+
+    def test_no_pool(self, tmp_path):
+        m = self._master(tmp_path)
+        m._pool_units = None
+        assert m._last_bay(A) is None
+
+
+class TestAfcBridgeBoxSensorKeys:
+    def test_the_sensor_a_bay_gets(self):
+        assert afcBridgeBox._sensor_keys("Alpha") == {
+            "sensor_type": "aht2x", "bambu_unit": "Alpha", "min_temp": 0, "max_temp": 90}
+
+
+class TestAfcBridgeBoxAddLiveSensor:
+    def test_the_sensor_is_built_started_and_listed(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        _p3_quiet(m)
+        started: List[str] = []
+        m.printer._objects["aht10 Alpha"] = types.SimpleNamespace(
+            start=lambda: started.append("Alpha"))
+        settings = {"temperature_sensor alpha": {"old": 1}}
+        m.printer._objects["configfile"] = types.SimpleNamespace(
+            validate=types.SimpleNamespace(status_settings=settings))
+        m._add_live_sensor("Alpha")
+        name, config = m.printer.loaded[-1]
+        assert name == "temperature_sensor Alpha"
+        assert dict(config.fileconfig.items(name)) == {
+            "sensor_type": "aht2x", "bambu_unit": "Alpha", "min_temp": "0", "max_temp": "90"}
+        assert started == ["Alpha"]
+        assert settings == {"temperature_sensor alpha": {
+            "old": 1, "sensor_type": "aht2x", "bambu_unit": "Alpha", "min_temp": 0,
+            "max_temp": 90}}
+        assert _p3_log(m) == []
+
+    def test_a_sensor_that_does_not_start_and_no_settings_to_list_in(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer._objects["aht10 Alpha"] = types.SimpleNamespace(start=None)
+        m.printer._objects["configfile"] = types.SimpleNamespace(validate=None)
+        m._add_live_sensor("Alpha")
+        assert m.printer.loaded[-1][0] == "temperature_sensor Alpha"
+
+    def test_an_existing_sensor_is_left(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer._objects["temperature_sensor Alpha"] = object()
+        loaded = list(m.printer.loaded)
+        m._add_live_sensor("Alpha")
+        assert m.printer.loaded == loaded
+
+    def test_a_sensor_that_cannot_be_built_is_warned_of(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        _p3_quiet(m)
+
+        def refuse(config: Any, name: str) -> Any:
+            raise RuntimeError("no aht2x")
+
+        monkeypatch.setattr(m.printer, "load_object", refuse)
+        m._add_live_sensor("Alpha")
+        assert _p3_log(m) == [("warning", "chain1: no temperature sensor for Alpha "
+                                          "(no aht2x)")]
+
+
+class TestAfcBridgeBoxClaimMapPlans:
+    def test_each_lane_gets_its_saved_map_or_none(self):
+        lanes = [types.SimpleNamespace(name=n) for n in
+                 ("lane24", "lane25", "lane26", "lane27", "lane28")]
+        held = {"lane24": {"map": "T3, T4", "current_map": "T4"},
+                "lane25": {"map": "T5", "current_map": "T9"},
+                "lane26": {"map": ""},
+                "lane28": {"map": ",,"}}
+        assert afcBridgeBox._claim_map_plans(lanes, held) == {
+            "lane24": ("T3, T4", "T4"), "lane25": ("T5", "T5"), "lane26": None,
+            "lane27": None}
+
+
+class TestAfcBridgeBoxRestartRoster:
+    def test_with_roster_set_its_entries(self, tmp_path):
+        m = _bbx_restart(tmp_path, roster=f"boxed:{A}, ht:{H}")
+        assert m._restart_roster() == [("boxed", A), ("ht", H)]
+
+    def test_otherwise_the_recorded_entries(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({SEC: {"roster": f" BOXED :aaaa, ht:, bad, ht:{H}"}})
+        assert m._restart_roster() == [("boxed", A), ("ht", H)]
+
+
+class TestAfcBridgeBoxAmsAhead:
+    def test_the_ams_that_take_the_four_bays_before_the_uid(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        roster = [("boxed", A), ("ht", H), ("boxed", B), ("boxed", C), ("boxed", E),
+                  ("boxed", D), ("boxed", G)]
+        monkeypatch.setattr(m, "_restart_roster", lambda: roster)
+        m._name_map = {D: "Delta", G: "Golf"}
+        m._lane_map = {D: (24, 4), G: (28, 4), C: (32, 4)}
+        # Named first, then mapped, then the rest listed ahead of EEEE, in roster order.
+        assert m._ams_ahead("eeee") == [("Delta", D), ("Golf", G), ("", C), ("", A)]
+
+    def test_a_uid_not_listed_is_behind_every_one(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_restart_roster", lambda: [("boxed", A), ("boxed", B)])
+        m._name_map, m._lane_map = {}, {}
+        assert m._ams_ahead(E) == [("", A), ("", B)]
+
+    def test_an_unmapped_ams_listed_after_the_uid_is_not_ahead(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_restart_roster",
+                            lambda: [("boxed", A), ("boxed", E), ("boxed", B)])
+        m._name_map, m._lane_map = {}, {}
+        assert m._ams_ahead(E) == [("", A)]
+
+
+class TestAfcBridgeBoxLoadedLaneMoved:
+    def test_a_lane_whose_number_changed_hands(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._lane_moves = {"lane24": {}}
+        assert (m.loaded_lane_moved("lane24"), m.loaded_lane_moved("lane25")) == (True, False)
+
+    def test_no_moves(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._lane_moves = None
+        assert m.loaded_lane_moved("lane24") is False
+
+
+class TestAfcBridgeBoxBayRecordsUid:
+    def test_the_uid_the_held_records_belong_to(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._held = {"Alpha": {"uid": "aaaa"}}
+        m._bay_owner = {"Alpha": B}
+        assert m.bay_records_uid("Alpha") == A
+
+    def test_else_the_bays_owner(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._held = {"Alpha": {"uid": None}}
+        m._bay_owner = {"Alpha": B}
+        assert m.bay_records_uid("Alpha") == B
+
+    def test_nobody(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._held = None
+        m._bay_owner = {}
+        assert m.bay_records_uid("Alpha") is None
+
+
+class TestAfcBridgeBoxMapClaimedLanes:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                plans: Dict[str, Tuple[List[str], str]], tools: List[Optional[str]],
+                stand_ins: Sequence[Any] = (),
+                failing: Sequence[str] = ()) -> Tuple[afcBridgeBox, List[str]]:
+        """
+        :param plans: lane -> the map its saved record plans
+        :param tools: the free T#s handed out in turn
+        :param failing: lanes whose T# registration fails
+        :return tuple: a quiet master, and the lanes whose T#s were registered
+        """
+        m = _bbx_restart(tmp_path)
+        _p3_quiet(m)
+        registered: List[str] = []
+
+        def assign(lane: Any, afc: Any) -> None:
+            if lane.name in failing:
+                raise RuntimeError("boom")
+            registered.append(lane.name)
+
+        monkeypatch.setattr(bb_module, "_plan_lane_map",
+                            lambda afc, lname, rec, warn, take: plans.get(lname, ([], "")))
+        monkeypatch.setattr(bb_module, "assign_pool_tcmd", assign)
+        monkeypatch.setattr(m, "_take_back_from_stand_ins",
+                            lambda afc, lanes, held: list(stand_ins))
+        free = iter(tools)
+        monkeypatch.setattr(m, "_next_tool", lambda afc: next(free))
+        return m, registered
+
+    @staticmethod
+    def _lane(name: str, maps: Sequence[str] = ()) -> Any:
+        return types.SimpleNamespace(name=name, map=list(maps), _map=["x"], current_map=None)
+
+    def test_planned_maps_are_set_and_unplanned_lanes_take_the_next_free_t(
+            self, tmp_path, monkeypatch):
+        m, registered = self._master(tmp_path, monkeypatch, {"lane24": (["T3", "T4"], "T4")},
+                                     ["T5", "T6"])
+        m._claim_plans = {"lane24": ("T3", "T3"), "lane25": None, "lane26": None}
+        lanes = [self._lane("lane24"), self._lane("lane25"), self._lane("lane26")]
+        held = {"lane26": {"map": "T9"}}
+        m._map_claimed_lanes(m.printer.afc, lanes, held)
+        assert [(ln.map, ln._map, ln.current_map) for ln in lanes] == [
+            (["T3", "T4"], [], "T4"), (["T5"], [], "T5"), (["T6"], [], "T6")]
+        assert registered == ["lane24", "lane25", "lane26"]
+        assert m._claim_plans == {}
+        # Only the lane whose saved T# was taken is told where it is now.
+        assert _p3_log(m) == [("warning", "chain1: lane26 is on T6 now")]
+
+    def test_no_free_t_leaves_the_lane_on_none(self, tmp_path, monkeypatch):
+        m, _registered = self._master(tmp_path, monkeypatch, {}, [None])
+        m._claim_plans = None
+        lane = self._lane("lane25")
+        m._map_claimed_lanes(m.printer.afc, [lane], {})
+        assert (lane.map, lane.current_map) == (["NONE"], "")
+        assert _p3_log(m) == [("warning", "chain1: lane25 has no T# -- T0-T98 are all held; "
+                                          "use SET_MAP")]
+
+    def test_a_registration_that_fails_is_warned_of(self, tmp_path, monkeypatch):
+        m, registered = self._master(tmp_path, monkeypatch, {"lane24": (["T3"], "T3")}, [],
+                                     failing=["lane24"])
+        lane = self._lane("lane24")
+        m._map_claimed_lanes(m.printer.afc, [lane], {})
+        assert lane.map == ["T3"]
+        assert registered == []
+        assert _p3_log(m) == [("warning", "chain1: TcmdAssign lane24 failed: boom")]
+
+    def test_a_stand_in_left_with_no_t_takes_the_next_free_one(self, tmp_path, monkeypatch):
+        bare, kept = self._lane("lane9", ["NONE"]), self._lane("lane8", ["T1"])
+        m, registered = self._master(tmp_path, monkeypatch, {}, ["T7", None],
+                                     stand_ins=[kept, bare])
+        m._map_claimed_lanes(m.printer.afc, [], {})
+        assert (bare.map, bare.current_map) == (["T7"], "T7")
+        assert (kept.map, kept.current_map) == (["T1"], None)
+        assert registered == ["lane9"]
+        none = self._lane("lane10", ["NONE"])
+        m, _registered = self._master(tmp_path, monkeypatch, {}, [None], stand_ins=[none])
+        m._map_claimed_lanes(m.printer.afc, [], {})
+        assert (none.map, none.current_map) == (["NONE"], "")
+
+
+class TestAfcBridgeBoxReservedTools:
+    def test_other_units_and_the_chains_own(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        m.printer._objects["AFC_Other x"] = _OtherHotSwapUnit({"T1"})
+        monkeypatch.setattr(m, "hotswap_held_tools", lambda: {"T2"})
+        assert m._reserved_tools() == {"T1", "T2"}
+
+
+class TestAfcBridgeBoxNextTool:
+    def test_the_lowest_tool_nothing_holds(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_reserved_tools", lambda: {"T0", "T1"})
+        afc = types.SimpleNamespace(lanes={}, tool_cmds={}, cmd_CHANGE_TOOL=None,
+                                    gcode=types.SimpleNamespace(ready_gcode_handlers={}))
+        assert m._next_tool(afc) == "T2"
+
+
+class TestAfcBridgeBoxFedExtruders:
+    @staticmethod
+    def _ext(name: str) -> Any:
+        return types.SimpleNamespace(name=name, lanes={})
+
+    @staticmethod
+    def _lane(name: str, unit: str, ext: Any, listed: bool = True,
+              unassigned: bool = False) -> Any:
+        lane = types.SimpleNamespace(name=name, unit=unit, extruder_obj=ext,
+                                     unassigned=unassigned)
+        if listed and ext is not None:
+            ext.lanes[name] = lane
+        return lane
+
+    def test_the_extruders_the_chains_registered_lanes_feed(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [{"name": "Alpha"}, {"name": "Bravo"}]
+        e0, e1, e2, e3 = (self._ext(f"e{n}") for n in range(4))
+        m.printer.afc.lanes = {
+            "l1": self._lane("l1", "Alpha", e0), "l2": self._lane("l2", "Bravo", e0),
+            "l3": self._lane("l3", "Turtle", e1), "l4": self._lane("l4", "Alpha", e2,
+                                                                  unassigned=True),
+            "l5": self._lane("l5", "Alpha", None), "l6": self._lane("l6", "Alpha", e3,
+                                                                  listed=False)}
+        assert m._fed_extruders() == [e0]
+
+    def test_with_a_switch_of_this_chain_its_extruders_too(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = [{"name": "Alpha"}]
+        e0, e1 = self._ext("extruder"), self._ext("extruder1")
+        m.printer.afc.lanes = {"l1": self._lane("l1", "Alpha", e0)}
+        objs = m.printer._objects
+        objs["AFC_extruder extruder"] = e0
+        objs["AFC_extruder extruder1"] = e1
+        objs["AFC_BridgeBox_switch Mine"] = types.SimpleNamespace(
+            chain=m, extruders=lambda: ["extruder1", "extruder9"])
+        objs["AFC_BridgeBox_switch Theirs"] = types.SimpleNamespace(
+            chain=object(), extruders=lambda: ["extruder2"])
+        assert m._fed_extruders() == [e0, e1]
+
+    def test_no_lane_feeds_any(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._pool_units = None
+        m.printer._objects["AFC_BridgeBox_switch Mine"] = types.SimpleNamespace(
+            chain=m, extruders=lambda: ["extruder1"])
+        assert m._fed_extruders() == []
+
+
+class TestAfcBridgeBoxU1Feeder:
+    @staticmethod
+    def _feeder(chans: List[int], status: Any) -> Any:
+        def get_status(eventtime: float) -> Dict[str, Any]:
+            if isinstance(status, Exception):
+                raise status
+            return status
+        return types.SimpleNamespace(filament_ch=chans, get_status=get_status)
+
+    def test_the_feeder_of_the_toolheads_index(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        feeder = self._feeder([0, 1], {"extruder1": {"state": "ok"}})
+        m.printer._objects["filament_feed left"] = self._feeder([2, 3], {})
+        m.printer._objects["filament_feed right"] = feeder
+        ext = types.SimpleNamespace(toolhead_extruder=types.SimpleNamespace(extruder_index=1))
+        assert m._u1_feeder(ext) == (feeder, 1, {"state": "ok"})
+
+    def test_the_index_from_the_extruders_name(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        feeder = self._feeder([3], {})
+        m.printer._objects["filament_feed left"] = feeder
+        ext = types.SimpleNamespace(th_extruder_name="extruder3")
+        assert m._u1_feeder(ext) == (feeder, 0, {})
+
+    def test_the_plain_extruder_is_index_zero(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        feeder = self._feeder([0], {"extruder0": None})
+        m.printer._objects["filament_feed left"] = feeder
+        assert m._u1_feeder(types.SimpleNamespace(th_extruder_name=None)) == (feeder, 0, {})
+        assert m._u1_feeder(types.SimpleNamespace(th_extruder_name="extruder_x")) == (
+            feeder, 0, {})
+
+    def test_no_feeder_or_one_that_fails(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        ext = types.SimpleNamespace(th_extruder_name="extruder1")
+        assert m._u1_feeder(ext) is None
+        m.printer._objects["filament_feed left"] = self._feeder([1], RuntimeError("gone"))
+        assert m._u1_feeder(ext) is None
+
+
+class TestAfcBridgeBoxRefineModels:
+    SNAP = {"uids": [A, B, H, C, "", D], "a2mask": 0b000010, "a2asks": [0, 0, 0, 15, 0, 3],
+            "htmask": 0b000100}
+
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+                told: Sequence[Any] = (), printing: bool = False) -> Tuple[afcBridgeBox,
+                                                                          List[Tuple[str, ...]]]:
+        m = _bbx_restart(tmp_path)
+        _p3_quiet(m)
+        applied: List[Tuple[str, ...]] = []
+
+        def live(uid: str, model: str, index: int) -> List[Any]:
+            applied.append((uid, model, index))
+            return list(told)
+
+        monkeypatch.setattr(m, "_apply_model_live", live)
+        monkeypatch.setattr(m, "_is_printing", lambda: printing)
+        return m, applied
+
+    def test_boxed_entries_the_bus_tells_apart_are_refined_and_recorded(self, tmp_path,
+                                                                      monkeypatch):
+        m, applied = self._master(tmp_path, monkeypatch)
+        entries = [f"boxed:{A}", f"boxed:{B}", f"boxed:{H}", f"boxed:{C}", f"lite:{D}",
+                   f"boxed:{E}"]
+        assert m._refine_models(self.SNAP, {3}, entries, SEC) == [
+            f"boxed:{A}", f"ams2:{B}", f"boxed:{H}", f"ams1:{C}", f"lite:{D}", f"boxed:{E}"]
+        assert applied == [(B, "ams2", 1), (C, "ams1", 3)]
+        assert m._state_get(SEC, "roster") == (
+            f"boxed:{A}, ams2:{B}, boxed:{H}, ams1:{C}, lite:{D}, boxed:{E}")
+        assert _p3_log(m) == [("debug", "chain1: generation confirmed by bus dialect (0x3702): "
+                                        "BBBB -> ams2, CCCC -> ams1 -- applied to the running "
+                                        "unit and recorded. Lanes and names do not move.")]
+
+    def test_an_ams_asked_too_little_offline_or_past_the_asks_stays_boxed(self, tmp_path,
+                                                                          monkeypatch):
+        m, applied = self._master(tmp_path, monkeypatch)
+        m._state_set({SEC: {"roster": "before"}})
+        snap = dict(self.SNAP, a2mask=0, a2asks=[0, 0, 0, 15])
+        entries = [f"boxed:{C}", f"boxed:{D}"]
+        assert m._refine_models(snap, {5}, entries, SEC) == entries
+        assert m._refine_models(snap, set(), entries, SEC) == entries
+        assert applied == []
+        assert m._state_get(SEC, "roster") == "before"
+        assert _p3_log(m) == []
+
+    def test_units_told_live_have_the_table_saved(self, tmp_path, monkeypatch):
+        sent: List[Any] = []
+        unit = types.SimpleNamespace(_bridge="bridge", _send_bindings=sent.append)
+        m, _applied = self._master(tmp_path, monkeypatch, told=[unit])
+        m._refine_models(self.SNAP, set(), [f"boxed:{B}"], SEC)
+        assert sent == ["bridge"]
+        assert _p3_log(m)[-1][1].endswith("Lanes and names do not move.")
+
+    def test_in_a_print_the_table_waits_in_ram(self, tmp_path, monkeypatch):
+        sent: List[Any] = []
+        unit = types.SimpleNamespace(_bridge="bridge", _send_bindings=sent.append)
+        m, _applied = self._master(tmp_path, monkeypatch, told=[unit], printing=True)
+        m._refine_models(self.SNAP, set(), [f"boxed:{B}"], SEC)
+        assert sent == []
+        assert _p3_log(m) == [("debug", "chain1: generation confirmed by bus dialect (0x3702): "
+                                        "BBBB -> ams2 -- applied to the running unit and "
+                                        "recorded. Lanes and names do not move. The bridge has "
+                                        "it in RAM and saves it at the next connect (no flash "
+                                        "write mid-print).")]
+
+    def test_a_save_that_fails_says_it_waits_in_ram(self, tmp_path, monkeypatch):
+        def broken(bridge: Any) -> None:
+            raise RuntimeError("gone")
+
+        unit = types.SimpleNamespace(_bridge="bridge", _send_bindings=broken)
+        m, _applied = self._master(tmp_path, monkeypatch, told=[unit])
+        m._refine_models(self.SNAP, set(), [f"boxed:{B}"], SEC)
+        assert _p3_log(m)[-1][1].endswith("(no flash write mid-print).")
+
+
+class TestAfcBridgeBoxHoldIdSave:
+    def test_outside_a_print_nothing_is_held(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_is_printing", lambda: False)
+        m._ids_held = None
+        assert m.hold_id_save(object()) is False
+        assert m._ids_held is None
+
+    def test_in_a_print_the_unit_is_held_and_said_once(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        _p3_quiet(m)
+        monkeypatch.setattr(m, "_is_printing", lambda: True)
+        m._ids_held = None
+        first, second = types.SimpleNamespace(name="Alpha"), types.SimpleNamespace(name="Bravo")
+        assert m.hold_id_save(first) is True
+        assert m.hold_id_save(second) is True
+        assert m._ids_held is second
+        assert _p3_log(m) == [("debug", "chain1: Alpha bound in the bridge's RAM; the table is "
+                                        "saved when the print ends (no flash write "
+                                        "mid-print).")]
+
+    def test_a_logger_that_fails_still_holds(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_is_printing", lambda: True)
+        m._ids_held = None
+
+        def broken(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("log")
+
+        monkeypatch.setattr(m.logger, "debug", broken)
+        unit = object()
+        assert m.hold_id_save(unit) is True
+        assert m._ids_held is unit
+
+
+class TestAfcBridgeBoxSaveHeldIds:
+    def test_after_the_print_the_held_table_is_saved(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_is_printing", lambda: False)
+        sent: List[Any] = []
+        m._ids_held = types.SimpleNamespace(_send_bindings=sent.append)
+        m._save_held_ids("bridge")
+        assert (sent, m._ids_held) == (["bridge"], None)
+
+    def test_in_a_print_or_with_nothing_held_nothing_is_sent(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_is_printing", lambda: True)
+        sent: List[Any] = []
+        unit = types.SimpleNamespace(_send_bindings=sent.append)
+        m._ids_held = unit
+        m._save_held_ids("bridge")
+        assert (sent, m._ids_held) == ([], unit)
+        m._ids_held = None
+        monkeypatch.setattr(m, "_is_printing", lambda: False)
+        m._save_held_ids("bridge")
+        assert sent == []
+
+    def test_a_save_that_fails_is_dropped(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "_is_printing", lambda: False)
+
+        def broken(bridge: Any) -> None:
+            raise RuntimeError("gone")
+
+        m._ids_held = types.SimpleNamespace(_send_bindings=broken)
+        m._save_held_ids("bridge")
+        assert m._ids_held is None
+
+
+class TestAfcBridgeBoxMayTell:
+    @staticmethod
+    def _unit(**kw: Any) -> Any:
+        return types.SimpleNamespace(**dict({"_bridge": "b", "_id_resolved": True,
+                                             "ams_index": 2}, **kw))
+
+    def test_a_unit_on_a_bridge_with_its_id(self):
+        assert afcBridgeBox._may_tell(self._unit()) is True
+        assert afcBridgeBox._may_tell(self._unit(), 2) is True
+
+    def test_another_index(self):
+        assert afcBridgeBox._may_tell(self._unit(), 3) is False
+
+    def test_no_bridge_or_no_id(self):
+        assert afcBridgeBox._may_tell(self._unit(_bridge=None)) is False
+        assert afcBridgeBox._may_tell(self._unit(_id_resolved=False)) is False
+
+
+class TestAfcBridgeBoxUnitOverride:
+    def test_the_units_own_section_then_its_models_then_the_chains(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._overrides = {"AFC_BambuAMS Alpha": {"a": "unit"},
+                        "model:ht": {"a": "model", "b": "model"}}
+        m._chain_defaults = {"a": "chain", "b": "chain", "c": "chain"}
+        obj = types.SimpleNamespace(name="Alpha")
+        assert [m._unit_override(obj, " HT ", k) for k in "abcd"] == [
+            "unit", "model", "chain", None]
+
+    def test_no_overrides(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._overrides = None
+        m._chain_defaults = None
+        assert m._unit_override(object(), "ht", "a") is None
+
+
+class TestAfcBridgeBoxApplyModelDryer:
+    @staticmethod
+    def _apply(tmp_path: pathlib.Path, model: str, dry_max: int = 0,
+               **override: str) -> Any:
+        m = _bbx_restart(tmp_path)
+        m.dry_max_temp = dry_max
+        m._overrides = {"AFC_BambuAMS Alpha": override}
+        obj = types.SimpleNamespace(name="Alpha")
+        m._apply_model_dryer(obj, model)
+        return obj
+
+    def test_a_heated_model_takes_its_ceiling_under_the_chains(self, tmp_path):
+        obj = self._apply(tmp_path, "ht", dry_max=70)
+        assert (obj.has_heater, obj.dry_max_temp) == (True, 70)
+
+    def test_an_unheated_model_keeps_its_own(self, tmp_path):
+        obj = self._apply(tmp_path, "lite", dry_max=50)
+        assert (obj.has_heater, obj.dry_max_temp) == (False, 65)
+
+    def test_an_unknown_model_is_an_ams1(self, tmp_path):
+        obj = self._apply(tmp_path, "x9")
+        assert (obj.has_heater, obj.dry_max_temp) == (False, 65)
+
+    @pytest.mark.parametrize("raw, heater", [("Yes", True), (" on ", True), ("1", True),
+                                             ("true", True), ("0", False), ("no", False)])
+    def test_the_heater_override(self, tmp_path, raw, heater):
+        assert self._apply(tmp_path, "ams2", heater=raw).has_heater is heater
+
+    def test_the_ceiling_override_within_the_hard_limits(self, tmp_path):
+        assert self._apply(tmp_path, "ams2", dry_max_temp=" 50 ").dry_max_temp == 50
+        assert self._apply(tmp_path, "ams2", dry_max_temp="200").dry_max_temp == 85
+        assert self._apply(tmp_path, "ams2", dry_max_temp="-4").dry_max_temp == 1
+
+    def test_a_ceiling_override_that_is_no_number_is_ignored(self, tmp_path):
+        assert self._apply(tmp_path, "ams2", dry_max_temp="hot").dry_max_temp == 65
+
+
+class TestAfcBridgeBoxApplyLearned:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, learned: Dict[str, str],
+                **override: str) -> afcBridgeBox:
+        """:return afcBridgeBox: a quiet master with AAAA's learned values and Alpha's overrides"""
+        m = _bbx_restart(tmp_path)
+        _p3_quiet(m)
+        m._state_set({f"{SEC} learned {A}": learned})
+        m._overrides = {"AFC_BambuAMS Alpha": override}
+        return m
+
+    @staticmethod
+    def _unit(fail: bool = False) -> Tuple[Any, List[Dict[str, float]]]:
+        got: List[Dict[str, float]] = []
+
+        def apply(values: Dict[str, float]) -> None:
+            got.append(values)
+            if fail:
+                raise RuntimeError("boom")
+
+        return types.SimpleNamespace(name="Alpha", apply_learned=apply), got
+
+    def test_a_setting_wins_and_what_was_learned_fills_the_rest(self, tmp_path):
+        m = self._master(tmp_path, {"afc_bowden_length": "1500",
+                                    "afc_unload_bowden_length": "900.50"},
+                         afc_bowden_length="1200")
+        obj, got = self._unit()
+        m._apply_learned(obj, A, "boxed")
+        assert got == [{"afc_bowden_length": 1200.0, "afc_unload_bowden_length": 900.5}]
+        assert _p3_log(m) == [("debug", "chain1: Alpha takes the afc_unload_bowden_length "
+                                        "900.5mm that UID AAAA learned.")]
+
+    def test_a_setting_that_is_no_length_gives_way_to_what_was_learned(self, tmp_path):
+        m = self._master(tmp_path, {"afc_bowden_length": "1500.0"}, afc_bowden_length="x")
+        obj, got = self._unit()
+        m._apply_learned(obj, A, "boxed")
+        assert got == [{"afc_bowden_length": 1500.0}]
+        assert _p3_log(m) == [("debug", "chain1: Alpha takes the afc_bowden_length 1500mm "
+                                        "that UID AAAA learned.")]
+
+    def test_nothing_learned_or_set_says_nothing(self, tmp_path):
+        m = self._master(tmp_path, {})
+        obj, got = self._unit()
+        m._apply_learned(obj, A, "boxed")
+        assert got == [{}]
+        assert _p3_log(m) == []
+
+    def test_a_unit_that_refuses_them_is_warned_of(self, tmp_path):
+        m = self._master(tmp_path, {"afc_bowden_length": "1500"})
+        obj, _got = self._unit(fail=True)
+        m._apply_learned(obj, A, "boxed")
+        assert _p3_log(m) == [("warning", "chain1: learned values for Alpha (UID AAAA) not "
+                                          "applied: boom")]
+
+    def test_a_unit_that_takes_no_learned_values(self, tmp_path):
+        m = self._master(tmp_path, {"afc_bowden_length": "1500"})
+        m._apply_learned(types.SimpleNamespace(name="Alpha"), A, "boxed")
+        assert _p3_log(m) == []
+
+
+class TestAfcBridgeBoxApplyModelMeasure:
+    @pytest.mark.parametrize("raw, measure", [(" Yes ", True), ("on", True), ("0", False),
+                                              ("false", False), (None, True)])
+    def test_the_setting_or_on_by_default(self, tmp_path, raw, measure):
+        m = _bbx_restart(tmp_path)
+        m._overrides = {"AFC_BambuAMS Alpha": {} if raw is None
+                        else {"measure_on_insert": raw}}
+        obj = types.SimpleNamespace(name="Alpha", measure_on_insert=not measure)
+        m._apply_model_measure(obj, "boxed")
+        assert obj.measure_on_insert is measure
+
+
+class TestAfcBridgeBoxApplyModelLive:
+    @staticmethod
+    def _unit(uid: str, resolved: bool = True, index: int = 1) -> Any:
+        sent: List[Tuple[Any, ...]] = []
+        return types.SimpleNamespace(
+            name=f"U{uid}", unit_uid=uid.lower(), _bridge="bridge", _id_resolved=resolved,
+            ams_index=index, sent=sent,
+            _send_unit_model=lambda bridge: sent.append(("model", bridge)),
+            _send_bindings=lambda bridge, only_uid, persist: sent.append(
+                ("bindings", bridge, only_uid, persist)))
+
+    def test_the_running_unit_takes_the_model_and_is_told(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        m.units = [{"uid": A, "model": "boxed"}, {"uid": B, "model": "boxed"}]
+        reapplied: List[Tuple[Any, ...]] = []
+        monkeypatch.setattr(m, "_reapply_model_override",
+                            lambda obj, model, index, persist: reapplied.append(
+                                (obj.name, model, index, persist)))
+        mine, waiting, other = self._unit(A), self._unit(A, resolved=False), self._unit(B)
+        objs = m.printer._objects
+        objs["AFC_BambuAMS One"], objs["AFC_BambuAMS Two"] = mine, waiting
+        objs["AFC_BambuAMS Three"] = other
+        assert m._apply_model_live(A, "ams2", 1) == [mine]
+        assert m.units == [{"uid": A, "model": "ams2"}, {"uid": B, "model": "boxed"}]
+        assert (mine.ams_model, waiting.ams_model) == ("ams2", "ams2")
+        assert not hasattr(other, "ams_model")
+        assert (mine.has_heater, mine.dry_max_temp) == (True, 65)
+        assert mine.sent == [("model", "bridge"), ("bindings", "bridge", A, False)]
+        assert waiting.sent == []
+        assert reapplied == [("UAAAA", "ams2", 1, False), ("UAAAA", "ams2", 1, False)]
+
+    def test_a_unit_that_fails_stops_the_pass(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        m.units = []
+        monkeypatch.setattr(m, "_reapply_model_override",
+                            lambda obj, model, index, persist: None)
+        first = self._unit(A)
+
+        def broken(bridge: Any) -> None:
+            raise RuntimeError("gone")
+
+        second = self._unit(A)
+        second._send_unit_model = broken
+        objs = m.printer._objects
+        objs["AFC_BambuAMS One"], objs["AFC_BambuAMS Two"] = first, second
+        assert m._apply_model_live(A, "ams2", 1) == [first]
+
+
+class TestAfcBridgeBoxPruneMissing:
+    @staticmethod
+    def _master(tmp_path: pathlib.Path, **opts: Any) -> afcBridgeBox:
+        """:return afcBridgeBox: a quiet master with no pool, its roster recorded"""
+        m = _bbx_restart(tmp_path, **dict({"pool_ams": 0, "pool_ht": 0}, **opts))
+        _p3_quiet(m)
+        m._missing_since = {}
+        m._no_bay, m._no_bay_told, m._unbayed = {}, set(), {}
+        m._name_map = {A: "Alpha"}
+        return m
+
+    ENTRIES = [f"boxed:{A}", f"ht:{H}"]
+
+    @pytest.mark.parametrize("opts", [{"pool_ams": 1}, {"pool_ht": 1},
+                                      {"roster": f"boxed:{A}"}])
+    def test_a_pool_or_a_listed_roster_never_prunes(self, tmp_path, opts):
+        m = self._master(tmp_path, **opts)
+        m._prune_missing(FakeBridge(), [A], self.ENTRIES, 100.0, SEC, set())
+        assert (m._watch_state, m._missing_since) == ("watching", {})
+
+    def test_no_removal_grace(self, tmp_path):
+        m = self._master(tmp_path)
+        m.removal_grace = 0
+        m._prune_missing(FakeBridge(), [A], self.ENTRIES, 100.0, SEC, set())
+        assert m._watch_state == "removal-disabled"
+
+    def test_a_link_that_is_down_or_a_dark_chain_forgets_every_absence(self, tmp_path):
+        m = self._master(tmp_path)
+        m._missing_since = {A: 1.0}
+        m._prune_missing(FakeBridge(connected=False), [A], self.ENTRIES, 100.0, SEC)
+        assert (m._watch_state, m._missing_since) == ("link-down", {})
+        m._missing_since = {A: 1.0}
+        m._prune_missing(FakeBridge(online=[False]), [A], self.ENTRIES, 100.0, SEC)
+        assert (m._watch_state, m._missing_since) == ("chain-dark", {})
+        m._prune_missing(FakeBridge(status=None), [A], self.ENTRIES, 100.0, SEC)
+        assert m._watch_state == "chain-dark"
+
+    def test_a_unit_that_goes_is_timed_and_said_once(self, tmp_path):
+        m = self._master(tmp_path)
+        m._missing_since = {H: 5.0}
+        m._prune_missing(FakeBridge(online=[False, True]), [A, H], self.ENTRIES, 100.0, SEC)
+        assert m._watch_state == "watching"
+        assert m._missing_since == {A: 100.0}
+        line = ("chain1: Alpha (AAAA) is offline on a live chain -- if it stays gone 120s it "
+                "will be recorded as removed (takes effect at the next RESTART).")
+        log = _p3_log(m)
+        assert log == [("info", line)]
+        m._prune_missing(FakeBridge(), [A, H], self.ENTRIES, 150.0, SEC, {1})
+        assert _p3_log(m) == log
+        assert m._missing_since == {A: 100.0}
+
+    def test_a_unit_gone_past_the_grace_leaves_the_recorded_roster(self, tmp_path):
+        m = self._master(tmp_path)
+        m._missing_since = {A: 0.0}
+        m._no_bay_told = {E}
+        m._prune_missing(FakeBridge(), [A, H], self.ENTRIES, 120.0, SEC, {1})
+        assert m._state_get(SEC, "roster") == f"ht:{H}"
+        assert m._missing_since == {}
+        assert _p3_log(m) == [("info", (
+            "chain1: unit(s) gone from the chain for over 120s: boxed:AAAA -- removed from the "
+            "recorded roster; applies at the next RESTART. Their learned values are kept. "
+            "Plugged back in before then, one keeps its lanes and name; after the restart they "
+            "stay reserved for its return unless a new AMS would otherwise have no bay or push "
+            "the HT lanes up (EEEE is waiting for a bay and takes one). If one is never coming "
+            "back, AFC_BRIDGEBOX_FORGET CHAIN=chain1 UID=<uid> frees its lanes and name for "
+            "reuse."))]
+
+    def test_several_waiting_or_none(self, tmp_path):
+        m = self._master(tmp_path)
+        m._missing_since = {A: 0.0, H: 0.0}
+        m._no_bay, m._unbayed = {E: "boxed", A: "boxed"}, {G: ""}
+        m._prune_missing(FakeBridge(), [], self.ENTRIES, 500.0, SEC, {9})
+        text = _p3_log(m)[0][1]
+        assert "boxed:AAAA, ht:HHHH -- removed" in text
+        assert "(EEEE, GGGG are waiting for bays and take them)." in text
+        m = self._master(tmp_path / "two")
+        m._missing_since = {A: 0.0}
+        m._prune_missing(FakeBridge(), [], self.ENTRIES[:1], 500.0, SEC, {9})
+        assert "push the HT lanes up. If one" in _p3_log(m)[0][1]
+
+
+class TestAfcBridgeBoxPendingRestart:
+    def test_the_changes_the_recorded_roster_waits_to_apply(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.units = [{"uid": A, "model": "boxed"}, {"uid": B, "model": "boxed"}]
+        m._recorded_raw = f"ams2:{A}, ht:{H}"
+        assert m._pending_restart() == [f"add ht:{H}", f"boxed -> ams2: {A}",
+                                        f"remove boxed:{B}"]
+
+    def test_an_empty_record_removes_every_running_unit(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.units = [{"uid": A, "model": "boxed"}]
+        m._recorded_raw = " "
+        assert m._pending_restart() == [f"remove boxed:{A}"]
+
+    def test_nothing_recorded_a_listed_roster_or_an_unreadable_record(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._recorded_raw = None
+        assert m._pending_restart() == []
+        m._recorded_raw = "bad"
+        assert m._pending_restart() == []
+        m = _bbx_restart(tmp_path / "listed", roster=f"boxed:{A}")
+        m._recorded_raw = f"ht:{H}"
+        assert m._pending_restart() == []
+
+
+class TestAfcBridgeBoxSwitchStatus:
+    def test_the_switch_without_its_readings(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "switch_state", lambda: {"on": True, "values": [1, 2]})
+        assert m._switch_status() == {"on": True}
+
+    def test_no_switch_or_one_that_fails(self, tmp_path, monkeypatch):
+        m = _bbx_restart(tmp_path)
+        monkeypatch.setattr(m, "switch_state", lambda: None)
+        assert m._switch_status() is None
+
+        def broken() -> Any:
+            raise RuntimeError("gone")
+
+        monkeypatch.setattr(m, "switch_state", broken)
+        assert m._switch_status() is None
+
+
+#: The head a state file the master writes from nothing starts with.
+STATE_HEAD = ("# AFC_BridgeBox: put your [AFC_BridgeBox <name>] section here (serial_port + "
+              "extruder is enough).\n# The block below is maintained by the module.\n\n")
+STATE_MARK = ("#~# --- AFC_BridgeBox managed state -- everything below is auto-written ---")
+
+
+class TestAfcBridgeBoxWriteAutoVars:
+    def test_the_file_is_written_under_its_header(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._write_auto_vars(_bbx_ini({"AFC_lane lane24": {"dist_hub": "9"}}))
+        assert pathlib.Path(m.auto_vars_file).read_text() == (
+            "# This file is autogenerated and updated when variables are not in your normal "
+            "AFC config files\n\n[AFC_lane lane24]\ndist_hub = 9\n\n")
+
+    def test_a_file_that_cannot_be_written_is_left(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.auto_vars_file = str(tmp_path / "none" / "auto.cfg")
+        m._write_auto_vars(_bbx_ini({"x": {}}))
+        assert not (tmp_path / "none").exists()
+
+
+class TestAfcBridgeBoxLocateOwnFile:
+    @staticmethod
+    def _tree(tmp_path: pathlib.Path) -> pathlib.Path:
+        """:return Path: printer.cfg, beside AFC/ that declares chain1 and chain2"""
+        root = tmp_path / "config"
+        (root / "AFC").mkdir(parents=True)
+        (root / "printer.cfg").write_text("[include AFC/*.cfg]\n")
+        (root / "AFC" / "a.cfg").write_text("# [AFC_BridgeBox chain1]\n")
+        (root / "AFC" / "b.cfg").write_text("  [ afc_bridgebox  chain1 ]\nserial_port: x\n")
+        (root / "AFC" / "c.cfg").write_text("[AFC_BridgeBox chain2]\n")
+        (root / "AFC" / "dir.cfg").mkdir()
+        return root / "printer.cfg"
+
+    def test_the_file_that_declares_the_chain(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.start_args = {"config_file": str(self._tree(tmp_path))}
+        assert m._locate_own_file() == str(tmp_path / "config" / "AFC" / "b.cfg")
+        assert m._locate_own_file("chain2") == str(tmp_path / "config" / "AFC" / "c.cfg")
+        assert m._locate_own_file("chain3") is None
+
+    def test_no_config_file(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.start_args = {}
+        assert m._locate_own_file() is None
+        m.printer.start_args = None
+        assert m._locate_own_file() is None
+
+    def test_start_args_that_cannot_be_read(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.printer.start_args = ["config_file"]
+        assert m._locate_own_file() is None
+
+
+class TestAfcBridgeBoxReadState:
+    def test_the_managed_block(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        path = tmp_path / "state.cfg"
+        path.write_text(f"[AFC_BridgeBox chain1]\nserial_port: x\n{STATE_MARK}\n"
+                        "#~# [AFC_BridgeBox chain1]\n#~#lane_base : 30\n# note\n")
+        cp = m._read_state(str(path))
+        assert {s: dict(cp.items(s)) for s in cp.sections()} == {
+            SEC: {"lane_base": "30"}}
+
+    def test_no_file_or_no_block_is_empty(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._read_state(str(tmp_path / "none.cfg")).sections() == []
+        path = tmp_path / "state.cfg"
+        path.write_text("[AFC_BridgeBox chain1]\nserial_port: x\n")
+        assert m._read_state(str(path)).sections() == []
+
+    def test_a_block_that_cannot_be_parsed_is_empty(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        path = tmp_path / "state.cfg"
+        path.write_text(f"{STATE_MARK}\n#~# lane_base : 30\n")
+        assert m._read_state(str(path)).sections() == []
+
+    def test_the_masters_own_file_by_default(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({"X": {"k": "v"}})
+        assert dict(m._read_state().items("X")) == {"k": "v"}
+
+
+class TestAfcBridgeBoxWriteState:
+    def test_a_new_file_gets_the_default_head(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.state_file = str(tmp_path / "new.cfg")
+        m._write_state(_bbx_ini({"X": {"k": "v"}}))
+        assert (tmp_path / "new.cfg").read_text() == (
+            f"{STATE_HEAD.rstrip()}\n\n{STATE_MARK}\n#~# [X]\n#~# k = v\n#~# \n")
+
+    def test_the_head_of_a_file_is_kept(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        path = tmp_path / "own.cfg"
+        path.write_text(f"[AFC_BridgeBox chain1]\nserial_port: x\n\n\n{STATE_MARK}\n#~# old\n")
+        m.state_file = str(path)
+        m._write_state(_bbx_ini({"X": {}}))
+        assert path.read_text() == (
+            f"[AFC_BridgeBox chain1]\nserial_port: x\n\n{STATE_MARK}\n#~# [X]\n#~# \n")
+
+    def test_a_file_that_cannot_be_written_is_left(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.state_file = str(tmp_path / "none" / "state.cfg")
+        m._write_state(_bbx_ini({"X": {}}))
+        assert not (tmp_path / "none").exists()
+
+
+class TestAfcBridgeBoxStateGet:
+    def test_a_saved_key(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({"X": {"k": "v"}})
+        assert m._state_get("X", "k") == "v"
+        assert m._state_get("X", "other") is None
+        assert m._state_get("Y", "k") is None
+
+
+class TestAfcBridgeBoxStateSet:
+    def test_keys_are_added_as_text_and_the_rest_kept(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({"X": {"a": "1", "b": "2"}})
+        m._state_set({"X": {"b": 3}, "Y": {"c": None}})
+        cp = m._read_state()
+        assert (dict(cp.items("X")), dict(cp.items("Y"))) == (
+            {"a": "1", "b": "3"}, {"c": "None"})
+
+
+class TestAfcBridgeBoxLearnedFor:
+    def test_the_lengths_learned_for_a_uid(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m._state_set({f"{SEC} learned {A}": {"afc_bowden_length": "1500",
+                                             "afc_unload_bowden_length": "nan",
+                                             "other": "9"}})
+        assert m._learned_for("aaaa") == {"afc_bowden_length": "1500"}
+
+    def test_a_given_state_is_read_instead(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        cp = _bbx_ini({f"{SEC} learned {A}": {"afc_bowden_length": "900"}})
+        assert m._learned_for(A, cp) == {"afc_bowden_length": "900"}
+
+    def test_no_uid_or_nothing_learned(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        assert m._learned_for(" ") == {}
+        assert m._learned_for(B) == {}

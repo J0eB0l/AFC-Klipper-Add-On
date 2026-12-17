@@ -20,6 +20,8 @@ import pytest
 import afc_lib.bambu.protocol as bridge_mod
 from afc_lib.bambu.protocol import (
     _ams_is_noise,
+    _CAP_SAVE_RE,
+    _queued_cmd_name,
     _CHMB_STATE_RE,
     _DBG_AMSTIME_RE,
     _RFID_CYCLE_END_RE,
@@ -34,6 +36,7 @@ from afc_lib.bambu.protocol import (
     BambuBridge,
     bridge_candidates,
     LinkKeyError,
+    SILENCE_LOG_S,
     parse_bridge_line,
     probe_bridge,
     store_link_key,
@@ -197,6 +200,34 @@ def unstarted_bridge_threads(monkeypatch: pytest.MonkeyPatch
     return threads
 
 
+class TracebackLogger(BambuLogger):
+    """BambuLogger whose warning also takes a traceback, as AFC_logger's does."""
+
+    def warning(self, message: str, traceback: Optional[str] = None) -> None:
+        """Record the line, and its traceback when one is given."""
+        super().warning(message)
+        if traceback is not None:
+            self.tracebacks.append((message, traceback))
+
+
+class TestQueuedCmdName:
+    @pytest.mark.parametrize("data", [
+        b'{"cmd":"assist","slot":0}\n',
+        bytearray(b'{"cmd":"assist"}\n'),
+        memoryview(b'{"cmd":"assist"}\n'),
+        '{"cmd":"assist"}'])
+    def test_the_command_of_a_queued_line(self, data):
+        assert _queued_cmd_name(data) == "assist"
+
+    def test_a_non_text_command_is_named_as_text(self):
+        assert _queued_cmd_name(b'{"cmd":7}') == "7"
+
+    @pytest.mark.parametrize("data", [
+        b'{"slot":0}', b'{"cmd":""}', b'{"cmd":null}', b'[1,2]', b'not json', None])
+    def test_anything_without_a_command_is_a_question_mark(self, data):
+        assert _queued_cmd_name(data) == "?"
+
+
 class TestParseBridgeLine:
     def test_valid_object(self):
         assert parse_bridge_line('{"evt":"info","fw":"0.1.0"}') == {
@@ -228,6 +259,19 @@ class TestParseBridgeLine:
         obj = parse_bridge_line(f'{{"evt":"tx","us":1,"n":44,"hex":"{kept}"}}')
         assert obj == {"evt": "tx", "us": 1, "n": 44, "hex": kept}
         assert len(bytes.fromhex(obj["hex"])) == 32
+
+
+class TestRoutineInfo:
+    def test_routine_info_is_a_console_line_with_debug_on(self):
+        logger = BambuLogger()
+        bridge_mod.routine_info(logger, "step")
+        assert logger.messages == [("info", "step")]
+
+    def test_routine_info_goes_to_afc_log_with_debug_off(self):
+        logger = BambuLogger()
+        logger.print_debug_console = False
+        bridge_mod.routine_info(logger, "step")
+        assert logger.messages == [("debug", "step")]
 
 
 class TestStep:
@@ -402,6 +446,32 @@ class TestTcpPortInit:
             (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)]
         assert port._pushback == b""
 
+    def test_socket_options_the_platform_refuses_are_skipped(self, monkeypatch):
+        class PickySocket(FakeSocket):
+            """Refuses TCP_NODELAY and the keepalive interval."""
+
+            def setsockopt(self, *args: Any) -> None:
+                if args[1] in (socket.TCP_NODELAY, socket.TCP_KEEPINTVL):
+                    error_str = "not supported"
+                    raise OSError(error_str)
+                super().setsockopt(*args)
+
+        port = tcp_port_on(clocked_tcp_socket(monkeypatch, sock_cls=PickySocket))
+        assert port._sock.options == [
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+            (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 20),
+            (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)]
+        assert port.name == "tcp://test:8888"
+
+    def test_a_platform_without_keepalive_tuning_skips_it(self, monkeypatch):
+        monkeypatch.delattr(socket, "TCP_KEEPIDLE")
+        port = make_tcp_port(monkeypatch=monkeypatch)
+        assert port._sock.options == [
+            (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+            (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5),
+            (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)]
+
 
 class TestTcpPortAuthenticate:
     NONCE = "000102030405060708090a0b0c0d0e0f"
@@ -526,6 +596,29 @@ class TestTcpPortAuthenticate:
         assert first._sock.sent == self.ANSWER_K
         assert second._sock.sent == self.ANSWER_K_OTHER
         assert first._sock.sent != second._sock.sent
+
+    def test_a_slow_reply_to_the_answer_is_waited_for(self, monkeypatch):
+        class SlowReplySocket(FakeSocket):
+            """Answers the challenge, then times out once before the verdict."""
+
+            def __init__(self, script: Sequence[bytes], clock: FakeReactor) -> None:
+                super().__init__(script, clock=clock)
+                self.stalls = 1
+
+            def recv(self, size: int) -> bytes:
+                if (self.sent
+                    and self.stalls):
+                    self.stalls -= 1
+                    self.clock.advance(self.timeout or 0.0)
+                    raise socket.timeout()
+                return super().recv(size)
+
+        sock = clocked_tcp_socket(monkeypatch, [self._challenge(self.NONCE), self.OK],
+                                  sock_cls=SlowReplySocket)
+        port = tcp_port_on(sock, key="hunter2")
+        assert sock.stalls == 0
+        assert port.challenged is True
+        assert sock.sent == self.ANSWER_HUNTER2
 
 
 class TestTcpPortRead:
@@ -681,6 +774,138 @@ class TestBambuBridgeInit:
         assert bridge._held_until == 0.0
         assert bridge.held() is False
         assert bridge.logger.messages == []
+
+
+class TestBambuBridgeAddListener:
+    def test_a_callback_is_added_once(self, bambu_bridge):
+        def cb(frame: dict) -> None:
+            """A status listener."""
+        bambu_bridge.add_listener(cb)
+        bambu_bridge.add_listener(cb)
+        assert bambu_bridge._listeners == [cb]
+
+
+class TestBambuBridgeRemoveListener:
+    def test_an_added_callback_is_removed(self, bambu_bridge):
+        def cb(frame: dict) -> None:
+            """A status listener."""
+        bambu_bridge.add_listener(cb)
+        bambu_bridge.remove_listener(cb)
+        assert bambu_bridge._listeners == []
+
+    def test_one_never_added_is_ignored(self, bambu_bridge):
+        def cb(frame: dict) -> None:
+            """A status listener."""
+
+        def other(frame: dict) -> None:
+            """Another one, never added."""
+        bambu_bridge.add_listener(cb)
+        bambu_bridge.remove_listener(other)
+        assert bambu_bridge._listeners == [cb]
+
+
+class TestBambuBridgeConsumeReboot:
+    def test_no_restart_heard(self, bambu_bridge):
+        assert bambu_bridge.consume_reboot() is False
+        assert bambu_bridge._fw_rebooted is False
+
+    def test_a_restart_is_taken_once(self, bambu_bridge):
+        bambu_bridge._fw_rebooted = True
+        assert bambu_bridge.consume_reboot() is True
+        assert bambu_bridge._fw_rebooted is False
+        assert bambu_bridge.consume_reboot() is False
+
+
+class TestBambuBridgeReplayReconnectListeners:
+    def test_each_callback_runs_again_on_the_reactor(self, monkeypatch):
+        reactor = FakeReactor()
+        bridge = make_bambu_bridge(monkeypatch, reactor=reactor)
+        ran: List[str] = []
+        bridge.add_reconnect_listener(lambda: ran.append("a"))
+        bridge.add_reconnect_listener(lambda: ran.append("b"))
+        bridge.replay_reconnect_listeners()
+        assert ran == []
+        assert len(reactor.async_callbacks) == 2
+        for callback in reactor.async_callbacks:
+            callback(reactor.now)
+        assert ran == ["a", "b"]
+
+    def test_without_a_reactor_to_schedule_on_they_run_here(self, monkeypatch):
+        reactor = FakeReactor()
+        bridge = make_bambu_bridge(monkeypatch, reactor=reactor)
+        ran: List[str] = []
+
+        def refuse(callback: Callable[[float], Any], waketime: float = 0.0) -> None:
+            """:raises RuntimeError: the reactor is gone"""
+            error_str = "reactor stopped"
+            raise RuntimeError(error_str)
+
+        def broken() -> None:
+            """:raises ValueError: a listener that fails"""
+            ran.append("broken")
+            error_str = "listener failed"
+            raise ValueError(error_str)
+
+        monkeypatch.setattr(reactor, "register_async_callback", refuse)
+        bridge.add_reconnect_listener(broken)
+        bridge.add_reconnect_listener(lambda: ran.append("b"))
+        bridge.replay_reconnect_listeners()
+        # A failing listener does not stop the next one.
+        assert ran == ["broken", "b"]
+        assert bridge.logger.messages == []
+
+
+class TestBambuBridgeAddReconnectListener:
+    def test_a_callback_is_added_once(self, bambu_bridge):
+        def cb() -> None:
+            """A reconnect listener."""
+        bambu_bridge.add_reconnect_listener(cb)
+        bambu_bridge.add_reconnect_listener(cb)
+        assert bambu_bridge._reconnect_cbs == [cb]
+
+
+class TestBambuBridgeRemoveReconnectListener:
+    def test_an_added_callback_is_removed(self, bambu_bridge):
+        def cb() -> None:
+            """A reconnect listener."""
+        bambu_bridge.add_reconnect_listener(cb)
+        bambu_bridge.remove_reconnect_listener(cb)
+        assert bambu_bridge._reconnect_cbs == []
+
+    def test_one_never_added_is_ignored(self, bambu_bridge):
+        def cb() -> None:
+            """A reconnect listener."""
+
+        def other() -> None:
+            """Another one, never added."""
+        bambu_bridge.add_reconnect_listener(cb)
+        bambu_bridge.remove_reconnect_listener(other)
+        assert bambu_bridge._reconnect_cbs == [cb]
+
+
+class TestBambuBridgeRequestInfo:
+    def test_sends_the_info_command(self, bambu_bridge):
+        bambu_bridge.request_info()
+        assert bridge_sent(bambu_bridge) == [{"cmd": "info"}]
+        assert bambu_bridge.logger.messages == [
+            ("debug", 'BridgeBox: request_info -> sent {"cmd":"info"}')]
+
+    def test_a_failed_send_is_logged_with_its_traceback(self, monkeypatch):
+        logger = TracebackLogger()
+        bridge = make_bambu_bridge(monkeypatch, logger=logger)
+
+        def broken(obj: dict) -> None:
+            """:raises RuntimeError: the queue is gone"""
+            error_str = "queue gone"
+            raise RuntimeError(error_str)
+
+        monkeypatch.setattr(bridge, "send", broken)
+        bridge.request_info()
+        assert logger.messages == [("warning", "BridgeBox: request_info FAILED to send")]
+        assert len(logger.tracebacks) == 1
+        message, trace = logger.tracebacks[0]
+        assert message == "BridgeBox: request_info FAILED to send"
+        assert trace.endswith("RuntimeError: queue gone\n")
 
 
 class TestBambuBridgeStart:
@@ -859,6 +1084,42 @@ class TestBambuBridgeStart:
             release.set()
             self._stop(bridge)
 
+    def test_a_wifi_bridge_does_not_raise_when_nothing_opens(self,
+                                                             monkeypatch):
+        # It waits for WiFi or the cable, as a deferred open does.
+        unstarted_bridge_threads(monkeypatch)
+        bridge = make_bambu_bridge(monkeypatch, connected=False)
+
+        def gone() -> Any:
+            """:raises OSError: the port is not there"""
+            error_str = "no such port"
+            raise OSError(error_str)
+
+        bridge._serial_factory = gone
+        bridge.use_wifi(WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL,
+                                 usb_path="/dev/nonexistent-ttyACM9"))
+        bridge.start()
+        assert bridge._serial is None
+        assert bridge._thread.started is True
+        assert bridge.logger.messages == wifi_said(
+            ("warning", "connection: wifi needs the BridgeBox on this "
+                        "printer's USB once, to learn its WiFi address")) + [
+            ("info", "BridgeBox: bridge not reachable yet (no such "
+                        "port); the reader will keep trying")]
+
+    def test_without_one_a_missing_usb_port_still_raises(self, monkeypatch):
+        unstarted_bridge_threads(monkeypatch)
+        bridge = make_bambu_bridge(monkeypatch, connected=False)
+
+        def gone() -> Any:
+            """:raises OSError: the port is not there"""
+            error_str = "no such port"
+            raise OSError(error_str)
+
+        bridge._serial_factory = gone
+        with pytest.raises(OSError):
+            bridge.start()
+
 
 class TestBambuBridgeWriter:
     class _StalledPort:
@@ -1017,6 +1278,60 @@ class TestBambuBridgeWriter:
         self._run_writer(bambu_bridge)
         assert bambu_bridge._wq.qsize() == 0
         assert bambu_bridge.logger.messages == []
+
+    def test_a_thread_name_that_cannot_be_set_does_not_stop_it(self, bambu_bridge,
+                                                                monkeypatch):
+        def no_ffi() -> Any:
+            """:raises OSError: chelper is not built"""
+            error_str = "no chelper"
+            raise OSError(error_str)
+
+        monkeypatch.setattr(bridge_mod.chelper, "get_ffi", no_ffi)
+        bambu_bridge.send({"cmd": "chain"})
+        self._run_writer(bambu_bridge)
+        assert bambu_bridge._serial.written == [b'{"cmd": "chain"}\n']
+
+    def test_the_thread_is_named_for_klipper(self, bambu_bridge, monkeypatch):
+        named: List[bytes] = []
+        ffi_lib = types.SimpleNamespace(set_thread_name=named.append)
+        monkeypatch.setattr(bridge_mod.chelper, "get_ffi", lambda: (None, ffi_lib))
+        self._run_writer(bambu_bridge)
+        assert named == [threading.current_thread().name.encode("utf-8")]
+
+    def test_a_timeout_that_cannot_be_read_is_not_named(self, bambu_bridge):
+        class UnreadableTimeoutPort(self._StalledPort):
+            """A port whose timeout attribute raises when read."""
+
+            @property
+            def _write_timeout(self) -> float:
+                error_str = "port closed"
+                raise RuntimeError(error_str)
+
+        bambu_bridge._serial = UnreadableTimeoutPort()
+        bambu_bridge.send({"cmd": "chain"})
+        self._run_writer(bambu_bridge)
+        assert bambu_bridge.logger.messages == [
+            ("debug", "BridgeBox: bridge busy, write of 'chain' timed out "
+                      "(may still be delivered)")]
+        assert bambu_bridge._write_timeouts == 1
+
+    def test_a_deep_queue_is_paced(self, bambu_bridge):
+        # Ten queued: only the write that leaves nine behind is followed by a pause.
+        for i in range(10):
+            bambu_bridge.send({"cmd": "status", "n": i})
+        start = bambu_bridge.reactor.now
+        self._run_writer(bambu_bridge)
+        assert len(bambu_bridge._serial.written) == 10
+        assert bambu_bridge.reactor.now == pytest.approx(start + 0.02)
+
+    def test_a_firmware_transfer_is_never_paced(self, bambu_bridge):
+        bambu_bridge._fw_raw = True
+        for i in range(10):
+            bambu_bridge.send({"cmd": "fwdata", "n": i})
+        start = bambu_bridge.reactor.now
+        self._run_writer(bambu_bridge)
+        assert len(bambu_bridge._serial.written) == 10
+        assert bambu_bridge.reactor.now == start
 
 
 class TestBambuBridgeDrainWrites:
@@ -1185,6 +1500,15 @@ class TestBambuBridgeLastErrCode:
         assert bambu_bridge.logger.messages == [
             ams_echo("[AMS_LINK]err_code:0x00->0x80"),
             ams_echo("[AMS_LINK]err_code: 0 -> 23")]
+
+
+class TestBambuBridgeLastScanEnd:
+    def test_none_before_a_cycle_ends(self, bambu_bridge):
+        assert bambu_bridge.last_scan_end() is None
+
+    def test_the_time_the_last_cycle_ended(self, bambu_bridge):
+        bambu_bridge._rfid_end_t = 412.5
+        assert bambu_bridge.last_scan_end() == 412.5
 
 
 class TestBambuBridgeTryClaimBus:
@@ -1614,6 +1938,32 @@ class TestBambuBridgeNarrateToFile:
         assert bridge._nar_lg.messages == []
         assert bridge.logger.messages == []
 
+    def test_a_log_that_fails_does_not_break_narration(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, narration=True)
+
+        def broken(message: str) -> None:
+            """:raises OSError: the disk is full"""
+            error_str = "disk full"
+            raise OSError(error_str)
+
+        monkeypatch.setattr(bridge._nar_lg, "debug", broken)
+        bridge._narrate_to_file("[AMS_PMSM]mode:0->2", 0x0700, 1)
+        assert bridge.logger.messages == []
+
+
+class TestBambuBridgeVerbose:
+    def test_debug_on_the_console(self, bambu_bridge):
+        bambu_bridge.logger.print_debug_console = True
+        assert bambu_bridge._verbose() is True
+
+    def test_debug_off_the_console(self, bambu_bridge):
+        bambu_bridge.logger.print_debug_console = False
+        assert bambu_bridge._verbose() is False
+
+    def test_a_logger_without_the_switch(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, logger=types.SimpleNamespace())
+        assert bridge._verbose() is False
+
 
 class TestBambuBridgeLastBuffPos:
     E_IN = "[AMS_SWITCH]e_in tray:0,buff_pos:-0.34,i:0.566A,len:1.670m"
@@ -1689,6 +2039,15 @@ class TestBambuBridgeLastBuffRefill:
         assert bambu_bridge.buff_refill_seq() == 2
 
 
+class TestBambuBridgeBuffRefillSeq:
+    def test_none_heard(self, bambu_bridge):
+        assert bambu_bridge.buff_refill_seq() == 0
+
+    def test_the_count_heard(self, bambu_bridge):
+        bambu_bridge._buff_refill_seq = 3
+        assert bambu_bridge.buff_refill_seq() == 3
+
+
 class TestBambuBridgeNoteDryRefusal:
     LINE = "[AMS_CHMB]err, filament hub load!"
 
@@ -1738,6 +2097,11 @@ class TestBambuBridgeNoteDryRefusal:
 
     def test_no_text_records_nothing(self, bambu_bridge):
         bambu_bridge._note_dry_refusal("", 0x0700, unit=1)
+        assert bambu_bridge._dry_err_u == {}
+        assert bambu_bridge.logger.messages == []
+
+    def test_a_unit_that_cannot_key_the_table_is_ignored(self, bambu_bridge):
+        bambu_bridge._note_dry_refusal(self.LINE, 0x0700, unit=[1])
         assert bambu_bridge._dry_err_u == {}
         assert bambu_bridge.logger.messages == []
 
@@ -1893,6 +2257,11 @@ class TestBambuBridgeNoteDryCfg:
         assert bambu_bridge._dry_cfg_u == {}
         assert bambu_bridge.logger.messages == []
 
+    def test_a_unit_that_cannot_key_the_table_is_ignored(self, bambu_bridge):
+        bambu_bridge._note_dry_cfg(self.LINE, 0x0700, unit=[0])
+        assert bambu_bridge._dry_cfg_u == {}
+        assert bambu_bridge.logger.messages == []
+
 
 class TestBambuBridgeLastDryCfg:
     LINE = "[AMS_CHMB]rotate:1, 0, pw_lim:100, cool_down:0, 0, dur:480, tmpr:55"
@@ -1912,6 +2281,53 @@ class TestBambuBridgeLastDryCfg:
         assert got == {"rotate": 1, "dur": 480, "tmpr": 55}
         got["dur"] = 999
         assert bambu_bridge._dry_cfg_u[0]["dur"] == 480
+        assert bambu_bridge.logger.messages == []
+
+
+class TestBambuBridgeAttachSaveTray:
+    SAVE = "odom save tray:2, R:0.0765"
+
+    @staticmethod
+    def _record(radius: Optional[float]) -> Dict[str, Any]:
+        """:return dict: a measurement record with the given radius and no saved tray"""
+        return {"radius_m": radius, "save_tray": None, "save_radius_m": None}
+
+    def test_a_matching_radius_takes_the_saved_tray(self, bambu_bridge):
+        # The saved radius is compared at the measurement's 1 mm precision.
+        bambu_bridge._cap_measure[0x0700] = self._record(0.0762)
+        bambu_bridge._attach_save_tray(_CAP_SAVE_RE.search(self.SAVE), 0x0700)
+        assert bambu_bridge._cap_measure[0x0700] == {
+            "radius_m": 0.0762, "save_tray": 2, "save_radius_m": 0.0765}
+
+    def test_a_different_radius_is_another_spool(self, bambu_bridge):
+        bambu_bridge._cap_measure[0x0700] = self._record(0.0771)
+        bambu_bridge._attach_save_tray(_CAP_SAVE_RE.search(self.SAVE), 0x0700)
+        assert bambu_bridge._cap_measure[0x0700] == self._record(0.0771)
+
+    def test_a_record_without_a_radius(self, bambu_bridge):
+        bambu_bridge._cap_measure[0x0700] = self._record(None)
+        bambu_bridge._attach_save_tray(_CAP_SAVE_RE.search(self.SAVE), 0x0700)
+        assert bambu_bridge._cap_measure[0x0700] == self._record(None)
+
+    def test_no_record_for_the_address(self, bambu_bridge):
+        bambu_bridge._cap_measure[0x1800] = self._record(0.0765)
+        bambu_bridge._attach_save_tray(_CAP_SAVE_RE.search(self.SAVE), 0x0700)
+        assert bambu_bridge._cap_measure == {0x1800: self._record(0.0765)}
+
+    def test_no_save_line(self, bambu_bridge):
+        bambu_bridge._cap_measure[0x0700] = self._record(0.0765)
+        bambu_bridge._attach_save_tray(None, 0x0700)
+        assert bambu_bridge._cap_measure[0x0700] == self._record(0.0765)
+
+    def test_no_address(self, bambu_bridge):
+        bambu_bridge._cap_measure[0x0700] = self._record(0.0765)
+        bambu_bridge._attach_save_tray(_CAP_SAVE_RE.search(self.SAVE), None)
+        assert bambu_bridge._cap_measure[0x0700] == self._record(0.0765)
+
+    def test_a_record_that_cannot_be_compared_is_left_alone(self, bambu_bridge):
+        bambu_bridge._cap_measure[0x0700] = {"radius_m": "unread", "save_tray": None}
+        bambu_bridge._attach_save_tray(_CAP_SAVE_RE.search(self.SAVE), 0x0700)
+        assert bambu_bridge._cap_measure[0x0700] == {"radius_m": "unread", "save_tray": None}
         assert bambu_bridge.logger.messages == []
 
 
@@ -2083,6 +2499,13 @@ class TestBambuBridgeNoteCapMeasure:
         bambu_bridge._note_cap_measure("odom C:1.234, R:0.084, P:78%", 0x0700, 99.0)
         assert bambu_bridge._cap_measure[0x0700]["save_tray"] is None
         assert bambu_bridge._cap_measure[0x0700]["save_radius_m"] is None
+        assert bambu_bridge.logger.messages == []
+
+    def test_a_unit_that_cannot_key_the_table_is_ignored(self, bambu_bridge):
+        bambu_bridge._note_cap_measure("[AMS_SWITCH]Calibration rst:1", 0x1800, 5.0,
+                                       unit=[4])
+        assert bambu_bridge._ht_cali_u == {}
+        assert bambu_bridge._cap_measure == {}
         assert bambu_bridge.logger.messages == []
 
 
@@ -2458,6 +2881,78 @@ class TestBambuBridgeTraceFstate:
         bambu_bridge._trace_fstate({"fstate": 3})
         assert bambu_bridge._fstate_last is bridge_mod._UNSET
         assert bambu_bridge.logger.messages == []
+
+    def test_a_log_that_fails_is_ignored(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, narration=True)
+
+        def broken(message: str) -> None:
+            """:raises OSError: the disk is full"""
+            error_str = "disk full"
+            raise OSError(error_str)
+
+        monkeypatch.setattr(bridge._nar_lg, "debug", broken)
+        bridge._trace_fstate({"fstate": 3, "buff": 54})
+        assert bridge._fstate_last == 3
+        assert bridge.logger.messages == []
+
+
+class TestBambuBridgeNameUnit:
+    def test_sets_the_narration_name(self, bambu_bridge):
+        bambu_bridge.name_unit("2", 7)
+        assert bambu_bridge._unit_names == {2: "7"}
+
+
+class TestBambuBridgeSpeaker:
+    def test_a_named_unit(self, bambu_bridge):
+        bambu_bridge.name_unit(1, "AMS_2")
+        assert bambu_bridge._speaker(1) == "AMS_2"
+
+    def test_an_unnamed_unit_is_the_bridge(self, bambu_bridge):
+        assert bambu_bridge._speaker(3) == "bridge"
+
+    def test_no_unit_is_the_active_one(self, bambu_bridge):
+        bambu_bridge.name_unit(1, "AMS_2")
+        bambu_bridge.set_active_unit(1)
+        assert bambu_bridge._speaker(None) == "AMS_2"
+
+    def test_no_unit_and_none_active_is_the_bridge(self, bambu_bridge):
+        bambu_bridge.name_unit(1, "AMS_2")
+        assert bambu_bridge._speaker(None) == "bridge"
+
+
+class TestBambuBridgeSetActiveUnit:
+    def test_a_unit(self, bambu_bridge):
+        bambu_bridge.set_active_unit("2")
+        assert bambu_bridge._active_unit == 2
+
+    def test_none_clears_it(self, bambu_bridge):
+        bambu_bridge.set_active_unit(2)
+        bambu_bridge.set_active_unit(None)
+        assert bambu_bridge._active_unit is None
+
+
+class TestBambuBridgeDwLen:
+    @staticmethod
+    def _heard(bridge: BambuBridge) -> None:
+        """Unit 0 reported 1.2 m twice at 0x0700, unit 1 reported 2.4 m five times at 0x0701."""
+        bridge._dw_by_unit = {0: 1200.0, 1: 2400.0}
+        bridge._dw_n_by_unit = {0: 2, 1: 5}
+        bridge._dw_addr_by_unit = {0: 0x0700, 1: 0x0701}
+
+    def test_a_unit_asked_for(self, bambu_bridge):
+        self._heard(bambu_bridge)
+        assert bambu_bridge.dw_len(0) == (1200.0, 2, 0x0700)
+
+    def test_a_unit_that_never_reported(self, bambu_bridge):
+        self._heard(bambu_bridge)
+        assert bambu_bridge.dw_len(3) == (None, 0, 0)
+
+    def test_no_unit_is_the_one_that_reported_most(self, bambu_bridge):
+        self._heard(bambu_bridge)
+        assert bambu_bridge.dw_len() == (2400.0, 5, 0x0701)
+
+    def test_nothing_heard(self, bambu_bridge):
+        assert bambu_bridge.dw_len() == (None, 0, 0)
 
 
 class TestBambuBridgeTubeLen:
@@ -3067,6 +3562,30 @@ class TestBambuBridgeLastFinish:
         assert bambu_bridge.logger.messages == [ams_echo(pull)]
 
 
+class TestBambuBridgeChip:
+    def test_none_before_the_info_frame(self, bambu_bridge):
+        assert bambu_bridge.chip() is None
+
+    def test_an_info_frame_without_a_chip(self, bambu_bridge):
+        bambu_bridge._info = {"evt": "info", "chip": ""}
+        assert bambu_bridge.chip() is None
+
+    def test_the_chip_it_named(self, bambu_bridge):
+        bambu_bridge._info = {"evt": "info", "chip": "ESP32S3"}
+        assert bambu_bridge.chip() == "ESP32S3"
+
+
+class TestBambuBridgeLastSwitchFinish:
+    def test_none_heard(self, bambu_bridge):
+        assert bambu_bridge.last_switch_finish() == (0, "")
+
+    def test_the_last_one_heard(self, bambu_bridge):
+        line = "[AMS_SWITCH]AMS_CTRL_state_switch finish, 2, err_code:0x00"
+        bambu_bridge._switch_seq = 4
+        bambu_bridge._switch_text = line
+        assert bambu_bridge.last_switch_finish() == (4, line)
+
+
 class TestBambuBridgeLastTrayRelease:
     """``tray_now`` -> 255 is the AMS 2's real unload completion."""
 
@@ -3349,6 +3868,15 @@ class TestBambuBridgeMergeMotion:
         assert bambu_bridge.logger.messages == []
 
 
+class TestBambuBridgeLastAssistDone:
+    def test_none_heard(self, bambu_bridge):
+        assert bambu_bridge.last_assist_done() == 0
+
+    def test_the_count_heard(self, bambu_bridge):
+        bambu_bridge._assist_seq = 6
+        assert bambu_bridge.last_assist_done() == 6
+
+
 class TestBambuBridgeLatestStatus:
     def test_latest_status_is_a_copy(self, monkeypatch):
         seen: List[dict] = []
@@ -3366,6 +3894,143 @@ class TestBambuBridgeLatestStatus:
         # The first status frame of a connection asks for the board's info.
         assert bridge.logger.messages == [
             ("debug", 'BridgeBox: request_info -> sent {"cmd":"info"}')]
+
+
+class TestBambuBridgeWriteRaw:
+    class _TimedPort(FakeSerial):
+        """A port with a pyserial-style write_timeout."""
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.write_timeout = 0.5
+            self.timeouts_seen: List[float] = []
+
+        def write(self, data: bytes) -> int:
+            self.timeouts_seen.append(self.write_timeout)
+            return super().write(bytes(data))
+
+    class _TcpLikePort(FakeSerial):
+        """A port with TcpPort's private _write_timeout."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._write_timeout = 0.5
+            self.write_timeout = 9.0
+            self.timeouts_seen: List[float] = []
+
+        def write(self, data: bytes) -> int:
+            self.timeouts_seen.append(self._write_timeout)
+            return super().write(bytes(data))
+
+    class _StuckTimeoutPort(FakeSerial):
+        """A port whose write_timeout cannot be set at all."""
+
+        @property
+        def write_timeout(self) -> float:
+            return 0.5
+
+        @write_timeout.setter
+        def write_timeout(self, value: float) -> None:
+            error_str = "read-only"
+            raise AttributeError(error_str)
+
+        def write(self, data: bytes) -> int:
+            return super().write(bytes(data))
+
+    class _UnrestorablePort(FakeSerial):
+        """A port that takes the long timeout but cannot be put back."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._timeout = 0.5
+
+        @property
+        def write_timeout(self) -> float:
+            return self._timeout
+
+        @write_timeout.setter
+        def write_timeout(self, value: float) -> None:
+            if value != bridge_mod.BB_RAW_WRITE_TIMEOUT:
+                error_str = "closed"
+                raise OSError(error_str)
+            self._timeout = value
+
+        def write(self, data: bytes) -> int:
+            return super().write(bytes(data))
+
+    def test_no_port_writes_nothing(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, connected=False)
+        assert bridge.write_raw(b"image") is False
+        assert bridge.logger.messages == []
+
+    def test_queued_writes_that_do_not_drain_stop_it(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        monkeypatch.setattr(bridge, "_drain_writes", lambda: False)
+        assert bridge.write_raw(b"image") is False
+        assert bridge._serial.written == []
+        assert bridge.logger.messages == [
+            ("warning", "BridgeBox: queued writes did not drain; not starting the image")]
+
+    def test_written_in_4k_chunks_with_the_long_timeout(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        port = self._TimedPort()
+        bridge._serial = port
+        image = bytes(range(256)) * 40          # 10240 bytes
+        assert bridge.write_raw(image) is True
+        assert [len(c) for c in port.written] == [4096, 4096, 2048]
+        assert b"".join(port.written) == image
+        assert port.timeouts_seen == [5.0, 5.0, 5.0]
+        assert port.write_timeout == 0.5
+        assert bridge.logger.messages == []
+
+    def test_a_tcp_port_gets_its_own_timeout_set(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        port = self._TcpLikePort()
+        bridge._serial = port
+        assert bridge.write_raw(b"abc") is True
+        assert port.timeouts_seen == [5.0]
+        assert (port._write_timeout, port.write_timeout) == (0.5, 9.0)
+
+    def test_a_port_without_a_write_timeout(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        assert bridge.write_raw(b"abc") is True
+        assert bridge._serial.written == [memoryview(b"abc")]
+        assert not hasattr(bridge._serial, "write_timeout")
+
+    def test_a_timeout_that_cannot_be_set_is_left(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        port = self._StuckTimeoutPort()
+        bridge._serial = port
+        assert bridge.write_raw(b"abc") is True
+        assert port.written == [b"abc"]
+        assert bridge.logger.messages == []
+
+    def test_a_timeout_that_cannot_be_put_back_is_left(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        port = self._UnrestorablePort()
+        bridge._serial = port
+        assert bridge.write_raw(b"abc") is True
+        assert port.write_timeout == 5.0
+        assert bridge.logger.messages == []
+
+    def test_a_busy_bridge_stops_the_transfer(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        port = FakeSerial(fail_write=_SerialTimeout("write timeout"))
+        bridge._serial = port
+        assert bridge.write_raw(b"abc") is False
+        assert bridge._serial is port
+        assert bridge.logger.messages == [
+            ("warning", "BridgeBox: bridge busy mid-transfer: write timeout")]
+
+    def test_a_failed_write_drops_the_port(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        port = FakeSerial(fail_write=OSError("unplugged"))
+        bridge._serial = port
+        assert bridge.write_raw(b"abc") is False
+        assert bridge._serial is None
+        assert port.closed is True
+        assert bridge.logger.messages == [
+            ("warning", "BridgeBox: bridge raw write failed: unplugged; reconnecting")]
 
 
 class TestBambuBridgeSend:
@@ -3443,6 +4108,37 @@ class TestBambuBridgeSend:
         assert bridge_sent(bambu_bridge) == [{"cmd": "status"}]
         assert bambu_bridge._drop_logged_epoch == -1
         assert bambu_bridge.logger.messages == []
+
+    def test_a_firmware_transfer_drops_other_commands(self, bambu_bridge):
+        bambu_bridge._fw_raw = True
+        bambu_bridge.send({"cmd": "status"})
+        assert bambu_bridge._wq.empty()
+        assert bambu_bridge.logger.messages == [
+            ("debug", "BridgeBox: dropped status during a firmware transfer")]
+
+    def test_a_firmware_transfer_passes_firmware_commands(self, bambu_bridge):
+        bambu_bridge._fw_raw = True
+        bambu_bridge.send({"cmd": "fwend", "crc": 1})
+        assert bridge_sent(bambu_bridge) == [{"cmd": "fwend", "crc": 1}]
+        assert bambu_bridge.logger.messages == []
+
+    @pytest.mark.parametrize("cmd", ["reset", "bootsel"])
+    def test_a_restart_command_expects_the_reset(self, bambu_bridge, cmd):
+        bambu_bridge.send({"cmd": cmd})
+        assert bambu_bridge._expect_reset is True
+        assert bridge_sent(bambu_bridge) == [{"cmd": cmd}]
+
+    def test_another_command_expects_no_reset(self, bambu_bridge):
+        bambu_bridge.send({"cmd": "status"})
+        assert bambu_bridge._expect_reset is False
+
+    def test_a_full_queue_drops_the_command(self, bambu_bridge):
+        while not bambu_bridge._wq.full():
+            bambu_bridge._wq.put_nowait(b"x")
+        bambu_bridge.send({"cmd": "status"})
+        assert bambu_bridge._wq.qsize() == 512
+        assert bambu_bridge.logger.messages == [
+            ("warning", "BridgeBox: write queue full, dropped status")]
 
 
 class TestBambuBridgeNarrateHuman:
@@ -3683,6 +4379,172 @@ class TestBambuBridgeNarrateHuman:
         assert unit_bridge._chmb_by_unit == {}
         assert unit_bridge.logger.messages == [self.LINE_SAID]
 
+    @staticmethod
+    def _said(monkeypatch: pytest.MonkeyPatch, *lines: str) -> List[LogLine]:
+        """What the console narration says for each line, two seconds apart."""
+        bridge = make_bambu_bridge(monkeypatch)
+        for i, text in enumerate(lines):
+            bridge._narrate_human(text, 100.0 + 2.0 * i)
+        return bridge.logger.messages
+
+    @pytest.mark.parametrize("line,sentence", [
+        ("[AMS_DEV] STEP,first detected", "AMS: spool detected"),
+        ("[AMS_DEV] STEP:card auth success!", "AMS: tag authenticated"),
+        ("[RF] tray0: info write to flash",
+         "AMS: tag for bay 1 cached in the unit's flash (a later read "
+         "returns it even after a swap)"),
+    ])
+    def test_every_real_ams1_line_narrates(self, monkeypatch, line, sentence):
+        # An AMS 1 says [AMS_DEV] and puts a space after the bracket.
+        assert self._said(monkeypatch, line) == [
+            ("debug", f"bridge: {sentence}")]
+
+    def test_flash_cache_line_names_the_bay_one_based(self, monkeypatch):
+        assert self._said(monkeypatch, "[RF] tray0: info write to flash",
+                          "[RF] tray3: info write to flash") == [
+            ("debug", "bridge: AMS: tag for bay 1 cached in the "
+                     "unit's flash (a later read returns it even after a "
+                     "swap)"),
+            ("debug", "bridge: AMS: tag for bay 4 cached in the "
+                     "unit's flash (a later read returns it even after a "
+                     "swap)")]
+
+    def test_the_ams2_rules_still_work(self, monkeypatch):
+        # The [AMS_DEV] rules sit ahead of the [AMS_RFID] ones and must not shadow them.
+        assert self._said(monkeypatch, "[AMS_RFID]STEP:card auth success!") == [
+            ("debug", "bridge: AMS: tag authenticated")]
+
+    @pytest.mark.parametrize("line", [
+        "[AMS_DEV] STEP:read success,valid",
+        "[AMS_DEV] STEP:feed with rfid success",
+        "[AMS_RFID] STEP3,read success ,goto Cali",
+        "[AMS_RFID] STEP3,feed with rfid success",
+    ])
+    def test_a_mid_cycle_read_claim_is_not_narrated(self, monkeypatch, line):
+        # An HT says these on an attempt that then fails and retries.
+        assert self._said(monkeypatch, line) == []
+
+    @pytest.mark.parametrize("line", [
+        "[AMS_DEV] STEP:card auth success!",
+        "[AMS_RFID]STEP:card auth success!",
+        "[AMS_RFID] STEP3,auth card successful",
+    ])
+    def test_the_authentication_is_narrated_in_every_dialect(
+            self, monkeypatch, line):
+        assert self._said(monkeypatch, line) == [
+            ("debug", "bridge: AMS: tag authenticated")]
+
+    def test_a_measurement_reads_as_a_sentence(self, monkeypatch):
+        assert self._said(
+            monkeypatch,
+            "[AMS_RFID]STEP:odom C:0.478,R:0.076,P:79%, od:0.491") == [
+            ("debug", "bridge: AMS measured the spool: about 79% "
+                     "left (spool radius 76 mm)")]
+
+    def test_the_stored_flash_value_is_surfaced(self, monkeypatch):
+        # The only place the unit says what it remembers, at power-up.
+        assert self._said(
+            monkeypatch,
+            "[AMS_RFID] STEP,odom load from flash 0,R:0.075,P:75") == [
+            ("debug", "bridge: AMS: bay 1 remembers about 75% left "
+                     "from its last measurement")]
+
+    def test_a_stall_names_both_distances(self, monkeypatch):
+        assert self._said(
+            monkeypatch,
+            "[AMS_SWITCH]feed finish -1, stall, len_det:1.620 m, "
+            "tube_len:3.506 m") == [
+            ("info", "bridge: AMS: the filament STALLED after "
+                     "1.62 m of a 3.51 m path -- check for a jam between the "
+                     "bay and the toolhead")]
+
+    def test_an_error_code_is_named_not_dumped(self, monkeypatch):
+        assert self._said(monkeypatch, "[AMS_LINK]err_code:0x00->0x23",
+                          "[AMS_LINK]err_code:0x23->0x00") == [
+            ("info", "bridge: AMS raised error 0x23"),
+            ("info", "bridge: AMS cleared its error")]
+
+    def test_the_assist_timeout_code_is_left_to_the_unit(self, monkeypatch):
+        # 0x17 follows "assist finish stall!", which the unit words itself.
+        assert self._said(monkeypatch, "[AMS_LINK]err_code:0x00->0x17",
+                          "[AMS_LINK]err_code:0x17->0x00") == []
+
+    def test_a_feed_names_its_bay(self, monkeypatch):
+        assert self._said(
+            monkeypatch,
+            "[AMS_SWITCH]feed tray:2, cnt:0,0,4,1, feed2sw:0,0,2,1") == [
+            ("debug", "bridge: AMS: feeding from bay 3")]
+
+    def test_an_assist_stop_stays_in_the_log(self, monkeypatch):
+        assert self._said(
+            monkeypatch,
+            "[AMS_SWITCH]timeout, assist finish stall! pos:0.10->0.63") == [
+            ("debug", "bridge: AMS stopped its assist (buffer 0.10 "
+                      "-> 0.63)")]
+
+    def test_a_sentence_names_the_unit_that_spoke(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.name_unit(1, "Bambu_AMS_2")
+        bridge._narrate_human("[AMS_SWITCH]feed tray:2, cnt:0", 100.0, unit=1)
+        bridge._narrate_human("[AMS_DEV] STEP,first detected", 102.0, unit=0)
+        assert bridge.logger.messages == [
+            ("debug", "Bambu_AMS_2: AMS: feeding from bay 3"),
+            ("debug", "bridge: AMS: spool detected")]
+
+    def test_the_commanded_unit_speaks_for_unattributed_lines(
+            self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.name_unit(1, "Bambu_AMS_2")
+        bridge.set_active_unit(1)
+        bridge._narrate_human("[AMS_SWITCH]feed tray:2, cnt:0", 100.0)
+        assert bridge.logger.messages == [
+            ("debug", "Bambu_AMS_2: AMS: feeding from bay 3")]
+
+    def test_bays_are_one_based_for_humans(self, monkeypatch):
+        # The wire counts from 0.
+        assert self._said(monkeypatch,
+                          "[AMS_RFID]STEP:odom save tray:1, R:0.0765",
+                          "[AMS_IDLE]tray 0 out,clear magic_num") == [
+            ("debug", "bridge: AMS stored a new measurement for "
+                     "bay 2"),
+            ("debug", "bridge: AMS: bay 1 is now empty")]
+
+    def test_a_path_length_is_kept_for_the_active_unit(self, bambu_bridge):
+        bambu_bridge.set_active_unit(1)
+        bambu_bridge._narrate_human("[AMS_SWITCH]dw_len:1.25 m", 100.0, addr=0x0700)
+        bambu_bridge._narrate_human("[AMS_SWITCH]dw_len:1.50 m", 102.0, addr=0x0700)
+        assert bambu_bridge.dw_len(1) == (1500.0, 2, 0x0700)
+
+    def test_a_path_length_with_no_active_unit_is_not_kept(self, bambu_bridge):
+        bambu_bridge._narrate_human("[AMS_SWITCH]dw_len:1.25 m", 100.0, addr=0x0700)
+        assert bambu_bridge._dw_by_unit == {}
+
+    def test_a_zero_path_length_is_not_kept(self, bambu_bridge):
+        bambu_bridge.set_active_unit(1)
+        bambu_bridge._narrate_human("[AMS_SWITCH]dw_len:0.00 m", 100.0, addr=0x0700)
+        assert bambu_bridge._dw_by_unit == {}
+
+    def test_a_path_length_without_an_address_records_address_zero(self, bambu_bridge):
+        bambu_bridge.set_active_unit(2)
+        bambu_bridge._narrate_human("[AMS_SWITCH]dw_len:1.25 m", 100.0)
+        assert bambu_bridge.dw_len(2) == (1250.0, 1, 0)
+
+    def test_a_self_check_reading_goes_to_the_log(self, bambu_bridge):
+        bambu_bridge._narrate_human("[AMS_CHMB] res:12.5, i_avr:0.81", 100.0)
+        assert bambu_bridge.logger.messages == [
+            ("debug", "bridge: selfcheck | res:12.5, i_avr:0.81")]
+
+    def test_a_chamber_line_without_a_reading_is_not_a_self_check(self, bambu_bridge):
+        bambu_bridge._narrate_human("[AMS_CHMB] fan on", 100.0)
+        assert bambu_bridge.logger.messages == []
+
+    def test_an_unreadable_heater_voltage_is_left_out(self, bambu_bridge):
+        bambu_bridge._last_chmb_t = 100.0
+        bambu_bridge._narrate_human("[AMS_CHMB]s:2|rf:55|vt:48.5 ad:1203,1.2.3", 100.0,
+                                    unit=1)
+        assert bambu_bridge._chmb_by_unit == {
+            1: {"temp": 48.5, "seen": 100.0, "state": 2, "target": 55.0, "ad_n": 1203}}
+
 
 class TestBambuBridgeRfidStamp:
     def test_bridge_wide_when_no_address_given(self, bambu_bridge):
@@ -3797,6 +4659,27 @@ class TestBambuBridgeGaveUpSince:
         assert bambu_bridge.logger.file_only == [ams_echo(line)[1]]
 
 
+class TestBambuBridgeNoTraySince:
+    def test_no_window(self, bambu_bridge):
+        bambu_bridge._no_tray_by_addr[0x0700] = 50.0
+        assert bambu_bridge.no_tray_since(None, addr=0x0700) is False
+
+    def test_a_rejection_in_the_window(self, bambu_bridge):
+        bambu_bridge._no_tray_by_addr[0x0700] = 50.0
+        assert bambu_bridge.no_tray_since(50.0, addr=0x0700) is True
+
+    def test_a_rejection_before_the_window(self, bambu_bridge):
+        bambu_bridge._no_tray_by_addr[0x0700] = 50.0
+        assert bambu_bridge.no_tray_since(50.5, addr=0x0700) is False
+
+    def test_another_units_rejection(self, bambu_bridge):
+        bambu_bridge._no_tray_by_addr[0x0700] = 50.0
+        assert bambu_bridge.no_tray_since(10.0, addr=0x1800) is False
+
+    def test_none_heard(self, bambu_bridge):
+        assert bambu_bridge.no_tray_since(10.0, addr=0x0700) is False
+
+
 class TestBambuBridgeTraySwitches:
     """
     The bay switch narration an AMS 2 gives when a spool runs out: the inlet clears while the outlet
@@ -3829,6 +4712,46 @@ class TestBambuBridgeTraySwitches:
 UNKNOWN_COMMAND = ("BridgeBox: the BridgeBox does not know a command this AFC sent, as one on "
                    "older firmware answers. Update it with AFC_BAMBU_FLASH: see "
                    "BRIDGE_FLASH_HOWTO.md.")
+
+
+class TestBambuBridgeWritesDroppedSince:
+    def test_no_window(self, bambu_bridge):
+        bambu_bridge._write_drop_t = 50.0
+        assert bambu_bridge.writes_dropped_since(None) is False
+
+    def test_none_dropped(self, bambu_bridge):
+        assert bambu_bridge.writes_dropped_since(10.0) is False
+
+    def test_a_drop_in_the_window(self, bambu_bridge):
+        bambu_bridge._write_drop_t = 50.0
+        assert bambu_bridge.writes_dropped_since(50.0) is True
+
+    def test_a_drop_before_the_window(self, bambu_bridge):
+        bambu_bridge._write_drop_t = 50.0
+        assert bambu_bridge.writes_dropped_since(50.5) is False
+
+
+class TestBambuBridgeRfidCycleEndedSince:
+    def test_a_cycle_end_in_the_window(self, bambu_bridge):
+        bambu_bridge._rfid_end_t = 50.0
+        assert bambu_bridge.rfid_cycle_ended_since(50.0) is True
+
+    def test_a_cycle_end_before_the_window(self, bambu_bridge):
+        bambu_bridge._rfid_end_t = 50.0
+        assert bambu_bridge.rfid_cycle_ended_since(50.5) is False
+
+    def test_no_window(self, bambu_bridge):
+        bambu_bridge._rfid_end_t = 50.0
+        assert bambu_bridge.rfid_cycle_ended_since(None) is False
+
+    def test_none_ended(self, bambu_bridge):
+        assert bambu_bridge.rfid_cycle_ended_since(10.0) is False
+
+    def test_per_address_once_any_address_has_its_own(self, bambu_bridge):
+        bambu_bridge._rfid_end_t = 50.0
+        bambu_bridge._rfid_end_by_addr[0x0700] = 40.0
+        assert bambu_bridge.rfid_cycle_ended_since(40.0, addr=0x0700) is True
+        assert bambu_bridge.rfid_cycle_ended_since(40.0, addr=0x1800) is False
 
 
 class TestBambuBridgeHandleLine:
@@ -4837,6 +5760,260 @@ class TestBambuBridgeHandleLine:
                      "now heating"),
             ("debug", "AMS: [AMS_CHMB]set state CTC_STATE_HEATING")]
 
+    @staticmethod
+    def _info(up: int) -> str:
+        """:return str: an info reply carrying uptime ``up`` ms"""
+        return json.dumps({"evt": "info", "chip": "ESP32S3", "fw": "AFC-2.90",
+                           "up": up})
+
+    def test_a_reply_goes_to_the_log_only(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.handle_line(self._info(1492))
+        assert bridge.logger.messages == [
+            ("debug", "BridgeBox: info REPLY chip=ESP32S3 fw=AFC-2.90 up=1492")]
+        assert bridge._fw_rebooted is False
+
+    def test_uptime_going_backwards_says_the_bridge_restarted(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.handle_line(self._info(11054371))
+        bridge.logger.messages.clear()
+        bridge.handle_line(self._info(1492))
+        assert bridge._fw_rebooted is True
+        assert bridge.logger.messages == [
+            ("debug", "BridgeBox: info REPLY chip=ESP32S3 fw=AFC-2.90 up=1492"),
+            ("debug", "BridgeBox: bridge REBOOTED (uptime 11054371 -> 1492 "
+                      "ms); units on the wire lost their master"),
+            ("info", "BridgeBox: the BridgeBox restarted; reconnecting its "
+                     "AMS units")]
+
+    def test_a_restart_it_was_told_of_with_the_port_open_names_the_version(
+            self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.handle_line(self._info(11054371))
+        bridge._expect_reset = True
+        bridge.logger.messages.clear()
+        bridge.handle_line(self._info(1492))
+        assert bridge._fw_rebooted is False
+        assert bridge._expect_reset is False
+        assert bridge.logger.messages == [
+            ("debug", "BridgeBox: info REPLY chip=ESP32S3 fw=AFC-2.90 up=1492"),
+            ("info", "BridgeBox: the BridgeBox restarted on AFC-2.90")]
+
+    @pytest.mark.parametrize("frame", [
+        {"evt": "info", "link": "wifi"},
+        {"evt": "wifi", "link": 3},
+        {"evt": "linkkey", "saved": 1},
+    ])
+    def test_wifi_frames_reach_the_link(self, monkeypatch, frame):
+        bridge = make_bambu_bridge(monkeypatch)
+        seen: List[dict] = []
+        link = WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL)
+        bridge.use_wifi(link)
+        monkeypatch.setattr(link, "on_frame", seen.append)
+        bridge.handle_line(json.dumps(frame))
+        assert seen == [frame]
+
+    def test_other_frames_do_not(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        seen: List[dict] = []
+        link = WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL)
+        bridge.use_wifi(link)
+        monkeypatch.setattr(link, "on_frame", seen.append)
+        bridge.handle_line(json.dumps({"evt": "fw", "state": "sha_ok"}))
+        assert seen == []
+
+    def test_a_bridge_with_no_link_is_unchanged(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.handle_line(json.dumps({"evt": "linkkey", "saved": 1}))
+        assert bridge.wifi is None
+
+    @pytest.mark.parametrize("frame, said", [
+        ({"evt": "wifi", "cleared": 1, "by": "button"},
+         "bridge: bridge WiFi wiped, cleared=1 by=button"),
+        ({"evt": "wifi", "cleared": 0},
+         "bridge: bridge WiFi wiped, cleared=0 by=command"),
+        ({"evt": "wifi", "link": 3, "ip": "192.168.4.80", "assoc": 1,
+          "tries": 2},
+         "bridge: pico wifi link=3 ip=192.168.4.80 assoc=1 "
+         "tries=2"),
+    ])
+    def test_wifi_frames_are_logged(self, monkeypatch, frame, said):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.handle_line(json.dumps(frame))
+        assert bridge.logger.messages == [("debug", said)]
+
+    @staticmethod
+    def _quiet(monkeypatch, **kwargs) -> BambuBridge:
+        """:return BambuBridge: a bridge whose logger has AFC's debug off"""
+        bridge = make_bambu_bridge(monkeypatch, **kwargs)
+        bridge.logger.print_debug_console = False
+        return bridge
+
+    def test_a_raw_ams_line_is_not_logged(self, monkeypatch):
+        bridge = self._quiet(monkeypatch, narration=True)
+        feed_amsdbg(bridge, "[AMS_PMSM]mode:0->2", addr=0x0700, unit=1)
+        assert bridge.logger.messages == []
+        assert bridge._nar_lg.messages == []
+
+    def test_a_raw_ams_line_is_logged_with_debug_on(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, narration=True)
+        feed_amsdbg(bridge, "[AMS_PMSM]mode:0->2", addr=0x0700, unit=1)
+        assert bridge._nar_lg.messages == [("debug", "0x0700 u1 [AMS_PMSM]mode:0->2")]
+
+    def test_a_routine_ack_is_not_logged(self, monkeypatch):
+        bridge = self._quiet(monkeypatch)
+        bridge.handle_line(json.dumps({"evt": "ack", "cmd": "assist", "slot": 0}))
+        assert bridge.logger.messages == []
+
+    def test_a_feed_ack_is_still_logged(self, monkeypatch):
+        bridge = self._quiet(monkeypatch)
+        bridge.handle_line(json.dumps({"evt": "ack", "cmd": "feed", "slot": 0}))
+        assert bridge.logger.messages == [("debug", "BridgeBox: bridge ack feed (slot 0)")]
+
+    def test_an_error_code_edge_stays_off_the_console(self, monkeypatch):
+        bridge = self._quiet(monkeypatch)
+        feed_amsdbg(bridge, "[AMS_LINK]err_code:0x00->0x23", addr=0x0700)
+        assert [m for m in bridge.logger.messages if m[0] == "info"] == []
+
+    def test_a_stall_still_reaches_the_console(self, monkeypatch):
+        bridge = self._quiet(monkeypatch)
+        feed_amsdbg(bridge, "feed finish -1, stall, len_det:0.40 m, tube_len:1.20 m",
+                    addr=0x0700)
+        assert [m for m in bridge.logger.messages if m[0] == "info"] == [
+            ("info", "bridge: AMS: the filament STALLED after 0.40 m of a "
+                     "1.20 m path -- check for a jam between the bay and the toolhead")]
+
+    def test_a_sniff_capture_is_still_written(self, monkeypatch):
+        bridge = self._quiet(monkeypatch, narration=True)
+        bridge.handle_line(json.dumps({"evt": "tx", "dir": "tx", "us": 5, "n": 2,
+                                       "hex": "3D00"}))
+        assert bridge._nar_lg.messages == [
+            ("debug", '0x---- u? {"evt":"tx","dir":"tx","us":5,"n":2,"hex":"3D00"}')]
+
+    @pytest.mark.parametrize("state", ["crc_bad", "stalled", "refused", "busy"])
+    def test_a_failed_firmware_transfer_warns(self, bambu_bridge, state):
+        bambu_bridge.handle_line(json.dumps({"evt": "fw", "state": state, "detail": "x"}))
+        assert bambu_bridge._last_fw == (state, "x")
+        assert bambu_bridge.logger.messages == [
+            ("warning", f"BridgeBox: firmware transfer {state}: x")]
+
+    def test_a_checksum_report_is_spelled_out(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({
+            "evt": "fw", "state": "crc_bad", "got": 1024, "len": 2048, "crc": 3735928559,
+            "want": 305419896, "head": "e9", "tail": "00"}))
+        detail = ("1024/2048 bytes, computed 0xDEADBEEF, expected 0x12345678, head e9, "
+                  "tail 00")
+        assert bambu_bridge._last_fw == ("crc_bad", detail)
+        assert bambu_bridge.logger.messages == [
+            ("warning", f"BridgeBox: firmware transfer crc_bad: {detail}")]
+
+    def test_a_checksum_report_without_its_fields(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "fw", "state": "crc_bad", "want": 1}))
+        detail = "None/None bytes, computed 0x00000000, expected 0x00000001, head ?, tail ?"
+        assert bambu_bridge._last_fw == ("crc_bad", detail)
+
+    def test_a_progress_report_says_how_far(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "fw", "state": "rx", "got": 512,
+                                             "len": 2048}))
+        assert bambu_bridge._last_fw == ("rx", "512/2048 bytes")
+        assert bambu_bridge.logger.messages == [
+            ("debug", "BridgeBox: firmware transfer rx: 512/2048 bytes")]
+
+    def test_a_firmware_report_with_nothing_to_add(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "fw"}))
+        assert bambu_bridge._last_fw == ("", "")
+        assert bambu_bridge.logger.messages == [
+            ("debug", "BridgeBox: firmware transfer : None")]
+
+    def test_identities_wiped(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "idsave", "state": "wiped"}))
+        assert bambu_bridge._last_idsave == ("wiped", None)
+        assert bambu_bridge.logger.messages == [
+            ("info", "BridgeBox: bridge ERASED its stored unit identities; the next "
+                     "power-up will enroll from announce order until prep writes a "
+                     "fresh record")]
+
+    def test_identities_written(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "idsave", "state": "written", "n": 3}))
+        assert bambu_bridge._last_idsave == ("written", 3)
+        assert bambu_bridge.logger.messages == [
+            ("info", "BridgeBox: bridge stored 3 unit identities -- the next restart "
+                     "will enroll from them")]
+
+    def test_identities_not_stored(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "idsave", "state": "failed", "n": 3}))
+        assert bambu_bridge._last_idsave == ("failed", 3)
+        assert bambu_bridge.logger.messages == [
+            ("warning", "BridgeBox: bridge could NOT store the unit identities; the "
+                        "chain will keep enrolling from announce order")]
+
+    def test_identities_already_stored(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "idsave", "n": 2}))
+        assert bambu_bridge._last_idsave == ("", 2)
+        assert bambu_bridge.logger.messages == [
+            ("debug", "BridgeBox: bridge identities already stored (2 units)")]
+
+    def test_a_firmware_diag_line_with_debug_off_is_not_logged(self, monkeypatch):
+        bridge = self._quiet(monkeypatch)
+        feed_amsdbg(bridge, "[HT-MEAS] r=0.084", addr=0x1800)
+        assert bridge.logger.messages == []
+        # Returned before the narration was read.
+        assert bridge._rfid_end_t is None
+
+    def test_a_cycle_end_without_an_address_is_bridge_wide(self, bambu_bridge):
+        line = "[AMS_RFID]STEP7: finish"
+        feed_amsdbg(bambu_bridge, line)
+        assert bambu_bridge._rfid_end_t == 100.0
+        assert bambu_bridge._rfid_end_by_addr == {}
+
+    def test_a_foreign_tag_without_an_address_is_bridge_wide(self, bambu_bridge):
+        feed_amsdbg(bambu_bridge, "[AMS_RFID]STEP:auth fail:-4")
+        assert bambu_bridge._rfid_foreign_t == 100.0
+        assert bambu_bridge._rfid_foreign_by_addr == {}
+
+    def test_a_loop_count_that_is_no_number_is_skipped(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, narration=True)
+        bridge.handle_line(json.dumps({"evt": "loops", "n": "many", "us": 5}))
+        assert bridge._nar_lg.messages == []
+        assert bridge.logger.messages == []
+
+    def test_a_slow_loop_with_debug_off_is_not_logged(self, monkeypatch):
+        bridge = self._quiet(monkeypatch)
+        bridge.handle_line(json.dumps({"evt": "slow", "ms": 40}))
+        assert bridge.logger.messages == []
+
+    def test_a_slow_loop_that_is_no_number_is_skipped(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "slow", "ms": "long"}))
+        assert bambu_bridge.logger.messages == []
+
+    def test_a_capture_frame_that_is_no_number_is_skipped(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch, narration=True)
+        bridge.handle_line(json.dumps({"evt": "tx", "dir": "tx", "us": "soon", "hex": "3D"}))
+        assert bridge._nar_lg.messages == []
+
+    def test_an_uptime_that_is_no_number_is_not_compared(self, bambu_bridge):
+        bambu_bridge.handle_line(json.dumps({"evt": "info", "up": "a while"}))
+        assert bambu_bridge._fw_up_ms is None
+        assert bambu_bridge._fw_rebooted is False
+        assert bambu_bridge.logger.messages == [
+            ("debug", "BridgeBox: info REPLY chip=None fw=None up=a while")]
+
+    @pytest.mark.parametrize("frame", [
+        {"evt": "wifi", "link": 3},
+        {"evt": "cali", "unit": 0, "slot": 1, "res": 2}])
+    def test_a_report_the_log_cannot_take_is_dropped(self, monkeypatch, frame):
+        logger = BambuLogger()
+
+        def broken(message: str, only_debug: bool = False) -> None:
+            """:raises OSError: the log is gone"""
+            error_str = "log closed"
+            raise OSError(error_str)
+
+        bridge = make_bambu_bridge(monkeypatch, logger=logger)
+        monkeypatch.setattr(logger, "debug", broken)
+        bridge.handle_line(json.dumps(frame))
+        assert logger.messages == []
+
 
 class TestBambuBridgeChainUids:
     def test_uids_are_split_and_uppercased(self, monkeypatch):
@@ -5134,6 +6311,15 @@ class TestBambuBridgeMarkConnected:
         assert bridge_sent(bridge) == [{"cmd": "linkkey", "key": "abc123XYZ"}] * 2
         assert bridge._info_asked is False
 
+    def test_the_wifi_link_hears_of_each_connection(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        seen: List[Any] = []
+        link = WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL)
+        bridge.use_wifi(link)
+        monkeypatch.setattr(link, "on_connect", seen.append)
+        bridge._mark_connected()
+        assert seen == [bridge._serial]
+
 
 class TestBambuBridgeDropIfSilent:
     DROP_LOG: LogLine = ("warning", "BridgeBox: bridge silent for 30s on an "
@@ -5332,6 +6518,91 @@ class TestBambuBridgeDropIfSilent:
         assert bridge._drop_if_silent() is False
         assert (bridge._serial, sock.closed) == (port, False)
         assert bridge.logger.messages == []
+
+    def test_the_default_threshold_is_far_below_the_transport_timers(
+            self, monkeypatch):
+        # A unit pauses the print after link_loss_pause_s of silence.
+        printer = make_printer(monkeypatch=monkeypatch)
+        bridge = make_bambu_bridge(monkeypatch, printer=printer)
+        unit = make_bambu_unit(printer=printer, bridge=bridge)
+        assert unit.link_loss_pause_s == 5.0
+        bridge._last_frame_t = bridge.reactor.now
+        bridge.reactor.advance(2 * unit.link_loss_pause_s)
+        assert bridge._drop_if_silent() is False
+        bridge.reactor.advance(19.9)              # 29.9 s of silence
+        assert bridge._drop_if_silent() is False
+        bridge.reactor.advance(0.1)               # 30 s of silence
+        assert bridge._drop_if_silent() is True
+        assert bridge.logger.messages == [
+            ("warning", "BridgeBox: bridge silent for 30s on an open link -- "
+                        "dropping it to force a reconnect")]
+
+
+class TestBambuBridgeIsConnected:
+    def test_a_port_is_open(self, bambu_bridge):
+        assert bambu_bridge.is_connected() is True
+
+    def test_no_port(self, monkeypatch):
+        assert make_bambu_bridge(monkeypatch, connected=False).is_connected() is False
+
+
+class TestBambuBridgeLink:
+    def test_no_port(self, monkeypatch):
+        assert make_bambu_bridge(monkeypatch, connected=False).link() is None
+
+    def test_a_serial_port_is_usb(self, bambu_bridge):
+        assert bambu_bridge.link() == "usb"
+
+    def test_a_tcp_port_is_wifi(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge._serial = make_tcp_port(monkeypatch=monkeypatch)
+        assert bridge.link() == "wifi"
+
+
+class TestBambuBridgeNoteFrameGap:
+    @staticmethod
+    def _bridge(monkeypatch: pytest.MonkeyPatch) -> BambuBridge:
+        """A bridge connected at 100 s that last heard a frame at 105 s, after 3 timeouts."""
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge._connected_t = 100.0
+        bridge._last_frame_t = 105.0
+        bridge._write_timeouts = 3
+        bridge._gap_timeouts_seen = 1
+        return bridge
+
+    def test_a_long_gap_is_logged_with_its_timeouts(self, monkeypatch):
+        bridge = self._bridge(monkeypatch)
+        bridge._note_frame_gap(108.25)
+        assert bridge._gap_timeouts_seen == 3
+        line = "BridgeBox: bridge was silent 3.2 s; 2 write(s) timed out meanwhile"
+        assert bridge.logger.messages == [("debug", line)]
+        assert bridge.logger.file_only == [line]
+
+    def test_a_gap_within_the_limit_is_not(self, monkeypatch):
+        bridge = self._bridge(monkeypatch)
+        bridge._note_frame_gap(105.0 + SILENCE_LOG_S)
+        assert bridge._gap_timeouts_seen == 3
+        assert bridge.logger.messages == []
+
+    def test_no_frame_yet(self, monkeypatch):
+        bridge = self._bridge(monkeypatch)
+        bridge._last_frame_t = None
+        bridge._note_frame_gap(200.0)
+        assert bridge._gap_timeouts_seen == 3
+        assert bridge.logger.messages == []
+
+    def test_a_frame_from_before_this_connection(self, monkeypatch):
+        bridge = self._bridge(monkeypatch)
+        bridge._last_frame_t = 99.0
+        bridge._note_frame_gap(200.0)
+        assert bridge.logger.messages == []
+
+    def test_not_yet_connected(self, monkeypatch):
+        bridge = self._bridge(monkeypatch)
+        bridge._connected_t = None
+        bridge._note_frame_gap(110.0)
+        assert bridge.logger.messages == [
+            ("debug", "BridgeBox: bridge was silent 5.0 s; 2 write(s) timed out meanwhile")]
 
 
 class TestBambuBridgeSilentFor:
@@ -6022,158 +7293,23 @@ class TestBambuBridgeReader:
             ("debug", "BridgeBox: bridge reconnected"),
             ("debug", "BridgeBox: bridge reconnected after 1s down")]
 
+    def test_a_thread_name_that_cannot_be_set_does_not_stop_it(self, monkeypatch):
+        def no_ffi() -> Any:
+            """:raises OSError: chelper is not built"""
+            error_str = "no chelper"
+            raise OSError(error_str)
 
-class TestBambuBridgeQuietDropS:
-    def test_the_default_threshold_is_far_below_the_transport_timers(
-            self, monkeypatch):
-        # A unit pauses the print after link_loss_pause_s of silence.
-        printer = make_printer(monkeypatch=monkeypatch)
-        bridge = make_bambu_bridge(monkeypatch, printer=printer)
-        unit = make_bambu_unit(printer=printer, bridge=bridge)
-        assert unit.link_loss_pause_s == 5.0
-        bridge._last_frame_t = bridge.reactor.now
-        bridge.reactor.advance(2 * unit.link_loss_pause_s)
-        assert bridge._drop_if_silent() is False
-        bridge.reactor.advance(19.9)              # 29.9 s of silence
-        assert bridge._drop_if_silent() is False
-        bridge.reactor.advance(0.1)               # 30 s of silence
-        assert bridge._drop_if_silent() is True
+        monkeypatch.setattr(bridge_mod.chelper, "get_ffi", no_ffi)
+        ports: List[Any] = []
+        bridge = self._bridge(monkeypatch, lambda: ports.pop(0))
+        ports.append(self._ScriptedPort(bridge, [(0.0, b'{"evt":"ack","cmd":"a","slot":1}\n')]))
+        self._run(bridge)
         assert bridge.logger.messages == [
-            ("warning", "BridgeBox: bridge silent for 30s on an open link -- "
-                        "dropping it to force a reconnect")]
+            ("debug", "BridgeBox: bridge reconnected"),
+            ("debug", "BridgeBox: bridge ack a (slot 1)")]
 
 
-class TestAMSHuman:
-    @staticmethod
-    def _said(monkeypatch: pytest.MonkeyPatch, *lines: str) -> List[LogLine]:
-        """What the console narration says for each line, two seconds apart."""
-        bridge = make_bambu_bridge(monkeypatch)
-        for i, text in enumerate(lines):
-            bridge._narrate_human(text, 100.0 + 2.0 * i)
-        return bridge.logger.messages
-
-    @pytest.mark.parametrize("line,sentence", [
-        ("[AMS_DEV] STEP,first detected", "AMS: spool detected"),
-        ("[AMS_DEV] STEP:card auth success!", "AMS: tag authenticated"),
-        ("[RF] tray0: info write to flash",
-         "AMS: tag for bay 1 cached in the unit's flash (a later read "
-         "returns it even after a swap)"),
-    ])
-    def test_every_real_ams1_line_narrates(self, monkeypatch, line, sentence):
-        # An AMS 1 says [AMS_DEV] and puts a space after the bracket.
-        assert self._said(monkeypatch, line) == [
-            ("debug", f"bridge: {sentence}")]
-
-    def test_flash_cache_line_names_the_bay_one_based(self, monkeypatch):
-        assert self._said(monkeypatch, "[RF] tray0: info write to flash",
-                          "[RF] tray3: info write to flash") == [
-            ("debug", "bridge: AMS: tag for bay 1 cached in the "
-                     "unit's flash (a later read returns it even after a "
-                     "swap)"),
-            ("debug", "bridge: AMS: tag for bay 4 cached in the "
-                     "unit's flash (a later read returns it even after a "
-                     "swap)")]
-
-    def test_the_ams2_rules_still_work(self, monkeypatch):
-        # The [AMS_DEV] rules sit ahead of the [AMS_RFID] ones and must not shadow them.
-        assert self._said(monkeypatch, "[AMS_RFID]STEP:card auth success!") == [
-            ("debug", "bridge: AMS: tag authenticated")]
-
-    @pytest.mark.parametrize("line", [
-        "[AMS_DEV] STEP:read success,valid",
-        "[AMS_DEV] STEP:feed with rfid success",
-        "[AMS_RFID] STEP3,read success ,goto Cali",
-        "[AMS_RFID] STEP3,feed with rfid success",
-    ])
-    def test_a_mid_cycle_read_claim_is_not_narrated(self, monkeypatch, line):
-        # An HT says these on an attempt that then fails and retries.
-        assert self._said(monkeypatch, line) == []
-
-    @pytest.mark.parametrize("line", [
-        "[AMS_DEV] STEP:card auth success!",
-        "[AMS_RFID]STEP:card auth success!",
-        "[AMS_RFID] STEP3,auth card successful",
-    ])
-    def test_the_authentication_is_narrated_in_every_dialect(
-            self, monkeypatch, line):
-        assert self._said(monkeypatch, line) == [
-            ("debug", "bridge: AMS: tag authenticated")]
-
-    def test_a_measurement_reads_as_a_sentence(self, monkeypatch):
-        assert self._said(
-            monkeypatch,
-            "[AMS_RFID]STEP:odom C:0.478,R:0.076,P:79%, od:0.491") == [
-            ("debug", "bridge: AMS measured the spool: about 79% "
-                     "left (spool radius 76 mm)")]
-
-    def test_the_stored_flash_value_is_surfaced(self, monkeypatch):
-        # The only place the unit says what it remembers, at power-up.
-        assert self._said(
-            monkeypatch,
-            "[AMS_RFID] STEP,odom load from flash 0,R:0.075,P:75") == [
-            ("debug", "bridge: AMS: bay 1 remembers about 75% left "
-                     "from its last measurement")]
-
-    def test_a_stall_names_both_distances(self, monkeypatch):
-        assert self._said(
-            monkeypatch,
-            "[AMS_SWITCH]feed finish -1, stall, len_det:1.620 m, "
-            "tube_len:3.506 m") == [
-            ("info", "bridge: AMS: the filament STALLED after "
-                     "1.62 m of a 3.51 m path -- check for a jam between the "
-                     "bay and the toolhead")]
-
-    def test_an_error_code_is_named_not_dumped(self, monkeypatch):
-        assert self._said(monkeypatch, "[AMS_LINK]err_code:0x00->0x23",
-                          "[AMS_LINK]err_code:0x23->0x00") == [
-            ("info", "bridge: AMS raised error 0x23"),
-            ("info", "bridge: AMS cleared its error")]
-
-    def test_the_assist_timeout_code_is_left_to_the_unit(self, monkeypatch):
-        # 0x17 follows "assist finish stall!", which the unit words itself.
-        assert self._said(monkeypatch, "[AMS_LINK]err_code:0x00->0x17",
-                          "[AMS_LINK]err_code:0x17->0x00") == []
-
-    def test_a_feed_names_its_bay(self, monkeypatch):
-        assert self._said(
-            monkeypatch,
-            "[AMS_SWITCH]feed tray:2, cnt:0,0,4,1, feed2sw:0,0,2,1") == [
-            ("debug", "bridge: AMS: feeding from bay 3")]
-
-    def test_an_assist_stop_stays_in_the_log(self, monkeypatch):
-        assert self._said(
-            monkeypatch,
-            "[AMS_SWITCH]timeout, assist finish stall! pos:0.10->0.63") == [
-            ("debug", "bridge: AMS stopped its assist (buffer 0.10 "
-                      "-> 0.63)")]
-
-    def test_a_sentence_names_the_unit_that_spoke(self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        bridge.name_unit(1, "Bambu_AMS_2")
-        bridge._narrate_human("[AMS_SWITCH]feed tray:2, cnt:0", 100.0, unit=1)
-        bridge._narrate_human("[AMS_DEV] STEP,first detected", 102.0, unit=0)
-        assert bridge.logger.messages == [
-            ("debug", "Bambu_AMS_2: AMS: feeding from bay 3"),
-            ("debug", "bridge: AMS: spool detected")]
-
-    def test_the_commanded_unit_speaks_for_unattributed_lines(
-            self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        bridge.name_unit(1, "Bambu_AMS_2")
-        bridge.set_active_unit(1)
-        bridge._narrate_human("[AMS_SWITCH]feed tray:2, cnt:0", 100.0)
-        assert bridge.logger.messages == [
-            ("debug", "Bambu_AMS_2: AMS: feeding from bay 3")]
-
-    def test_bays_are_one_based_for_humans(self, monkeypatch):
-        # The wire counts from 0.
-        assert self._said(monkeypatch,
-                          "[AMS_RFID]STEP:odom save tray:1, R:0.0765",
-                          "[AMS_IDLE]tray 0 out,clear magic_num") == [
-            ("debug", "bridge: AMS stored a new measurement for "
-                     "bay 2"),
-            ("debug", "bridge: AMS: bay 1 is now empty")]
-
+# Module constants: _BRIDGE_EVENTS_KNOWN and the narration regexes
 
 class TestBridgeEventsKnown:
     @staticmethod
@@ -7644,55 +8780,6 @@ class TestBambuBridgeUseWifi:
         assert link._usb_open is FakeSerial
 
 
-class TestBambuBridgeStartWifi:
-    def test_a_wifi_bridge_does_not_raise_when_nothing_opens(self,
-                                                             monkeypatch):
-        # It waits for WiFi or the cable, as a deferred open does.
-        unstarted_bridge_threads(monkeypatch)
-        bridge = make_bambu_bridge(monkeypatch, connected=False)
-
-        def gone() -> Any:
-            """:raises OSError: the port is not there"""
-            error_str = "no such port"
-            raise OSError(error_str)
-
-        bridge._serial_factory = gone
-        bridge.use_wifi(WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL,
-                                 usb_path="/dev/nonexistent-ttyACM9"))
-        bridge.start()
-        assert bridge._serial is None
-        assert bridge._thread.started is True
-        assert bridge.logger.messages == wifi_said(
-            ("warning", "connection: wifi needs the BridgeBox on this "
-                        "printer's USB once, to learn its WiFi address")) + [
-            ("info", "BridgeBox: bridge not reachable yet (no such "
-                        "port); the reader will keep trying")]
-
-    def test_without_one_a_missing_usb_port_still_raises(self, monkeypatch):
-        unstarted_bridge_threads(monkeypatch)
-        bridge = make_bambu_bridge(monkeypatch, connected=False)
-
-        def gone() -> Any:
-            """:raises OSError: the port is not there"""
-            error_str = "no such port"
-            raise OSError(error_str)
-
-        bridge._serial_factory = gone
-        with pytest.raises(OSError):
-            bridge.start()
-
-
-class TestBambuBridgeMarkConnectedWifi:
-    def test_the_wifi_link_hears_of_each_connection(self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        seen: List[Any] = []
-        link = WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL)
-        bridge.use_wifi(link)
-        monkeypatch.setattr(link, "on_connect", seen.append)
-        bridge._mark_connected()
-        assert seen == [bridge._serial]
-
-
 class TestBambuBridgeNoteUnknownCommand:
     """A command the BridgeBox's firmware does not know."""
 
@@ -7718,154 +8805,3 @@ class TestBambuBridgeNoteUnknownCommand:
         line = "BridgeBox: bridge error: unknown command"
         assert bridge.logger.messages == [("warning", UNKNOWN_COMMAND), ("debug", line)]
         assert bridge.logger.file_only == [line]
-
-
-class TestBambuBridgeHandleLineInfo:
-    """The bridge's info reply: AFC.log only, except a restart it reveals."""
-
-    @staticmethod
-    def _info(up: int) -> str:
-        """:return str: an info reply carrying uptime ``up`` ms"""
-        return json.dumps({"evt": "info", "chip": "ESP32S3", "fw": "AFC-2.90",
-                           "up": up})
-
-    def test_a_reply_goes_to_the_log_only(self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        bridge.handle_line(self._info(1492))
-        assert bridge.logger.messages == [
-            ("debug", "BridgeBox: info REPLY chip=ESP32S3 fw=AFC-2.90 up=1492")]
-        assert bridge._fw_rebooted is False
-
-    def test_uptime_going_backwards_says_the_bridge_restarted(self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        bridge.handle_line(self._info(11054371))
-        bridge.logger.messages.clear()
-        bridge.handle_line(self._info(1492))
-        assert bridge._fw_rebooted is True
-        assert bridge.logger.messages == [
-            ("debug", "BridgeBox: info REPLY chip=ESP32S3 fw=AFC-2.90 up=1492"),
-            ("debug", "BridgeBox: bridge REBOOTED (uptime 11054371 -> 1492 "
-                      "ms); units on the wire lost their master"),
-            ("info", "BridgeBox: the BridgeBox restarted; reconnecting its "
-                     "AMS units")]
-
-    def test_a_restart_it_was_told_of_with_the_port_open_names_the_version(
-            self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        bridge.handle_line(self._info(11054371))
-        bridge._expect_reset = True
-        bridge.logger.messages.clear()
-        bridge.handle_line(self._info(1492))
-        assert bridge._fw_rebooted is False
-        assert bridge._expect_reset is False
-        assert bridge.logger.messages == [
-            ("debug", "BridgeBox: info REPLY chip=ESP32S3 fw=AFC-2.90 up=1492"),
-            ("info", "BridgeBox: the BridgeBox restarted on AFC-2.90")]
-
-
-class TestBambuBridgeHandleLineWifi:
-    @pytest.mark.parametrize("frame", [
-        {"evt": "info", "link": "wifi"},
-        {"evt": "wifi", "link": 3},
-        {"evt": "linkkey", "saved": 1},
-    ])
-    def test_wifi_frames_reach_the_link(self, monkeypatch, frame):
-        bridge = make_bambu_bridge(monkeypatch)
-        seen: List[dict] = []
-        link = WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL)
-        bridge.use_wifi(link)
-        monkeypatch.setattr(link, "on_frame", seen.append)
-        bridge.handle_line(json.dumps(frame))
-        assert seen == [frame]
-
-    def test_other_frames_do_not(self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        seen: List[dict] = []
-        link = WifiLink(WIFI_KEY, lambda a: None, WIFI_LABEL)
-        bridge.use_wifi(link)
-        monkeypatch.setattr(link, "on_frame", seen.append)
-        bridge.handle_line(json.dumps({"evt": "fw", "state": "sha_ok"}))
-        assert seen == []
-
-    def test_a_bridge_with_no_link_is_unchanged(self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch)
-        bridge.handle_line(json.dumps({"evt": "linkkey", "saved": 1}))
-        assert bridge.wifi is None
-
-    @pytest.mark.parametrize("frame, said", [
-        ({"evt": "wifi", "cleared": 1, "by": "button"},
-         "bridge: bridge WiFi wiped, cleared=1 by=button"),
-        ({"evt": "wifi", "cleared": 0},
-         "bridge: bridge WiFi wiped, cleared=0 by=command"),
-        ({"evt": "wifi", "link": 3, "ip": "192.168.4.80", "assoc": 1,
-          "tries": 2},
-         "bridge: pico wifi link=3 ip=192.168.4.80 assoc=1 "
-         "tries=2"),
-    ])
-    def test_wifi_frames_are_logged(self, monkeypatch, frame, said):
-        bridge = make_bambu_bridge(monkeypatch)
-        bridge.handle_line(json.dumps(frame))
-        assert bridge.logger.messages == [("debug", said)]
-
-
-class TestBambuBridgeQuietWithDebugOff:
-    """With AFC's debug off, raw AMS lines are not logged and routine steps stay off the console."""
-
-    @staticmethod
-    def _quiet(monkeypatch, **kwargs) -> BambuBridge:
-        """:return BambuBridge: a bridge whose logger has AFC's debug off"""
-        bridge = make_bambu_bridge(monkeypatch, **kwargs)
-        bridge.logger.print_debug_console = False
-        return bridge
-
-    def test_routine_info_is_a_console_line_with_debug_on(self):
-        logger = BambuLogger()
-        bridge_mod.routine_info(logger, "step")
-        assert logger.messages == [("info", "step")]
-
-    def test_routine_info_goes_to_afc_log_with_debug_off(self):
-        logger = BambuLogger()
-        logger.print_debug_console = False
-        bridge_mod.routine_info(logger, "step")
-        assert logger.messages == [("debug", "step")]
-
-    def test_a_raw_ams_line_is_not_logged(self, monkeypatch):
-        bridge = self._quiet(monkeypatch, narration=True)
-        feed_amsdbg(bridge, "[AMS_PMSM]mode:0->2", addr=0x0700, unit=1)
-        assert bridge.logger.messages == []
-        assert bridge._nar_lg.messages == []
-
-    def test_a_raw_ams_line_is_logged_with_debug_on(self, monkeypatch):
-        bridge = make_bambu_bridge(monkeypatch, narration=True)
-        feed_amsdbg(bridge, "[AMS_PMSM]mode:0->2", addr=0x0700, unit=1)
-        assert bridge._nar_lg.messages == [("debug", "0x0700 u1 [AMS_PMSM]mode:0->2")]
-
-    def test_a_routine_ack_is_not_logged(self, monkeypatch):
-        bridge = self._quiet(monkeypatch)
-        bridge.handle_line(json.dumps({"evt": "ack", "cmd": "assist", "slot": 0}))
-        assert bridge.logger.messages == []
-
-    def test_a_feed_ack_is_still_logged(self, monkeypatch):
-        bridge = self._quiet(monkeypatch)
-        bridge.handle_line(json.dumps({"evt": "ack", "cmd": "feed", "slot": 0}))
-        assert bridge.logger.messages == [("debug", "BridgeBox: bridge ack feed (slot 0)")]
-
-    def test_an_error_code_edge_stays_off_the_console(self, monkeypatch):
-        bridge = self._quiet(monkeypatch)
-        feed_amsdbg(bridge, "[AMS_LINK]err_code:0x00->0x23", addr=0x0700)
-        assert [m for m in bridge.logger.messages if m[0] == "info"] == []
-
-    def test_a_stall_still_reaches_the_console(self, monkeypatch):
-        bridge = self._quiet(monkeypatch)
-        feed_amsdbg(bridge, "feed finish -1, stall, len_det:0.40 m, tube_len:1.20 m",
-                    addr=0x0700)
-        assert [m for m in bridge.logger.messages if m[0] == "info"] == [
-            ("info", "bridge: AMS: the filament STALLED after 0.40 m of a "
-                     "1.20 m path -- check for a jam between the bay and the toolhead")]
-
-    def test_a_sniff_capture_is_still_written(self, monkeypatch):
-        bridge = self._quiet(monkeypatch, narration=True)
-        bridge.handle_line(json.dumps({"evt": "tx", "dir": "tx", "us": 5, "n": 2,
-                                       "hex": "3D00"}))
-        assert bridge._nar_lg.messages == [
-            ("debug", '0x---- u? {"evt":"tx","dir":"tx","us":5,"n":2,"hex":"3D00"}')]

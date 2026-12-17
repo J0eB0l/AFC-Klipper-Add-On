@@ -220,7 +220,7 @@ def _build_unit(values=None, coord=None):
 TAG = {"uid": "AABB", "filament": {"material": "PLA"}, "tag_type": "MifareClassic1k"}
 
 
-class TestConfigDefaults:
+class TestAfcAMSInit:
     def test_defaults(self):
         afc = MockAFC()
         printer = MockPrinter(afc=afc)
@@ -238,96 +238,6 @@ class TestConfigDefaults:
     def test_enabled(self):
         ams, _ = _build_unit()
         assert ams.rfid_scan_on_insert is True
-
-
-class TestScanTagFound:
-    GCMD = MockGCodeCommand()
-
-    def _run(self):
-        # Empty field at rest; the moving tag arrives on the second poll.
-        coord = FakeCoordinator(fields=[[], [], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd=self.GCMD)
-        return ams, coord, result
-
-    def test_returns_true(self):
-        _, _, result = self._run()
-        assert result is True
-
-    def test_applies_tag_to_lane(self):
-        ams, coord, _ = self._run()
-        assert len(coord.applied) == 1
-        lane, tag = coord.applied[0]
-        assert lane is ams.lanes["lane1"]
-        assert tag is TAG
-        assert coord.applied_gcmds == [self.GCMD]
-
-    def test_surfaces_to_mainsail(self):
-        ams, _, _ = self._run()
-        assert ams.lanes["lane1"].send_lane_data_calls == 1
-
-    def test_persists_across_restart(self):
-        # Without save_vars a FIRMWARE_RESTART wipes the applied data when
-        # PREP rebuilds lane_data (the field-observed lane6 clear).
-        ams, _, _ = self._run()
-        assert ams.afc.save_vars.called
-
-    def test_sends_the_load_once(self):
-        ams, _, _ = self._run()
-        assert ams.oams.oams_load_spool_cmd.sent == [[0]]
-
-    def test_follower_stopped_at_end(self):
-        ams, _, _ = self._run()
-        assert (1, 1) in ams.oams.follower_calls      # pre-load forward
-        assert ams.oams.follower_calls[-1] == (0, 0)  # stopped at the end
-
-    def test_unwinds_after_engagement(self):
-        ams, _, _ = self._run()
-        assert ams.oams.unload_calls == 1
-
-    def test_clears_operation_guard_and_latches(self):
-        ams, _, _ = self._run()
-        assert ams._operation_active is False
-        assert ams._prev_states_stale is True
-        assert "lane1" in ams._rfid_scanned
-
-
-class TestSisterTags:
-    def test_constant_sister_never_detected(self):
-        # A seated neighbour's tag answers every poll: stationary = sister,
-        # so a scan with ONLY it in field times out instead of detecting.
-        coord = FakeCoordinator(fields=[["5157e12"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        assert coord.applied == []
-
-    def test_new_uid_beside_sister_detected_and_sister_excluded(self):
-        # Sister present throughout; the moving tag arrives later: it is
-        # detected and the sister is excluded from the full read.
-        coord = FakeCoordinator(
-            fields=[["5157e12"], ["5157e12"], ["5157e12", "aabb"]],
-            full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is True
-        assert all("5157e12" in ex for ex in coord.read_excludes)
-
-    def test_own_tag_at_rest_detected_by_motion(self):
-        # The inserted spool's OWN tag rests on the antenna (in the baseline),
-        # then blinks out for >= reappear_polls during the feed and returns:
-        # motion brands it OURS, not a sister (the 01d0ec0f field case).
-        coord = FakeCoordinator(
-            fields=[["01d0ec0f"],                       # baseline (at rest)
-                    ["01d0ec0f"],                        # still there
-                    [], [], [], [],                      # gone 4 polls (moving)
-                    ["01d0ec0f"]],                       # back in range
-            full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is True
-        # It is the target, so it must NOT be excluded from the read.
-        assert all("01d0ec0f" not in ex for ex in coord.read_excludes)
 
 
 class FakeSpoolman:
@@ -380,7 +290,105 @@ def _sister_rig(monkeypatch, fields, reads=None, spoolman=None, prep=True,
     return ams, coord
 
 
-class TestSisterBayTagNeverTaken:
+BLANK = {"uid": "AABB", "filament": None, "tag_type": "MifareUltralight"}
+
+
+class TestAfcAMSDoRfidScan:
+    GCMD = MockGCodeCommand()
+
+    def _run_tag_found(self):
+        # Empty field at rest; the moving tag arrives on the second poll.
+        coord = FakeCoordinator(fields=[[], [], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd=self.GCMD)
+        return ams, coord, result
+
+    def _run_unreadable(self):
+        # Detect succeeds; the stationary reads at the stop position all fail
+        # (2 retries), then the reposition read decodes.
+        coord = FakeCoordinator(fields=[[], ["aabb"]],
+                                full_reads=[None, None, TAG])
+        ams, coord = _build_unit(coord=coord)
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        return ams, coord, result
+
+    def test_returns_true(self):
+        _, _, result = self._run_tag_found()
+        assert result is True
+
+    def test_applies_tag_to_lane(self):
+        ams, coord, _ = self._run_tag_found()
+        assert len(coord.applied) == 1
+        lane, tag = coord.applied[0]
+        assert lane is ams.lanes["lane1"]
+        assert tag is TAG
+        assert coord.applied_gcmds == [self.GCMD]
+
+    def test_surfaces_to_mainsail(self):
+        ams, _, _ = self._run_tag_found()
+        assert ams.lanes["lane1"].send_lane_data_calls == 1
+
+    def test_persists_across_restart(self):
+        # Without save_vars a FIRMWARE_RESTART wipes the applied data when
+        # PREP rebuilds lane_data (the field-observed lane6 clear).
+        ams, _, _ = self._run_tag_found()
+        assert ams.afc.save_vars.called
+
+    def test_sends_the_load_once(self):
+        ams, _, _ = self._run_tag_found()
+        assert ams.oams.oams_load_spool_cmd.sent == [[0]]
+
+    def test_follower_stopped_at_end(self):
+        ams, _, _ = self._run_tag_found()
+        assert (1, 1) in ams.oams.follower_calls      # pre-load forward
+        assert ams.oams.follower_calls[-1] == (0, 0)  # stopped at the end
+
+    def test_unwinds_after_engagement(self):
+        ams, _, _ = self._run_tag_found()
+        assert ams.oams.unload_calls == 1
+
+    def test_clears_operation_guard_and_latches(self):
+        ams, _, _ = self._run_tag_found()
+        assert ams._operation_active is False
+        assert ams._prev_states_stale is True
+        assert "lane1" in ams._rfid_scanned
+
+    def test_constant_sister_never_detected(self):
+        # A seated neighbour's tag answers every poll: stationary = sister,
+        # so a scan with ONLY it in field times out instead of detecting.
+        coord = FakeCoordinator(fields=[["5157e12"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        assert coord.applied == []
+
+    def test_new_uid_beside_sister_detected_and_sister_excluded(self):
+        # Sister present throughout; the moving tag arrives later: it is
+        # detected and the sister is excluded from the full read.
+        coord = FakeCoordinator(
+            fields=[["5157e12"], ["5157e12"], ["5157e12", "aabb"]],
+            full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is True
+        assert all("5157e12" in ex for ex in coord.read_excludes)
+
+    def test_own_tag_at_rest_detected_by_motion(self):
+        # The inserted spool's OWN tag rests on the antenna (in the baseline),
+        # then blinks out for >= reappear_polls during the feed and returns:
+        # motion brands it OURS, not a sister (the 01d0ec0f field case).
+        coord = FakeCoordinator(
+            fields=[["01d0ec0f"],                       # baseline (at rest)
+                    ["01d0ec0f"],                        # still there
+                    [], [], [], [],                      # gone 4 polls (moving)
+                    ["01d0ec0f"]],                       # back in range
+            full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is True
+        # It is the target, so it must NOT be excluded from the read.
+        assert all("01d0ec0f" not in ex for ex in coord.read_excludes)
+
     def test_a_read_sister_tag_that_blinks_is_passed_over(self, monkeypatch):
         ams, coord = _sister_rig(monkeypatch, BLINKING_SISTER,
                                  reads={"lane2": {"uid": "B6:DC:5F:EB"}})
@@ -425,8 +433,226 @@ class TestSisterBayTagNeverTaken:
         assert ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback") is True
         assert coord.applied == [(ams.lanes["lane1"], TAG)]
 
+    def test_decodes_after_reposition(self):
+        ams, coord, result = self._run_unreadable()
+        assert result is True
+        assert len(coord.applied) == 1
 
-class TestRfidSisterUids:
+    def test_reloads_the_lane(self):
+        # One load for the scan feed + one for the reposition.
+        ams, _, _ = self._run_unreadable()
+        assert len(ams.oams.oams_load_spool_cmd.sent) == 2
+
+    def test_unloads_twice(self):
+        # Once before the reposition re-feed, once at the final unwind.
+        ams, _, _ = self._run_unreadable()
+        assert ams.oams.unload_calls == 2
+
+    def test_gives_up_cleanly_when_still_unreadable(self):
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[])
+        ams, coord = _build_unit(coord=coord)
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        assert coord.applied == []
+        assert ams._operation_active is False
+        assert ams.oams.follower_calls[-1] == (0, 0)
+
+    def test_lane_loaded_to_shared_toolhead_blocks_scan(self):
+        # Some lane (any unit's) is loaded into the toolhead this unit's
+        # lanes feed -> blocked.
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        shared_ext = types.SimpleNamespace(name="extruder1",
+                                           lane_loaded="lane9")
+        ams.lanes["lane1"].extruder_obj = shared_ext
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        assert ams.oams.oams_load_spool_cmd.sent == []
+        assert coord.applied == []
+
+    def test_unrelated_toolhead_does_not_block(self):
+        # The unit's shared toolhead is free; other toolheads on a multi-tool
+        # machine are irrelevant to this unit's scan.
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        free_ext = types.SimpleNamespace(name="extruder1", lane_loaded=None)
+        ams.lanes["lane1"].extruder_obj = free_ext
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is True
+
+    def test_occupied_hub_blocks_scan(self):
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        ams.oams.hub_hes_value[2] = 1        # some other bay at the hub
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        assert ams.oams.oams_load_spool_cmd.sent == []
+
+    def test_in_print_blocks_scan(self):
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        ams.afc.function.in_print = lambda: True
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        assert ams.oams.oams_load_spool_cmd.sent == []
+
+    def test_load_cancelled_when_hub_engages(self):
+        # A load still in flight when the hub HES trips must be cancelled
+        # (TD-1 style) and replaced with slow follower creep.
+        coord = FakeCoordinator(fields=[[], [], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+
+        def slow_load(args):
+            # Load stays in flight; hub trips immediately.
+            ams.oams.oams_load_spool_cmd.sent.append(args)
+            ams.oams.encoder_clicks += 30
+            ams.oams.hub_hes_value[args[0]] = 1
+            ams.oams.action_status = OAMSStatus.LOADING
+
+        ams.oams.oams_load_spool_cmd.send = slow_load
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is True
+        assert ams.oams.cancel_calls >= 1          # load cancelled at hub
+        assert (1, 1) in ams.oams.follower_calls   # creep enabled
+
+    def test_one_retry_after_busy_rejection(self):
+        # Firmware refuses the first load ERROR_BUSY (staging raced the ready
+        # wait); the scan waits for ready again and sends exactly ONE more.
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        ams.oams.busy_rejections = 1
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is True
+        assert len(ams.oams.oams_load_spool_cmd.sent) == 2
+        assert len(coord.applied) == 1
+
+    def test_aborts_after_second_busy_no_hammering(self):
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(values={"rfid_scan_ready_timeout": 5.0},
+                                 coord=coord)
+        ams.oams.busy_rejections = 10_000
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        # Never more than two load attempts: we wait on ready, we don't spam.
+        assert len(ams.oams.oams_load_spool_cmd.sent) == 2
+        assert coord.applied == []
+        # Guard cleared even on the abort path; PTFE never touched.
+        assert ams._operation_active is False
+
+    def test_follower_left_stopped_after_busy_abort(self):
+        # The pre-load dance enables the follower forward (mirroring
+        # _oams_load), but an aborted scan must always leave it STOPPED.
+        ams, _ = _build_unit(values={"rfid_scan_ready_timeout": 5.0})
+        ams.oams.busy_rejections = 10_000
+        ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert ams.oams.follower_calls[-1] == (0, 0)
+
+    def test_instant_error_refusal_aborts_without_retry(self):
+        # A load that instantly completes with a non-success, non-busy code
+        # (e.g. "no spool in bay") is a REFUSAL: reported, not retried.
+        ams, coord = _build_unit()
+
+        def dead_send(args):
+            ams.oams.oams_load_spool_cmd.sent.append(args)
+            ams.oams.action_status = None
+            ams.oams.action_status_code = 4    # NO_SPOOL_IN_BAY
+
+        ams.oams.oams_load_spool_cmd.send = dead_send
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        assert len(ams.oams.oams_load_spool_cmd.sent) == 1
+        # Nothing engaged, so no unwind noise.
+        assert ams.oams.unload_calls == 0
+
+    def test_scan_bails_if_operation_active(self):
+        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
+        ams, coord = _build_unit(coord=coord)
+        ams._operation_active = True
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        assert result is False
+        assert coord.applied == []
+
+    def test_no_load_sent_while_the_unit_is_still_staging(self):
+        # The scan must not even reach the load while the motor is owned by
+        # the firmware's insert routine.
+        ams, _ = _build_unit(values={"rfid_scan_ready_timeout": 3.0})
+        ams.oams.staging_probes = 10_000
+        assert ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback") is False
+        assert ams.oams.oams_load_spool_cmd.sent == []
+        assert ams._operation_active is False
+
+    def _run(self):
+        # Reader never sees a new tag (e.g. a spool without one).
+        ams, coord = _build_unit()
+        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
+        return ams, coord, result
+
+    def test_returns_false(self):
+        _, _, result = self._run()
+        assert result is False
+
+    def test_does_not_apply(self):
+        _, coord, _ = self._run()
+        assert coord.applied == []
+
+    def test_still_unwinds_and_cleans_up(self):
+        ams, _, _ = self._run()
+        assert ams.oams.unload_calls == 1
+        assert ams.oams.follower_calls[-1] == (0, 0)
+
+    # AFC_RFID_WRITE / ENROLL LANE= run this same scan with a hold: the write
+    # happens where the scan stops on the tag, and the unwind follows.
+    def _unit(self, fields=([], [], ["aabb"]), reads=(BLANK,)):
+        coord = FakeCoordinator(fields=[list(f) for f in fields],
+                                full_reads=list(reads))
+        return _build_unit(coord=coord)
+
+    def test_a_blank_tag_is_held_for_the_write_then_unwound(self):
+        ams, coord = self._unit()
+        seen = []
+
+        def hold(excluded):
+            seen.append((ams.oams.unload_calls, ams._operation_active))
+
+        assert ams._do_rfid_scan(ams.lanes["lane1"], hold=hold, gcmd="callback") is True
+        assert seen == [(0, True)]           # written before the unwind
+        assert coord.applied == []           # the write applies, not the scan
+        assert ams.oams.unload_calls == 1
+        assert ams._operation_active is False
+
+    def test_the_sister_tag_is_excluded_from_the_write(self):
+        ams, coord = self._unit(fields=[["5157e12"], ["5157e12"],
+                                        ["5157e12", "aabb"]])
+        got = []
+        ams._do_rfid_scan(ams.lanes["lane1"], hold=got.append, gcmd="callback")
+        assert got[0]("5157E12") is True
+        assert got[0]("aabb") is False
+
+    def test_no_tag_holds_nothing(self):
+        ams, coord = self._unit(fields=[[]], reads=())
+        held = []
+        assert ams._do_rfid_scan(ams.lanes["lane1"], hold=held.append, gcmd="callback") is False
+        assert held == []
+
+    def test_a_failed_write_still_unwinds(self):
+        ams, coord = self._unit()
+
+        def hold(excluded):
+            raise RuntimeError("SPI write failed")
+
+        with pytest.raises(RuntimeError, match="SPI write failed"):
+            ams._do_rfid_scan(ams.lanes["lane1"], hold=hold, gcmd="callback")
+        assert ams.oams.unload_calls == 1
+        assert ams._operation_active is False
+        assert ams.oams.follower_calls[-1] == (0, 0)
+
+    def test_without_a_hold_a_blank_tag_is_still_not_applied(self):
+        ams, coord = self._unit(reads=(BLANK, BLANK, BLANK))
+        assert ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback") is False
+        assert coord.applied == []
+
+
+class TestAfcAMSRfidSisterUids:
     def test_record_and_spoolman_tags_are_merged(self, monkeypatch):
         spoolman = FakeSpoolman({7: {"tags": [{"uid": "aa:bb"}],
                                      "extra": {"card_uids": '"CC11"'}}})
@@ -500,79 +726,35 @@ class TestRfidSisterUids:
         assert ams.logger.messages == []
 
 
-class TestNormRfidUid:
+class TestAfcAMSNormRfidUid:
     @pytest.mark.parametrize("raw,norm", [
         ("b6:dc:5f:eb", "B6DC5FEB"), ("B6-DC 5F_EB", "B6DC5FEB"), (None, ""), ("", "")])
     def test_normalizes(self, raw, norm):
         assert afcAMS._norm_rfid_uid(raw) == norm
 
 
-class TestUnreadableReposition:
-    def _run(self):
-        # Detect succeeds; the stationary reads at the stop position all fail
-        # (2 retries), then the reposition read decodes.
-        coord = FakeCoordinator(fields=[[], ["aabb"]],
-                                full_reads=[None, None, TAG])
-        ams, coord = _build_unit(coord=coord)
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        return ams, coord, result
+class TestAfcAMSMaybeScheduleRfidScan:
+    def test_disabled_does_not_schedule(self):
+        ams, _ = _build_unit(values={"rfid_scan_on_insert": False})
+        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
+        assert ams._rfid_scan_timers == {}
 
-    def test_decodes_after_reposition(self):
-        ams, coord, result = self._run()
-        assert result is True
-        assert len(coord.applied) == 1
+    def test_enabled_schedules_timer(self):
+        ams, _ = _build_unit()
+        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
+        assert "lane1" in ams._rfid_scan_timers
 
-    def test_reloads_the_lane(self):
-        # One load for the scan feed + one for the reposition.
-        ams, _, _ = self._run()
-        assert len(ams.oams.oams_load_spool_cmd.sent) == 2
+    def test_already_scanned_not_rescheduled(self):
+        ams, _ = _build_unit()
+        ams._rfid_scanned.add("lane1")
+        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
+        assert ams._rfid_scan_timers == {}
 
-    def test_unloads_twice(self):
-        # Once before the reposition re-feed, once at the final unwind.
-        ams, _, _ = self._run()
-        assert ams.oams.unload_calls == 2
-
-    def test_gives_up_cleanly_when_still_unreadable(self):
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[])
-        ams, coord = _build_unit(coord=coord)
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        assert coord.applied == []
-        assert ams._operation_active is False
-        assert ams.oams.follower_calls[-1] == (0, 0)
-
-
-class TestSafetyGates:
-    def test_lane_loaded_to_shared_toolhead_blocks_scan(self):
-        # Some lane (any unit's) is loaded into the toolhead this unit's
-        # lanes feed -> blocked.
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        shared_ext = types.SimpleNamespace(name="extruder1",
-                                           lane_loaded="lane9")
-        ams.lanes["lane1"].extruder_obj = shared_ext
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        assert ams.oams.oams_load_spool_cmd.sent == []
-        assert coord.applied == []
-
-    def test_unrelated_toolhead_does_not_block(self):
-        # The unit's shared toolhead is free; other toolheads on a multi-tool
-        # machine are irrelevant to this unit's scan.
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        free_ext = types.SimpleNamespace(name="extruder1", lane_loaded=None)
-        ams.lanes["lane1"].extruder_obj = free_ext
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is True
-
-    def test_occupied_hub_blocks_scan(self):
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        ams.oams.hub_hes_value[2] = 1        # some other bay at the hub
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        assert ams.oams.oams_load_spool_cmd.sent == []
+    def test_operation_active_blocks_scheduling(self):
+        ams, _ = _build_unit()
+        ams._operation_active = True
+        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
+        assert ams._rfid_scan_timers == {}
 
     def test_occupied_hub_does_not_block_scheduling(self):
         # Insert staging trips the hub HES briefly: scheduling must not be
@@ -589,121 +771,8 @@ class TestSafetyGates:
         ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
         assert ams._rfid_scan_timers == {}
 
-    def test_in_print_blocks_scan(self):
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        ams.afc.function.in_print = lambda: True
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        assert ams.oams.oams_load_spool_cmd.sent == []
 
-
-class TestHubEngageCancel:
-    def test_load_cancelled_when_hub_engages(self):
-        # A load still in flight when the hub HES trips must be cancelled
-        # (TD-1 style) and replaced with slow follower creep.
-        coord = FakeCoordinator(fields=[[], [], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-
-        def slow_load(args):
-            # Load stays in flight; hub trips immediately.
-            ams.oams.oams_load_spool_cmd.sent.append(args)
-            ams.oams.encoder_clicks += 30
-            ams.oams.hub_hes_value[args[0]] = 1
-            ams.oams.action_status = OAMSStatus.LOADING
-
-        ams.oams.oams_load_spool_cmd.send = slow_load
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is True
-        assert ams.oams.cancel_calls >= 1          # load cancelled at hub
-        assert (1, 1) in ams.oams.follower_calls   # creep enabled
-
-
-class TestScanTimeout:
-    def _run(self):
-        # Reader never sees a new tag (e.g. a spool without one).
-        ams, coord = _build_unit()
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        return ams, coord, result
-
-    def test_returns_false(self):
-        _, _, result = self._run()
-        assert result is False
-
-    def test_does_not_apply(self):
-        _, coord, _ = self._run()
-        assert coord.applied == []
-
-    def test_still_unwinds_and_cleans_up(self):
-        ams, _, _ = self._run()
-        assert ams.oams.unload_calls == 1
-        assert ams.oams.follower_calls[-1] == (0, 0)
-
-
-class TestBusyHandling:
-    def test_one_retry_after_busy_rejection(self):
-        # Firmware refuses the first load ERROR_BUSY (staging raced the ready
-        # wait); the scan waits for ready again and sends exactly ONE more.
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        ams.oams.busy_rejections = 1
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is True
-        assert len(ams.oams.oams_load_spool_cmd.sent) == 2
-        assert len(coord.applied) == 1
-
-    def test_aborts_after_second_busy_no_hammering(self):
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(values={"rfid_scan_ready_timeout": 5.0},
-                                 coord=coord)
-        ams.oams.busy_rejections = 10_000
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        # Never more than two load attempts: we wait on ready, we don't spam.
-        assert len(ams.oams.oams_load_spool_cmd.sent) == 2
-        assert coord.applied == []
-        # Guard cleared even on the abort path; PTFE never touched.
-        assert ams._operation_active is False
-
-    def test_follower_left_stopped_after_busy_abort(self):
-        # The pre-load dance enables the follower forward (mirroring
-        # _oams_load), but an aborted scan must always leave it STOPPED.
-        ams, _ = _build_unit(values={"rfid_scan_ready_timeout": 5.0})
-        ams.oams.busy_rejections = 10_000
-        ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert ams.oams.follower_calls[-1] == (0, 0)
-
-
-class TestRefusedLoad:
-    def test_instant_error_refusal_aborts_without_retry(self):
-        # A load that instantly completes with a non-success, non-busy code
-        # (e.g. "no spool in bay") is a REFUSAL: reported, not retried.
-        ams, coord = _build_unit()
-
-        def dead_send(args):
-            ams.oams.oams_load_spool_cmd.sent.append(args)
-            ams.oams.action_status = None
-            ams.oams.action_status_code = 4    # NO_SPOOL_IN_BAY
-
-        ams.oams.oams_load_spool_cmd.send = dead_send
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        assert len(ams.oams.oams_load_spool_cmd.sent) == 1
-        # Nothing engaged, so no unwind noise.
-        assert ams.oams.unload_calls == 0
-
-
-class TestScheduling:
-    def test_disabled_does_not_schedule(self):
-        ams, _ = _build_unit(values={"rfid_scan_on_insert": False})
-        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
-        assert ams._rfid_scan_timers == {}
-
-    def test_enabled_schedules_timer(self):
-        ams, _ = _build_unit()
-        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
-        assert "lane1" in ams._rfid_scan_timers
-
+class TestAfcAMSRfidScanKickoff:
     def test_the_timer_scans_as_a_callback(self, monkeypatch):
         ams, _ = _build_unit()
         scans = []
@@ -715,18 +784,8 @@ class TestScheduling:
         assert scans == [(ams.lanes["lane1"], "callback")]
         assert ams._rfid_scan_timers == {}
 
-    def test_already_scanned_not_rescheduled(self):
-        ams, _ = _build_unit()
-        ams._rfid_scanned.add("lane1")
-        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
-        assert ams._rfid_scan_timers == {}
 
-    def test_operation_active_blocks_scheduling(self):
-        ams, _ = _build_unit()
-        ams._operation_active = True
-        ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
-        assert ams._rfid_scan_timers == {}
-
+class TestAfcAMSCancelRfidScan:
     def test_cancel_clears_latch_and_timer(self):
         ams, _ = _build_unit()
         ams._maybe_schedule_rfid_scan(ams.lanes["lane1"])
@@ -736,17 +795,7 @@ class TestScheduling:
         assert "lane1" not in ams._rfid_scanned
 
 
-class TestOperationActiveGuard:
-    def test_scan_bails_if_operation_active(self):
-        coord = FakeCoordinator(fields=[[], ["aabb"]], full_reads=[TAG])
-        ams, coord = _build_unit(coord=coord)
-        ams._operation_active = True
-        result = ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback")
-        assert result is False
-        assert coord.applied == []
-
-
-class TestUnitReadyWait:
+class TestAfcAMSRfidWaitForUnitReady:
     def test_waits_out_encoder_motion(self):
         ams, _ = _build_unit()
         ticks = {"n": 0}
@@ -795,15 +844,6 @@ class TestUnitReadyWait:
         ams.oams.staging_probes = 3
         assert ams._rfid_wait_for_unit_ready(30.0, quiet_time=1.0) is True
 
-    def test_no_load_sent_while_the_unit_is_still_staging(self):
-        # The scan must not even reach the load while the motor is owned by
-        # the firmware's insert routine.
-        ams, _ = _build_unit(values={"rfid_scan_ready_timeout": 3.0})
-        ams.oams.staging_probes = 10_000
-        assert ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback") is False
-        assert ams.oams.oams_load_spool_cmd.sent == []
-        assert ams._operation_active is False
-
     def test_fresh_satisfied_by_new_stopped_report(self):
         ams, _ = _build_unit()
         reactor = ams.afc.reactor
@@ -828,64 +868,7 @@ class TestUnitReadyWait:
         assert ams._rfid_wait_for_unit_ready(10.0, quiet_time=0.5) is True
 
 
-BLANK = {"uid": "AABB", "filament": None, "tag_type": "MifareUltralight"}
-
-
-class TestHeldForAWrite:
-    """AFC_RFID_WRITE / ENROLL LANE= run this same scan with a hold: the write
-    happens where the scan stops on the tag, and the unwind follows."""
-
-    def _unit(self, fields=([], [], ["aabb"]), reads=(BLANK,)):
-        coord = FakeCoordinator(fields=[list(f) for f in fields],
-                                full_reads=list(reads))
-        return _build_unit(coord=coord)
-
-    def test_a_blank_tag_is_held_for_the_write_then_unwound(self):
-        ams, coord = self._unit()
-        seen = []
-
-        def hold(excluded):
-            seen.append((ams.oams.unload_calls, ams._operation_active))
-
-        assert ams._do_rfid_scan(ams.lanes["lane1"], hold=hold, gcmd="callback") is True
-        assert seen == [(0, True)]           # written before the unwind
-        assert coord.applied == []           # the write applies, not the scan
-        assert ams.oams.unload_calls == 1
-        assert ams._operation_active is False
-
-    def test_the_sister_tag_is_excluded_from_the_write(self):
-        ams, coord = self._unit(fields=[["5157e12"], ["5157e12"],
-                                        ["5157e12", "aabb"]])
-        got = []
-        ams._do_rfid_scan(ams.lanes["lane1"], hold=got.append, gcmd="callback")
-        assert got[0]("5157E12") is True
-        assert got[0]("aabb") is False
-
-    def test_no_tag_holds_nothing(self):
-        ams, coord = self._unit(fields=[[]], reads=())
-        held = []
-        assert ams._do_rfid_scan(ams.lanes["lane1"], hold=held.append, gcmd="callback") is False
-        assert held == []
-
-    def test_a_failed_write_still_unwinds(self):
-        ams, coord = self._unit()
-
-        def hold(excluded):
-            raise RuntimeError("SPI write failed")
-
-        with pytest.raises(RuntimeError, match="SPI write failed"):
-            ams._do_rfid_scan(ams.lanes["lane1"], hold=hold, gcmd="callback")
-        assert ams.oams.unload_calls == 1
-        assert ams._operation_active is False
-        assert ams.oams.follower_calls[-1] == (0, 0)
-
-    def test_without_a_hold_a_blank_tag_is_still_not_applied(self):
-        ams, coord = self._unit(reads=(BLANK, BLANK, BLANK))
-        assert ams._do_rfid_scan(ams.lanes["lane1"], gcmd="callback") is False
-        assert coord.applied == []
-
-
-class TestWriteStagedByTheScan:
+class TestAFCOpenAMSRfidStageWriteAround:
     """AFC_OpenAMS_rfid._stage_write_around: the write command's hook into the
     scan above, with the same refusals as AFC_OAMS_RFID_SCAN."""
 
