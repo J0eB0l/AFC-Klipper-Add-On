@@ -1329,7 +1329,8 @@ class TestMoveAdvancedStepperlessDelegation:
         # SHORT moves at the short speed and accel; AssistActive.NO means no assist.
         assert lane.drive_stepper.move.call_args_list == [call(30.0, 50.0, 400.0, False, gcmd=gcmd)]
         assert lane.logger.messages == [
-            ("debug", "[AFC_lane:lane1] Move start distance=30.0 requested_speed=50.0 accel=400.0 assist=False")]
+            ("debug", "[AFC_lane:lane1] Move start distance=30.0 requested_speed=50.0 accel=400.0 "
+                      "assist=False")]
 
     def test_move_advanced_stepperless_without_lane_move_falls_through(self):
         # Stepperless alone does not delegate: the unit must also provide lane_move.
@@ -1343,7 +1344,8 @@ class TestMoveAdvancedStepperlessDelegation:
         assert unit.select_lane.call_args_list == [call(lane, gcmd=gcmd)]
         assert lane.drive_stepper.move.call_args_list == [call(30.0, 50.0, 400.0, False, gcmd=gcmd)]
         assert lane.logger.messages == [
-            ("debug", "[AFC_lane:lane1] Move start distance=30.0 requested_speed=50.0 accel=400.0 assist=False")]
+            ("debug", "[AFC_lane:lane1] Move start distance=30.0 requested_speed=50.0 accel=400.0 "
+                      "assist=False")]
 
     def test_default_path_logs_move_start_debug_message(self):
         """Non-homing moves have no equivalent of do_homing_move's "Homing start"
@@ -1644,7 +1646,8 @@ class TestGetTd1DataUnitHook:
 
         assert result == (False, self.NO_DEVICE_MSG)
         assert unit.capture_td1_data.call_args_list == [call(lane, gcmd)]
-        assert lane.afc.error.mock_calls == [call.AFC_error(self.NO_DEVICE_MSG, pause=False, gcmd=gcmd)]
+        assert lane.afc.error.mock_calls == [call.AFC_error(self.NO_DEVICE_MSG, pause=False,
+                                                            gcmd=gcmd)]
         assert lane.logger.messages == []
 
     def test_get_td1_data_no_hook_falls_through(self):
@@ -1654,7 +1657,8 @@ class TestGetTd1DataUnitHook:
         result = lane.get_td1_data(gcmd)
 
         assert result == (False, self.NO_DEVICE_MSG)
-        assert lane.afc.error.mock_calls == [call.AFC_error(self.NO_DEVICE_MSG, pause=False, gcmd=gcmd)]
+        assert lane.afc.error.mock_calls == [call.AFC_error(self.NO_DEVICE_MSG, pause=False,
+                                                            gcmd=gcmd)]
         assert lane.logger.messages == []
 
 

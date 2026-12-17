@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -1682,7 +1682,8 @@ def attach(unit: Any, config: "ConfigWrapper") -> AFC_BoxTurtle_rfid:
     """
     Turn RFID on for a BoxTurtle whose section says ``rfid: True``: its ``rfid_`` options build
     the unit's own coordinator, and each ``rfid_reader<n>_`` group one of its readers. Every
-    BoxTurtle's coordinator joins the ``AFC_BoxTurtle_rfid`` hub, which carries the commands and the status.
+    BoxTurtle's coordinator joins the ``AFC_BoxTurtle_rfid`` hub, which carries the commands and
+    the status.
 
     :param unit: the BoxTurtle being configured
     :param config: the unit's section

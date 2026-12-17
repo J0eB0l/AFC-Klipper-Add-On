@@ -69,7 +69,8 @@ except Exception:
 try:
     from afc_lib.sensors.temperature import add_unit_sensor
 except Exception:
-    error_str = ERROR_STR.format(import_lib="afc_lib.sensors.temperature", trace=traceback.format_exc())
+    error_str = ERROR_STR.format(import_lib="afc_lib.sensors.temperature",
+                                 trace=traceback.format_exc())
     raise CONFIG_ERROR(error_str)
 
 try:

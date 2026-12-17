@@ -991,7 +991,7 @@ class TestCheckExtruderTemp:
         infos = [m for lvl, m in obj.logger.messages if lvl == "info"]
         assert any(lane.name in m for m in infos)
 
-    # ── the same metadata gaps, with the extruder cold ───────────────────────
+    # The same metadata gaps, with the extruder cold
     # Cold, returning would leave the toolchange to abort on min_extrude_temp
     # with the lane part-unloaded, so the lane's material temperature is used.
 
@@ -2326,7 +2326,8 @@ class TestChangeTool_ExceptionHandling:
         obj.TOOL_LOAD.side_effect = ValueError()
         gcmd = MagicMock()
         obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
-        obj.error.AFC_error.assert_called_once_with(self.MESSAGE.format("ValueError"), pause=True, gcmd=gcmd)
+        obj.error.AFC_error.assert_called_once_with(self.MESSAGE.format("ValueError"), pause=True,
+                                                    gcmd=gcmd)
         assert obj.logger.messages == self.LOGS
 
 
@@ -4574,7 +4575,7 @@ class TestLoadSequenceToolheadRetry:
         lane.set_tool_loaded.assert_not_called()
 
 
-# ── cmd_HUB_LOAD: move limit ─────────────────────────────────────────────────
+# Cmd_HUB_LOAD: move limit
 
 class TestCmdHubLoadMoveLimit:
     """HUB_LOAD gives up when the filament never reaches a sensor."""
@@ -6806,7 +6807,7 @@ class TestJoinThreads:
         assert order == ["put_nowait", "join"]
 
 
-# ── CHANGE_TOOL: remembering an interrupted tool change for AFC_RESUME ────────
+# CHANGE_TOOL: remembering an interrupted tool change for AFC_RESUME
 
 class TestChangeTool_ResumeToolchange:
     """A failed unload or load during a print records the T(n) and lane

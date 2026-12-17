@@ -18,39 +18,31 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from extras.AFC_OpenAMS import afcAMS
 from extras.AFC_lane import AFCLaneState
 
 from tests.openams_helpers import (
-    FakeAFC,
     FakeExtruderObj,
     FakeLane,
-    FakeLogger,
     FakeOams,
+    make_ams_unit,
     Recorder,
 )
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+# Helpers
 
 def _make_unit(lane=None, f1s=None, hub=None, last_f1s=None,
                stale=False, op_active=False, spool_map=None):
-    unit = afcAMS.__new__(afcAMS)
-    unit.name = "AMS_1"
-    unit.logger = FakeLogger()
-    unit.afc = FakeAFC()
-    unit.lanes = {}
+    unit = make_ams_unit()
     if lane is not None:
         unit.lanes[lane.name] = lane
         unit.afc.lanes[lane.name] = lane
     unit._spool_map = spool_map if spool_map is not None else (
         {lane.name: 0} if lane is not None else {})
-    unit._current_action = ""
     unit._operation_active = op_active
     unit._prev_states_stale = stale
-    unit._last_f1s = list(last_f1s) if last_f1s is not None else [None] * 4
-    unit._last_hub = [None] * 4
-    unit._hub_load_suppressed = set()
+    if last_f1s is not None:
+        unit._last_f1s = list(last_f1s)
     unit.oams = FakeOams(f1s=f1s, hub=hub)
     return unit
 
@@ -61,7 +53,7 @@ def _lane(name="lane0", loaded_to_hub=True):
     return lane
 
 
-# ── Early-out branches ────────────────────────────────────────────────────────
+# Early-out branches
 
 def test_poll_stops_without_hardware():
     lane = _lane()
@@ -109,7 +101,7 @@ def test_poll_handles_short_sensor_arrays():
     assert not lane.handle_load_runout.called
 
 
-# ── F1S transitions ───────────────────────────────────────────────────────────
+# F1S transitions
 
 def test_f1s_present_drives_prep_state_no_event_without_change():
     lane = _lane()
@@ -217,7 +209,7 @@ def test_sensor_block_swallows_true_update_during_runout():
     assert lane._oams_runout_detected is True  # block window still active
 
 
-# ── Hub HES -> raw load state ─────────────────────────────────────────────────
+# Hub HES -> raw load state
 
 def test_hub_hes_drives_raw_load_state():
     lane = _lane()
@@ -241,7 +233,7 @@ def test_hub_hes_clear_reads_zero():
     assert lane._load_state == 0
 
 
-# ── _advance_tool_stn_to_nozzle ───────────────────────────────────────────────
+# _advance_tool_stn_to_nozzle
 
 class _Ext:
     """Extruder with explicit tool_stn/tool_load_speed (omit to test the
@@ -255,9 +247,7 @@ class _Ext:
 
 
 def _advance_unit():
-    unit = afcAMS.__new__(afcAMS)
-    unit.logger = FakeLogger()
-    unit.afc = FakeAFC()
+    unit = make_ams_unit()
     unit.afc.afcDeltaTime = Recorder()
     unit.afc.afcDeltaTime.log_with_time = Recorder()
     unit._oams_extrude = Recorder()

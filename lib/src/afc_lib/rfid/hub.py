@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """
@@ -27,6 +27,13 @@ class RfidHub:
     """
 
     def __init__(self, printer: Any, name: str, kind: str) -> None:
+        """
+        Start with no members and no commands taken.
+
+        :param printer: the Klipper printer
+        :param name: the object name, such as ``AFC_BoxTurtle_rfid``
+        :param kind: the unit type as a person reads it, such as ``BoxTurtle``
+        """
         self.printer = printer
         self.name = name
         self.kind = kind
@@ -104,7 +111,8 @@ class RfidHub:
             if not chosen:
                 error_str = f"{command}: {unit} is not a {self.kind} with rfid: True"
                 raise gcmd.error(error_str)
-        elif len(handlers) == 1 or command in EVERY_UNIT:
+        elif (len(handlers) == 1
+              or command in EVERY_UNIT):
             chosen = list(handlers)
         else:
             names = ", ".join(self._unit_name(h) for h in handlers)
@@ -129,9 +137,11 @@ class RfidHub:
                 if key not in merged:
                     merged[key] = dict(value) if isinstance(value, dict) else (
                         list(value) if isinstance(value, list) else value)
-                elif isinstance(value, dict) and isinstance(merged[key], dict):
+                elif (isinstance(value, dict)
+                      and isinstance(merged[key], dict)):
                     merged[key].update(value)
-                elif isinstance(value, list) and isinstance(merged[key], list):
+                elif (isinstance(value, list)
+                      and isinstance(merged[key], list)):
                     merged[key].extend(value)
         merged["units"] = [str(getattr(unit, "name", "")) for _c, unit in self.members]
         return merged

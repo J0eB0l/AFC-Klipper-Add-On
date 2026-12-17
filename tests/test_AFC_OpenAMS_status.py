@@ -12,11 +12,10 @@ Style: typed fakes (tests/openams_helpers.py), full state verification.
 
 from __future__ import annotations
 
-from extras.AFC_OpenAMS import afcAMS
 from afc_lib.openams.monitor import FPSLoadState
 from afc_lib.openams.protocol import OAMSStatus
 
-from tests.openams_helpers import FakeOams
+from tests.openams_helpers import FakeOams, make_ams_unit
 
 
 class _FakeState:
@@ -36,8 +35,7 @@ class _FakeMonitor:
 
 
 def _make_unit(oams=None, monitor=None, operation_active=False):
-    unit = afcAMS.__new__(afcAMS)
-    unit.lanes = {}          # empty -> base get_status returns empty aggregates
+    unit = make_ams_unit()   # no lanes -> base get_status returns empty aggregates
     unit.oams = oams
     unit._monitor = monitor
     unit._operation_active = operation_active
@@ -113,7 +111,7 @@ def test_get_status_no_controller_or_monitor():
     assert "oams_load_state" not in st
 
 
-# ── _current_oams_action ──────────────────────────────────────────────────────
+# _current_oams_action
 
 def test_current_oams_action_maps_names():
     assert _make_unit(oams=FakeOams(action_status=OAMSStatus.UNLOADING)) \
@@ -128,20 +126,12 @@ def test_current_oams_action_idle_and_unknown():
     assert _make_unit(oams=FakeOams(action_status=99))._current_oams_action() == "busy"
 
 
-# ── poll action-transition logging (parallels afcACE) ─────────────────────────
-
-from tests.openams_helpers import FakeLogger, FakeAFC  # noqa: E402
-
+# Poll action-transition logging (parallels afcACE)
 
 def _poll_unit(action_status):
-    unit = afcAMS.__new__(afcAMS)
-    unit.name = "AMS_1"
-    unit.logger = FakeLogger()
-    unit.afc = FakeAFC()
+    unit = make_ams_unit()
     unit.oams = FakeOams(action_status=action_status)
     unit._operation_active = True    # returns right after action logging
-    unit._current_action = ""
-    unit.lanes = {}
     return unit
 
 
@@ -149,7 +139,8 @@ def test_poll_logs_action_transition():
     unit = _poll_unit(OAMSStatus.LOADING)
     unit._poll_oams_sensors(100.0)
     assert unit._current_action == "loading"
-    assert any("AMS_1: idle -> loading" in m for m in unit.logger.lines["info"])
+    assert unit.logger.lines == {"info": ["OpenAMS AMS_1: idle -> loading"], "debug": [],
+                                 "warning": [], "error": []}
 
 
 def test_poll_no_duplicate_log_when_unchanged():
@@ -166,4 +157,6 @@ def test_poll_logs_return_to_idle():
     unit.oams.action_status = None   # operation finished
     unit._poll_oams_sensors(102.0)
     assert unit._current_action == ""
-    assert any("loading -> idle" in m for m in unit.logger.lines["info"])
+    assert unit.logger.lines == {
+        "info": ["OpenAMS AMS_1: idle -> loading", "OpenAMS AMS_1: loading -> idle"],
+        "debug": [], "warning": [], "error": []}

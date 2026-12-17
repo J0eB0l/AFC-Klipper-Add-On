@@ -179,7 +179,9 @@ class VividTagField:
             raise self.raises
         tag = self.tags.pop(0) if len(self.tags) > 1 else self.tags[0]
         excluded = kwargs.get("is_excluded")
-        if tag and excluded is not None and excluded(str(tag.get("uid", "")).lower()):
+        if (tag
+            and excluded is not None
+            and excluded(str(tag.get("uid", "")).lower())):
             return None
         return tag
 
@@ -218,7 +220,8 @@ class VividAntenna:
             raise self.raises
         if self.uid is None:
             return None, None
-        if is_excluded is not None and is_excluded(self.uid.hex()):
+        if (is_excluded is not None
+            and is_excluded(self.uid.hex())):
             return None, None
         return self.uid, 0x08
 
@@ -320,7 +323,8 @@ class VividLane:
         if self.fault is not None:
             raise self.fault
         gained = distance * (1.0 - self.slip) if distance > 0 else distance
-        if use_homing and endstop is not None:
+        if (use_homing
+            and endstop is not None):
             self.pos = (min(self.load_at + 0.5, self.pos + gained) if distance > 0
                         else max(self.load_at - 0.5, self.pos + gained))
         else:

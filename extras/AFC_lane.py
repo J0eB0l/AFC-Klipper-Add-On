@@ -14,7 +14,7 @@ from datetime import datetime
 from enum import Enum
 from gcode import CommandError
 
-from typing import List, Optional, Tuple, Union, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
@@ -109,6 +109,11 @@ class AFCLane:
     UPDATE_WEIGHT_DELAY = 10.0
     PREP_GUARD_WINDOW = 2.0  # seconds
     def __init__(self, config: ConfigWrapper) -> None:
+        """
+        Read the lane's config section and register its event handlers.
+
+        :param config: the [AFC_lane] config section
+        """
         self._config            = config
         self.printer            = config.get_printer()
         self.afc: afc           = self.printer.load_object(config, 'AFC')
@@ -711,9 +716,12 @@ class AFCLane:
             # Update boolean and check to make sure a TD-1 device is detected
             self.td1_when_loaded = self.td1_when_loaded and self.afc.td1_defined
 
-    def handle_unit_connect(self, unit_obj: afcUnit):
+    def handle_unit_connect(self, unit_obj: afcUnit) -> None:
         """
-        Callback from <unit_name>:connect to verify units/hub/buffer/extruder object. Errors out if user specified names and they do not exist in their configuration
+        Callback from <unit_name>:connect to verify units/hub/buffer/extruder object. Errors out if
+        user specified names and they do not exist in their configuration
+
+        :param unit_obj: the unit this lane belongs to
         """
         # Saving reference to unit
         self.unit_obj: afcUnit = unit_obj
@@ -1259,7 +1267,7 @@ class AFCLane:
         self.unit_obj.lane_not_ready(self, gcmd=gcmd)
         self.afc.error.AFC_error(msg, gcmd=gcmd)
 
-    def _prep_capture_td1(self, gcmd: AFCGcmd):
+    def _prep_capture_td1(self, gcmd: AFCGcmd) -> None:
         """
         Common function to grab TD-1 data once user inserts filament into a lane. Only happens if user has specified
         this by setting `capture_td1_when_loaded: True` and if hub is clear and toolhead is not loaded.
@@ -1842,7 +1850,7 @@ class AFCLane:
             self.afc.spool.clear_values(self)
         self.unit_obj.lane_not_ready(self, gcmd=gcmd)
 
-    def set_tool_loaded(self, normal_toolchange: bool=False, *, gcmd: AFCGcmd):
+    def set_tool_loaded(self, normal_toolchange: bool=False, *, gcmd: AFCGcmd) -> None:
         """
         Helper function for setting multiple variables when lane is loaded into toolhead
 
@@ -2696,8 +2704,16 @@ class AFCLane:
         self.logger.info(f"{self.name} reset")
         self.afc.save_vars()
 
-    def get_status(self, eventtime=None, save_to_file=False):
-        response = {}
+    def get_status(self, eventtime: Optional[float] = None,
+                   save_to_file: bool = False) -> Dict[str, Any]:
+        """
+        The lane's status for webhooks and the saved variables file.
+
+        :param eventtime: reactor time of the request, unused here
+        :param save_to_file: build the copy written to the variables file
+        :return dict: the lane's status fields
+        """
+        response: Dict[str, Any] = {}
         if not self.connect_done: return response
         response['name'] = self.name
         response['unit'] = self.unit

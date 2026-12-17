@@ -88,7 +88,8 @@ def ace2_rfid_rig(values: Optional[Dict[str, Any]] = None, *,
     lanes = list(lanes)
     states = ["empty"] * 4
     for index, spec in enumerate(lanes):
-        if isinstance(spec, LaneSpec) and spec.prep:
+        if (isinstance(spec, LaneSpec)
+            and spec.prep):
             states[index if spec.slot is None else spec.slot] = "ready"
     conn = None
     if link:
@@ -1497,7 +1498,8 @@ class TestAFCACE2RFIDStageProbeBegin:
                 for uid in field:
                     if uid is None:
                         continue
-                    if is_excluded is not None and is_excluded(uid):
+                    if (is_excluded is not None
+                        and is_excluded(uid)):
                         continue
                     return bytes.fromhex(uid), 0x08
                 return None, None

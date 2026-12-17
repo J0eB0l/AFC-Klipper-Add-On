@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -27,8 +27,9 @@ if TYPE_CHECKING:
     from configfile import ConfigWrapper
 
 try: from afc_lib.rfid.config import PrefixedConfig, SHARED_OPTIONS
-except: raise error("Error when trying to import afc_lib.rfid.config\n{trace}".format(
-    trace=traceback.format_exc()))
+except:
+    error_str = f"Error when trying to import afc_lib.rfid.config\n{traceback.format_exc()}"
+    raise error(error_str)
 
 
 def _hex_key(config: "ConfigWrapper", name: str) -> Optional[bytes]:

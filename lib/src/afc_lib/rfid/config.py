@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """
@@ -43,7 +43,7 @@ class PrefixedConfig:
         self._name = name
         self._shared = shared
         self._shared_options = frozenset(shared_options)
-        # Klipper's error class, so `raise config.error(...)` is the same exception as the section's.
+        # Klipper's error class, so `raise config.error(...)` is the section's own exception.
         self.error = config.error
         self.fileconfig = getattr(config, "fileconfig", None)
 
@@ -70,32 +70,62 @@ class PrefixedConfig:
         return self._shared, option
 
     def get(self, option: str, *args: Any, **kwargs: Any) -> Any:
-        """:return Any: the option's text, as ConfigWrapper.get"""
+        """
+        The option's text, as ConfigWrapper.get.
+
+        :param option: the reader's option name
+        :return Any: the option's text
+        """
         config, name = self._source(option)
         return config.get(name, *args, **kwargs)
 
     def getint(self, option: str, *args: Any, **kwargs: Any) -> Any:
-        """:return Any: the option as an int, as ConfigWrapper.getint"""
+        """
+        The option as an int, as ConfigWrapper.getint.
+
+        :param option: the reader's option name
+        :return Any: the option as an int
+        """
         config, name = self._source(option)
         return config.getint(name, *args, **kwargs)
 
     def getfloat(self, option: str, *args: Any, **kwargs: Any) -> Any:
-        """:return Any: the option as a float, as ConfigWrapper.getfloat"""
+        """
+        The option as a float, as ConfigWrapper.getfloat.
+
+        :param option: the reader's option name
+        :return Any: the option as a float
+        """
         config, name = self._source(option)
         return config.getfloat(name, *args, **kwargs)
 
     def getboolean(self, option: str, *args: Any, **kwargs: Any) -> Any:
-        """:return Any: the option as a bool, as ConfigWrapper.getboolean"""
+        """
+        The option as a bool, as ConfigWrapper.getboolean.
+
+        :param option: the reader's option name
+        :return Any: the option as a bool
+        """
         config, name = self._source(option)
         return config.getboolean(name, *args, **kwargs)
 
     def getlist(self, option: str, *args: Any, **kwargs: Any) -> Any:
-        """:return Any: the option as a list, as ConfigWrapper.getlist"""
+        """
+        The option as a list, as ConfigWrapper.getlist.
+
+        :param option: the reader's option name
+        :return Any: the option as a list
+        """
         config, name = self._source(option)
         return config.getlist(name, *args, **kwargs)
 
     def getchoice(self, option: str, *args: Any, **kwargs: Any) -> Any:
-        """:return Any: the option as one of its choices, as ConfigWrapper.getchoice"""
+        """
+        The option as one of its choices, as ConfigWrapper.getchoice.
+
+        :param option: the reader's option name
+        :return Any: the option as one of its choices
+        """
         config, name = self._source(option)
         return config.getchoice(name, *args, **kwargs)
 
@@ -126,7 +156,8 @@ def shared_section(config: "ConfigWrapper") -> Optional[Any]:
     :return Optional[Any]: the ``[AFC_RFID]`` section, or None when the config has none
     """
     fileconfig = getattr(config, "fileconfig", None)
-    if fileconfig is None or not fileconfig.has_section("AFC_RFID"):
+    if (fileconfig is None
+        or not fileconfig.has_section("AFC_RFID")):
         return None
     return config.getsection("AFC_RFID")
 

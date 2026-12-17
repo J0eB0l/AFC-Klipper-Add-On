@@ -71,6 +71,7 @@ from tests.bambu_helpers import (
     make_bridgebox,
     make_printer,
     make_spoolman_section,
+    make_tcp_port,
     record_chain_state,
     Recorder,
     slot_info,
@@ -718,7 +719,8 @@ def _bambu_p3_unit(monkeypatch: pytest.MonkeyPatch, name: str = "Bambu_AMS_1",
                    *, lanes: Sequence[Any] = (),
                    var_file: Optional[str] = None,
                    **kwargs: Any) -> afcBambuAMS:
-    """A real unit on its own printer, module time on the printer's clock (which starts at 100.0)."""
+    """A real unit on its own printer, module time on the printer's clock (which starts at
+    100.0)."""
     printer = make_printer(monkeypatch=monkeypatch, var_file=var_file)
     return make_bambu_unit(name, printer=printer, lanes=lanes, **kwargs)
 
@@ -776,7 +778,8 @@ class _P4SwitchBridge(FakeBridge):
     def tray_switches(self, addr: Optional[int], unit: Optional[int],
                       slot: int) -> Optional[Tuple[int, float]]:
         """As BambuBridge.tray_switches: bit 0 the inlet, bit 1 the outlet."""
-        if not addr or unit is None:
+        if (not addr
+            or unit is None):
             return None
         return self.switches.get((int(addr), int(unit), int(slot)))
 
@@ -786,7 +789,8 @@ def _p4_unit(monkeypatch: pytest.MonkeyPatch, *,
              bridge: Optional[FakeBridge] = None,
              print_state: Optional[str] = None,
              **kwargs: Any) -> afcBambuAMS:
-    """A real unit on its own printer, module time on the printer's clock (which starts at 100.0)."""
+    """A real unit on its own printer, module time on the printer's clock (which starts at
+    100.0)."""
     printer = make_printer(monkeypatch=monkeypatch, print_state=print_state)
     return make_bambu_unit(printer=printer, lanes=lanes, bridge=bridge,
                            **kwargs)
@@ -796,7 +800,8 @@ def _p4_printing_unit(monkeypatch: pytest.MonkeyPatch, lane: str, *,
                       printing: bool = True, loaded: bool = True,
                       online: bool = True, preslen: int = 4,
                       bridge: Optional[FakeBridge] = None) -> afcBambuAMS:
-    """A unit whose bay 2 lane is printing, every bay full, scans primed, for the presence runout."""
+    """A unit whose bay 2 lane is printing, every bay full, scans primed, for the presence
+    runout."""
     bridge = bridge if bridge is not None else FakeBridge()
     bridge.status = {"units": [{"n": 0, "online": online,
                                 "preslen": preslen}]}
@@ -3701,7 +3706,7 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
                                model=model, ams_index=ams_index,
                                lanes=list(lanes))
 
-    # ── the bus-supply interlock ──────────────────────────────────────────
+    # The bus-supply interlock
 
     def test_second_bus_powered_dryer_is_refused(self):
         unit, _sib, _p = self._bus({0: 0.5}, starter=1)
@@ -3906,7 +3911,7 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
             assert unit._drying is True
             assert unit.logger.messages == []
 
-    # ── the command itself ────────────────────────────────────────────────
+    # The command itself
 
     def test_rotate_allowed_when_bay_only(self):
         unit = self._unit(lanes=[LaneSpec("lane5", 0)])
@@ -4763,7 +4768,14 @@ class TestAfcBambuAMSReportUids:
         a.cmd_AFC_BAMBU_UIDS(FakeGcmd({}))
         a.afc.reactor.run_callbacks(a.afc.reactor.advance(1.0))
         assert a._bridge.sent == [{"cmd": "chain"}] and b._bridge.sent == []
-        assert "Bambu_AMS_chain2_1" not in a.gcode.messages[-1][1]
+        assert a.gcode.messages == [("respond_info", (
+            "Bambu AMS bus (firmware pre-0.3.0) -- copy each UID into that "
+            "unit's `unit_uid`:\n"
+            "  chain index 0: AAA  <- (empty)\n"
+            "  capacity: capn=0 poll_ub=0x00 boxed_burst=0\n"
+            "Configured units:\n"
+            "  Bambu_AMS_1 -> chain index 0  measure=off (firmware "
+            "pre-dates the readback)"))]
 
     def test_an_unknown_chain_is_refused(self):
         _printer, a, _b = self._two_chains()
@@ -5085,7 +5097,7 @@ class TestAfcBambuAMSPrimeScanBaseline:
         lines.append(("raw", f"{cls.HELD_LOGOS[bays]}{name}\n"))
         return lines
 
-    # ── priming waits for a bridge that has asked ─────────────────────────
+    # Priming waits for a bridge that has asked
 
     UID15 = "95f2c30c"
     TRAY15 = "4e3177c31fea42d08bc240c818a37f80"
@@ -5300,7 +5312,7 @@ class TestAfcBambuAMSPrimeScanBaseline:
         assert client.asked == []
         assert unit.logger.messages == [self.WAITS]
 
-    # ── the claim's records, settled at priming ───────────────────────────
+    # The claim's records, settled at priming
 
     REC = {"spool_id": 159, "material": "PLA", "color": "#050505",
            "weight": 1000.0, "sub_type": "Matte"}
@@ -5458,7 +5470,7 @@ class TestAfcBambuAMSPrimeScanBaseline:
             *self._applied(read[0], read[1], "5EED0001"),
             *self._held_prep(("lane15", read[0]))]
 
-    # ── a kept link, asked of Spoolman ────────────────────────────────────
+    # A kept link, asked of Spoolman
 
     def _kept(self, monkeypatch: pytest.MonkeyPatch,
               spools: Sequence[Dict[str, Any]], tray: Optional[str],
@@ -5591,7 +5603,7 @@ class TestAfcBambuAMSPrimeScanBaseline:
         assert unit.logger.messages == [self._keeps("PLA Matte")] + self._held_prep(
             ("lane15", "PLA Matte"))
 
-    # ── a replug: the claim hands back what the master held ───────────────
+    # A replug: the claim hands back what the master held
 
     HOT_UID, OTHER_UID = "HHHH", "JJJJ"
     HOT_REARMED = ("debug", "Hot: slot 0 came up with a spool and no "
@@ -5758,7 +5770,7 @@ class TestAfcBambuAMSPrimeScanBaseline:
             *self._replug_prep(None), self._defaulted(0, "lane32", "Hot"),
             self.HOT_REARMED]
 
-    # ── the unit's held records ───────────────────────────────────────────
+    # The unit's held records
 
     def test_an_untagged_bay_keeps_its_record_at_priming(self, monkeypatch):
         # After a disconnect the unit could re-arm the bay for a scan (see
@@ -6106,7 +6118,7 @@ class TestAfcBambuAMSPrimeScanBaseline:
         # Claimed before: no PREP block the second time.
         assert unit.logger.messages == [self._defaulted(0, "lane15")]
 
-    # ── a restart before priming loses nothing ────────────────────────────
+    # A restart before priming loses nothing
 
     SPOOLS = {"lane24": {"spool_id": 159, "material": "PLA",
                          "color": "#0086D6", "weight": 412.0,
@@ -6397,7 +6409,7 @@ class TestAfcBambuAMSApplyHeldLanes:
                            spoolman=spoolman)
         assert unit.lanes["lane15"].need_purge is need_purge
 
-    # ── the lane AFC records in a toolhead ────────────────────────────────
+    # The lane AFC records in a toolhead
 
     class _Master:
         """The chain master, as the claim asks it about a moved lane."""
@@ -7876,7 +7888,8 @@ class TestAfcBambuAMSAdoptIndex:
 
 
 class TestAfcBambuAMSResolveUidBlocking:
-    """unit_uid resolved to ams_index BEFORE lanes are seeded, or PREP reads the wrong physical unit."""
+    """unit_uid resolved to ams_index BEFORE lanes are seeded, or PREP reads the wrong physical
+    unit."""
 
     #: The line of AABB found at chain index 1.
     PINNED = ("debug", "AMS: pinned to UID AABB at chain index 1 "
@@ -9302,7 +9315,7 @@ class TestAfcBambuAMSOnStatus:
         assert unit._scan_t0[3] == unit.reactor.now
         assert unit.logger.messages == []
 
-    # ── a flap: the bay reads empty and back, the record whole ───────────
+    # A flap: the bay reads empty and back, the record whole
 
     def test_a_frame_names_the_unit_on_its_bridge(self, monkeypatch):
         # The bridge's console sentences then say which unit spoke.
@@ -9416,7 +9429,7 @@ class TestAfcBambuAMSOnStatus:
                                 ("set_remaining_weight", (136, 658.0))]
         assert lane.weight == 658
 
-    # ── a real removal, then a spool put in mid-print ──────────────────────
+    # A real removal, then a spool put in mid-print
 
     @pytest.mark.parametrize("insert", ["blank", "reread-owed", "ht-blank"])
     def test_a_mid_print_insert_waits_on_lane_defaults_for_its_read(
@@ -9463,7 +9476,7 @@ class TestAfcBambuAMSOnStatus:
         assert unit._bridge.sent == []
         assert unit.logger.messages == []
 
-    # ── a bridge that rebooted: it only answers whether a bay is occupied ─
+    # A bridge that rebooted: it only answers whether a bay is occupied
 
     @pytest.mark.parametrize("printing", [True, False],
                              ids=["printing", "idle"])
@@ -9572,7 +9585,7 @@ class TestAfcBambuAMSOnStatus:
         assert [o["cmd"] for o in unit._bridge.sent] == (
             _p2_flap_reconnect_cmds())
 
-    # ── a tag scan across a bridge restart ─────────────────────────────────
+    # A tag scan across a bridge restart
 
     @pytest.mark.parametrize("seq0", [0, 2])
     @pytest.mark.parametrize("tag_back", [False, True],
@@ -9621,7 +9634,7 @@ class TestAfcBambuAMSOnStatus:
         assert unit.logger.messages == [self.SCAN_AGAIN]
         assert unit.lanes["lane15"].spool_id == 136
 
-    # ── Spoolman on the create path ────────────────────────────────────────
+    # Spoolman on the create path
 
     class _SyncRecorder:
         """
@@ -9744,7 +9757,7 @@ class TestAfcBambuAMSOnStatus:
         _p2_flap_feed(unit, self._new_reel(), dt=1.0, times=3)
         assert client.calls == []
 
-    # ── measurements across a flap ─────────────────────────────────────────
+    # Measurements across a flap
 
     def test_a_flap_after_a_repeat_reading_does_not_hand_back_its_stamp(
             self, monkeypatch):
@@ -9779,7 +9792,7 @@ class TestAfcBambuAMSOnStatus:
             _p2_flap_inserted()] + _p2_flap_relinked(
                 "80% stamped before this connection, not applied")
 
-    # ── an occupied reading too short to be a spool ────────────────────────
+    # An occupied reading too short to be a spool
 
     def test_one_stray_occupied_frame_puts_no_lane_on_defaults(
             self, monkeypatch):
@@ -9820,7 +9833,7 @@ class TestAfcBambuAMSOnStatus:
         assert unit.logger.messages == [_p2_flap_inserted(), self._unread()]
         assert self._profile(lane) == self.DEFAULTS
 
-    # ── a reconnect between an insert and its read ─────────────────────────
+    # A reconnect between an insert and its read
 
     @pytest.mark.parametrize("insert", ["blank", "reread-owed", "ht-blank"])
     def test_a_link_drop_between_a_mid_print_insert_and_its_read_keeps_the_read(
@@ -9890,7 +9903,7 @@ class TestAfcBambuAMSOnStatus:
                       f"tray UID {_P2_TRAY_NEW}")]
         assert client.searches == 2
 
-    # ── Spoolman answering late ────────────────────────────────────────────
+    # Spoolman answering late
 
     class _DownSpoolman(_P2FlapSpoolman):
         """Spoolman not answering: every search fails, reachable() is False."""
@@ -9986,10 +9999,11 @@ class TestAfcBambuAMSOnStatus:
                      f"Bambu_AMS_1], or bind that UID to an existing "
                      f"spool).")]
 
-    # ── a link that lands after the bay emptied ────────────────────────────
+    # A link that lands after the bay emptied
 
     class _FetchingSpool(FakeAfcSpool):
-        """AFC core's spool object from before on_done: it binds when its fetch lands and says nothing."""
+        """AFC core's spool object from before on_done: it binds when its fetch lands and says
+        nothing."""
 
         def __init__(self) -> None:
             """Start with nothing fetched."""
@@ -10032,7 +10046,7 @@ class TestAfcBambuAMSOnStatus:
                       f"previous spool's"),
             self._unread()]
 
-    # ── an insert held while a lane is at the toolhead ─────────────────────
+    # An insert held while a lane is at the toolhead
 
     HELD = ("info", f"{_P2_FLAP}: spool in slot 3 -- lane15 goes on lane "
                     f"defaults until it is read, and the SCAN is held: a lane "
@@ -10135,7 +10149,7 @@ class TestAfcBambuAMSOnStatus:
         assert self._profile(lane) == self.DEFAULTS
         assert unit.logger.messages == [_p2_flap_inserted(), self._unread()]
 
-    # ── what a frame meets on the way.
+    # What a frame meets on the way.
 
     def test_a_held_insert_is_kept_for_replay_once_a_reset_built_the_lists(
             self, monkeypatch):
@@ -10304,7 +10318,7 @@ class TestAfcBambuAMSOnStatus:
                       f"from before this connection; recorded, not applied "
                       f"-- the lane keeps what it had")]
 
-    # ── only this unit's bays, only once its identity is known ─────────────
+    # Only this unit's bays, only once its identity is known
 
     @staticmethod
     def _plain(monkeypatch: pytest.MonkeyPatch, *, ams_index: int = 0,
@@ -10414,7 +10428,7 @@ class TestAfcBambuAMSOnStatus:
                "attribute 'get'")
         assert unit.logger.messages == [("warning", msg), ("debug", msg)]
 
-    # ── the unit's give-up latched from any frame ──────────────────────────
+    # The unit's give-up latched from any frame
 
     @staticmethod
     def _state_frame(ustate: int, n: int = 0) -> Dict[str, Any]:
@@ -11618,7 +11632,8 @@ class TestAfcBambuAMSSyncLanes:
                       f"grams_modelled={grams}"),
             ("info", f"BambuAMS_2 lane19: tag read: PLA Matte [tag ECB61CD0]. "
                      f"Measured about {kept}% left -- roughly {grams} g of a "
-                     f"1000 g spool{why}; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool "
+                     f"1000 g spool{why}; kept on the lane -- RFID is off (no rfid: True on its "
+                     "chain), so Spoolman spool "
                      f"109 was not updated.")]
         return lines
 
@@ -11992,7 +12007,8 @@ class TestAfcBambuAMSSyncLanes:
                          "(physical AMS measurement)")]
         return held + [
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
-                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 was not "
+                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no "
+                     "rfid: True on its chain), so Spoolman spool 164 was not "
                      "updated.")]
 
     @SECTIONS
@@ -12069,7 +12085,8 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=732 grams_modelled=732"),
                 ("info", "Bambu_AMS_1 lane10: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "89% left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
+                         "89% left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         writes = list(self._writes(unit))
         unit.logger.messages.clear()
@@ -12158,7 +12175,8 @@ class TestAfcBambuAMSSyncLanes:
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=732 grams_modelled=732"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
-                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
+                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no "
+                     "rfid: True on its chain).")]
         unit.logger.messages.clear()
         lane.spool_id, lane.weight = 163, 1000   # bound some other way
         self._frames(unit, 3)
@@ -12265,7 +12283,8 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=674 grams_modelled=674"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "82% left -- roughly 674 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
+                         "82% left -- roughly 674 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         assert unit.get_status()["slots"][1]["remain_pct"] == 82
 
@@ -12325,7 +12344,8 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=617 grams_modelled=617"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag 7392020A]. Measured about "
-                         "75% left -- roughly 617 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
+                         "75% left -- roughly 617 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "off (no rfid: True on its chain).")]
 
     def test_a_removal_and_insert_survive_an_afc_core_that_cannot_answer(
             self, monkeypatch):
@@ -12413,7 +12433,8 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=658 grams_modelled=658"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "80% left -- roughly 658 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
+                         "80% left -- roughly 658 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
 
     def test_a_capscan_answered_across_a_reconnect_still_adopts(
@@ -12440,7 +12461,8 @@ class TestAfcBambuAMSSyncLanes:
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=732 grams_modelled=732"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
-                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 was not updated.")]
+                     "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no "
+                     "rfid: True on its chain), so Spoolman spool 164 was not updated.")]
 
     def test_a_record_that_gains_its_stamp_late_is_still_a_first_look(
             self, monkeypatch):
@@ -12683,7 +12705,8 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=518 grams_modelled=518"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
+                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         writes = list(self._writes(unit))
         unit.logger.messages.clear()
@@ -12768,7 +12791,8 @@ class TestAfcBambuAMSSyncLanes:
                 ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=None "
                           "res=None | record: mat=PLA Basic uid=d13fdb0e present=True)"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
+                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "off (no rfid: True on its chain).")]
 
     # A scan of bay 1 that ended with no new read and an unchanged record.
 
@@ -13080,7 +13104,8 @@ class TestAfcBambuAMSSyncLanes:
                       "grams_written=952 grams_modelled=952"),
             ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured full -- roughly "
                      "952 g of a 1000 g spool (the AMS read 138%, meaning it measures a little "
-                     "larger than a reference full spool); kept on the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 163 was not "
+                     "larger than a reference full spool); kept on the lane -- RFID is off (no "
+                     "rfid: True on its chain), so Spoolman spool 163 was not "
                      "updated.")]
         lane.weight = 700
         unit.logger.messages.clear()
@@ -13230,7 +13255,8 @@ class TestAfcBambuAMSSyncLanes:
                 ("debug", "Bambu_AMS_1: lane14 -- 84% weighed at its material now it "
                           "is known: 691 g, not the 840 g written before the tag landed"),
                 ("info", "Bambu_AMS_1 lane14: tag read: PLA Matte [tag D13FDB0E]. Measured about "
-                         "84% left -- roughly 691 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain)."),
+                         "84% left -- roughly 691 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "off (no rfid: True on its chain)."),
                 ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=5 res=1 | "
                           "record: mat=PLA Matte uid=d13fdb0e present=True)")]
         unit.logger.messages.clear()
@@ -13265,7 +13291,8 @@ class TestAfcBambuAMSSyncLanes:
                       "(material)"),
             ("info", "Bambu_AMS_1: applied tag to lane14: Bambu PLA Matte"),
             ("info", "Bambu_AMS_1 lane14: tag read: PLA Matte [tag D13FDB0E]. Measured about 84% "
-                     "left -- roughly 840 g of a 1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain)."),
+                     "left -- roughly 840 g of a 1000 g spool; kept on the lane -- RFID is off (no "
+                     "rfid: True on its chain)."),
             ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=5 res=1 | "
                       "record: mat=PLA Matte uid=d13fdb0e present=True)")]
 
@@ -15177,7 +15204,8 @@ class TestAfcBambuAMSPersistedLane:
 
 
 class TestAfcBambuAMSRestoreUntaggedDefaults:
-    """The unit "AMS" maps bay 0 to lane15, bay 1 to lane16 and bay 2 to lane17; bay 3 has no lane."""
+    """The unit "AMS" maps bay 0 to lane15, bay 1 to lane16 and bay 2 to lane17; bay 3 has no
+    lane."""
 
     #: The defaults line for an untagged bay nothing has asked about.
     NO_RECORD = ("info", "AMS: no tag on record for slot 0; "
@@ -15589,7 +15617,8 @@ class TestAfcBambuAMSOpenScan:
 
 
 class TestAfcBambuAMSScanVerdict:
-    """The scan open on bay 0 was commanded at 100.0 and the clock reads 101.0 unless a test moves it."""
+    """The scan open on bay 0 was commanded at 100.0 and the clock reads 101.0 unless a test moves
+    it."""
 
     @staticmethod
     def _unit(monkeypatch: pytest.MonkeyPatch, *, read_at: Optional[float] = None,
@@ -15609,7 +15638,8 @@ class TestAfcBambuAMSScanVerdict:
         :param kwargs: further make_bambu_unit arguments
         :return afcBambuAMS: the unit, with a scan open on bay 0 at 100.0
         """
-        if bridge is None and not kwargs.get("offline"):
+        if (bridge is None
+            and not kwargs.get("offline")):
             bridge = FakeBridge()
             if read_at is not None:
                 bridge.rfid_ok[0x0700] = read_at
@@ -18142,8 +18172,8 @@ class TestAfcBambuAMSMaybeAutoScan:
 
 
 class TestAfcBambuAMSStagedSpool:
-    """A spool set for the next load (a spool scanner, SET_NEXT_SPOOL_ID) goes to the next bay a spool
-    is put into, once the bay is read."""
+    """A spool set for the next load (a spool scanner, SET_NEXT_SPOOL_ID) goes to the next bay a
+    spool is put into, once the bay is read."""
 
     @staticmethod
     def _unit(monkeypatch: pytest.MonkeyPatch, *, spoolman: bool = True,
@@ -18256,7 +18286,8 @@ class TestAfcBambuAMSStagedSpool:
         unit._maybe_auto_scan(0, False, out, "callback")
         assert unit.afc.spool.next_spool_id == 174
         assert unit._staged_spool == {}
-        assert self.HANDED_BACK in unit.logger.messages
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: spool REMOVED from slot 0 (AMS bay 1)"), self.HANDED_BACK]
 
     def test_a_spool_set_since_is_not_overwritten(self, monkeypatch):
         unit = self._unit(monkeypatch)
@@ -20723,7 +20754,8 @@ class TestAfcBambuAMSDryremSaysDrying:
         assert unit.logger.messages == [self._adopted(27101, 27100)]
 
     def test_a_new_number_after_a_stop_is_not_a_dry(self, monkeypatch):
-        # Printer 3, 2026-12-02: an idle HT's register jumped, and its firmware update rebooted it to 588.
+        # Printer 3, 2026-12-02: an idle HT's register jumped, and its firmware update rebooted it
+        # to 588.
         for stamped, numbers in ((65274, (63742, 63742)), (53762, (588, 588, 588))):
             unit = self._unit(monkeypatch, stamped=stamped)
             for i, dr in enumerate(numbers):
@@ -20888,7 +20920,7 @@ class TestAfcBambuAMSBridgeIdentity:
     def test_the_link_is_wifi_while_the_bridge_is_on_its_tcp_link(self, monkeypatch):
         # connection: wifi keeps the USB device as serial_port while the bridge talks over WiFi.
         unit = self._unit(monkeypatch, info={"fw": "AFC-2.93", "link": "wifi"})
-        unit._bridge._serial = bambu_bridge_mod.TcpPort.__new__(bambu_bridge_mod.TcpPort)
+        unit._bridge._serial = make_tcp_port()
         identity = unit._bridge_identity()
         assert (identity["bridge_link"], identity["bridge_port"]) == (
             "wifi", "/dev/serial/by-id/usb-pico")
@@ -23215,7 +23247,8 @@ class TestAfcBambuAMSMaybeAutoRecover:
     def _unit(monkeypatch: pytest.MonkeyPatch, *, loaded: bool,
               paused: bool = True, declared: bool = False, limit: int = 1,
               resumed: int = 0, unloads: bool = True) -> afcBambuAMS:
-        """A unit with auto_error_recovery on, faulted on lane15 mid-print with lane15 at the toolhead."""
+        """A unit with auto_error_recovery on, faulted on lane15 mid-print with lane15 at the
+        toolhead."""
         unit = _bambu_p5_unit(
             monkeypatch, print_state="paused" if paused else "printing",
             values={"auto_error_recovery": True,
@@ -23245,7 +23278,8 @@ class TestAfcBambuAMSMaybeAutoRecover:
 
         def _run_script(text: str) -> None:
             scripts.append(text)
-            if script is None or text == script:
+            if (script is None
+                or text == script):
                 raise RuntimeError(why)
             model(text)
 
@@ -27037,12 +27071,14 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         readings = list(odom)
 
         def on_send(bridge: FakeBridge, frame: dict) -> None:
-            if frame["cmd"] == "retract" and reels:
+            if (frame["cmd"] == "retract"
+                and reels):
                 _p6_at(unit, unit.reactor.now + 0.05, lambda: setattr(
                     bridge, "finish", (1, True, "[AMS_SWITCH]feed finish 0")))
             if frame["cmd"] != "feed":
                 return
-            if fault is not None and bridge.fault[0] == 0:
+            if (fault is not None
+                and bridge.fault[0] == 0):
                 bridge.fault = (1, fault, 0.0)
             while readings:
                 bridge.push(_p6_frame(odom=readings.pop(0)))
@@ -28020,12 +28056,15 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         lane.extruder_obj.has_toolhead_sensor = sensor
 
         def on_send(br: FakeBridge, frame: dict) -> None:
-            if frame["cmd"] == "feed" and to is not None:
+            if (frame["cmd"] == "feed"
+                and to is not None):
                 extra = {"lerr": err} if err else {}
                 br.status = _p6_frame(odom=-to, seltray=0, **extra)
-            elif frame["cmd"] == "rehome" and to is not None:
+            elif (frame["cmd"] == "rehome"
+                  and to is not None):
                 br.status = _p6_frame(odom=-to, seltray=0)   # cleared
-            elif frame["cmd"] == "assist" and pulled is not None:
+            elif (frame["cmd"] == "assist"
+                  and pulled is not None):
                 br.status = _p6_frame(odom=-pulled, seltray=0)
         bridge.on_send = on_send
         return unit, lane, bridge
@@ -28091,8 +28130,12 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert unit._unit_load_lane(lane, gcmd="callback") is False
         assert unit._fault_lane is lane
         assert unit._resume_needs_reload is True
-        assert unit.afc.error.calls[0][2] == {"pause": True}
-        assert "saw only 10mm leave the tray" in unit.afc.error.calls[0][1][1]
+        assert unit.afc.error.calls == self._failed(
+            lane, "The extruder did not take lane1: it pulled 72mm, but the "
+                  "AMS Lite's odometer saw only 10mm leave the tray, so the "
+                  "filament is not in the extruder gears.\nCheck that it "
+                  "reached the extruder and that the spool turns freely. "
+                  f"{_P6_RETRY}.", pause=True)
 
     def test_its_own_stall_at_the_gears_is_cleared_before_the_pull(
             self, monkeypatch):
@@ -28102,10 +28145,15 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         sent = unit._bridge.sent
         assert sent[sent.index(self.REHOME):] == [self.REHOME, self.SELECT,
                                                   self.ASSIST]
-        assert ("info", "Bambu_AMS_1: the AMS Lite stopped lane1 "
-                        "itself (its feed stalled (error 02 01)); clearing it "
-                        "and checking that the extruder takes it"
-                ) in unit.logger.messages
+        assert unit.logger.messages == [
+            self.GEARS,
+            ("info", "Bambu_AMS_1: the AMS Lite stopped lane1 "
+                     "itself (its feed stalled (error 02 01)); clearing it "
+                     "and checking that the extruder takes it"),
+            ("info", "Bambu_AMS_1: the AMS measured its own "
+                     "filament path at 1200mm (was 1500mm) via odometer. "
+                     "Adopting it for this session -- this sizes the load "
+                     "give-up deadline.")]
 
     def test_a_fresh_spool_that_stalls_short_fails_without_a_retry(
             self, monkeypatch):
@@ -28150,8 +28198,12 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
             monkeypatch, to=200, err=[2, 1], sensor=True,
             values={"afc_bowden_length": 1000.0})
         assert unit._unit_load_lane(lane, gcmd="callback") is False
-        assert "The spool may be stuck or tangled" in (
-            unit.afc.error.calls[0][1][1])
+        assert unit.afc.error.calls == self._failed(
+            lane, "The AMS Lite stopped feeding lane1 200mm in before the "
+                  "toolhead sensor saw it: its feed stalled (error 02 01) on "
+                  "tray 1.\nThe spool may be stuck or tangled, or the "
+                  "filament caught on its way to the toolhead. Free it at the "
+                  f"AMS Lite. {_P6_RETRY}.")
 
     def test_a_sensorless_load_with_no_odometer_says_so(self, monkeypatch):
         unit, lane, _ = self._lite_feeds(monkeypatch, to=None,
@@ -28259,7 +28311,8 @@ def _as_bmcu(unit: afcBambuAMS, bridge: Any) -> None:
     def on_send(br: FakeBridge, frame: dict) -> None:
         if rig_send is not None:
             rig_send(br, frame)
-        if frame["cmd"] == "raw" and frame["hex"][8:10] == "7c":
+        if (frame["cmd"] == "raw"
+            and frame["hex"][8:10] == "7c"):
             mm = int(frame["hex"][14:16] + frame["hex"][12:14], 16)
             br._last_raw_reply = frame["hex"] + _bmcu_pull_back_hex(mm, answer=True)
     bridge.on_send = on_send
@@ -28276,6 +28329,11 @@ class TestAfcBambuAMSBoxedGrip:
               "is not in the extruder gears.")
     CHECK = ("\nCheck that the filament reaches the extruder gears and that "
              f"they turn. {_P6_RETRY}.")
+    #: The feed to the toolhead sensor every load logs first.
+    TO_SENSOR = [("debug", "Bambu_AMS_1: feeding lane1 to sensor (kick 1); letting the AMS "
+                           "run its own retry"),
+                 ("debug", "Bambu_AMS_1: lane1 reached the toolhead sensor after 1 feed "
+                           "kick(s)")]
 
     def test_a_bmcu_is_told_the_back_off_length_first(self, monkeypatch):
         # It keeps the last length it was sent, an unload's whole path for one.
@@ -28313,8 +28371,10 @@ class TestAfcBambuAMSBoxedGrip:
         plan = list(pulls)
 
         def on_send(br: FakeBridge, frame: dict) -> None:
-            if frame["cmd"] == "assist" and frame.get("on"):
-                if plan and plan.pop(0):
+            if (frame["cmd"] == "assist"
+                and frame.get("on")):
+                if (plan
+                    and plan.pop(0)):
                     _p6_at(unit, unit.reactor.now + 0.5,
                            lambda: setattr(br, "status", self._frame(70)))
             elif frame["cmd"] == "retract":
@@ -28442,9 +28502,11 @@ class TestAfcBambuAMSBoxedGrip:
         assert unit.afc.e_moves[1] == (-50.0, 25.0, "grip back off", False)
         assert [m[2] for m in unit.afc.e_moves] == [
             "tool stn", "grip back off", "tool stn"]
-        assert ("info", f"Bambu_AMS_1: {self.UNFELT} Backing it "
-                        f"off 50mm and feeding it again (1/1).") in (
-            unit.logger.messages)
+        assert unit.logger.messages == self.TO_SENSOR + [
+            ("info", f"Bambu_AMS_1: {self.UNFELT} Backing it off 50mm and "
+                     "feeding it again (1/1)."),
+            ("debug", "Bambu_AMS_1: the extruder took lane1: the buffer "
+                      "dropped 0.22 from 0.92 0.5s into the push")]
         assert unit.afc.error.calls == []
         assert unit._load_full_path is False
 
@@ -28487,8 +28549,9 @@ class TestAfcBambuAMSBoxedGrip:
         monkeypatch.setattr(bambu_mod, "GRIP_RETRIES", 0)
         unit.eject_lane = Recorder(raises=RuntimeError("link lost"))
         assert unit._unit_load_lane(lane, gcmd="callback") is False
-        assert ("warning", "Bambu_AMS_1: reel-back of lane1 did not "
-                           "complete: link lost") in unit.logger.messages
+        assert unit.logger.messages == self.TO_SENSOR + [
+            ("warning", "Bambu_AMS_1: reel-back of lane1 did not "
+                        "complete: link lost")]
         assert unit.afc.error.calls == [
             ("handle_lane_failure",
              (lane, f"{self.UNFELT} It could not be reeled back into the "
@@ -29341,7 +29404,8 @@ class TestAfcBambuAMSUnitUnloadLane:
         def on_send(br: FakeBridge, frame: dict) -> None:
             at_send.append((frame["cmd"], len(unit.afc.e_moves),
                             len(unit.afc.error.messages)))
-            if frame["cmd"] == "retract" and fault is not None:
+            if (frame["cmd"] == "retract"
+                and fault is not None):
                 br.fault = fault
             if frame["cmd"] == "rehome":
                 br.status = _p6_frame(ustate=2)     # the re-home clears it
@@ -29434,16 +29498,17 @@ class TestAfcBambuAMSUnitUnloadLane:
         unit, lane = self._bmcu(monkeypatch, pulls_5000)
         unit.afc_unload_bowden_length = 5050.0
         unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
-        assert ("debug", "Bambu_AMS_1: the BMCU pulls back 5000mm") in unit.logger.messages
-        assert ("debug", "Bambu_AMS_1: move ended on the DEADLINE (110s) -- no signal "
-                         "arrived") in unit.logger.messages
+        assert unit.logger.messages == [
+            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 5000mm"),
+            ("debug", "Bambu_AMS_1: move ended on the DEADLINE (110s) -- no signal arrived")]
 
     def test_a_unit_not_told_a_length_keeps_the_usual_ceiling(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, version="10.40.00.00")
         unit.afc_unload_bowden_length = 5000.0
         unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
-        assert ("debug", "Bambu_AMS_1: move ended on the DEADLINE (35s) -- no signal "
-                         "arrived") in unit.logger.messages
+        assert unit.logger.messages == [
+            self.ISSUED,
+            ("debug", "Bambu_AMS_1: move ended on the DEADLINE (35s) -- no signal arrived")]
 
     def test_silence_twice_stops_the_sending(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch)
@@ -29476,7 +29541,8 @@ class TestAfcBambuAMSUnitUnloadLane:
         unit._bridge.on_send = on_send
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         assert raws == [self.PULL_BACK, self.PULL_BACK]
-        assert ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm") in unit.logger.messages
+        assert unit.logger.messages == [
+            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
         assert unit._pull_back_misses == 0
 
     def test_a_bmcu_that_took_the_length_is_waited_for_by_its_odometer(self, monkeypatch):

@@ -1,10 +1,11 @@
-# AFCProject Automated Filament Changer Software
+# AFCProject Automated Filament Changer
 #
 # Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-# This file include code inspired/modified from OpenAms Project. https://github.com/OpenAMSOrg/klipper_openams
+# This file include code inspired/modified from OpenAms Project.
+# https://github.com/OpenAMSOrg/klipper_openams
 # Originally authored by JR Lomas(aka KnightRadiant) and licensed under the MIT license
 # Full license text available at: https://mit-license.org/
 
@@ -54,9 +55,12 @@ class OAMSOpCode(IntEnum):
 
 def _oams_enum_name(cls: type, value: int, kind: str) -> str:
     """
-    Human-readable name for an OAMSStatus/OAMSOpCode value, derived from the
-    matching class attribute (e.g. STOPPED -> 'stopped', NO_SPOOL_IN_BAY ->
-    'no spool in bay'). Falls back to '<kind> <value>' for unknown values.
+    Human-readable name for an OAMSStatus or OAMSOpCode value, from the matching class attribute,
+    so STOPPED reads 'stopped' and NO_SPOOL_IN_BAY reads 'no spool in bay'.
+
+    :param value: the code
+    :param kind: the word for an unknown code, which reads as '<kind> <value>'
+    :return str: the name
     """
     return next(
         (k.replace('_', ' ').lower()

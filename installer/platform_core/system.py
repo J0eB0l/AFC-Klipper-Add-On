@@ -98,7 +98,8 @@ def restart_service(runner: CommandRunner, name: str, moonraker_url: str = "") -
         sudo
     """
     url = f"{moonraker_url}/machine/services/restart?service={name}"
-    if moonraker_url and _post_ok(url):
+    if (moonraker_url
+        and _post_ok(url)):
         return
     if runner.exists("systemctl"):
         run_or_exit(runner, ["sudo", "systemctl", "restart", name])

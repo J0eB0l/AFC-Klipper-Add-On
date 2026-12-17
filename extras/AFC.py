@@ -67,8 +67,9 @@ except: raise error(
     ERROR_STR.format(import_lib="afc_lib.moonraker", trace=traceback.format_exc()))
 
 try: from afc_lib.rfid.scan import register as register_rfid_scan
-except: raise error(
-    ERROR_STR.format(import_lib="afc_lib.rfid.scan", trace=traceback.format_exc()))
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.rfid.scan", trace=traceback.format_exc())
+    raise error(error_str)
 
 try: from extras.AFC_stats import AFCStats
 except: raise error(ERROR_STR.format(import_lib="AFC_stats", trace=traceback.format_exc()))
@@ -101,7 +102,12 @@ class afc:
     class sentinel: pass
     # Short moves HUB_LOAD makes toward a sensor before it gives up, as TOOL_LOAD's hub check
     HUB_LOAD_MAX_MOVES = 20
-    def __init__(self, config: ConfigWrapper):
+    def __init__(self, config: ConfigWrapper) -> None:
+        """
+        Read the [AFC] section and register AFC's commands and event handlers.
+
+        :param config: the [AFC] config section
+        """
         self.config  = config
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -703,7 +709,7 @@ class afc:
 
         return present
 
-    def _reset_file_callback(self):
+    def _reset_file_callback(self) -> None:
         """
         Set timer to check back to see if printer is printing. This is needed as file and print status is set after
         this callback.
@@ -817,12 +823,17 @@ class afc:
                     break
         return float(temp_value), using_min_value
 
-    def _check_extruder_temp(self, cur_lane: AFCLane, no_wait: bool=False):
+    def _check_extruder_temp(self, cur_lane: AFCLane, no_wait: bool=False) -> Optional[bool]:
         """
         Helper function that check to see if extruder needs to be heated, and wait for hotend
         to get to temp if needed. During a print with per-tool temperatures available from the
         sliced file's metadata, target temp is looked up from `print_tool_temperatures` instead
         of the lane's configured/default material temp.
+
+        :param cur_lane: lane whose extruder is checked
+        :param no_wait: set the target without waiting for the hotend to reach it
+        :return bool: True when the hotend has to heat up and was told to wait, None when no
+                      check applies
         """
 
         # Prepare extruder and heater.
@@ -840,7 +851,7 @@ class afc:
         if (self.heater.can_extrude
             and self.function.is_printing()
             and (self.disable_print_temp_check or not self.print_tool_temperatures)):
-            return
+            return None
 
         # The guard above only covers a hot extruder, so the flag is checked here too.
         if (self.function.is_printing()
@@ -869,9 +880,10 @@ class afc:
                 )
                 # Returning instead of trying to lookup from default material
                 if self.heater.can_extrude:
-                    return
+                    return None
 
-            if target_temp is None and not self.heater.can_extrude:
+            if (target_temp is None
+                and not self.heater.can_extrude):
                 # Too cold to extrude: use the lane's material temperature so the
                 # toolchange does not abort half unloaded.
                 self.logger.info(
@@ -884,7 +896,7 @@ class afc:
                 # Returning instead of trying to lookup from default material,
                 # don't want to modify extruder temperature to temperatures that could be wrong
                 # during prints
-                return
+                return None
         else:
             target_temp, using_min_value = self._get_default_material_temps(cur_lane)
 
@@ -1432,7 +1444,7 @@ class afc:
         self.current_state = State.IDLE
         self.position_saved = False
 
-    def save_vars(self):
+    def save_vars(self) -> None:
         """
         save_vars function saves lane variables to var file and prints with indents to
                   make it more readable for users
@@ -1541,7 +1553,7 @@ class afc:
 
     # HUB COMMANDS
     cmd_HUB_LOAD_help = "Load lane into hub"
-    def cmd_HUB_LOAD(self, gcmd):
+    def cmd_HUB_LOAD(self, gcmd: GCodeCommand) -> None:
         """
         This function handles the loading of a specified lane into the hub. It performs
         several checks and movements to ensure the lane is properly loaded.
@@ -1926,7 +1938,8 @@ class afc:
                     # G92 E0 zeroes it; the resume restores the print's E position.
                     # That RESUME also goes back to the head active at the pause, so it
                     # is told the head this load went into.
-                    if self.snapmaker_printer and self.function.is_paused():
+                    if (self.snapmaker_printer
+                        and self.function.is_paused()):
                         self.run_script("G92 E0", gcmd)
                         self.error.point_snapmaker_resume_at(cur_lane, gcmd)
                     # Update lane and extruder state for tracking.
@@ -2817,7 +2830,7 @@ class afc:
         return True
 
     cmd_CHANGE_TOOL_help = "change filaments in tool head"
-    def cmd_CHANGE_TOOL(self, gcmd):
+    def cmd_CHANGE_TOOL(self, gcmd: GCodeCommand) -> Optional[bool]:
         """
         This function handles the tool change process. It retrieves the lane specified by the 'LANE' parameter,
         checks the filament sensor, saves the current position, and performs the tool change by unloading the
@@ -2858,10 +2871,10 @@ class afc:
                 sm_command = f"{renamed} A={a_param}"
                 self.logger.info(f"Calling snapmakers T(n) command: {sm_command}")
                 self.run_script(sm_command, gcmd=gcmd)
-                return
+                return None
 
         # Check if the bypass filament sensor detects filament; if so, abort the tool change.
-        if self._check_bypass(unload=False, gcmd=gcmd): return
+        if self._check_bypass(unload=False, gcmd=gcmd): return None
 
         if not self.function.check_homed(gcmd=gcmd):
             return False
@@ -2876,7 +2889,7 @@ class afc:
                 purge_length = float(purge_length.lstrip('='))
             except ValueError:
                 self.error.AFC_error("PURGE_LENGTH must be a numeric value", pause=False, gcmd=gcmd)
-                return
+                return None
 
         new_extruder_temp = gcmd.get('NEW_EXTRUDER_TEMP', None)
         if new_extruder_temp is not None:
@@ -2885,7 +2898,7 @@ class afc:
             except ValueError:
                 self.error.AFC_error("NEW_EXTRUDER_TEMP must be a numeric value",
                                      pause=False, gcmd=gcmd)
-                return
+                return None
 
         file_retract = self._file_retract_params(gcmd.get('RETRACT', None),
                                                  gcmd.get('UNRETRACT', None))
@@ -2912,7 +2925,7 @@ class afc:
         if Tcmd == '':
             self.error.AFC_error("I did not understand the change -- " + cmd,
                                  pause=self.function.in_print(), gcmd=gcmd)
-            return
+            return None
 
         change_to_lane_name: str = self.tool_cmds.get(Tcmd, "")
         change_to_lane = self.lanes.get(change_to_lane_name, None)
@@ -2922,6 +2935,7 @@ class afc:
                              file_retract=file_retract, gcmd=gcmd)
         else:
             self.error.AFC_error(f"Error trying to lookup lane for {Tcmd}", gcmd=gcmd)
+        return None
 
     def _note_interrupted_toolchange(self, cur_lane: AFCLane,
                                      purge_length: Optional[float]) -> None:
@@ -3104,7 +3118,8 @@ class afc:
                     extra = self._file_retraction_left(cur_lane, file_retract, fresh_load, paused)
                     if extra < 0:
                         self.extrude_outside_file(extra)
-                    if restore_pos and not paused:
+                    if (restore_pos
+                        and not paused):
                         self.restore_pos()
                     if extra > 0:
                         self.extrude_outside_file(extra)
@@ -3257,9 +3272,12 @@ class afc:
             pass
         return message
 
-    def get_status(self, eventtime=None):
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
         Displays current status of AFC for webhooks
+
+        :param eventtime: reactor time of the request, unused here
+        :return dict: AFC's status fields
         """
         str = {}
         str['version']                  = AFC_VERSION

@@ -32,12 +32,15 @@ def make_ace2_rfid(values: Optional[Mapping[str, Any]] = None, *, ace2: Any = DE
     :param cls: AFC_ACE2_RFID class to build, e.g. a test's module copy
     :return AFC_ACE2_RFID: the reader object
     """
-    if ace2 is not DEFAULT and ace2 is not None and printer is None:
+    if (ace2 is not DEFAULT
+        and ace2 is not None
+        and printer is None):
         printer = ace2.printer
     printer = printer if printer is not None else AcePrinter()
     if ace2 is DEFAULT:
         ace2 = make_ace2_unit(printer=printer, clear_records=False)
-    if ace2 is not None and ace2.printer is not printer:
+    if (ace2 is not None
+        and ace2.printer is not printer):
         error_str = "ace2 must be built on the same printer"
         raise ValueError(error_str)
     config = AceConfig("AFC_ACE2_rfid", printer, values)

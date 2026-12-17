@@ -123,9 +123,11 @@ class FakeWebRequest:
         :raises WebRequestError: when it is missing or not a string
         """
         if item not in self.params:
-            raise WebRequestError(f"Missing Argument [{item}]")
+            error_str = f"Missing Argument [{item}]"
+            raise WebRequestError(error_str)
         if type(self.params[item]) is not str:
-            raise WebRequestError(f"Invalid Argument Type [{item}]")
+            error_str = f"Invalid Argument Type [{item}]"
+            raise WebRequestError(error_str)
         return self.params[item]
 
     def send(self, data: Any) -> None:
@@ -1349,11 +1351,13 @@ class TestARealSession:
         inst.cmd_AFC_INSTALLER(FakeGcmd({}))
         deadline = time.monotonic() + 10.0
         log = pathlib.Path(inst.log_path)
-        while b"Enter your choice: " not in log.read_bytes() and time.monotonic() < deadline:
+        while (b"Enter your choice: " not in log.read_bytes()
+               and time.monotonic() < deadline):
             inst._handle_read(inst.printer.reactor.now)
             time.sleep(0.01)
         inst.cmd_AFC_INSTALLER_ANSWER(FakeGcmd({"HEX": "U".encode().hex()}))
-        while inst._proc is not None and time.monotonic() < deadline:
+        while (inst._proc is not None
+               and time.monotonic() < deadline):
             inst._tick(inst.printer.reactor.now)
             time.sleep(0.01)
         text = log.read_bytes().decode()
@@ -1375,12 +1379,14 @@ class TestARealSession:
         inst.cmd_AFC_INSTALLER(FakeGcmd({}))
         deadline = time.monotonic() + 10.0
         log = pathlib.Path(inst.log_path)
-        while not inst._asks_password() and time.monotonic() < deadline:
+        while (not inst._asks_password()
+               and time.monotonic() < deadline):
             inst._handle_read(inst.printer.reactor.now)
             time.sleep(0.01)
         request = FakeWebRequest({"password": "hunter2"})
         inst._handle_password(request)
-        while inst._proc is not None and time.monotonic() < deadline:
+        while (inst._proc is not None
+               and time.monotonic() < deadline):
             inst._tick(inst.printer.reactor.now)
             time.sleep(0.01)
         text = log.read_bytes().decode()

@@ -1,10 +1,11 @@
-# AFCProject Automated Filament Changer Software
+# AFCProject Automated Filament Changer
 #
 # Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-# This file include code inspired/modified from OpenAms Project. https://github.com/OpenAMSOrg/klipper_openams
+# This file include code inspired/modified from OpenAms Project.
+# https://github.com/OpenAMSOrg/klipper_openams
 # Originally authored by JR Lomas(aka KnightRadiant) and licensed under the MIT license
 # Full license text available at: https://mit-license.org/
 
@@ -209,7 +210,8 @@ class AMSHardwareService:
                 self._lane_snapshots[key]["spool_index"] = old_snapshot["spool_index"]
             if tool_state is not None:
                 self._lane_snapshots[key]["tool_state"] = bool(tool_state)
-        event_spool_index = normalized_index if normalized_index is not None else old_snapshot.get("spool_index")
+        event_spool_index = (normalized_index if normalized_index is not None
+                             else old_snapshot.get("spool_index"))
         old_lane_state = old_snapshot.get("lane_state")
         new_lane_state = bool(lane_state)
         if (emit_spool_event
@@ -274,7 +276,8 @@ class AMSHardwareService:
             afc = self.printer.lookup_object("AFC", None)
         except Exception:
             afc = None
-        if afc is None or not hasattr(afc, 'units'):
+        if (afc is None
+            or not hasattr(afc, 'units')):
             return None
         for unit_obj in afc.units.values():
             if not hasattr(unit_obj, 'oams_name'):
@@ -284,7 +287,8 @@ class AMSHardwareService:
             target_slot = normalized_index + 1
             for lane_name, lane_obj in getattr(unit_obj, 'lanes', {}).items():
                 lane_unit = getattr(lane_obj, 'unit', None)
-                if lane_unit and ':' in lane_unit:
+                if (lane_unit
+                    and ':' in lane_unit):
                     try:
                         slot = int(lane_unit.split(':', 1)[1])
                     except (ValueError, IndexError):

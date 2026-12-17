@@ -275,7 +275,8 @@ class RfidwThread:
     def start(self) -> None:
         """Record the start, then run the worker inline when the owner allows it."""
         self.owner.started.append((self.name, self.daemon))
-        if self.owner.run and self.target is not None:
+        if (self.owner.run
+            and self.target is not None):
             self.owner.current = self
             self.target()
 
@@ -701,7 +702,8 @@ class TestRegisterReader:
             :param default: returned for a missing object
             :return Any: the object, or default for gcode before ready
             """
-            if name == "gcode" and not self.ready:
+            if (name == "gcode"
+                and not self.ready):
                 return default
             return super().lookup_object(name, default)
 

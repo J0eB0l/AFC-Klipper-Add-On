@@ -3144,7 +3144,8 @@ class TestAfcACE2Staging:
 
         unit.printer.register_event_handler("afc_ace:stage_probe_begin", begin)
 
-        assert unit._feed_to_hub_probing(unit.lanes["lane0"], 0, dist_hub=200.0, gcmd="callback") is False
+        assert unit._feed_to_hub_probing(unit.lanes["lane0"], 0, dist_hub=200.0,
+                                         gcmd="callback") is False
         assert seen == [initial]
 
 
@@ -3717,8 +3718,9 @@ class TestAfcACE2RamToBuffer:
 
         assert buf.arrivals == [("lane3", 3, 45.0)]
         assert ("start_feed_assist", {"index": 3}) in unit._ace.commands
-        assert ("info", "ACE Ace2_1: lane3 reached the extruder, buffer full after 45mm "
-                        "of feed assist") in unit.logger.messages
+        assert unit.logger.messages == [
+            ("info", "ACE Ace2_1: lane3 reached the extruder, buffer full after 45mm "
+                     "of feed assist")]
 
     def test_an_impossible_encoder_read_is_skipped(self):
         # The unit once answered the first read of an assist with its motor at
@@ -3744,8 +3746,9 @@ class TestAfcACE2RamToBuffer:
         assert unit._ram_to_buffer(3, lane, 100.0) == ""
 
         assert buf.arrivals == [("lane3", 3, 45.0)]
-        assert ("info", "ACE Ace2_1: lane3 reached the extruder, buffer full after 45mm "
-                        "of feed assist") in unit.logger.messages
+        assert unit.logger.messages == [
+            ("info", "ACE Ace2_1: lane3 reached the extruder, buffer full after 45mm "
+                     "of feed assist")]
 
     def test_full_while_still_moving_is_not_arrival_yet(self):
         unit, lane, buf = self._unit()
@@ -3895,8 +3898,8 @@ class TestAfcACE2ConfirmEngaged:
 
         assert unit._confirm_engaged(3, lane, 36.0, 25.0) == ""
 
-        assert ("info", "ACE Ace2_1: lane3 taken by the extruder, the buffer drained"
-                ) in unit.logger.messages
+        assert unit.logger.messages == [
+            ("info", "ACE Ace2_1: lane3 taken by the extruder, the buffer drained")]
 
     def test_a_drain_shows_while_another_lane_holds_the_full_switch(self):
         unit, lane, buf = self._unit()
@@ -3906,8 +3909,8 @@ class TestAfcACE2ConfirmEngaged:
         assert unit._confirm_engaged(3, lane, 36.0, 25.0) == ""
 
         assert not [c for c in unit._ace.commands if c[0] == "feed_filament"]
-        assert ("info", "ACE Ace2_1: lane3 taken by the extruder, the buffer drained"
-                ) in unit.logger.messages
+        assert unit.logger.messages == [
+            ("info", "ACE Ace2_1: lane3 taken by the extruder, the buffer drained")]
 
     def test_staying_full_pushes_again_then_fails(self):
         unit, lane, buf = self._unit()
@@ -4024,8 +4027,10 @@ class TestAfcACE2ConfirmEngaged:
         assert reason == ("the buffer stayed full while the extruder pulled 36mm and after "
                           "1 more push, so the filament is stopped short of the gears "
                           "(check for a catch or snag)")
-        assert ("warning", "ACE Ace2_1: lane3 push retry failed: no extruder"
-                ) in unit.logger.messages
+        assert unit.logger.messages == [
+            ("info", "ACE Ace2_1: lane3 not taken by the extruder yet, pushing 50mm again "
+                     "(try 1/1)"),
+            ("warning", "ACE Ace2_1: lane3 push retry failed: no extruder")]
         assert not [c for c in unit._ace.commands if c[0] == "feed_filament"]
 
     def test_load_fails_when_the_extruder_did_not_take_it(self):
@@ -4334,8 +4339,11 @@ class TestAfcACE2WaitForFeedComplete:
         assert run.moves() == [("feed_filament", {"index": 3, "length": 1000.0, "speed": 80.0})]
         assert run.sent("stop_feed_filament") == 1
         assert rams == [100.0]
-        assert ("info", "ACE Ace2_1: lane3 stopped by the extruder 10mm before the end of its "
-                        "feed") in unit.logger.messages
+        assert unit.logger.messages == [
+            ("debug", "ACE Ace2_1: feed on slot 3 stopped at the toolhead sensor"),
+            ("info", "ACE Ace2_1: lane3 stopped by the extruder 10mm before the end of its "
+                     "feed"),
+            ("info", "ACE load: advancing tool_stn 72mm to nozzle for lane3")]
 
     def test_load_backs_off_and_resends_after_a_stall_far_from_the_end(self):
         # A 1900mm feed the gears stop at 1000mm: stopped at 1010mm, backed off

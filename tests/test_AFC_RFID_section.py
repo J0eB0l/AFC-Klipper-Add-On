@@ -122,7 +122,8 @@ class TestUnitDispatch:
         with pytest.raises(configparser.Error) as raised:
             rfid_units.attach(object(), config)
         assert str(raised.value).startswith(
-            "[AFC_NightOwl Owl_1]: 'rfid: True' is set, but AFC_NightOwl units have no RFID reader.")
+            "[AFC_NightOwl Owl_1]: 'rfid: True' is set, but AFC_NightOwl units have no RFID "
+            "reader.")
 
     def test_a_known_unit_type_goes_to_its_module(self, monkeypatch):
         seen = []

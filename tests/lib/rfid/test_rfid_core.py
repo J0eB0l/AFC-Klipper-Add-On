@@ -412,7 +412,8 @@ class TestSpoolmanClientFilamentsByTag:
 class TestSpoolmanClientTagHolder:
     def test_a_spool_holds_it(self):
         client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 5,
+                                                                  "tags": [{"uid": "CCDD"}]}]})
         assert client.tag_holder("CCDD") == ("spool", 5)
         # The filament lookup is never needed.
         assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False)]
@@ -427,7 +428,8 @@ class TestSpoolmanClientTagHolder:
 
     def test_a_free_tag_has_no_holder(self):
         client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [], ("GET", "/v1/filament?tag=CCDD"): []})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
+             ("GET", "/v1/filament?tag=CCDD"): []})
         assert client.tag_holder("CCDD") is None
         assert moonraker.logger.messages == []
 
@@ -456,7 +458,8 @@ class TestSpoolmanClientLinkSpoolTag:
 
 
 class TestSpoolmanClientEnsureTagLinked:
-    _FREE = {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [], ("GET", "/v1/filament?tag=CCDD"): []}
+    _FREE = {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
+             ("GET", "/v1/filament?tag=CCDD"): []}
 
     @staticmethod
     def _client(routes: Dict[Tuple[str, str], Any], native: Optional[bool] = True
@@ -535,7 +538,8 @@ class TestSpoolmanClientEnsureTagLinked:
 
     def test_a_tag_on_another_spool_is_reported_not_moved(self):
         client, moonraker = self._client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 9, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 9,
+                                                                  "tags": [{"uid": "CCDD"}]}]})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
         assert moonraker.sent("POST", "/v1/spool/5/tag") == []
         assert moonraker.logger.messages == [
@@ -584,7 +588,8 @@ class TestSpoolmanClientEnsureTagLinked:
     def test_a_stale_record_of_this_spool_says_nothing(self):
         # The record was read before the link landed: Spoolman already has it here.
         client, moonraker = self._client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 5,
+                                                                  "tags": [{"uid": "CCDD"}]}]})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
         assert moonraker.sent("POST", "/v1/spool/5/tag") == []
         assert moonraker.logger.messages == []
@@ -4381,9 +4386,15 @@ class TestSpoolmanNativeTagHelpers:
             ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
             ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20}})
         merge_duplicate_spool(client, keep, 20, "cf34", moonraker.logger, "TEST")
-        assert moonraker.sent("PATCH", "/v1/spool/10") == [
-            {"extra": {"card_uids": '"AA11,BB22"', "tray_uid": '"cf34"'}}]
-        assert [m for m, _, _, _ in moonraker.calls if m in ("POST", "DELETE")] == []
+        # No POST or DELETE: an older server has no tags to link.
+        assert moonraker.calls == [
+            ("GET", "/v1/spool/20", None, True), ("GET", "/v1/spool/10", None, True),
+            ("PATCH", "/v1/spool/10",
+             {"extra": {"card_uids": '"AA11,BB22"', "tray_uid": '"cf34"'}}, True),
+            ("PATCH", "/v1/spool/20",
+             {"archived": True,
+              "comment": "Merged into spool #10 by AFC: the same reel, a tag on each side."},
+             True)]
 
     def test_a_native_merge_links_card_uids_of_both_records(self):
         keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"}, "tags": [],

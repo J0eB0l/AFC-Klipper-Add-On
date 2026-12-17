@@ -2747,7 +2747,7 @@ class TestBambuBridgeLastFinish:
                         f"{got} m of a {path} m path -- check for a jam "
                         f"between the bay and the toolhead")
 
-    # ── what counts as a completion ──
+    # What counts as a completion
 
     def test_a_real_feed_completion_counts(self, bambu_bridge):
         line = "[AMS_SWITCH]feed finish, buff_pos:1.29, bldc_i:1.593A"
@@ -2802,7 +2802,7 @@ class TestBambuBridgeLastFinish:
         assert self._say(bambu_bridge, line, 0x1800) == (1, False, line)
         assert bambu_bridge.logger.messages == [ams_echo(line)]
 
-    # ── a stall is judged by how far it got ──
+    # A stall is judged by how far it got
 
     def test_a_clean_finish_is_ok(self, bambu_bridge):
         line = "[AMS_SWITCH]feed finish, buff_pos:1.28, bldc_i:1.595A"
@@ -2879,7 +2879,7 @@ class TestBambuBridgeLastFinish:
         assert bambu_bridge.logger.messages == [
             ams_echo("[AMS_SWITCH]feed finish, buff_pos:1.28"), ams_echo(line)]
 
-    # ── the [AMS_DEV] dialect's odometer completions ──
+    # The [AMS_DEV] dialect's odometer completions
 
     def test_an_odom_reset_completes_a_feed(self, bambu_bridge):
         assert self._say(bambu_bridge, self.ODOM_RESET) == (1, True, self.ODOM_RESET)
@@ -2967,7 +2967,7 @@ class TestBambuBridgeLastFinish:
         assert bambu_bridge.last_finish() == (0, False, "")
         assert bambu_bridge.logger.messages == [ams_echo(x) for x in lines]
 
-    # ── the AMS 2 Pro's own words ──
+    # The AMS 2 Pro's own words
 
     def test_pull_sucess_completes_an_unload(self, bambu_bridge):
         # The unit does NOT say "finish" on the way out.
@@ -3010,7 +3010,7 @@ class TestBambuBridgeLastFinish:
         assert bambu_bridge.last_finish() == (0, False, "")
         assert bambu_bridge.logger.messages == [ams_echo(line)]
 
-    # ── tray_now:255 is not a completion ──
+    # Tray_now:255 is not a completion
 
     def test_the_state_line_does_NOT_complete_a_retract(self, bambu_bridge):
         line = "[AMS_COMMON]state:2,tray_now:255,tray_exit:1"
@@ -3032,7 +3032,7 @@ class TestBambuBridgeLastFinish:
         assert bambu_bridge.logger.messages == [
             ("debug", self.NO_TRAY), ams_echo(self.TRAY_GONE)]
 
-    # ── unaddressed narration ──
+    # Unaddressed narration
 
     def test_feed_finish_marks_success(self, bambu_bridge):
         line = "[AMS_SWITCH]feed finish,buff_pos:1.36"
@@ -3466,7 +3466,7 @@ class TestBambuBridgeNarrateHuman:
         """:return BambuBridge: a bridge speaking for BambuAMS_1"""
         return make_bambu_bridge(monkeypatch, name="BambuAMS_1")
 
-    # ── the console ──
+    # The console
 
     def test_a_matched_line_is_rendered_in_english(self, unit_bridge):
         unit_bridge._narrate_human(self.RAISED, 100.0)
@@ -3573,7 +3573,7 @@ class TestBambuBridgeNarrateHuman:
                      "in the hub -- reel the lane back to its bay first "
                      "(LANE_UNLOAD).")]
 
-    # ── chamber telemetry ──
+    # Chamber telemetry
 
     def test_chamber_telemetry_updates_the_units_record(self, unit_bridge):
         unit_bridge._narrate_human(
@@ -3880,7 +3880,7 @@ class TestBambuBridgeHandleLine:
         yield _lines
         _clear()
 
-    # ── event dispatch ───────────────────────────────────────────────────
+    # Event dispatch
 
     def test_an_ams1_calibration_closes_the_measurement_not_the_scan(
             self, monkeypatch):
@@ -4167,7 +4167,7 @@ class TestBambuBridgeHandleLine:
         assert bridge.logger.messages == []
         assert bridge.latest_status() is None
 
-    # ── the chain reply ──────────────────────────────────────────────────
+    # The chain reply
 
     def test_capmask_is_the_measure_readback(self, monkeypatch):
         # The capen ack names only the unit, so this is the only way to see the value the firmware
@@ -4235,7 +4235,7 @@ class TestBambuBridgeHandleLine:
                                            "a2asks": [4]}
         assert bridge.logger.messages == []
 
-    # ── narration routing ────────────────────────────────────────────────
+    # Narration routing
 
     def test_pure_chatter_is_file_only(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch, name="u")
@@ -4330,7 +4330,7 @@ class TestBambuBridgeHandleLine:
         assert bridge.last_fault() == (1, text, 0.0)
         assert logger.messages == [("debug", f"AMS: {text}")]
 
-    # ── the narration file ───────────────────────────────────────────────
+    # The narration file
 
     def test_the_address_is_recorded_for_attribution(
             self, monkeypatch, tmp_path, narration_file):
@@ -4363,7 +4363,7 @@ class TestBambuBridgeHandleLine:
         assert bridge.logger.messages == [
             ("debug", "AMS: [AMS_SWITCH]feed finish 0")]
 
-    # ── the linkkey answer (tcp_key ... -store) ──────────────────────────
+    # The linkkey answer (tcp_key ... -store)
 
     def test_a_stored_key_is_reported(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch)
@@ -4386,7 +4386,7 @@ class TestBambuBridgeHandleLine:
             ("warning", "BridgeBox: the bridge did not store the link key "
                         "{'evt': 'linkkey', 'saved': -1, 'len': 9}")]
 
-    # ── the mcaddr echo ──────────────────────────────────────────────────
+    # The mcaddr echo
 
     def test_a_malformed_echo_does_not_take_the_reader_down(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch)
@@ -4402,7 +4402,7 @@ class TestBambuBridgeHandleLine:
         assert bridge.mcaddr_ack(0) == 6144
         assert bridge.logger.messages == []
 
-    # ── status frames and the fstate trace ───────────────────────────────
+    # Status frames and the fstate trace
 
     def test_the_first_frame_is_recorded(self, monkeypatch, tmp_path,
                                          narration_file):
@@ -4577,7 +4577,7 @@ class TestBambuBridgeHandleLine:
         assert bridge._chain_seq == 2
         assert bridge.logger.messages == []
 
-    # ── finish judgement ─────────────────────────────────────────────────
+    # Finish judgement
 
     def test_a_stall_line_that_consults_the_measurement_returns(
             self, monkeypatch):
@@ -4608,7 +4608,7 @@ class TestBambuBridgeHandleLine:
         assert bridge.logger.messages == [
             ("debug", "AMS: [AMS_SWITCH]feed finish -1, stall, len_det:1.0 m")]
 
-    # ── drying refusals ──────────────────────────────────────────────────
+    # Drying refusals
 
     def test_it_is_said_in_english_on_the_console(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch)
@@ -4622,7 +4622,7 @@ class TestBambuBridgeHandleLine:
             ("debug", "AMS: [AMS_CHMB]err, filament hub load!")]
         assert bridge.last_dry_error(2) == "filament hub load!"
 
-    # ── the unit giving up ───────────────────────────────────────────────
+    # The unit giving up
 
     def test_the_fail_form_is_recognised(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch)
@@ -4682,7 +4682,7 @@ class TestBambuBridgeHandleLine:
         assert bridge._gave_up_by_addr == {}
         assert bridge.logger.messages == logged + [("debug", f"AMS: {text}")]
 
-    # ── firmware diagnostics on the narration channel ────────────────────
+    # Firmware diagnostics on the narration channel
 
     @pytest.mark.parametrize("which", ["HT_MEAS", "BB_GATE", "CAP_OPEN"])
     def test_it_is_file_only(self, monkeypatch, which):
@@ -4724,7 +4724,7 @@ class TestBambuBridgeHandleLine:
             ("debug", f"BridgeBox: bridge diag {text}")
             for text in (self.HT_MEAS, self.BB_GATE, self.CAP_OPEN)]
 
-    # ── the calibrate echo ───────────────────────────────────────────────
+    # The calibrate echo
 
     def test_it_is_logged_file_only_and_not_as_unhandled(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch)
@@ -4740,7 +4740,7 @@ class TestBambuBridgeHandleLine:
         assert bridge.logger.messages == [("debug", line)]
         assert bridge.logger.file_only == [line]
 
-    # ── narration dedupe ─────────────────────────────────────────────────
+    # Narration dedupe
 
     def test_first_line_logged(self, monkeypatch):
         bridge = make_bambu_bridge(monkeypatch)
@@ -4800,7 +4800,7 @@ class TestBambuBridgeHandleLine:
         assert (bridge._last_dbg, bridge._last_dbg_n) == (self.SLOT_POLL, 3)
         assert bridge.logger.messages == [("debug", f"AMS: {self.SLOT_POLL}")]
 
-    # ── narration reaching the console ───────────────────────────────────
+    # Narration reaching the console
 
     def test_the_first_adoption_is_announced_once(self, monkeypatch):
         # Worth one console line, since it resizes every move timeout, but not one per load.
@@ -5599,7 +5599,8 @@ class TestBambuBridgeReader:
 
         def recv(self, size: int) -> bytes:
             """:return bytes: the next chunk; raises socket.timeout for None"""
-            if self.script and self.script[0] is not None:
+            if (self.script
+                and self.script[0] is not None):
                 return self.script.pop(0)
             if self.script:
                 self.script.pop(0)
@@ -6433,7 +6434,7 @@ class TestStateSwitchDoneRe:
             "err_code:0x25") is None
 
 
-# ── WifiLink: a chain that keys itself and moves to WiFi ─────────────────────
+# WifiLink: a chain that keys itself and moves to WiFi
 
 WIFI_LABEL = "chain2"
 WIFI_KEY = "0123456789abcdef0123456789abcdef"

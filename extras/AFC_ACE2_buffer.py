@@ -1,6 +1,6 @@
 # AFCProject Automated Filament Changer
 #
-# Copyright (C) 2024-2026 AFCProject
+# Copyright (C) 2026 AFCProject
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
@@ -114,6 +114,11 @@ class AFCACEBuffer(AFCBuffer):
 
     @advance_state.setter
     def advance_state(self, value: bool) -> None:
+        """
+        Set or clear the confirmed arrival at the extruder.
+
+        :param value: True when the filament has arrived
+        """
         self._arrived = bool(value)
 
     @property
@@ -133,6 +138,11 @@ class AFCACEBuffer(AFCBuffer):
 
     @trailing_state.setter
     def trailing_state(self, value: bool) -> None:
+        """
+        Ignore the value: the state is read from the unit's sensors.
+
+        :param value: the state the base class assigns
+        """
         pass
 
     @property
@@ -157,6 +167,11 @@ class AFCACEBuffer(AFCBuffer):
 
     @last_state.setter
     def last_state(self, value: str) -> None:
+        """
+        Ignore the value: the state is read from the unit's sensors.
+
+        :param value: the state the base class assigns
+        """
         pass
 
     def _lane_slots(self) -> list:

@@ -757,7 +757,8 @@ class TestBambuSpoolmanBindLanded:
 
     def _landed_unit(self, monkeypatch: pytest.MonkeyPatch,
                      record: Dict[str, Any]) -> afcBambuAMS:
-        """A unit whose lane15, on bay 3, AFC has just bound to spool 136, with its bind still pending."""
+        """A unit whose lane15, on bay 3, AFC has just bound to spool 136, with its bind still
+        pending."""
         unit = brfid_unit(
             monkeypatch,
             lanes=[LaneSpec("lane15", 3, spool_id=136, material="PLA",
@@ -845,7 +846,7 @@ class TestBambuSpoolmanBindLanded:
         assert unit.afc.save_vars.call_count == 0
         assert unit.logger.messages == []
 
-    # ── the same landings, reached through the unit's own status frames ──
+    # The same landings, reached through the unit's own status frames
 
     #: lane15's chip and reel on printer 1.
     FLAP_UID = "95f2c30c"
@@ -1960,7 +1961,7 @@ class TestBambuSpoolmanSaySpoolSummary:
                           lanes=[LaneSpec(lane, slot, spool_id=spool_id)],
                           **kwargs)
 
-    # ── BambuAMS_2's bay 2: a Bambu PLA Basic reel on lane20 ──
+    # BambuAMS_2's bay 2: a Bambu PLA Basic reel on lane20
 
     def _basic(self, monkeypatch: pytest.MonkeyPatch, *,
                material: Optional[str] = "Bambu PLA Basic",
@@ -2279,9 +2280,10 @@ class TestBambuSpoolmanSaySpoolSummary:
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic. Measured about "
                      "63% left -- roughly 518 g of a 1000 g spool; kept on "
-                     "the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 was not updated.")]
+                     "the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
+                     "was not updated.")]
 
-    # ── one reel's figure only ever comes down ──
+    # One reel's figure only ever comes down
 
     def _floored(self, monkeypatch: pytest.MonkeyPatch,
                  readings: Sequence[int]) -> afcBambuAMS:
@@ -2332,7 +2334,7 @@ class TestBambuSpoolmanSaySpoolSummary:
                      "against 60% before it; filament does not grow, so the "
                      "lower reading stands); updated Spoolman spool 163.")]
 
-    # ── "tag read" is a claim about this scan, not about the record ──
+    # "tag read" is a claim about this scan, not about the record
 
     def _matte_said(self, monkeypatch: pytest.MonkeyPatch,
                     **wire: Any) -> List[Tuple[str, str]]:
@@ -2378,7 +2380,7 @@ class TestBambuSpoolmanSaySpoolSummary:
         assert self._matte_said(monkeypatch, sres=res) == [
             self._matte_line(read)]
 
-    # ── a backstop firing is not a diagnosis of the tag ──
+    # A backstop firing is not a diagnosis of the tag
 
     def _ht_said(self, monkeypatch: pytest.MonkeyPatch, settled: bool,
                  **wire: Any) -> List[Tuple[str, str]]:
@@ -2680,7 +2682,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
                         f"Spoolman spool {spool} (physical AMS "
                         f"measurement){tail}")
 
-    # ── the weighed figure: grams through the density, capped at nominal ──
+    # The weighed figure: grams through the density, capped at nominal
 
     @staticmethod
     def _weighed(monkeypatch: pytest.MonkeyPatch, client: FakeSpoolmanClient,
@@ -2754,7 +2756,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
                         " -- measured 141%, capped to the spool's 1000 g "
                         "nominal")]
 
-    # ── a spool cannot hold more than its own nominal ── No material on the record, so these grams
+    # A spool cannot hold more than its own nominal ── No material on the record, so these grams
     # are tag-linear.
 
     def _capped(self, monkeypatch: pytest.MonkeyPatch, pct: int, *,
@@ -2922,7 +2924,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
                             "capscan", 1000, 630, "518"),
             self._wrote("AMS", "630.0", 87)]
 
-    # ── one reel's figure only ever comes down ── The bay's scan is still open, so each summary is
+    # One reel's figure only ever comes down ── The bay's scan is still open, so each summary is
     # held, carrying the percent it will report.
 
     @staticmethod
@@ -3022,7 +3024,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
         assert "_remain_floor" not in vars(sp)
         assert unit.logger.messages == [self._measured(145)]
 
-    # ── one measurement, one adoption, decided by meas_seq ──
+    # One measurement, one adoption, decided by meas_seq
 
     @staticmethod
     def _blank(monkeypatch: pytest.MonkeyPatch, bays: int = 1) -> afcBambuAMS:
@@ -3137,7 +3139,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
         assert unit.logger.messages == [self._row(148),
                                         self._row(60, slot=1)]
 
-    # ── the capscan scrape and the meas_seq record adopt the same reading ──
+    # The capscan scrape and the meas_seq record adopt the same reading
 
     @staticmethod
     def _basic(monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
