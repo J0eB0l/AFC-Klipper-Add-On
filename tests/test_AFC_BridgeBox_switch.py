@@ -5229,6 +5229,42 @@ class TestAfcBridgeBoxSwitchAssign:
         assert lane.extruder_obj.name == "extruder1"
         switch.afc.save_vars.assert_called_once_with()
 
+    def test_the_unload_homes_before_the_tool_change(self):
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        lane.tool_loaded = True
+        lane.tool_swap = MagicMock()
+        switch.afc.function.get_current_extruder.return_value = "other_extruder"
+        calls = []
+        switch.afc.function.check_homed.side_effect = lambda **_kwargs: calls.append("home") or True
+        lane.tool_swap.side_effect = lambda **_kwargs: calls.append("swap")
+
+        def tool_unload(held: FakeLane, **_kwargs: Any) -> bool:
+            held.tool_loaded = False
+            return True
+
+        switch.afc.TOOL_UNLOAD = MagicMock(side_effect=tool_unload)
+        gcmd = MockGCodeCommand()
+        switch.assign(lane, "extruder1", True, gcmd)
+        switch.afc.function.check_homed.assert_called_once_with(gcmd=gcmd)
+        assert calls == ["home", "swap"]
+        assert lane.extruder_obj.name == "extruder1"
+
+    def test_a_printer_that_cannot_home_keeps_the_lane(self):
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        lane.tool_loaded = True
+        lane.tool_swap = MagicMock()
+        switch.afc.function.get_current_extruder.return_value = "other_extruder"
+        switch.afc.function.check_homed.return_value = False
+        switch.afc.TOOL_UNLOAD = MagicMock()
+        with pytest.raises(CommandError) as err:
+            switch.assign(lane, "extruder1", True, MockGCodeCommand())
+        assert str(err.value) == "Switch_1: lane_Turtle_1 could not be unloaded from extruder"
+        lane.tool_swap.assert_not_called()
+        switch.afc.TOOL_UNLOAD.assert_not_called()
+        assert lane.extruder_obj.name == "extruder"
+
     def test_a_lane_that_does_not_unload_stays(self):
         switch = plumbed()
         lane = lane_of(switch, "Turtle_1")
