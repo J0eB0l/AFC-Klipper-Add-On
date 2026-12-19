@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import ast
 import traceback
 from configparser import Error as error
 
@@ -33,7 +34,7 @@ except: raise error(
     "Error when trying to import afc_lib.utils.ERROR_STR\n{trace}".format(
         trace=traceback.format_exc()))
 
-try: from afc_lib.toolchanger import DETECT_UNAVAILABLE, DETECT_PRESENT
+try: from afc_lib.toolchanger import DETECT_ABSENT, DETECT_UNAVAILABLE, DETECT_PRESENT
 except: raise error(
     ERROR_STR.format(import_lib="afc_lib.toolchanger", trace=traceback.format_exc()))
 
@@ -52,6 +53,10 @@ except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.form
 
 # Tool number used to order a lane without an extruder after every tool
 NO_TOOL_NUMBER = 9999
+# Furthest in mm the toolhead may be from the verify point when AFC_FINISH_TOOL_PICKUP starts
+FINISH_PICKUP_TOLERANCE = 3.0
+# Tool options AFC_SET_TOOL_PARAMETER can set besides the params_* values
+TOOL_OFFSET_OPTIONS = ("gcode_x_offset", "gcode_y_offset", "gcode_z_offset")
 
 
 def sort_lanes_by_tool(lanes: Dict[str, AFCLane]) -> Dict[str, AFCLane]:
@@ -163,6 +168,20 @@ class AfcToolchanger(afcUnit):
                                          self.cmd_AFC_CALIBRATE_TOOL_Z_help,
                                          self.cmd_AFC_CALIBRATE_TOOL_Z_options)
 
+        self.functions.register_commands(self.afc.show_macros, "AFC_DOCKING_MODE",
+                                         self.cmd_AFC_DOCKING_MODE,
+                                         self.cmd_AFC_DOCKING_MODE_help,
+                                         self.cmd_AFC_DOCKING_MODE_options)
+
+        self.functions.register_commands(self.afc.show_macros, "AFC_FINISH_TOOL_PICKUP",
+                                         self.cmd_AFC_FINISH_TOOL_PICKUP,
+                                         self.cmd_AFC_FINISH_TOOL_PICKUP_help)
+
+        self.functions.register_commands(self.afc.show_macros, "AFC_SET_TOOL_PARAMETER",
+                                         self.cmd_AFC_SET_TOOL_PARAMETER,
+                                         self.cmd_AFC_SET_TOOL_PARAMETER_help,
+                                         self.cmd_AFC_SET_TOOL_PARAMETER_options)
+
         self.gcode_macro: PrinterGCodeMacro = self.printer.load_object(config, 'gcode_macro')
         self.gcode_move: GCodeMove = self.printer.load_object(config, 'gcode_move')
         # Registers ROUNDED_G0 for dock macros
@@ -175,6 +194,15 @@ class AfcToolchanger(afcUnit):
         self.fan_tool: Optional[AFCExtruder] = None
         self.pending_fan_speed: Optional[float] = None
         self.swapping: bool = False
+        # Tool whose pickup failed, AFC_FINISH_TOOL_PICKUP completes it
+        self.failed_pickup: Optional[AFCExtruder] = None
+        # True while AFC_DOCKING_MODE has the tool offsets turned off
+        self.docking_mode: bool = False
+        # Pause a print when the mounted tool stops reading as seated
+        self.tool_loss_check: bool = config.getboolean("tool_loss_check", False)
+        # Seconds the mounted tool's pin has to stay unseated before the print pauses
+        self.tool_loss_debounce: float = config.getfloat("tool_loss_debounce", 0.2, minval=0.0)
+        self.tool_loss_timer: Any = None
         self._read_z_probe_config(config)
 
     def _read_z_probe_config(self, config: ConfigWrapper) -> None:
@@ -247,6 +275,8 @@ class AfcToolchanger(afcUnit):
         self._adopt_detected_tool()
         if any(tool.fan_name for tool in tools):
             self._register_fan_commands()
+        if self.tool_loss_check:
+            self.tool_loss_timer = self.reactor.register_timer(self._tool_loss_timer_cb)
 
     def mounted_tool_name(self) -> Optional[str]:
         """
@@ -300,7 +330,8 @@ class AfcToolchanger(afcUnit):
         :param tool: Tool mounted on the toolhead
         """
         self._set_active_tool(tool)
-        self.transform.tool = tool
+        if not self.docking_mode:
+            self.transform.tool = tool
         if tool.fan_name:
             self.fan_tool = tool
             self.pending_fan_speed = None
@@ -313,6 +344,57 @@ class AfcToolchanger(afcUnit):
         """
         self._update_detected_tool()
         self._adopt_detected_tool()
+        self._check_tool_loss(eventtime)
+
+    def _tool_loss_watched(self) -> bool:
+        """
+        Checks whether a lost tool should pause the print now: the check is on, a tool is
+        mounted, a print runs and is not paused, and no tool change, AFC move or dock move is
+        running, since those move the tool on its posts and can bounce its pin.
+
+        :return bool: True when the mounted tool's pin is watched
+        """
+        return (self.tool_loss_check
+                and self.active_tool is not None
+                and not self.swapping
+                and not self.docking_mode
+                and not self.afc.in_toolchange
+                and self.afc.current_state == State.IDLE
+                and self.function.in_print()
+                and not self.function.is_paused())
+
+    def _tool_lost(self) -> bool:
+        """
+        Checks whether the mounted tool reads as not seated while it is watched.
+
+        :return bool: True when the watched tool's pin reads absent
+        """
+        return (self._tool_loss_watched()
+                and cast("AFCExtruder", self.active_tool).detect_state == DETECT_ABSENT)
+
+    def _check_tool_loss(self, eventtime: float) -> None:
+        """
+        Starts the debounce of a lost tool, the print pauses if the pin still reads absent
+        `tool_loss_debounce` seconds later.
+
+        :param eventtime: Time of the pin change
+        """
+        if self._tool_lost():
+            self.reactor.update_timer(self.tool_loss_timer, eventtime + self.tool_loss_debounce)
+
+    def _tool_loss_timer_cb(self, eventtime: float) -> float:
+        """
+        Pauses the print when the mounted tool still reads as not seated after the debounce.
+
+        :param eventtime: Time the timer fired
+        :return float: reactor.NEVER, the timer only runs again after a pin change
+        """
+        if self._tool_lost():
+            tool = cast("AFCExtruder", self.active_tool)
+            error_str = (f"Tool {tool.name} stopped reading as seated. Check it is on the "
+                         "shuttle, then RESUME.")
+            self.afc.error.AFC_error(error_str, pause=True, gcmd="callback")
+        return self.reactor.NEVER
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
@@ -333,6 +415,9 @@ class AfcToolchanger(afcUnit):
         response['has_detection'] = self.has_detection
         response['tool_names'] = [tool.name for tool in tools]
         response['tool_numbers'] = [tool.tool_number for tool in tools]
+        response['docking_mode'] = self.docking_mode
+        response['failed_pickup'] = (self.failed_pickup.name if self.failed_pickup is not None
+                                     else None)
         return response
 
     def system_Test(self, cur_lane: AFCLane, delay: float, assignTcmd: str, enable_movement: bool,
@@ -603,6 +688,7 @@ class AfcToolchanger(afcUnit):
             'restore_position': start,
         }
         state_saved = False
+        picking_up = False
         self.swapping = True
         try:
             self.afc.run_script("SAVE_GCODE_STATE NAME=_afc_toolchange", gcmd=gcmd)
@@ -619,6 +705,7 @@ class AfcToolchanger(afcUnit):
                 lane.activate_toolhead_extruder()
             self._transfer_fan(new_tool, gcmd)
             if new_tool is not None:
+                picking_up = True
                 self._run_template(new_tool.pickup_gcode, new_tool, context, gcmd)
                 if self.has_detection:
                     self._verify_detected(new_tool)
@@ -626,13 +713,19 @@ class AfcToolchanger(afcUnit):
                     and self.activate_after_pickup):
                     lane.activate_toolhead_extruder()
                 self._run_template(new_tool.after_change_gcode, new_tool, context, gcmd)
+            self.docking_mode = False
+            self.failed_pickup = None
             self.transform.tool = new_tool
             self.gcode_move.reset_last_position()
             self.afc.run_script("RESTORE_GCODE_STATE NAME=_afc_toolchange MOVE=0", gcmd=gcmd)
             self.afc.save_vars()
         except self.printer.command_error as e:
             self._recover_from_swap_error(state_saved, gcmd)
+            self.failed_pickup = new_tool if picking_up else None
             error_str = f"Tool change failed on {self.name}: {e}"
+            if self.failed_pickup is not None:
+                error_str += (f". Seat {self.failed_pickup.name} on the shuttle, then run "
+                              "AFC_FINISH_TOOL_PICKUP before RESUME.")
             self.afc.error.AFC_error(error_str, pause=self.function.in_print(), gcmd=gcmd)
             return False
         finally:
@@ -648,6 +741,7 @@ class AfcToolchanger(afcUnit):
         :param gcmd: command context the state restore is run through
         """
         self._set_active_tool(self.detected_tool if self.has_detection else None)
+        self.docking_mode = False
         self.transform.tool = self.active_tool
         if state_saved:
             self.gcode_move.reset_last_position()
@@ -948,6 +1042,169 @@ class AfcToolchanger(afcUnit):
         self.logger.info(f"{self.name} {tool.name} gcode_z_offset: {offset}")
         if save:
             self.afc.function.ConfigRewrite(tool.fullname, "gcode_z_offset", offset)
+
+    cmd_AFC_DOCKING_MODE_help = "Turn the tool offsets off or back on for dock moves"
+    cmd_AFC_DOCKING_MODE_options = {
+        "ENABLE": {"type": "int", "default": 1}
+    }
+    def cmd_AFC_DOCKING_MODE(self, gcmd: GCodeCommand) -> None:
+        """
+        Turns the gcode offsets of the mounted tool off so moves are in toolhead coordinates,
+        for dock moves made by hand or by macros outside a tool change. A tool change ends
+        docking mode.
+
+        `ENABLE` - 1 to turn the tool offsets off, 0 to turn them back on, defaults to 1
+
+        Usage
+        -----
+        `AFC_DOCKING_MODE ENABLE=<1 or 0>`
+
+        Example
+        -----
+        ```
+        AFC_DOCKING_MODE ENABLE=1
+        ```
+        """
+        self.docking_mode = bool(gcmd.get_int("ENABLE", 1))
+        self.transform.tool = None if self.docking_mode else self.active_tool
+        self.gcode_move.reset_last_position()
+        state = "on" if self.docking_mode else "off"
+        self.logger.debug(f"{self.name} docking mode {state}")
+
+    cmd_AFC_FINISH_TOOL_PICKUP_help = "Finish a failed pickup after the tool was seated by hand"
+    def cmd_AFC_FINISH_TOOL_PICKUP(self, gcmd: GCodeCommand) -> None:
+        """
+        Finishes a pickup that failed at a verify point of `params_pickup_path`, after the tool
+        was seated on the shuttle by hand. The toolhead must still be at that verify point. Runs
+        the rest of the pickup path and the move to `params_safe_y` in toolhead coordinates,
+        checks the tool, then runs its `after_change_gcode`. In a paused print the pause
+        position is saved again at `params_safe_y`, so RESUME does not drive back into the dock.
+
+        Usage
+        -----
+        `AFC_FINISH_TOOL_PICKUP`
+
+        Example
+        -----
+        ```
+        AFC_FINISH_TOOL_PICKUP
+        ```
+        """
+        tool = self.failed_pickup
+        if tool is None:
+            error_str = "No failed pickup to finish"
+            raise gcmd.error(error_str)
+        if not self.function.is_homed(for_move=True):
+            error_str = "Finishing a pickup needs X, Y and Z still homed"
+            raise gcmd.error(error_str)
+        if self.detected_tool is not tool:
+            error_str = f"Seat {tool.name} on the shuttle before finishing its pickup"
+            raise gcmd.error(error_str)
+        path: List[Dict[str, Any]] = tool.params.get("params_pickup_path", [])
+        verify_indexes = [index for index, move in enumerate(path) if move.get("verify", 0)]
+        if not verify_indexes:
+            error_str = (f"params_pickup_path of {tool.name} has no verify point, finish the "
+                         "pickup by hand")
+            raise gcmd.error(error_str)
+        park = [float(tool.params[f"params_park_{axis}"]) for axis in "xyz"]
+        verify = path[verify_indexes[-1]]
+        target = [park[i] + float(verify.get(axis, 0)) for i, axis in enumerate("xyz")]
+        position = self.afc.toolhead.get_position()
+        for i in range(3):
+            if abs(position[i] - target[i]) > FINISH_PICKUP_TOLERANCE:
+                error_str = (f"The toolhead is not at the verify point of {tool.name}'s pickup, "
+                             "no move made")
+                raise gcmd.error(error_str)
+
+        self.docking_mode = True
+        self.transform.tool = None
+        self.gcode_move.reset_last_position()
+        path_speed = float(tool.params["params_path_speed"])
+        moves = ["G90"]
+        for move in path[verify_indexes[-1] + 1:]:
+            axes = "".join(f" {axis.upper()}{park[i] + float(move[axis])}"
+                           for i, axis in enumerate("xyz") if axis in move)
+            moves.append(f"G0{axes} F{path_speed * float(move.get('f', 1.0))}")
+        moves.append(f"G0 Y{float(tool.params['params_safe_y'])} "
+                     f"F{float(tool.params['params_fast_speed'])}")
+        self.afc.run_script("\n".join(moves), gcmd=gcmd)
+        self._verify_detected(tool)
+
+        self._adopt_tool(tool)
+        self.docking_mode = False
+        self.transform.tool = tool
+        self.gcode_move.reset_last_position()
+        self.failed_pickup = None
+        context: Dict[str, Any] = {'dropoff_tool': None, 'pickup_tool': tool.name}
+        self._run_template(tool.after_change_gcode, tool, context, gcmd)
+        self.afc.save_vars()
+        if self.function.is_paused():
+            self.afc.run_script("SAVE_GCODE_STATE NAME=PAUSE_STATE", gcmd=gcmd)
+        self.logger.info(f"{self.name} finished the pickup of {tool.name}, check the tool "
+                         "before RESUME")
+
+    cmd_AFC_SET_TOOL_PARAMETER_help = "Set a tool's gcode offset or params_ value"
+    cmd_AFC_SET_TOOL_PARAMETER_options = {
+        "EXTRUDER": {"type": "string", "default": ""},
+        "PARAMETER": {"type": "string", "default": "gcode_z_offset"},
+        "VALUE": {"type": "string", "default": "0"},
+        "SAVE": {"type": "int", "default": 0}
+    }
+    def cmd_AFC_SET_TOOL_PARAMETER(self, gcmd: GCodeCommand) -> None:
+        """
+        Sets a tool's `gcode_x_offset`, `gcode_y_offset`, `gcode_z_offset` or `params_*` value
+        right away. A new offset of the mounted tool applies to the next move.
+
+        `EXTRUDER` - extruder of the tool, defaults to the active tool
+
+        `PARAMETER` - option to set, a gcode offset or a `params_` option
+
+        `VALUE` - new value, a number for an offset, a python literal for a `params_` option
+
+        `SAVE` - 1 to also write the value to the tool's config section, only for single
+        values, defaults to 0
+
+        Usage
+        -----
+        `AFC_SET_TOOL_PARAMETER EXTRUDER=<extruder_name> PARAMETER=<option> VALUE=<value>
+        SAVE=<1 or 0>`
+
+        Example
+        -----
+        ```
+        AFC_SET_TOOL_PARAMETER EXTRUDER=extruder1 PARAMETER=gcode_z_offset VALUE=0.04 SAVE=1
+        ```
+        """
+        tool_key = gcmd.get("EXTRUDER", "")
+        tool = self._find_tool(tool_key) if tool_key else self.active_tool
+        if tool is None:
+            error_str = (f"Key:{tool_key} invalid for EXTRUDER" if tool_key
+                         else "No tool is mounted, give EXTRUDER")
+            raise gcmd.error(error_str)
+        parameter = gcmd.get("PARAMETER")
+        raw_value = gcmd.get("VALUE")
+        value: Any
+        if parameter in TOOL_OFFSET_OPTIONS:
+            value = gcmd.get_float("VALUE")
+            setattr(tool, parameter, value)
+            if tool is self.active_tool:
+                self.gcode_move.reset_last_position()
+        elif parameter.startswith("params_"):
+            try:
+                value = ast.literal_eval(raw_value)
+            except (ValueError, SyntaxError):
+                value = raw_value
+            tool.params[parameter] = value
+        else:
+            error_str = (f"PARAMETER must be one of {', '.join(TOOL_OFFSET_OPTIONS)} or a "
+                         f"params_ option, got {parameter}")
+            raise gcmd.error(error_str)
+        self.logger.info(f"{self.name} {tool.name} {parameter}: {value}")
+        if gcmd.get_int("SAVE", 0):
+            if isinstance(value, (list, dict, tuple)):
+                error_str = f"{parameter} holds more than one value and can't be saved"
+                raise gcmd.error(error_str)
+            self.afc.function.ConfigRewrite(tool.fullname, parameter, value)
 
     cmd_AFC_LOG_help = "Write a message to AFC.log"
     cmd_AFC_LOG_options = {

@@ -59,12 +59,13 @@ params_park_z: 318
 | `SELECT_TOOL T=<n>` / `TOOL=` | `AFC_SELECT_TOOL TOOL=<extruder name or AFC_extruder name>` |
 | `UNSELECT_TOOL` | `AFC_UNSELECT_TOOL` |
 | `VERIFY_TOOL_DETECTED T=<n>` | `AFC_VERIFY_TOOL_DETECTED EXTRUDER=<name>` |
+| `ENTER_DOCKING_MODE` / `EXIT_DOCKING_MODE` | `AFC_DOCKING_MODE ENABLE=1` / `ENABLE=0` |
+| `SET_TOOL_PARAMETER` / `SAVE_TOOL_PARAMETER` | `AFC_SET_TOOL_PARAMETER EXTRUDER=<name> PARAMETER=<option> VALUE=<value> SAVE=<0 or 1>` |
 | `M106 S P`, `M107 P` | same, `P` is the extruder number |
 
 Not supported: `initialize_on`, `require_tool_present`, `abort_on_tool_missing`, `verify_tool_pickup`,
 `transfer_fan_speed`, `uses_axis`, `on_axis_not_homed`, `error_gcode`, `recover_gcode`,
-`t_command_restore_axis`, tool probes, `ENTER_DOCKING_MODE`/`EXIT_DOCKING_MODE`,
-`TEST_TOOL_DOCKING` and `SET_TOOL_PARAMETER`/`SAVE_TOOL_PARAMETER`. Errors during a swap pause the
+`t_command_restore_axis`, tool probes and `TEST_TOOL_DOCKING`. Errors during a swap pause the
 print through AFC's own error handling. Pickup is always verified when every tool has a
 `detection_pin`.
 
@@ -138,6 +139,35 @@ param is missing stops the change with an error naming the param.
 
 To use your own moves, set `pickup_gcode` and `dropoff_gcode`. They replace the built-in ones.
 `AFC_LOG MSG=<text> LEVEL=<info|debug>` writes a message to `AFC.log` from any gcode.
+
+## Tool parameters and docking mode
+
+`AFC_SET_TOOL_PARAMETER` sets a tool's `gcode_x_offset`, `gcode_y_offset`, `gcode_z_offset` or any
+`params_*` value right away. `EXTRUDER` defaults to the mounted tool. A new offset of the mounted
+tool applies from the next move. `SAVE=1` also writes the value to the tool's `[AFC_extruder]`
+section, which works for single values but not for lists such as a path.
+
+`AFC_DOCKING_MODE ENABLE=1` turns the offsets of the mounted tool off, so moves are in toolhead
+coordinates, for dock moves made by hand or by macros. `ENABLE=0` turns them back on, and a tool
+change also ends docking mode. `printer['AFC_Toolchanger <name>'].docking_mode` shows the state.
+
+## Lost tool during a print
+
+With detection pins, `tool_loss_check: True` on `[AFC_Toolchanger]` pauses the print when the
+mounted tool stops reading as seated. The pin has to read unseated for `tool_loss_debounce`
+seconds, 0.2 by default, before the print pauses. Nothing is checked while AFC changes tools or
+lanes (cut, poop, kick and loads included), in docking mode, while paused or outside a print.
+
+## Finishing a failed pickup
+
+A pickup that fails at a `verify` point of `params_pickup_path` pauses the print with the toolhead
+at that point. `printer['AFC_Toolchanger <name>'].failed_pickup` names the tool. Seat the tool on
+the shuttle, then run `AFC_FINISH_TOOL_PICKUP`. It checks that the printer is still homed, the
+tool is detected and the toolhead is within 3 mm of the verify point, then runs the rest of the
+path and moves to `params_safe_y` in toolhead coordinates, checks the tool again and runs its
+`after_change_gcode`. In a paused print it saves the pause position again at `params_safe_y`, so
+RESUME does not drive back into the dock. A later successful tool change also clears the failed
+pickup.
 
 ## Without detection pins
 
