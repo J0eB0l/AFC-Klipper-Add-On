@@ -61,7 +61,7 @@ params_park_z: 318
 | `VERIFY_TOOL_DETECTED T=<n>` | `AFC_VERIFY_TOOL_DETECTED EXTRUDER=<name>` |
 | `ENTER_DOCKING_MODE` / `EXIT_DOCKING_MODE` | `AFC_DOCKING_MODE ENABLE=1` / `ENABLE=0` |
 | `SET_TOOL_PARAMETER` / `SAVE_TOOL_PARAMETER` | `AFC_SET_TOOL_PARAMETER EXTRUDER=<name> PARAMETER=<option> VALUE=<value> SAVE=<0 or 1>` |
-| `M106 S P`, `M107 P` | same, `P` is the extruder number |
+| `M106 S P`, `M107 P` | same, `P` is the extruder number. A `P` without a tool of that number is ignored with a warning, so slicer `P2` and `P3` for auxiliary and chamber fans do nothing. A tool with that number takes the command as its part fan. |
 
 Not supported: `initialize_on`, `require_tool_present`, `abort_on_tool_missing`, `verify_tool_pickup`,
 `transfer_fan_speed`, `uses_axis`, `on_axis_not_homed`, `error_gcode`, `recover_gcode`,
