@@ -275,6 +275,9 @@ class afcACE(afcUnit):
     assist reconciled to the active lane.
     """
     SLOTS_PER_UNIT = 4
+    # Slots the unit lets feed assist at once; a start beyond this is refused with error_2.
+    # When full, the slot that started assisting longest ago is stopped for the new one.
+    MAX_ASSIST_SLOTS = 1
     _LOGO_TITLE = "ACE PRO"   # AFC_ACE2 overrides this for the Pro 2 prep logo
     _CONNECT_MAX_RETRIES = 5
     _CONNECT_RETRY_DELAYS = [2.0, 3.0, 5.0, 8.0, 10.0]
@@ -395,6 +398,9 @@ class afcACE(afcUnit):
         self._ace: Optional[ACEConnection] = None
         self._slot_map: dict[str, int] = {}
         self._feed_assist_active: set[int] = set()
+        # Reactor time each slot's assist was started, to pick the oldest when the unit is full.
+        # A slot found assisting in a heartbeat, for example after a restart, counts as oldest.
+        self._assist_started_at: Dict[int, float] = {}
         # Slots manually stopped via AFC_ACE_FEED_ASSIST ENABLE=0. The watchdog and
         # event reconcile won't restart these; any explicit start (the command
         # with ENABLE=1 or a load/toolchange path) clears the suppression.
@@ -603,12 +609,9 @@ class afcACE(afcUnit):
             return
         active_slot = self._slot_map.get(name)
         if active_slot is not None:
-            # Stop the previously-active slot(s) first (stop_feed_assist_sync
-            # waits for the ACE ack), then start the new slot, so the ACE is
-            # never asked to feed two slots at once.
-            for slot in list(self._feed_assist_active):
-                if slot != active_slot:
-                    self._stop_feed_assist(slot)
+            # Make room first (stop_feed_assist_sync waits for the ACE ack), then
+            # start the new slot, so the ACE is never asked for more assists than it allows.
+            self._make_room_for_assist(active_slot)
             active_lane = self.afc.lanes.get(name)
             try:
                 # Only start assist once the toolhead sensor is triggered
@@ -923,6 +926,7 @@ class afcACE(afcUnit):
         if self._operation_active:
             return
         self._sync_slot_states(result, gcmd="callback")
+        self._adopt_reported_assists(result)
         self._maybe_assist_watchdog()
         self._check_stuck(result)
 
@@ -4609,11 +4613,6 @@ class afcACE(afcUnit):
             gcmd.respond_info(f"Feed assist {state} on slot {slot}{suppressed}")
             return
         if enable:
-            # Stop other assisting slots first; the ACE assists one slot at a time
-            # and refuses further starts with error_2.
-            for other in list(self._feed_assist_active):
-                if other != slot:
-                    self._stop_feed_assist(other)
             self._start_feed_assist(slot, explicit=True)
             gcmd.respond_info(f"Feed assist started on slot {slot}")
         else:
@@ -4649,9 +4648,7 @@ class afcACE(afcUnit):
             return
         if not (self._ace and self._ace.connected):
             return
-        for other in list(self._feed_assist_active):
-            if other != slot:
-                self._stop_feed_assist(other)
+        self._make_room_for_assist(slot)
         if slot in self._feed_assist_active:
             return
         # start_feed_assist is idempotent, so retry on timeout rather than leave
@@ -4662,6 +4659,7 @@ class afcACE(afcUnit):
                 self._wait_for_ace_ready()
                 self._ace.start_feed_assist(slot)
                 self._feed_assist_active.add(slot)
+                self._assist_started_at[slot] = self.afc.reactor.monotonic()
                 return
             except ACETimeoutError as e:
                 if attempt < attempts:
@@ -4685,6 +4683,7 @@ class afcACE(afcUnit):
                         already = False
                     if already:
                         self._feed_assist_active.add(slot)
+                        self._assist_started_at[slot] = self.afc.reactor.monotonic()
                         self.logger.debug(f"Feed assist slot {slot} already assisting (error_2); "
                                           f"marked tracked")
                     else:
@@ -4699,6 +4698,49 @@ class afcACE(afcUnit):
                 else:
                     self.logger.error(f"Failed to start feed assist slot {slot}: {e}")
                 return
+
+    def _make_room_for_assist(self, slot: int) -> None:
+        """
+        Stops the slots that started assisting longest ago until `slot` fits within
+        `MAX_ASSIST_SLOTS`.
+
+        :param slot: 0-based ACE slot about to start feed assist
+        """
+        others = [other for other in self._feed_assist_active if other != slot]
+        while len(others) >= self.MAX_ASSIST_SLOTS:
+            oldest = min(others, key=lambda other: self._assist_started_at.get(other, 0.0))
+            self._stop_feed_assist(oldest)
+            others.remove(oldest)
+
+    def _adopt_reported_assists(self, result: Dict[str, Any]) -> None:
+        """
+        Brings assist tracking in line with what the unit reports. A slot the unit says is
+        assisting that AFC does not track (left over from before a Klipper restart) is tracked
+        as the oldest assist. A tracked slot whose lane is no longer loaded in a toolhead is
+        stopped, and then the oldest are stopped while more slots assist than the unit allows.
+
+        :param result: ACE status dict with its `slots` list
+        """
+        for index, slot_data in enumerate(result.get("slots", [])):
+            if (isinstance(slot_data, dict)
+                and slot_data.get("slot_status") == "assisting"
+                and index not in self._feed_assist_active):
+                self._feed_assist_active.add(index)
+                self._assist_started_at[index] = 0.0
+        loaded_slots = {slot for name, slot in self._slot_map.items()
+                        if name in self.lanes and self.lanes[name].tool_loaded}
+        for slot in list(self._feed_assist_active):
+            if slot not in loaded_slots:
+                self.logger.info(f"ACE {self.name}: stopping feed assist on slot {slot}, its "
+                                 "lane is not loaded in a toolhead")
+                self._stop_feed_assist(slot)
+        active_name = self._active_assist_lane()
+        active_slot = self._slot_map.get(active_name) if active_name is not None else None
+        extra = [slot for slot in self._feed_assist_active if slot != active_slot]
+        while len(self._feed_assist_active) > self.MAX_ASSIST_SLOTS and extra:
+            oldest = min(extra, key=lambda slot: self._assist_started_at.get(slot, 0.0))
+            self._stop_feed_assist(oldest)
+            extra.remove(oldest)
 
     def _stop_feed_assist(self, slot: int) -> None:
         """
@@ -4775,8 +4817,8 @@ class afcACE(afcUnit):
         """
         Heartbeat watchdog: reconcile feed assist to the active lane.
 
-        If the active tool's lane should be assisted but isn't (or the wrong
-        slot is), schedule a reconcile. Idempotent, a no-op once assist is
+        If the active tool's lane should be assisted but isn't, or more slots
+        assist than the unit allows, schedule a reconcile. Idempotent, a no-op once assist is
         correct. Disabled when assist_watchdog is off.
         """
         if not self._assist_watchdog:
@@ -4792,7 +4834,8 @@ class afcACE(afcUnit):
         if (slot is not None
             and lane is not None
             and self._use_feed_assist(lane)
-            and self._feed_assist_active != {slot}):
+            and (slot not in self._feed_assist_active
+                 or len(self._feed_assist_active) > self.MAX_ASSIST_SLOTS)):
             self.logger.info(f"ACE assist watchdog: enabling feed assist for {name} (slot {slot})")
             self.afc.reactor.register_callback(lambda et, n=name: self._reconcile_feed_assist(n))
 

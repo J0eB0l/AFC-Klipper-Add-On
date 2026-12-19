@@ -1281,6 +1281,8 @@ class afcACE2(afcACE):
     # not do the V1 firmware inventory sweep at startup prep.
     _uses_firmware_rfid = False
     _SENSOR_AFC_TYPE = "ACE2"
+    # The ACE 2 lets two slots feed assist at once (the ACE 1 one)
+    MAX_ASSIST_SLOTS = 2
     _SENSOR_MAX_TEMP = 85
 
     def __init__(self, config: ConfigWrapper) -> None:

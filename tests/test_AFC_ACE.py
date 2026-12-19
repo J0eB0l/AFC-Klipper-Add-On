@@ -14405,3 +14405,149 @@ class TestLoadConfigPrefix:
         assert isinstance(unit, afcACE)
         assert unit.name == "Ace_1"
         assert unit.serial_port == "/dev/ttyACM0"
+
+
+class TestAfcACEMakeRoomForAssist:
+    def test_ace2_keeps_one_other_slot(self):
+        unit = make_ace2_unit(feed_assist_active=[1])
+
+        unit._make_room_for_assist(0)
+
+        assert unit._ace.commands == []
+        assert unit._feed_assist_active == {1}
+
+    def test_ace2_stops_the_oldest_when_full(self):
+        unit = make_ace2_unit(feed_assist_active=[1, 3])
+        unit._assist_started_at = {1: 50.0, 3: 20.0}
+
+        unit._make_room_for_assist(0)
+
+        assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 3})]
+        assert unit._feed_assist_active == {1}
+
+    def test_an_untracked_start_time_counts_as_oldest(self):
+        unit = make_ace2_unit(feed_assist_active=[1, 3])
+        unit._assist_started_at = {1: 50.0}
+
+        unit._make_room_for_assist(0)
+
+        assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 3})]
+        assert unit._feed_assist_active == {1}
+
+    def test_ace1_keeps_no_other_slot(self):
+        unit = ace_p2_unit(feed_assist_active=[2])
+
+        unit._make_room_for_assist(0)
+
+        assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 2})]
+        assert unit._feed_assist_active == set()
+
+    def test_a_stop_that_fails_does_not_loop(self):
+        unit = ace_p2_unit(feed_assist_active=[2])
+        unit._ace.connected = False
+
+        unit._make_room_for_assist(0)
+
+        assert unit._ace.commands == []
+        assert unit._feed_assist_active == {2}
+
+    def test_the_slot_itself_is_never_stopped(self):
+        unit = ace_p2_unit(feed_assist_active=[0])
+
+        unit._make_room_for_assist(0)
+
+        assert unit._ace.commands == []
+        assert unit._feed_assist_active == {0}
+
+
+class TestAfcACEAdoptReportedAssists:
+    @staticmethod
+    def _unit(active_extruder: Any = "extruder", **kwargs: Any) -> afcACE:
+        """
+        :param active_extruder: toolhead's active extruder
+        :param kwargs: make_ace2_unit keywords
+        :return afcACE: an ACE 2 whose lane0 and lane1 are loaded in toolheads, lane2 is not
+        """
+        return make_ace2_unit(lanes=[LaneSpec("lane0", prep=True, tool_loaded=True),
+                                     LaneSpec("lane1", prep=True, tool_loaded=True),
+                                     LaneSpec("lane2", prep=True), "lane3"],
+                              active_extruder=active_extruder, **kwargs)
+
+    @staticmethod
+    def _status(*assisting: int) -> Dict[str, Any]:
+        """
+        :param assisting: slots reported assisting
+        :return dict: a status result with those slots assisting, the rest ready
+        """
+        return {"slots": [{"index": i, "slot_status": "assisting" if i in assisting else "ready"}
+                          for i in range(4)]}
+
+    def test_a_reported_assist_is_tracked_as_oldest(self):
+        unit = self._unit()
+
+        unit._adopt_reported_assists(self._status(1))
+
+        assert unit._feed_assist_active == {1}
+        assert unit._assist_started_at == {1: 0.0}
+        assert unit._ace.commands == []
+        assert unit.logger.messages == []
+
+    def test_an_assist_on_a_lane_not_in_a_toolhead_is_stopped(self):
+        unit = self._unit()
+
+        unit._adopt_reported_assists(self._status(2))
+
+        assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 2})]
+        assert unit._feed_assist_active == set()
+        assert unit.logger.messages == [
+            ("info", "ACE Ace2_1: stopping feed assist on slot 2, its lane is not loaded in a "
+                     "toolhead")]
+
+    def test_extra_assists_stop_oldest_first_and_keep_the_active_lane(self):
+        unit = self._unit()
+        unit.lanes["lane0"].extruder_obj.lane_loaded = "lane0"
+        unit.MAX_ASSIST_SLOTS = 1
+        unit._feed_assist_active = {0}
+        unit._assist_started_at = {0: 10.0}
+
+        unit._adopt_reported_assists(self._status(0, 1))
+
+        assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 1})]
+        assert unit._feed_assist_active == {0}
+
+    def test_nothing_changes_within_the_limit(self):
+        unit = self._unit(feed_assist_active=[0, 1])
+        unit._assist_started_at = {0: 10.0, 1: 20.0}
+
+        unit._adopt_reported_assists(self._status(0, 1))
+
+        assert unit._ace.commands == []
+        assert unit._feed_assist_active == {0, 1}
+
+    def test_without_an_active_lane_the_oldest_extra_is_stopped(self):
+        unit = self._unit(active_extruder=None)
+        unit.MAX_ASSIST_SLOTS = 1
+        unit._feed_assist_active = {0, 1}
+        unit._assist_started_at = {0: 10.0, 1: 20.0}
+
+        unit._adopt_reported_assists({"slots": ["bad", {"slot_status": "ready"}]})
+
+        assert unit._ace.commands == [("get_status", {}), ("stop_feed_assist", {"index": 0})]
+        assert unit._feed_assist_active == {1}
+
+    def test_a_failed_stop_does_not_loop(self):
+        unit = self._unit()
+        unit.MAX_ASSIST_SLOTS = 1
+        unit._feed_assist_active = {0, 1}
+        unit._ace.connected = False
+
+        unit._adopt_reported_assists(self._status())
+
+        assert unit._ace.commands == []
+        assert unit._feed_assist_active == {0, 1}
+
+
+class TestAfcACE2MaxAssistSlots:
+    def test_ace2_allows_two_and_ace1_one(self):
+        assert make_ace2_unit().MAX_ASSIST_SLOTS == 2
+        assert ace_p2_unit().MAX_ASSIST_SLOTS == 1
