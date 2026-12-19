@@ -1466,6 +1466,16 @@ class TestAdoptTool:
         tool._adopt_tool(ext)
         tool._set_active_tool.assert_called_once_with(ext)
 
+    def test_gcode_position_is_read_again_through_the_offsets(self):
+        tool = _make_toolchanger()
+        ext = _make_fan_tool(tool, "e1", "extruder1", 1, None)
+        tool.gcode_move = MagicMock()
+        tool.gcode_move.reset_last_position.side_effect = (
+            lambda: seen.append(tool.transform.tool))
+        seen = []
+        tool._adopt_tool(ext)
+        assert seen == [ext]
+
 
 class TestAdoptDetectedTool:
     def _setup(self):
@@ -3162,6 +3172,14 @@ class TestAdoptToolDockingMode:
         tool._adopt_tool(ext)
         assert tool.active_tool is ext
         assert tool.transform.tool is None
+
+    def test_docking_mode_keeps_the_gcode_position(self):
+        tool = _make_toolchanger()
+        ext = _make_fan_tool(tool, "e1", "extruder1", 1, None)
+        tool.gcode_move = MagicMock()
+        tool.docking_mode = True
+        tool._adopt_tool(ext)
+        tool.gcode_move.reset_last_position.assert_not_called()
 
 
 class TestGetStatusDockingMode:

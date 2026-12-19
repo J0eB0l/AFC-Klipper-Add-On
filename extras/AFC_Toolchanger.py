@@ -332,13 +332,17 @@ class AfcToolchanger(afcUnit):
 
     def _adopt_tool(self, tool: AFCExtruder) -> None:
         """
-        Makes a tool the active one so its offsets and fan apply.
+        Makes a tool the active one so its offsets and fan apply. The gcode position is read
+        again through the offsets, else the next move to the current position moves the
+        toolhead by the tool's offsets (an unhomed RESUME then fails with "Must home axis
+        first").
 
         :param tool: Tool mounted on the toolhead
         """
         self._set_active_tool(tool)
         if not self.docking_mode:
             self.transform.tool = tool
+            self.gcode_move.reset_last_position()
         if tool.fan_name:
             self.fan_tool = tool
             self.pending_fan_speed = None
