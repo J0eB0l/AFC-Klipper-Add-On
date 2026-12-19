@@ -699,6 +699,10 @@ class AfcToolchanger(afcUnit):
                 lane.activate_toolhead_extruder()
             return True
 
+        if not self.function.is_homed(for_move=True):
+            error_str = f"Tool change failed on {self.name}: home the printer first"
+            self.afc.error.AFC_error(error_str, pause=self.function.in_print(), gcmd=gcmd)
+            return False
         first_tool = cast("AFCExtruder", old_tool or new_tool)
         start = self._start_position(new_tool)
         context: Dict[str, Any] = {

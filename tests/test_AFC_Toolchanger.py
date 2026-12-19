@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import importlib.util
 import configparser
-from unittest.mock import MagicMock, call
+from unittest.mock import ANY, MagicMock, call
 import pytest
 
 from extras.AFC_Toolchanger import AfcToolchanger, AFCToolGcodeTransform, DETECT_SETTLE_TIME
@@ -3452,3 +3452,21 @@ class TestCmdAFCFinishToolPickup:
         tool, _ = _make_failed_pickup_toolchanger(position=position)
         self._assert_refused(tool, "The toolhead is not at the verify point of e1's pickup, "
                                    "no move made")
+
+
+class TestNativeSwapNotHomed:
+    def test_an_unhomed_swap_is_refused_without_moving(self):
+        tool = _make_native_toolchanger()
+        ext = _make_native_tool(tool, "e1", "extruder1", 1)
+        lane = _make_lane_for(ext)
+        tool.function.is_homed.return_value = False
+        tool.function.in_print.return_value = False
+        tool.afc.run_script = MagicMock()
+        assert tool._native_swap(lane, _build_gcmd()) is False
+        tool.function.is_homed.assert_called_once_with(for_move=True)
+        tool.afc.run_script.assert_not_called()
+        tool.afc.error.AFC_error.assert_called_once_with(
+            "Tool change failed on my_tc: home the printer first", pause=False, gcmd=ANY)
+        assert tool.failed_pickup is None
+        assert tool.active_tool is None
+        assert tool.swapping is False
