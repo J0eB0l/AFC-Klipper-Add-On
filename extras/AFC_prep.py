@@ -15,10 +15,6 @@ from extras.AFC_lane import AFCLaneState
 if TYPE_CHECKING:
     from extras.AFC import afc
     from afc_lib.utils import AFCGcmd
-    from gcode import GCodeCommand
-
-if TYPE_CHECKING:
-    from extras.AFC import afc
 
 class afcPrep:
     def __init__(self, config):
@@ -98,11 +94,11 @@ class afcPrep:
                                 break
                     self.logger.info("Done capturing TD-1 data")
 
-    def PREP(self, gcmd: GCodeCommand) -> None:
+    def PREP(self, gcmd: AFCGcmd) -> None:
         """
-        Run each unit's system test once Klipper is ready and restore what the lanes held.
+        Runs the AFC startup checks, then restores lane, tool and toolchanger state.
 
-        :param gcmd: command context the checks run through
+        :param gcmd: command context, or the literal the calling event handler passes down
         """
         overrall_status = True
         while self.printer.state_message != 'Printer is ready':
@@ -132,6 +128,14 @@ class afcPrep:
             error_string = 'Error: {}.unit file not found. Please check the path in the '.format(self.afc.VarFile)
             error_string += 'AFC.cfg file and make sure the file and path exists.'
             self.afc.error.AFC_error(error_string, False, gcmd=gcmd)
+
+        # Units that can't see which tool is mounted get it back from the saved file, before the
+        # active extruder is looked at below.
+        saved_toolchangers = units.get("system", {}).get("toolchangers", {})
+        for tc_unit in self.afc.units.values():
+            if tc_unit.persist_active_tool:
+                saved = saved_toolchangers.get(tc_unit.name, {})
+                tc_unit.restore_mounted_tool(saved.get("mounted_tool"))
 
         # check if Lane is supposed to be loaded in tool head from saved file
         for extruder in self.afc.tools.keys():

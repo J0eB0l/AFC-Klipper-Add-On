@@ -1,0 +1,215 @@
+# Toolchanger backends
+
+`[AFC_Toolchanger]` has a `backend` option that selects what changes the tools:
+
+| `backend` | Changes tools | Needs klipper-toolchanger (KTC) |
+| --- | --- | --- |
+| `ktc` (default) | KTC's `SELECT_TOOL`/`UNSELECT_TOOL`, or the `custom_tool_swap`/`custom_unselect` macros of an `[AFC_extruder]` | yes |
+| `native` | AFC, with the `pickup_gcode` and `dropoff_gcode` of the tools | no |
+| `atc` | AFC like `native`, for tools that share one motor and one detection pin, see [ATC](#atc) | no |
+
+Existing configs need no changes. Without a `backend` line AFC works with KTC exactly as before,
+including the `tool` option of `[AFC_extruder]`.
+
+# Moving from klipper-toolchanger (KTC) to native AFC toolchanging
+
+Set `backend: native` on `[AFC_Toolchanger]` to let AFC dock and pick up tools itself.
+`[toolchanger]`, `[tool]`, `[rounded_path]` and the other klipper-toolchanger sections must then
+be removed. AFC refuses to start with `[toolchanger]` loaded, and a leftover `[rounded_path]`
+fails to load because both register `ROUNDED_G0`. A tool with a `tool` option is also refused,
+the option only works with `backend: ktc`. Re-run `install-afc.sh` after updating so the new
+`AFC_rounded_path.py` is linked into Klipper.
+
+Per-tool settings now live in `[AFC_extruder]`. Anything that was a default in `[toolchanger]` goes
+in `[AFC_Toolchanger <name>]` and each extruder can override it.
+
+```ini
+[AFC_Toolchanger Tools]
+backend: native
+params_safe_y: 120              # default for every tool
+pickup_gcode:                   # default for every tool, see the templates section below
+    ...
+dropoff_gcode:
+    ...
+
+[AFC_extruder extruder]
+toolchanger_unit: Tools
+detection_pin: nh36_0:gpio10
+fan: T0_partfan                 # a [fan_generic T0_partfan] section
+gcode_x_offset: 0
+gcode_y_offset: 0
+gcode_z_offset: 0
+params_park_x: -1.0
+params_park_y: 2.1
+params_park_z: 318
+```
+
+## Option mapping
+
+| KTC | AFC |
+| --- | --- |
+| `[tool T0]` | `[AFC_extruder <name>]` with `toolchanger_unit: <unit>` |
+| `tool:` on `[AFC_extruder]` | removed, AFC raises an error naming the option |
+| `tool_number` | taken from the extruder name: `extruder` is 0, `extruder3` is 3 |
+| `extruder` | `extruder_name`, defaults to the section name |
+| `detection_pin`, `fan`, `gcode_*_offset`, `params_*` | same names, on `[AFC_extruder]` |
+| `pickup_gcode`, `dropoff_gcode`, `before_change_gcode`, `after_change_gcode` | same names, on `[AFC_extruder]` or as defaults on `[AFC_Toolchanger]` |
+| `[rounded_path] resolution` | optional `[AFC_rounded_path]` section, `resolution` (default 1.0) |
+| `T0`, `T1` commands | not registered, `Tn` stays AFC's lane map |
+| `SELECT_TOOL T=<n>` / `TOOL=` | `AFC_SELECT_TOOL TOOL=<extruder name or AFC_extruder name>` |
+| `UNSELECT_TOOL` | `AFC_UNSELECT_TOOL` |
+| `VERIFY_TOOL_DETECTED T=<n>` | `AFC_VERIFY_TOOL_DETECTED EXTRUDER=<name>` |
+| `M106 S P`, `M107 P` | same, `P` is the extruder number |
+
+Not supported: `initialize_on`, `require_tool_present`, `abort_on_tool_missing`, `verify_tool_pickup`,
+`transfer_fan_speed`, `uses_axis`, `on_axis_not_homed`, `error_gcode`, `recover_gcode`,
+`t_command_restore_axis`, tool probes, `ENTER_DOCKING_MODE`/`EXIT_DOCKING_MODE`,
+`TEST_TOOL_DOCKING` and `SET_TOOL_PARAMETER`/`SAVE_TOOL_PARAMETER`. Errors during a swap pause the
+print through AFC's own error handling. Pickup is always verified when every tool has a
+`detection_pin`.
+
+## Templates
+
+Templates are run with the same values as in KTC: `tool` (the tool being docked or picked up, with
+its `params_*`, `name`, `tool_number`, `gcode_*_offset`, `fan`, `detect_state`), `toolchanger`,
+`dropoff_tool`, `pickup_tool` and `start_position`. Changes needed in ported macros:
+
+- AFC returns the toolhead to the position it had before the toolchange, and lowers Z before
+  moving X and Y. Remove the moves to `restore_position` from `pickup_gcode`, but keep the move
+  to your safe Y and end the `ROUNDED_G0` chain with `D=0`, so the toolhead is clear of the docks
+  when AFC takes over. `restore_position` is still provided if you want it.
+- `tool.params_*` values and `tool.detect_state` use the same names and values as KTC.
+- Replace `VERIFY_TOOL_DETECTED T={tool.tool_number}` with
+  `AFC_VERIFY_TOOL_DETECTED EXTRUDER={tool.extruder}`.
+- `dropoff_tool` and `pickup_tool` are `AFC_extruder` names, or `none`.
+
+Gcode offsets are zeroed while the templates run, so moves are in toolhead coordinates, and the
+tool's `gcode_*_offset` are applied again once the swap is done.
+
+## Built-in pickup and dropoff for ATC
+
+With `backend: atc` AFC does the dock moves itself. If neither the tool nor the unit sets
+`pickup_gcode` or `dropoff_gcode`, a built-in version runs. It uses the same params as the dock
+macros of klipper-toolchanger, so an existing config only moves its `params_*` lines over.
+Speeds are in mm/min. Shared values go in `[AFC_Toolchanger]`, and each tool can override them.
+
+| Option | Meaning |
+| --- | --- |
+| `params_park_x/y/z` | Dock position of the tool, set per `[AFC_extruder]`, required |
+| `params_safe_y` | Y that is clear of the docks, required |
+| `params_close_y` | Y to move to before approaching the dock for a pickup, defaults to `params_safe_y` |
+| `params_fast_speed` | Speed of the approach moves, required |
+| `params_path_speed` | Speed of the path moves, required |
+| `params_dropoff_path` | Moves relative to the park position that park the tool, required |
+| `params_pickup_path` | Moves relative to the park position that latch the tool, required |
+| `params_round_distance` | Corner rounding in mm of the approach moves with `ROUNDED_G0`, default 0 for plain `G0` moves |
+
+A path is a list of moves. Each move has optional `x`, `y` and `z`, an optional `f` that scales
+`params_path_speed`, and an optional `verify`. A `verify` on a pickup move checks with
+`AFC_VERIFY_TOOL_DETECTED` that the tool is mounted at that point. A `verify` on a dropoff move
+checks that no tool is mounted, so put it where the head has cleared the posts and before it backs
+out of the dock. A dropoff also always checks that no tool is mounted after its path. Without
+detection pins the checks do nothing.
+
+The fast approach moves go to the park position plus the `x`, `y` and `z` of the first move, so
+the first move is where the head enters the dock.
+
+```ini
+[AFC_Toolchanger Tools]
+backend: atc
+params_safe_y: 120
+params_close_y: 25
+params_fast_speed: 30000
+params_path_speed: 1800
+params_dropoff_path: [{'z': 3.5, 'y': 4}, {'z': 0, 'y': 0}, {'z': -12, 'y': 0}]
+params_pickup_path: [{'z': -12, 'y': 2}, {'z': -12, 'y': 0},
+    {'z': 1.5, 'y': 0, 'f': 0.5, 'verify': 1}, {'z': 0.5, 'y': 2.5, 'f': 0.5}, {'z': 6, 'y': 8}]
+
+[AFC_extruder extruder]
+toolchanger_unit: Tools
+params_park_x: 142.2
+params_park_y: -6.0
+params_park_z: 308.2
+```
+
+A pickup moves back to `params_safe_y` at the end. A dropoff does too when no tool is picked up
+after it. The built-in moves log to `AFC.log` with `AFC_LOG`. A move that cannot run because a
+param is missing stops the change with an error naming the param.
+
+To use your own moves, set `pickup_gcode` and `dropoff_gcode`. They replace the built-in ones.
+`AFC_LOG MSG=<text> LEVEL=<info|debug>` writes a message to `AFC.log` from any gcode.
+
+## Without detection pins
+
+AFC assumes no tool is mounted after a restart. The first `AFC_SELECT_TOOL` then skips the dropoff.
+Mount nothing before starting, or give every tool a `detection_pin`. All tools in a unit need a
+`detection_pin`, or none of them.
+
+With detection pins the mounted tool is found a moment after startup, when the pins first report.
+It is only picked up as the active tool if no tool is active, so a bouncing pin during a print
+cannot change the gcode offsets.
+
+## ATC
+
+`backend: atc` is for a toolhead where every tool has its own heater and sensor but one motor
+pushes the filament for all of them, like a hotend changer. It needs no KTC and takes the same
+`[AFC_extruder]` options as `native`, plus these on `[AFC_Toolchanger]`:
+
+- `extruder_motor`: the Klipper extruder section that owns the motor, `extruder` by default.
+  Whenever the mounted tool changes, AFC moves the motor onto that tool's extruder.
+- `detection_pin`: one pin for every tool that sees whether a tool is mounted. A triggered pin
+  means no tool is mounted. AFC can verify that a tool is on the toolhead but not which one, so
+  `AFC_VERIFY_TOOL_DETECTED` only checks presence. Tools must not set their own `detection_pin`.
+  The pin is also a filament sensor named `<unit name>_tool_detect` in Mainsail and Fluidd that
+  reads detected while a tool is mounted. `enable_sensors_in_gui` on `[AFC_Toolchanger]` shows or
+  hides it, and defaults to the value in `AFC.cfg`. Each time the tool is removed or mounted AFC
+  logs it.
+
+Each tool is an `[AFC_extruder]` named after its Klipper extruder: `extruder`, `extruder1` and so
+on. The first `[extruder]` has the motor pins. The others need a heater and a sensor but no
+`step_pin`, `dir_pin` or `rotation_distance`, so Klipper gives them no stepper.
+
+The installer has an ATC unit type that writes this config for the number of tools you choose.
+
+### Measuring the tool Z offsets
+
+`AFC_CALIBRATE_TOOL_Z` touches the bed with every tool and sets `gcode_z_offset` of each tool. The
+first tool is the reference and keeps an offset of 0, the others get their result minus the
+reference result. Set a probe on `[AFC_Toolchanger]`, `cartographer`, `beacon` or `tap`. A beacon is
+used in contact mode. `tap` is a Voron Tap or any klipper `[probe]` and runs `PROBE`, it does not
+home Z again. Example:
+
+```
+z_probe: cartographer
+z_probe_x: 175
+z_probe_y: 175
+```
+
+`z_probe_temp` is the nozzle temperature to touch at, 150 by default. `z_probe_height` is the Z
+where the toolhead starts and ends each touch, 10 by default. `z_probe_speed` and
+`z_probe_lift_speed` are in mm/s. The position is in toolhead coordinates, so tool X and Y offsets
+do not move it.
+
+Home the printer first, with both tools docked or one mounted. The command picks up each tool, heats
+it, touches the bed and turns the heater off again. `SAVE=0` only applies the offsets, by default
+they are also written to `gcode_z_offset` in each `[AFC_extruder]` section. A failed touch changes
+no offset.
+
+### Mounted tool after a restart
+
+An ATC has one detection pin for all tools, so the pin only shows that a tool is mounted. AFC saves
+the mounted tool in `AFC.var.unit` after every successful tool change. On startup it makes that
+tool the active one again if the pin still sees a tool, and logs `restored saved tool` in
+`AFC.log`. If the pin sees no tool, the saved tool is forgotten.
+
+A tool that was swapped by hand while the printer was off can't be noticed, because the pin sees a
+tool either way. Moves made with plain gcode are not tracked either. Tell AFC which tool is mounted
+without moving:
+
+```
+AFC_SET_ACTIVE_TOOL EXTRUDER=extruder1
+```
+
+`EXTRUDER=none` says that no tool is mounted. A tool can only be set while the pin sees one, and
+`none` only while it sees none.
+

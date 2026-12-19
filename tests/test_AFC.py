@@ -2605,7 +2605,7 @@ class TestToolLoad_DestExtruderAlreadyLoaded:
         target_lane.tool_swap = MagicMock()
 
         call_order = []
-        target_lane.tool_swap.side_effect = lambda gcmd=None: call_order.append("swap")
+        target_lane.tool_swap.side_effect = lambda gcmd=None: call_order.append("swap") or True
         obj.TOOL_UNLOAD.side_effect = lambda *a, **kw: (call_order.append("unload"), True)[1]
 
         obj.TOOL_LOAD(target_lane, gcmd=gcmd)
@@ -2616,6 +2616,31 @@ class TestToolLoad_DestExtruderAlreadyLoaded:
             f"tool_swap must precede TOOL_UNLOAD; order was {call_order}"
         )
         obj.TOOL_UNLOAD.assert_called_once_with(loaded_lane, set_start_time=False, gcmd=gcmd)
+
+    def test_failed_tool_swap_stops_the_load(self):
+        """tool_swap reports its own error, TOOL_LOAD must not go on to unload or load."""
+        gcmd = MagicMock()
+        obj, target_lane, loaded_lane, dest_extruder = _make_afc_for_dest_extruder_loaded()
+        dest_extruder.th_extruder_name = "extruder1"
+        obj.function.get_current_extruder.return_value = "extruder"
+        target_lane.tool_swap = MagicMock(return_value=False)
+
+        result = obj.TOOL_LOAD(target_lane, gcmd=gcmd)
+
+        assert result is False
+        target_lane.tool_swap.assert_called_once_with(gcmd=gcmd)
+        obj.TOOL_UNLOAD.assert_not_called()
+
+    def test_no_tool_swap_when_extruder_already_active(self):
+        gcmd = MagicMock()
+        obj, target_lane, loaded_lane, dest_extruder = _make_afc_for_dest_extruder_loaded()
+        dest_extruder.th_extruder_name = "extruder1"
+        obj.function.get_current_extruder.return_value = "extruder1"
+        target_lane.tool_swap = MagicMock(return_value=False)
+
+        obj.TOOL_LOAD(target_lane, gcmd=gcmd)
+
+        target_lane.tool_swap.assert_not_called()
 
 
 class TestToolLoadPrepareEvent:
@@ -6209,6 +6234,15 @@ class TestToolUnload_CurLaneNoneAfterToolSwap:
         lane.tool_swap.assert_called_once()
         afc.unload_sequence.assert_not_called()
 
+    def test_failed_swap_returns_false_without_unloading(self):
+        afc, lane = self._make()
+        lane.tool_swap.return_value = False
+
+        result = afc.TOOL_UNLOAD(lane, force_unload=False, gcmd=MagicMock())
+
+        assert result is False
+        afc.unload_sequence.assert_not_called()
+
     def test_state_is_idle_after_no_lane_path(self):
         afc, lane = self._make()
         afc.TOOL_UNLOAD(lane, force_unload=False, gcmd=MagicMock())
@@ -6530,6 +6564,7 @@ def _make_afc_for_save_vars(prep_done=True):
     lane.get_status.return_value = {"map": ["T0"]}
     unit = MagicMock()
     unit.name = "Turtle_1"
+    unit.persist_active_tool = False
     unit.lanes = {"lane1": lane}
     obj.units = {"Turtle_1": unit}
     obj.lanes = {"lane1": lane}
@@ -6584,6 +6619,50 @@ class TestSaveVars:
         with patch("builtins.open") as mock_open:
             obj.save_vars()
         mock_open.assert_not_called()
+
+
+class TestSaveVarsMountedTool:
+    def _add_toolchanger(self, obj, active_tool):
+        unit = MagicMock()
+        unit.name = "ATC"
+        unit.persist_active_tool = True
+        unit.lanes = {}
+        unit.mounted_tool_name.return_value = active_tool
+        obj.units["ATC"] = unit
+        return unit
+
+    def test_the_mounted_tool_is_saved_under_system(self):
+        obj = _make_afc_for_save_vars(prep_done=True)
+        self._add_toolchanger(obj, "extruder1")
+        obj.save_vars()
+        data = obj._var_write_queue.put_nowait.call_args[0][0]
+        assert data["system"]["toolchangers"] == {"ATC": {"mounted_tool": "extruder1"}}
+
+    def test_no_active_tool_is_saved_as_none(self):
+        obj = _make_afc_for_save_vars(prep_done=True)
+        self._add_toolchanger(obj, None)
+        obj.save_vars()
+        data = obj._var_write_queue.put_nowait.call_args[0][0]
+        assert data["system"]["toolchangers"] == {"ATC": {"mounted_tool": None}}
+
+    def test_units_that_do_not_persist_the_tool_add_no_key(self):
+        obj = _make_afc_for_save_vars(prep_done=True)
+        obj.save_vars()
+        data = obj._var_write_queue.put_nowait.call_args[0][0]
+        assert "toolchangers" not in data["system"]
+
+    def test_only_persisting_units_are_listed(self):
+        obj = _make_afc_for_save_vars(prep_done=True)
+        self._add_toolchanger(obj, "e0")
+        obj.save_vars()
+        data = obj._var_write_queue.put_nowait.call_args[0][0]
+        assert list(data["system"]["toolchangers"]) == ["ATC"]
+
+    def test_the_tool_is_not_saved_before_prep_is_done(self):
+        obj = _make_afc_for_save_vars(prep_done=False)
+        self._add_toolchanger(obj, None)
+        obj.save_vars()
+        obj._var_write_queue.put_nowait.assert_not_called()
 
 
 class TestSaveVarsVirtualToolStart:

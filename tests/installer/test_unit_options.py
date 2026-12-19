@@ -188,7 +188,7 @@ class TestUnitTypeDefaults:
 
     @pytest.mark.parametrize("unit", UNIT_TYPES, ids=[u.key for u in UNIT_TYPES])
     def test_buffer_selectable_and_ramming_wording(self, unit) -> None:  # type: ignore
-        no_choice = unit.key in ("ViViD", "OpenAMS", "CFS", "BridgeBox")
+        no_choice = unit.key in ("ViViD", "OpenAMS", "CFS", "BridgeBox", "ATC")
         assert unit.buffer_selectable is not no_choice
         expected = {"OpenAMS": "an FPS Board", "BridgeBox": "the Bambu AMS buffer"}
         assert unit.ramming_hardware == expected.get(unit.key, "a TurtleNeck buffer")
@@ -265,7 +265,7 @@ class TestUnitOptionLists:
         assert all(v in ([], [False]) for k, v in flags.items() if k != "EMU")
 
     def test_every_additional_name_option_uses_the_additional_prompt(self) -> None:
-        for unit in UNIT_TYPES:
+        for unit in (u for u in UNIT_TYPES if u.additional_supported):
             names = [o for o in unit.additional_options() if o.label.endswith(" Name")]
             assert names and all(getattr(o, "additional_prompt") for o in names), unit.key
 
