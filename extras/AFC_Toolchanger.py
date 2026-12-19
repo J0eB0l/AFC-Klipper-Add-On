@@ -334,8 +334,8 @@ class AfcToolchanger(afcUnit):
         """
         Makes a tool the active one so its offsets and fan apply. The gcode position is read
         again through the offsets, else the next move to the current position moves the
-        toolhead by the tool's offsets (an unhomed RESUME then fails with "Must home axis
-        first").
+        toolhead by the tool's offsets and an unhomed RESUME fails with "Must home axis
+        first".
 
         :param tool: Tool mounted on the toolhead
         """

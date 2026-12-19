@@ -9953,6 +9953,14 @@ class TestAfcACEMaybeAssistWatchdog:
         assert unit.printer.logger.messages == []
         assert unit.printer.reactor.pending == []
 
+    def test_watchdog_fires_when_more_slots_assist_than_allowed(self):
+        unit = self._unit(feed_assist_active=[0, 3])
+
+        unit._maybe_assist_watchdog()
+
+        assert unit.printer.logger.messages == [self._ENABLING]
+        assert len(unit.printer.reactor.pending) == 1
+
     def test_watchdog_respects_manual_suppression(self):
         unit = self._unit()
         unit._assist_suppressed.add(0)
@@ -14489,6 +14497,37 @@ class TestAfcACEAdoptReportedAssists:
 
         assert unit._feed_assist_active == {1}
         assert unit._assist_started_at == {1: 0.0}
+        assert unit._ace.commands == []
+        assert unit.logger.messages == []
+
+    def test_a_slot_entry_that_is_not_a_dict_is_skipped(self):
+        unit = self._unit()
+
+        unit._adopt_reported_assists({"slots": ["assisting", {"slot_status": "ready"}]})
+
+        assert unit._feed_assist_active == set()
+        assert unit._assist_started_at == {}
+        assert unit._ace.commands == []
+        assert unit.logger.messages == []
+
+    def test_a_slot_not_assisting_is_not_tracked(self):
+        unit = self._unit()
+
+        unit._adopt_reported_assists(self._status())
+
+        assert unit._feed_assist_active == set()
+        assert unit._assist_started_at == {}
+        assert unit._ace.commands == []
+        assert unit.logger.messages == []
+
+    def test_a_tracked_slot_keeps_its_start_time(self):
+        unit = self._unit(feed_assist_active=[1])
+        unit._assist_started_at = {1: 42.0}
+
+        unit._adopt_reported_assists(self._status(1))
+
+        assert unit._feed_assist_active == {1}
+        assert unit._assist_started_at == {1: 42.0}
         assert unit._ace.commands == []
         assert unit.logger.messages == []
 

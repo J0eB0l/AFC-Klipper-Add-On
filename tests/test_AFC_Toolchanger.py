@@ -242,6 +242,24 @@ class TestAfcToolchangerInit:
         names = [c.args[1] for c in calls]
         assert "AFC_SET_TOOLHEAD_LED" in names
 
+    def test_tool_loss_check_is_off_by_default(self):
+        tool = _make_toolchanger()
+        assert tool.tool_loss_check is False
+        assert tool.tool_loss_debounce == 0.2
+        assert tool.tool_loss_timer is None
+        assert tool.docking_mode is False
+
+    def test_tool_loss_options_are_read(self):
+        tool = _make_toolchanger(values={"tool_loss_check": True, "tool_loss_debounce": 0.5})
+        assert tool.tool_loss_check is True
+        assert tool.tool_loss_debounce == 0.5
+
+    def test_registers_docking_mode_and_set_tool_parameter_commands(self):
+        tool = _make_toolchanger()
+        names = [c.args[1] for c in tool.functions.register_commands.call_args_list]
+        assert "AFC_DOCKING_MODE" in names
+        assert "AFC_SET_TOOL_PARAMETER" in names
+
 
 # ── load_config_prefix / load_config ────────────────────────────────────────
 
@@ -1312,6 +1330,29 @@ class TestHandleReady:
         tool.handle_ready()
         assert list(tool.lanes) == ["extruder", "extruder1", "extruder2"]
 
+    def test_timer_is_registered_when_the_check_is_on(self):
+        tool = _make_toolchanger(values={"tool_loss_check": True})
+        tool.reactor = MagicMock()
+        tool.handle_ready()
+        tool.reactor.register_timer.assert_any_call(tool._tool_loss_timer_cb)
+        assert tool.tool_loss_timer is tool.reactor.register_timer.return_value
+
+    def test_no_timer_when_the_check_is_off(self):
+        tool = _make_toolchanger()
+        tool.reactor = MagicMock()
+        tool.handle_ready()
+        assert tool.reactor.register_timer.call_count == 1
+        assert tool.tool_loss_timer is None
+
+    def test_adopt_timer_fires_after_the_settle_time(self):
+        tool = _make_toolchanger()
+        tool.reactor = MagicMock()
+        tool.reactor.monotonic.return_value = 100.0
+        tool.handle_ready()
+        tool.reactor.register_timer.assert_called_once_with(tool._adopt_timer_cb,
+                                                            100.0 + DETECT_SETTLE_TIME)
+        assert tool.adopt_timer is tool.reactor.register_timer.return_value
+
 
 def _make_tool_lane(number):
     """Lane of a tool, as far as the ordering of lanes is concerned."""
@@ -1476,6 +1517,22 @@ class TestAdoptTool:
         tool._adopt_tool(ext)
         assert seen == [ext]
 
+    def test_docking_mode_keeps_the_offsets_off(self):
+        tool = _make_toolchanger()
+        ext = _make_fan_tool(tool, "e1", "extruder1", 1, None)
+        tool.docking_mode = True
+        tool._adopt_tool(ext)
+        assert tool.active_tool is ext
+        assert tool.transform.tool is None
+
+    def test_docking_mode_keeps_the_gcode_position(self):
+        tool = _make_toolchanger()
+        ext = _make_fan_tool(tool, "e1", "extruder1", 1, None)
+        tool.gcode_move = MagicMock()
+        tool.docking_mode = True
+        tool._adopt_tool(ext)
+        tool.gcode_move.reset_last_position.assert_not_called()
+
 
 class TestAdoptDetectedTool:
     def _setup(self):
@@ -1621,6 +1678,13 @@ class TestNoteDetectChange:
         tool.note_detect_change(123.0)
         assert tool.active_tool is None
 
+    def test_a_pin_change_checks_for_a_lost_tool(self):
+        tool, ext = _make_watched_toolchanger(DETECT_ABSENT)
+        tool.tool_loss_timer = MagicMock()
+        tool.note_detect_change(7.0)
+        assert tool.active_tool is ext
+        tool.reactor.update_timer.assert_called_once_with(tool.tool_loss_timer, 7.3)
+
 
 # get_status
 
@@ -1671,6 +1735,12 @@ class TestGetStatus:
         status = tool.get_status()
         assert status["tool_names"] == ["e0", "e1", "e3"]
         assert status["tool_numbers"] == [0, 1, 3]
+
+    def test_reports_docking_mode(self):
+        tool = _make_toolchanger()
+        assert tool.get_status()["docking_mode"] is False
+        tool.docking_mode = True
+        assert tool.get_status()["docking_mode"] is True
 
 
 # _find_tool
@@ -2267,6 +2337,59 @@ class TestNativeSwap:
         assert tool.transform.next_transform.move.call_args.args[0] == pytest.approx(
             [51.2, 59.3, 10.3, 0.0])
 
+    def test_a_finished_swap_ends_docking_mode(self):
+        tool = _make_native_toolchanger()
+        ext = _make_native_tool(tool, "e1", "extruder1", 1)
+        tool.docking_mode = True
+        assert tool._native_swap(_make_lane_for(ext), _build_gcmd()) is True
+        assert tool.docking_mode is False
+        assert tool.transform.tool is ext
+
+    def _setup_failed_pickup(self):
+        tool = _make_native_toolchanger()
+        old = _make_native_tool(tool, "e0", "extruder", 0)
+        new = _make_native_tool(tool, "e1", "extruder1", 1)
+        tool.active_tool = old
+        return tool, old, new, _make_lane_for(new)
+
+    def test_a_failed_pickup_is_recorded(self):
+        tool, old, new, lane = self._setup_failed_pickup()
+        new.pickup_gcode.render.side_effect = tool.printer.command_error("not seated")
+        assert tool._native_swap(lane, _build_gcmd()) is False
+        assert tool.failed_pickup is new
+        assert tool.get_status()["failed_pickup"] == "e1"
+
+    def test_a_failed_dropoff_is_not_a_failed_pickup(self):
+        tool, old, new, lane = self._setup_failed_pickup()
+        old.dropoff_gcode.render.side_effect = tool.printer.command_error("stuck")
+        gcmd = _build_gcmd()
+        assert tool._native_swap(lane, gcmd) is False
+        assert tool.failed_pickup is None
+        tool.afc.error.AFC_error.assert_called_once_with(
+            "Tool change failed on my_tc: stuck", pause=False, gcmd=gcmd)
+
+    def test_a_good_swap_clears_an_old_failed_pickup(self):
+        tool, old, new, lane = self._setup_failed_pickup()
+        tool.failed_pickup = old
+        assert tool._native_swap(lane, _build_gcmd()) is True
+        assert tool.failed_pickup is None
+
+    def test_an_unhomed_swap_is_refused_without_moving(self):
+        tool = _make_native_toolchanger()
+        ext = _make_native_tool(tool, "e1", "extruder1", 1)
+        lane = _make_lane_for(ext)
+        tool.function.is_homed.return_value = False
+        tool.function.in_print.return_value = False
+        tool.afc.run_script = MagicMock()
+        assert tool._native_swap(lane, _build_gcmd()) is False
+        tool.function.is_homed.assert_called_once_with(for_move=True)
+        tool.afc.run_script.assert_not_called()
+        tool.afc.error.AFC_error.assert_called_once_with(
+            "Tool change failed on my_tc: home the printer first", pause=False, gcmd=ANY)
+        assert tool.failed_pickup is None
+        assert tool.active_tool is None
+        assert tool.swapping is False
+
 
 # _recover_from_swap_error
 
@@ -2321,6 +2444,16 @@ class TestRecoverFromSwapError:
         tool.has_detection = True
         tool._recover_from_swap_error(False, _build_gcmd())
         assert tool.active_tool is None
+
+    def test_recovery_ends_docking_mode(self):
+        tool = _make_native_toolchanger()
+        ext = _make_native_tool(tool)
+        tool.detected_tool = ext
+        tool.has_detection = True
+        tool.docking_mode = True
+        tool._recover_from_swap_error(False, _build_gcmd())
+        assert tool.docking_mode is False
+        assert tool.transform.tool is ext
 
 
 # part fans
@@ -3001,53 +3134,6 @@ def _make_watched_toolchanger(detect_state=DETECT_ABSENT):
     return tool, ext
 
 
-class TestAfcToolchangerInitToolLoss:
-    def test_tool_loss_check_is_off_by_default(self):
-        tool = _make_toolchanger()
-        assert tool.tool_loss_check is False
-        assert tool.tool_loss_debounce == 0.2
-        assert tool.tool_loss_timer is None
-        assert tool.docking_mode is False
-
-    def test_tool_loss_options_are_read(self):
-        tool = _make_toolchanger(values={"tool_loss_check": True, "tool_loss_debounce": 0.5})
-        assert tool.tool_loss_check is True
-        assert tool.tool_loss_debounce == 0.5
-
-    def test_registers_docking_mode_and_set_tool_parameter_commands(self):
-        tool = _make_toolchanger()
-        names = [c.args[1] for c in tool.functions.register_commands.call_args_list]
-        assert "AFC_DOCKING_MODE" in names
-        assert "AFC_SET_TOOL_PARAMETER" in names
-
-
-class TestHandleReadyToolLossTimer:
-    def test_timer_is_registered_when_the_check_is_on(self):
-        tool = _make_toolchanger(values={"tool_loss_check": True})
-        tool.reactor = MagicMock()
-        tool.handle_ready()
-        tool.reactor.register_timer.assert_any_call(tool._tool_loss_timer_cb)
-        assert tool.tool_loss_timer is tool.reactor.register_timer.return_value
-
-    def test_no_timer_when_the_check_is_off(self):
-        tool = _make_toolchanger()
-        tool.reactor = MagicMock()
-        tool.handle_ready()
-        assert tool.reactor.register_timer.call_count == 1
-        assert tool.tool_loss_timer is None
-
-
-class TestHandleReadyAdoptTimer:
-    def test_adopt_timer_fires_after_the_settle_time(self):
-        tool = _make_toolchanger()
-        tool.reactor = MagicMock()
-        tool.reactor.monotonic.return_value = 100.0
-        tool.handle_ready()
-        tool.reactor.register_timer.assert_called_once_with(tool._adopt_timer_cb,
-                                                            100.0 + DETECT_SETTLE_TIME)
-        assert tool.adopt_timer is tool.reactor.register_timer.return_value
-
-
 class TestAdoptTimerCb:
     def test_adopts_the_single_detected_tool(self):
         tool = _make_toolchanger()
@@ -3139,15 +3225,6 @@ class TestCheckToolLoss:
         tool.reactor.update_timer.assert_not_called()
 
 
-class TestNoteDetectChangeToolLoss:
-    def test_a_pin_change_checks_for_a_lost_tool(self):
-        tool, ext = _make_watched_toolchanger(DETECT_ABSENT)
-        tool.tool_loss_timer = MagicMock()
-        tool.note_detect_change(7.0)
-        assert tool.active_tool is ext
-        tool.reactor.update_timer.assert_called_once_with(tool.tool_loss_timer, 7.3)
-
-
 class TestToolLossTimerCb:
     def test_a_still_lost_tool_pauses_the_print(self):
         tool, _ = _make_watched_toolchanger(DETECT_ABSENT)
@@ -3162,54 +3239,6 @@ class TestToolLossTimerCb:
         result = tool._tool_loss_timer_cb(60.0)
         tool.afc.error.AFC_error.assert_not_called()
         assert result == tool.reactor.NEVER
-
-
-class TestAdoptToolDockingMode:
-    def test_docking_mode_keeps_the_offsets_off(self):
-        tool = _make_toolchanger()
-        ext = _make_fan_tool(tool, "e1", "extruder1", 1, None)
-        tool.docking_mode = True
-        tool._adopt_tool(ext)
-        assert tool.active_tool is ext
-        assert tool.transform.tool is None
-
-    def test_docking_mode_keeps_the_gcode_position(self):
-        tool = _make_toolchanger()
-        ext = _make_fan_tool(tool, "e1", "extruder1", 1, None)
-        tool.gcode_move = MagicMock()
-        tool.docking_mode = True
-        tool._adopt_tool(ext)
-        tool.gcode_move.reset_last_position.assert_not_called()
-
-
-class TestGetStatusDockingMode:
-    def test_reports_docking_mode(self):
-        tool = _make_toolchanger()
-        assert tool.get_status()["docking_mode"] is False
-        tool.docking_mode = True
-        assert tool.get_status()["docking_mode"] is True
-
-
-class TestNativeSwapDockingMode:
-    def test_a_finished_swap_ends_docking_mode(self):
-        tool = _make_native_toolchanger()
-        ext = _make_native_tool(tool, "e1", "extruder1", 1)
-        tool.docking_mode = True
-        assert tool._native_swap(_make_lane_for(ext), _build_gcmd()) is True
-        assert tool.docking_mode is False
-        assert tool.transform.tool is ext
-
-
-class TestRecoverFromSwapErrorDockingMode:
-    def test_recovery_ends_docking_mode(self):
-        tool = _make_native_toolchanger()
-        ext = _make_native_tool(tool)
-        tool.detected_tool = ext
-        tool.has_detection = True
-        tool.docking_mode = True
-        tool._recover_from_swap_error(False, _build_gcmd())
-        assert tool.docking_mode is False
-        assert tool.transform.tool is ext
 
 
 class TestCmdAFCDockingMode:
@@ -3333,37 +3362,6 @@ class TestCmdAFCSetToolParameter:
 
 # failed pickup
 
-class TestNativeSwapFailedPickup:
-    def _setup(self):
-        tool = _make_native_toolchanger()
-        old = _make_native_tool(tool, "e0", "extruder", 0)
-        new = _make_native_tool(tool, "e1", "extruder1", 1)
-        tool.active_tool = old
-        return tool, old, new, _make_lane_for(new)
-
-    def test_a_failed_pickup_is_recorded(self):
-        tool, old, new, lane = self._setup()
-        new.pickup_gcode.render.side_effect = tool.printer.command_error("not seated")
-        assert tool._native_swap(lane, _build_gcmd()) is False
-        assert tool.failed_pickup is new
-        assert tool.get_status()["failed_pickup"] == "e1"
-
-    def test_a_failed_dropoff_is_not_a_failed_pickup(self):
-        tool, old, new, lane = self._setup()
-        old.dropoff_gcode.render.side_effect = tool.printer.command_error("stuck")
-        gcmd = _build_gcmd()
-        assert tool._native_swap(lane, gcmd) is False
-        assert tool.failed_pickup is None
-        tool.afc.error.AFC_error.assert_called_once_with(
-            "Tool change failed on my_tc: stuck", pause=False, gcmd=gcmd)
-
-    def test_a_good_swap_clears_an_old_failed_pickup(self):
-        tool, old, new, lane = self._setup()
-        tool.failed_pickup = old
-        assert tool._native_swap(lane, _build_gcmd()) is True
-        assert tool.failed_pickup is None
-
-
 def _make_failed_pickup_toolchanger(position=(145.0, -5.0, 319.0), paused=True):
     """Toolchanger whose pickup of e1 failed at the verify point, with the tool seated again."""
     tool = _make_native_toolchanger()
@@ -3471,20 +3469,3 @@ class TestCmdAFCFinishToolPickup:
         self._assert_refused(tool, "The toolhead is not at the verify point of e1's pickup, "
                                    "no move made")
 
-
-class TestNativeSwapNotHomed:
-    def test_an_unhomed_swap_is_refused_without_moving(self):
-        tool = _make_native_toolchanger()
-        ext = _make_native_tool(tool, "e1", "extruder1", 1)
-        lane = _make_lane_for(ext)
-        tool.function.is_homed.return_value = False
-        tool.function.in_print.return_value = False
-        tool.afc.run_script = MagicMock()
-        assert tool._native_swap(lane, _build_gcmd()) is False
-        tool.function.is_homed.assert_called_once_with(for_move=True)
-        tool.afc.run_script.assert_not_called()
-        tool.afc.error.AFC_error.assert_called_once_with(
-            "Tool change failed on my_tc: home the printer first", pause=False, gcmd=ANY)
-        assert tool.failed_pickup is None
-        assert tool.active_tool is None
-        assert tool.swapping is False

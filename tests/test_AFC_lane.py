@@ -875,7 +875,10 @@ class TestToolSwap:
 
 class TestActivateToolheadExtruder:
     def test_already_active_does_nothing(self):
-        lane = _make_afc_lane()
+        lane = _make_real_afc_lane()
+        lane.extruder_obj = MagicMock()
+        lane.afc.toolhead = MagicMock()
+        lane.printer.send_event = MagicMock()
         lane.afc.toolhead.get_extruder.return_value = lane.extruder_obj.toolhead_extruder
 
         lane.activate_toolhead_extruder()
@@ -885,7 +888,10 @@ class TestActivateToolheadExtruder:
         lane.printer.send_event.assert_not_called()
 
     def test_resumes_from_extruder_last_position(self):
-        lane = _make_afc_lane()
+        lane = _make_real_afc_lane()
+        lane.extruder_obj = MagicMock()
+        lane.afc.toolhead = MagicMock()
+        lane.printer.send_event = MagicMock()
         toolhead_extruder = lane.extruder_obj.toolhead_extruder
         toolhead_extruder.last_position = 84.97
         lane.afc.toolhead.get_extruder.return_value = MagicMock()

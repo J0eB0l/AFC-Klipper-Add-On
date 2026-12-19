@@ -13,6 +13,7 @@ class ExtruderStepper:
 
 class PrinterExtruder:
     extruder_stepper: Optional[ExtruderStepper]
+    last_position: float
 
     def get_status(self, eventtime: float) -> Dict[str, Any]: ...
     def get_name(self) -> str: ...

@@ -609,8 +609,8 @@ class afcACE(afcUnit):
             return
         active_slot = self._slot_map.get(name)
         if active_slot is not None:
-            # Make room first (stop_feed_assist_sync waits for the ACE ack), then
-            # start the new slot, so the ACE is never asked for more assists than it allows.
+            # Make room first, stop_feed_assist_sync waits for the ACE ack, then start the
+            # new slot, so the ACE is never asked for more assists than it allows.
             self._make_room_for_assist(active_slot)
             active_lane = self.afc.lanes.get(name)
             try:
@@ -4715,7 +4715,7 @@ class afcACE(afcUnit):
     def _adopt_reported_assists(self, result: Dict[str, Any]) -> None:
         """
         Brings assist tracking in line with what the unit reports. A slot the unit says is
-        assisting that AFC does not track (left over from before a Klipper restart) is tracked
+        assisting that AFC does not track, left over from before a Klipper restart, is tracked
         as the oldest assist. A tracked slot whose lane is no longer loaded in a toolhead is
         stopped, and then the oldest are stopped while more slots assist than the unit allows.
 
