@@ -2001,9 +2001,12 @@ class AFCLane:
             return
         else:
             # self.afc.gcode.respond_info("Activating extruder")
-            # Code below is pulled exactly from klippy/kinematics/extruder.py file without the prints
+            # Code below is pulled exactly from klippy/kinematics/extruder.py file without the prints.
+            # The extruder resumes from its own last position, any other value makes its stepper
+            # jump at the next extrusion (stepcompress error)
+            toolhead_extruder = self.extruder_obj.toolhead_extruder
             self.afc.toolhead.flush_step_generation()
-            self.afc.toolhead.set_extruder( self.extruder_obj.toolhead_extruder, 0.)
+            self.afc.toolhead.set_extruder(toolhead_extruder, toolhead_extruder.last_position)
             self.printer.send_event("extruder:activate_extruder")
 
 

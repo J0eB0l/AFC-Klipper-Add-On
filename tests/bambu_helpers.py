@@ -558,6 +558,8 @@ class FakeToolheadExtruder:
         """
         self.name = name
         self.position = position
+        #: E position at the end of its last queued move, as Klipper's PrinterExtruder keeps it.
+        self.last_position = 0.0
 
     def get_name(self) -> str:
         """:return str: the extruder's Klipper name"""
