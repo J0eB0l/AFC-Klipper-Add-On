@@ -57,6 +57,10 @@ NO_TOOL_NUMBER = 9999
 FINISH_PICKUP_TOLERANCE = 3.0
 # Tool options AFC_SET_TOOL_PARAMETER can set besides the params_* values
 TOOL_OFFSET_OPTIONS = ("gcode_x_offset", "gcode_y_offset", "gcode_z_offset")
+# Seconds the detection pins must stay unchanged before a detected tool is made active. At
+# startup the docked tools' pins report one after another, and the last tool still reading
+# mounted must not be taken for the tool on the shuttle.
+DETECT_SETTLE_TIME = 0.5
 
 
 def sort_lanes_by_tool(lanes: Dict[str, AFCLane]) -> Dict[str, AFCLane]:
@@ -203,6 +207,7 @@ class AfcToolchanger(afcUnit):
         # Seconds the mounted tool's pin has to stay unseated before the print pauses
         self.tool_loss_debounce: float = config.getfloat("tool_loss_debounce", 0.2, minval=0.0)
         self.tool_loss_timer: Any = None
+        self.adopt_timer: Any = None
         self._read_z_probe_config(config)
 
     def _read_z_probe_config(self, config: ConfigWrapper) -> None:
@@ -272,7 +277,9 @@ class AfcToolchanger(afcUnit):
         if any(tool.uses_native_swap() for tool in tools):
             self.transform.next_transform = self.gcode_move.set_move_transform(self.transform,
                                                                                force=True)
-        self._adopt_detected_tool()
+        self.adopt_timer = self.reactor.register_timer(self._adopt_timer_cb,
+                                                       self.reactor.monotonic()
+                                                       + DETECT_SETTLE_TIME)
         if any(tool.fan_name for tool in tools):
             self._register_fan_commands()
         if self.tool_loss_check:
@@ -313,8 +320,8 @@ class AfcToolchanger(afcUnit):
     def _adopt_detected_tool(self) -> None:
         """
         Makes the detected tool the active one when no tool is active, so its offsets and fan
-        apply. Pins only report after startup and never while a swap is running, and an
-        active tool is only changed by a swap so a bouncing pin can't move the offsets.
+        apply. Runs once the pins have settled, never while a swap is running, and an active
+        tool is only changed by a swap so a bouncing pin can't move the offsets.
         """
         tool = self.detected_tool
         if (self.swapping
@@ -343,8 +350,21 @@ class AfcToolchanger(afcUnit):
         :param eventtime: Time of the pin change
         """
         self._update_detected_tool()
-        self._adopt_detected_tool()
+        if self.adopt_timer is not None:
+            self.reactor.update_timer(self.adopt_timer, eventtime + DETECT_SETTLE_TIME)
         self._check_tool_loss(eventtime)
+
+    def _adopt_timer_cb(self, eventtime: float) -> float:
+        """
+        Makes the detected tool active once the detection pins have not changed for
+        `DETECT_SETTLE_TIME` seconds.
+
+        :param eventtime: Time the timer fired
+        :return float: reactor.NEVER, the timer only runs again after a pin change
+        """
+        self._update_detected_tool()
+        self._adopt_detected_tool()
+        return self.reactor.NEVER
 
     def _tool_loss_watched(self) -> bool:
         """

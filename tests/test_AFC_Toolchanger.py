@@ -8,7 +8,7 @@ import configparser
 from unittest.mock import MagicMock, call
 import pytest
 
-from extras.AFC_Toolchanger import AfcToolchanger, AFCToolGcodeTransform
+from extras.AFC_Toolchanger import AfcToolchanger, AFCToolGcodeTransform, DETECT_SETTLE_TIME
 from afc_lib.toolchanger import DETECT_ABSENT, DETECT_PRESENT, DETECT_UNAVAILABLE
 from extras.AFC import State
 from extras.AFC_lane import AFCMoveWarning
@@ -1259,6 +1259,8 @@ class TestHandleReady:
         tool.handle_ready()
         assert tool.has_detection is True
         assert tool.detected_tool is mounted
+        assert tool.active_tool is None
+        tool._adopt_timer_cb(1.0)
         assert tool.active_tool is mounted
         assert tool.transform.tool is mounted
 
@@ -1535,13 +1537,25 @@ class TestNoteDetectChange:
         tool = _make_toolchanger()
         ext = _make_native_tool(tool, detect_state=DETECT_PRESENT)
         tool.note_detect_change(123.0)
+        tool._adopt_timer_cb(123.5)
         assert tool.active_tool is ext
         assert tool.transform.tool is ext
+
+    def test_pin_change_restarts_the_settle_time(self):
+        tool = _make_toolchanger()
+        _make_native_tool(tool, detect_state=DETECT_PRESENT)
+        tool.reactor = MagicMock()
+        tool.adopt_timer = MagicMock()
+        tool.note_detect_change(123.0)
+        tool.reactor.update_timer.assert_called_once_with(tool.adopt_timer,
+                                                          123.0 + DETECT_SETTLE_TIME)
+        assert tool.active_tool is None
 
     def test_pin_bounce_does_not_change_the_active_tool(self):
         tool = _make_toolchanger()
         ext = _make_native_tool(tool, detect_state=DETECT_PRESENT)
         tool.note_detect_change(1.0)
+        tool._adopt_timer_cb(1.5)
         ext.detect_state = DETECT_ABSENT
         tool.note_detect_change(2.0)
         assert tool.detected_tool is None
@@ -1549,6 +1563,7 @@ class TestNoteDetectChange:
         assert tool.transform.tool is ext
         ext.detect_state = DETECT_PRESENT
         tool.note_detect_change(3.0)
+        tool._adopt_timer_cb(3.5)
         assert tool.active_tool is ext
 
     def test_startup_pins_report_after_ready(self):
@@ -1567,11 +1582,27 @@ class TestNoteDetectChange:
         for ext in docked:
             ext.detect_state = DETECT_ABSENT
             tool.note_detect_change(10.0)
+        tool._adopt_timer_cb(10.5)
 
         assert tool.detected_tool is mounted
         assert tool.active_tool is mounted
         assert tool.transform.tool is mounted
         assert tool.fan_tool is mounted
+
+    def test_empty_shuttle_at_startup_adopts_no_tool(self):
+        """With nothing on the shuttle every docked tool reports absent, one after another.
+        The last tool still reading mounted on the way is not taken as the mounted tool."""
+        tool = _make_toolchanger()
+        docked = [_make_native_tool(tool, f"e{i}", f"extruder{i}", i,
+                                    detect_state=DETECT_PRESENT) for i in range(3)]
+        tool.handle_ready()
+        for ext in docked:
+            ext.detect_state = DETECT_ABSENT
+            tool.note_detect_change(10.0)
+        tool._adopt_timer_cb(10.5)
+        assert tool.detected_tool is None
+        assert tool.active_tool is None
+        assert tool.transform.tool is None
 
     def test_not_adopted_during_a_swap(self):
         tool = _make_toolchanger()
@@ -2985,15 +3016,43 @@ class TestHandleReadyToolLossTimer:
         tool = _make_toolchanger(values={"tool_loss_check": True})
         tool.reactor = MagicMock()
         tool.handle_ready()
-        tool.reactor.register_timer.assert_called_once_with(tool._tool_loss_timer_cb)
+        tool.reactor.register_timer.assert_any_call(tool._tool_loss_timer_cb)
         assert tool.tool_loss_timer is tool.reactor.register_timer.return_value
 
     def test_no_timer_when_the_check_is_off(self):
         tool = _make_toolchanger()
         tool.reactor = MagicMock()
         tool.handle_ready()
-        tool.reactor.register_timer.assert_not_called()
+        assert tool.reactor.register_timer.call_count == 1
         assert tool.tool_loss_timer is None
+
+
+class TestHandleReadyAdoptTimer:
+    def test_adopt_timer_fires_after_the_settle_time(self):
+        tool = _make_toolchanger()
+        tool.reactor = MagicMock()
+        tool.reactor.monotonic.return_value = 100.0
+        tool.handle_ready()
+        tool.reactor.register_timer.assert_called_once_with(tool._adopt_timer_cb,
+                                                            100.0 + DETECT_SETTLE_TIME)
+        assert tool.adopt_timer is tool.reactor.register_timer.return_value
+
+
+class TestAdoptTimerCb:
+    def test_adopts_the_single_detected_tool(self):
+        tool = _make_toolchanger()
+        ext = _make_native_tool(tool, detect_state=DETECT_PRESENT)
+        assert tool._adopt_timer_cb(1.0) == tool.reactor.NEVER
+        assert tool.detected_tool is ext
+        assert tool.active_tool is ext
+
+    def test_adopts_nothing_when_several_read_mounted(self):
+        tool = _make_toolchanger()
+        _make_native_tool(tool, "e0", "extruder", 0, detect_state=DETECT_PRESENT)
+        _make_native_tool(tool, "e1", "extruder1", 1, detect_state=DETECT_PRESENT)
+        assert tool._adopt_timer_cb(1.0) == tool.reactor.NEVER
+        assert tool.detected_tool is None
+        assert tool.active_tool is None
 
 
 class TestToolLossWatched:
