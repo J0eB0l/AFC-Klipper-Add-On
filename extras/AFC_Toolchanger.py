@@ -167,9 +167,6 @@ class AfcToolchanger(afcUnit):
                                          self.cmd_AFC_VERIFY_TOOL_DETECTED_help,
                                          self.cmd_AFC_VERIFY_TOOL_DETECTED_options)
 
-        self.functions.register_commands(self.afc.show_macros, "AFC_LOG", self.cmd_AFC_LOG,
-                                         self.cmd_AFC_LOG_help, self.cmd_AFC_LOG_options)
-
         self.functions.register_commands(self.afc.show_macros, "AFC_CALIBRATE_TOOL_Z",
                                          self.cmd_AFC_CALIBRATE_TOOL_Z,
                                          self.cmd_AFC_CALIBRATE_TOOL_Z_help,
@@ -1326,40 +1323,6 @@ class AfcToolchanger(afcUnit):
                 error_str = f"{parameter} holds more than one value and can't be saved"
                 raise gcmd.error(error_str)
             self.afc.function.ConfigRewrite(tool.fullname, parameter, value)
-
-    cmd_AFC_LOG_help = "Write a message to AFC.log"
-    cmd_AFC_LOG_options = {
-        "MSG": {"type": "string", "default": ""},
-        "LEVEL": {"type": "string", "default": "info"}
-    }
-    def cmd_AFC_LOG(self, gcmd: GCodeCommand) -> None:
-        """
-        Writes a message to AFC.log so gcode macros can leave a trail. `info` also shows in the
-        console, `debug` only goes to the log.
-
-        `MSG` - message to log
-
-        `LEVEL` - `info` or `debug`, defaults to `info`
-
-        Usage
-        -----
-        `AFC_LOG MSG=<message> LEVEL=<info or debug>`
-
-        Example
-        -----
-        ```
-        AFC_LOG MSG="Tool docked" LEVEL=debug
-        ```
-        """
-        message = gcmd.get("MSG", "")
-        level = gcmd.get("LEVEL", "info").lower()
-        if level == "info":
-            self.logger.info(message)
-        elif level == "debug":
-            self.logger.debug(message, only_debug=True)
-        else:
-            error_str = f"LEVEL must be info or debug, got {level}"
-            raise gcmd.error(error_str)
 
     cmd_AFC_SET_TOOLHEAD_LED_help = "Turns on leds for toolhead specified by mapping, does not affect status led if status_led_idx variable is provided"
     cmd_AFC_SET_TOOLHEAD_LED_options = {
