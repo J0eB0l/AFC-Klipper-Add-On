@@ -246,16 +246,17 @@ class TestUsage:
 class TestFlagHelpLines:
     def test_one_line_per_flag_with_the_help_in_one_column(self) -> None:
         lines = cli._flag_help_lines()
-        assert lines[2] == "  --additional                Add another unit to an existing install"
-        assert lines[3] == "  --name <name>               Unit name"
-        assert lines[4] == "  --existing <o|s|b>          Overwrite, skip or back up existing files"
+        assert lines[3] == "  --additional                Add another unit to an existing install"
+        assert lines[4] == "  --name <name>               Unit name"
+        assert lines[5] == "  --existing <o|s|b>          Overwrite, skip or back up existing files"
 
     def test_a_long_help_continues_in_the_same_column(self) -> None:
         lines = cli._flag_help_lines()
         assert lines[0] == ("  --unit <unit>               BoxTurtle_4Lane, BoxTurtle_8Lane, "
-                            "NightOwl, HTLF, QuattroBox,")
-        assert lines[1] == " " * 30 + "Claymore, EMU, ViViD, OpenAMS, ACE, CFS or ATC"
-        assert len(lines) == len(LONG_FLAGS) + 1
+                            "BoxTurtle_USB, NightOwl,")
+        assert lines[1] == " " * 30 + "HTLF, QuattroBox, Claymore, EMU, ViViD, OpenAMS, ACE, CFS,"
+        assert lines[2] == " " * 30 + "BridgeBox or ATC"
+        assert len(lines) == len(LONG_FLAGS) + 2
 
     def test_the_unit_help_names_every_unit(self) -> None:
         text = help_text("p")

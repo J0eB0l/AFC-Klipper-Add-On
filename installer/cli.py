@@ -58,8 +58,9 @@ class Flag(NamedTuple):
 # tests/installer/test_entrypoint_shims.py runs every row through that script.
 LONG_FLAGS: Tuple[Flag, ...] = (
     Flag("unit", None,
-         "BoxTurtle_4Lane, BoxTurtle_8Lane, NightOwl, HTLF, QuattroBox,\n"
-         "Claymore, EMU, ViViD, OpenAMS, ACE, CFS or ATC", metavar="<unit>"),
+         "BoxTurtle_4Lane, BoxTurtle_8Lane, BoxTurtle_USB, NightOwl,\n"
+         "HTLF, QuattroBox, Claymore, EMU, ViViD, OpenAMS, ACE, CFS,\n"
+         "BridgeBox or ATC", metavar="<unit>"),
     Flag("additional", NO_VALUE, "Add another unit to an existing install"),
     Flag("name", None, "Unit name", metavar="<name>"),
     Flag("existing", ("o", "s", "b"), "Overwrite, skip or back up existing files"),
