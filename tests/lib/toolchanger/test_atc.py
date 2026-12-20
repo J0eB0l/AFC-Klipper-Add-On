@@ -320,8 +320,6 @@ class TestAfcAtcHandleReady:
         ext = _make_native_tool(unit, "e1", "extruder1", 1)
         ext.fan_name = None
         unit.handle_ready()
-        assert unit.active_tool is None
-        unit._adopt_timer_cb(1.0)
         # No callback fired, an untriggered pin is not a change, yet the tool is known
         assert unit.active_tool is ext
         assert unit.detected_tool is ext
