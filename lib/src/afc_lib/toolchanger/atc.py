@@ -38,8 +38,6 @@ class AfcAtc(AfcToolchanger):
     Toolchanger unit where all tools share the motor of one extruder and one detection pin.
     """
     backend_name = "atc"
-    # The extruder is activated once the tool is on the toolhead
-    activate_after_pickup = True
     # The one pin can't tell the tools apart, so the mounted tool is saved to the vars file
     persist_active_tool = True
     # Stepper of the shared motor, set in handle_ready

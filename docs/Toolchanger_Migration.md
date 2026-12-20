@@ -174,6 +174,14 @@ path and moves to `params_safe_y` in toolhead coordinates, checks the tool again
 RESUME does not drive back into the dock. A later successful tool change also clears the failed
 pickup.
 
+## Extruder activation
+
+`activate_after_pickup` on `[AFC_Toolchanger]` sets when the Klipper extruder of the new tool is
+activated during a swap. It defaults to `True`, so the extruder is activated after `pickup_gcode`
+and the detection check, and a failed pickup leaves the previous extruder active. Set it to
+`False` to activate it before `pickup_gcode`, as klipper-toolchanger does. A ported pickup macro
+that heats or extrudes without naming a tool needs that order to act on the new tool.
+
 ## Without detection pins
 
 AFC assumes no tool is mounted after a restart. The first `AFC_SELECT_TOOL` then skips the dropoff.
