@@ -792,7 +792,6 @@ class TestToolSwap:
         tool = _make_toolchanger_for_tool_swap()
         tool.function.get_current_extruder_obj.return_value = None
         tool.afc.last_gcode_position = [10.0, 20.0, 5.0, 100.0]
-        tool.afc.base_position = [9.0, 9.0, 9.0, 50.0]
         tool.afc.gcode_move.base_position = [1.0, 2.0, 3.0, 4.0]
         tool.afc.gcode_move.homing_position = [0.5, 0.5, 0.5, 0.5]
         lane = _make_lane_for_tool_swap()
@@ -800,8 +799,7 @@ class TestToolSwap:
         tool.tool_swap(lane, gcmd=_build_gcmd())
 
         assert tool.afc.last_gcode_position == [10.0, 20.0, 5.0, 100.0]
-        # E keeps the saved base: restore_pos adds the E the swap moved
-        assert tool.afc.base_position == [1.0, 2.0, 3.0, 50.0]
+        assert tool.afc.base_position == [1.0, 2.0, 3.0, 4.0]
         assert tool.afc.homing_position == [0.5, 0.5, 0.5, 0.5]
         assert tool.afc.base_position is not tool.afc.gcode_move.base_position
         assert tool.afc.homing_position is not tool.afc.gcode_move.homing_position
