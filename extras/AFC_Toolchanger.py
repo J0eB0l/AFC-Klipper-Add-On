@@ -689,11 +689,9 @@ class AfcToolchanger(afcUnit):
                     axes = ""
                 else:
                     self._ensure_homed(gcmd)
-                start = self._start_gcode_position(axes)
                 if not self.tool_swap(tool.tc_lane, gcmd=gcmd, restore_axes=axes):
                     error_str = f"Tool change to {tool_key} failed"
                     raise gcmd.error(error_str)
-                self._restore_position(axes, start, tool, gcmd)
             else:
                 self.logger.error(f"Tool '{tool_key}' does not have a valid 'tc_lane' attribute.")
         else:
@@ -749,6 +747,8 @@ class AfcToolchanger(afcUnit):
             error_str = "Unselecting the tool failed"
             raise gcmd.error(error_str)
 
+        self._restore_position(axes, start, docked_tool, gcmd)
+
         # Need to wait for moves to finish before calling activate again to prevent race condition
         self.afc.toolhead.wait_moves()
         self.afc.function.handle_activate_extruder(0, gcmd=gcmd)
@@ -768,7 +768,6 @@ class AfcToolchanger(afcUnit):
         self.afc.current_state = State.IDLE
         if current_extruder:
             current_extruder.status = State.IDLE
-        self._restore_position(axes, start, docked_tool, gcmd)
 
 
     def tool_swap(self, lane: AFCLane, set_start_time: bool=True, *, gcmd: AFCGcmd,
@@ -946,9 +945,6 @@ class AfcToolchanger(afcUnit):
             self.afc.run_script("SET_GCODE_OFFSET X=0.0 Y=0.0 Z=0.0", gcmd=gcmd)
             if old_tool is not None:
                 self._run_template(old_tool.dropoff_gcode, old_tool, context, gcmd)
-                if (self.has_detection
-                    and new_tool is not None):
-                    self._verify_detected(None)
             self._set_active_tool(new_tool)
             if (lane is not None
                 and not self.activate_after_pickup):
@@ -957,9 +953,9 @@ class AfcToolchanger(afcUnit):
             if new_tool is not None:
                 picking_up = True
                 self._run_template(new_tool.pickup_gcode, new_tool, context, gcmd)
-            if self.has_detection:
-                self._verify_detected(new_tool)
+
             if new_tool is not None:
+                self._restore_position(restore_axes, start, new_tool, gcmd)
                 if (lane is not None
                     and self.activate_after_pickup):
                     lane.activate_toolhead_extruder()
@@ -967,6 +963,7 @@ class AfcToolchanger(afcUnit):
             self.docking_mode = False
             self.failed_pickup = None
             self._set_transform_tool(new_tool)
+
             self.afc.run_script("RESTORE_GCODE_STATE NAME=_afc_toolchange MOVE=0", gcmd=gcmd)
             self.afc.save_vars()
         except self.printer.command_error as e:

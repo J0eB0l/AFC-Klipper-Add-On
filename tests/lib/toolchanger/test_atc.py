@@ -789,6 +789,9 @@ class TestAfcAtcNativeSwap:
         unit.function.in_print.return_value = False
         if active:
             unit.active_tool = ext
+        unit.restore_gcode = MagicMock()
+        unit.restore_gcode.render.return_value = "RESTORE"
+        unit._limit_z_hop = MagicMock(return_value=0.0)
         unit.afc.gcode.run_script_from_command.reset_mock()
         return unit, ext, lane
 
