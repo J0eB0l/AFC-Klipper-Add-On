@@ -250,3 +250,19 @@ class TestAtcDefaultTemplates:
     def test_maps_the_option_names_to_the_built_in_text(self):
         assert ATC_DEFAULT_TEMPLATES == {"pickup_gcode": ATC_PICKUP_GCODE,
                                          "dropoff_gcode": ATC_DROPOFF_GCODE}
+
+
+class TestParseRestoreAxes:
+    def test_any_case_and_order_without_repeats(self):
+        from afc_lib.toolchanger.atc_gcode import parse_restore_axes
+        assert parse_restore_axes("zxZ") == "XZ"
+
+    def test_empty_stays_empty(self):
+        from afc_lib.toolchanger.atc_gcode import parse_restore_axes
+        assert parse_restore_axes("") == ""
+
+    def test_invalid_axis_raises_naming_it(self):
+        from afc_lib.toolchanger.atc_gcode import parse_restore_axes
+        with pytest.raises(ValueError) as exc_info:
+            parse_restore_axes("xea")
+        assert str(exc_info.value) == "'XEA' is invalid, use any of XYZ and not AE"
