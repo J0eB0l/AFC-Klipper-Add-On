@@ -951,9 +951,12 @@ LITE_OVERFEED_MM = 250.0
 #: a third less than the lane the path was measured on.
 BMCU_OVERFEED_SHARE = 0.5
 #: A BMCU lane's buffer pressed this far (percent, 50 at rest) for this long during a feed is at the
-#: extruder gears. Its own firmware stops at 88 percent, which a weak drive never pushes it to.
+#: extruder gears. Its own firmware stops at 88 percent, which a weak drive never pushes it to. A
+#: splitter's drag presses it this far too, so it counts only from LITE_JAM_SHARE of the way on.
 BMCU_ARRIVED_PCT = 70
 BMCU_ARRIVED_S = 0.6
+#: A buffer pressed by drag, with the extruder still ahead, counts again after this much more feed.
+BMCU_PRESS_AGAIN_MM = 100.0
 #: How long an AMS Lite's odometer may stand still mid-feed before the feed counts as stopped, in
 #: seconds.
 LITE_STALL_S = 1.2
@@ -992,6 +995,12 @@ GRIP_RETRIES = 1
 #: wait for that answer, and how many unanswered unloads in a row before it is sent no more.
 PULL_BACK_WAIT_S = 1.0
 PULL_BACK_TRIES = 2
+#: How long a filament switch gets to read empty after a pull back, in seconds.
+SWITCH_CLEAR_S = 2.0
+#: How far past the splitter's switch a pull back ends when its hub sets no `hub_clear_move_dis`,
+#: in mm, and how many short pulls a BMCU gets to be there.
+HUB_CLEAR_MM = 65.0
+HUB_CLEAR_TRIES = 4
 #: Sends of the pull back length on one unload before it counts as unanswered.
 PULL_BACK_SENDS = 5
 #: The slowest a BMCU pulls back, in mm/s (its firmware runs at 60), and the time added on top, so
@@ -1015,15 +1024,16 @@ BMCU_PRESS_MAX_MM = 100.0
 BMCU_PRESS_MAX_S = 5.0
 BMCU_PRESS_STILL_MM = 3.0
 BMCU_PRESS_STILL_S = 0.6
-#: A BMCU that stopped short of the path has the extruder turned to find out if the tip is there.
-#: Feeding this much more than the extruder drew means something else had stopped it.
-BMCU_GRIP_OVER_MM = 40.0
+#: A BMCU that stopped short of the path, or pressed its buffer, has the extruder turned to find out
+#: if the tip is there. Feeding this much more than the extruder drew means something else had
+#: stopped it: over a 36mm draw one fed 40 to 61mm at the gears, and 78 to 84mm short of them.
+BMCU_GRIP_OVER_MM = 34.0
 #: A BMCU that did not take the unload length pulls back its own (200mm on most) and is asked again
 #: until the whole length is back: at most BMCU_STEPS_MAX asks, each over once its odometer has held
 #: still BMCU_STEP_STILL_S (or never started within BMCU_STEP_START_S, or ran BMCU_STEP_MAX_S). A
 #: pull back that gains under BMCU_STEP_MIN_MM reached the unit's own lane sensor; one that ends
 #: more than BMCU_STEP_FORWARD_MM ahead of its furthest point back was fed forward again.
-BMCU_STEPS_MAX = 12
+BMCU_STEPS_MAX = 60
 BMCU_STEP_STILL_S = 1.0
 BMCU_STEP_START_S = 3.0
 BMCU_STEP_MAX_S = 20.0
@@ -1032,6 +1042,10 @@ BMCU_STEP_FORWARD_MM = 50.0
 #: A BMCU that took the unload length says nothing when its pull back ends, so the unload waits for
 #: its odometer to stop instead: started within this long, or not at all.
 BMCU_PULL_START_S = 10.0
+#: One that has not started after this many seconds is told again, and one that is this many mm
+#: further back has.
+BMCU_PULL_AGAIN_S = 1.0
+BMCU_PULLED_MM = 5
 #: How often a BMCU that answers the lane status op is asked during a pull back.
 BMCU_STATUS_S = 0.25
 #: The least of the length it was asked that counts as unloaded, where no sensor can say so.
@@ -1437,6 +1451,18 @@ class afcBambuAMS(afcUnit):
         self._load_in_progress = False
         # How far a BMCU load had fed where its odometer stopped it short, None when it did not.
         self._bmcu_stop_mm: Optional[float] = None
+        #: How far in this load was when a pressed buffer ended its feed, or None.
+        self._bmcu_press_mm: Optional[float] = None
+        #: How far out of its bay each slot's last unload parked it, in mm.
+        self._bmcu_parked: Dict[int, float] = {}
+        # Slots whose filament may be parked from before this start.
+        self._bmcu_unsure: Set[int] = set(range(4))
+        # Where the last pull back ended by the odometer, and where the splitter's switch read
+        # empty, None while it sees filament.
+        self._bmcu_ended = 0
+        # What the BMCU said of its lanes right before its last pull back, None when unanswered.
+        self._bmcu_lanes: Optional[List[LaneStatus]] = None
+        self._bmcu_clear_at: Optional[int] = None
         # Lanes whose spool ran out (handle_runout).
         self._runout_empty: Set[str] = set()
         # The lane an unload left half done.
@@ -7412,6 +7438,8 @@ class afcBambuAMS(afcUnit):
                 (getattr(self, "_runout_pending", None) or {}).pop(slot, None)
         else:
             (getattr(self, "_lite_fresh", None) or set()).discard(slot)
+            (getattr(self, "_bmcu_parked", None) or {}).pop(slot, None)
+            (getattr(self, "_bmcu_unsure", None) or set()).discard(slot)
         # A scan moves filament past the bay switch.
         inflight = getattr(self, "_scan_in_flight", None)
         if (callable(inflight)
@@ -9501,13 +9529,16 @@ class afcBambuAMS(afcUnit):
                                lambda rx: lane_status_answer(rx, unit_id), 0.2)
         return None if lanes is None or slot is None else lanes[slot].buffer
 
-    def _pull_home(self, lane: Any, short_of: float = 0.0) -> Optional[bool]:
+    def _pull_home(self, lane: Any, short_of: float = 0.0,
+                   extruder_back: Optional[Callable[[], None]] = None) -> Optional[bool]:
         """
         Pull a BMCU's lane back until its own inner switch lets go and it stages the filament again.
         Its odometer can count short, so a length does not bring the tip back to the same place.
 
-        :param lane: the lane to pull back, already let go by the extruder
+        :param lane: the lane to pull back
         :param short_of: stop after this many mm when the switch has not let go by then, 0 to go on
+        :param extruder_back: turns the extruder back; called once the BMCU has answered, right
+        before it pulls, so that neither waits for the other
         :return bool: True once it is staged or that far back, False when it did not get there, None
         when this BMCU cannot do it
         """
@@ -9524,22 +9555,42 @@ class afcBambuAMS(afcUnit):
         unit_id = mc_id_for_index(self.ams_index)
         frame = lane_status_frame(unit_id)
         reactor = self.afc.reactor
+        if extruder_back is not None:
+            extruder_back()
         self.retract(lane, want)
-        now = reactor.monotonic()
+        now = sent = reactor.monotonic()
+        began = None if self._bmcu_lanes is None else self._bmcu_lanes[slot].mm
         start_by = now + BMCU_PULL_START_S
         end = now + limit / PULL_BACK_MMPS + PULL_BACK_MARGIN_S
         started, still, let_go = False, 0, False
         top: Optional[int] = None
         low: Optional[int] = None
         now_at: Optional[LaneStatus] = None
+        levels: List[str] = []
         while now < end:
             lanes = self._ask_bmcu(frame, lambda rx: lane_status_answer(rx, unit_id))
             now = reactor.monotonic()
             if lanes is not None:
                 now_at = lanes[slot]
+                levels.append(f"{now_at.mm}:{now_at.buffer}")
                 top = now_at.mm if top is None else max(top, now_at.mm)
                 low = now_at.mm if low is None else min(low, now_at.mm)
-                started = started or now_at.busy
+                if self._splitter_sees(lane):
+                    self._bmcu_clear_at = None
+                elif self._bmcu_clear_at is None:
+                    self._bmcu_clear_at = now_at.mm
+                if began is None:
+                    began = now_at.mm
+                # A short pull back can be over between two answers.
+                started = started or now_at.busy or now_at.mm <= began - BMCU_PULLED_MM
+                if (not started
+                    and now - sent >= BMCU_PULL_AGAIN_S):
+                    # The select is one frame. Lost on the bus, the BMCU ignores the pull back.
+                    self.logger.debug(f"{self.name}: {lane.name} has not started to pull back; "
+                                      f"selecting it again")
+                    self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
+                    self.retract(lane, want)
+                    sent = now
                 let_go = let_go or not now_at.staged
                 # It is idle for a moment between the pull back and the staging.
                 still = 0 if now_at.busy else still + 1
@@ -9558,14 +9609,140 @@ class afcBambuAMS(afcUnit):
                 and not now_at.busy
                 and not now_at.failed)
         moved = (top or 0) - (low or 0)
+        self._bmcu_ended = low or 0
         how = "to its switch and staged" if home else "without being staged"
         if (home
             and short_of
             and not let_go):
             home = moved >= BMCU_PULL_SHARE * short_of
             how = f"of {short_of:.0f}mm"
-        self.logger.debug(f"{self.name}: {lane.name} pulled back {moved}mm {how}")
+            if home:
+                self._bmcu_parked[slot] = float(moved)
+        if home:
+            self._bmcu_unsure.discard(slot)
+        self.logger.debug(f"{self.name}: {lane.name} pulled back {moved}mm {how}; "
+                          f"mm:percent {' '.join(levels[::4])}")
         return home
+
+    def _splitter_sees(self, lane: Any) -> str:
+        """
+        Whether a switch at the splitter sees filament now: a hub's own switch, or the inlet of a
+        filament switch. The odometer turns on filament that is stuck too, so it cannot say that
+        the filament moved.
+
+        :param lane: the lane that is pulled back
+        :return str: the switch that sees it, for a message, "" when none does
+        """
+        hub = afcBambuAMS._splitter_switch(lane)
+        if (hub is not None
+            and hub.state):
+            return f"[AFC_hub {hub.name}]"
+        now = self.afc.reactor.monotonic()
+        for _name, switch in self.printer.lookup_objects("AFC_BridgeBox_switch"):
+            inlet = switch.inlet_of(self.name)
+            if (inlet is not None
+                and switch.get_status(now)["inlets"][inlet]["filament"]):
+                return f"inlet {inlet} of filament switch {switch.name}"
+        return ""
+
+    def _splitter_holds(self, lane: Any) -> str:
+        """
+        Whether a switch at the splitter still sees filament once it had time to read empty.
+
+        :param lane: the lane that was pulled back
+        :return str: the switch that sees it, for a message, "" when none does
+        """
+        reactor = self.afc.reactor
+        end = reactor.monotonic() + SWITCH_CLEAR_S
+        while True:
+            where = self._splitter_sees(lane)
+            if (not where
+                or reactor.monotonic() >= end):
+                return where
+            reactor.pause(reactor.monotonic() + 0.1)
+
+    def _clear_splitter(self, lane: Any, extruder_back: Callable[[], None],
+                        gcmd: AFCGcmd) -> bool:
+        """
+        Pull a BMCU's lane that stopped on its length on until it is `hub_clear_move_dis` past the
+        switch at the splitter, as every other unit leaves its hub. One that still sees the
+        filament gets a few short pulls to clear, with the extruder turning back too.
+
+        :param lane: the lane that was pulled back
+        :param extruder_back: turns the extruder back
+        :param gcmd: command context the unload runs within
+        :return bool: True when no switch sees the filament, False when the unload failed
+        """
+        slot = self._slot_of(lane)
+        clear_mm = getattr(getattr(lane, "hub_obj", None), "hub_clear_move_dis", HUB_CLEAR_MM)
+
+        def select() -> None:
+            # Selected again, a BMCU feeds forward until it is told to pull, so not any sooner.
+            self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
+
+        def select_and_turn() -> None:
+            extruder_back()
+            select()
+
+        for _try in range(HUB_CLEAR_TRIES):
+            # One that is back in its bay has nothing left to pull.
+            if slot not in self._bmcu_parked:
+                break
+            where = self._splitter_holds(lane)
+            at = self._bmcu_ended
+            clear_at = at if where or self._bmcu_clear_at is None else self._bmcu_clear_at
+            more = clear_mm - (clear_at - at)
+            if more < PULL_BACK_MM[0]:
+                break
+            self.logger.debug(f"{self.name}: {lane.name} is {clear_at - at}mm past the splitter"
+                              f"{f', {where} still sees it' if where else ''}; pulling back "
+                              f"{more:.0f}mm more")
+            parked = self._bmcu_parked.pop(slot)
+            done = self._pull_home(lane, more, select_and_turn if where else select)
+            if not done:
+                self._bmcu_parked[slot] = parked
+                break
+            if slot in self._bmcu_parked:
+                self._bmcu_parked[slot] = parked + at - self._bmcu_ended
+        return not self._bmcu_left_behind(lane, gcmd)
+
+    def _bmcu_left_behind(self, lane: Any, gcmd: AFCGcmd) -> bool:
+        """
+        Fail the unload of a BMCU's lane that a switch at the splitter still sees.
+
+        :param lane: the lane that was pulled back
+        :param gcmd: command context the unload runs within
+        :return bool: True when the unload failed
+        """
+        where = self._splitter_holds(lane)
+        if not where:
+            return False
+        self.logger.debug(f"{self.name}: {where} still sees {lane.name}")
+        self.afc.error.handle_lane_failure(
+            lane, f"Unload failed: the BMCU pulled, but {where} still sees {lane.name}, so its "
+            f"filament did not come back that far. Free it at the toolhead (heat, then retract), "
+            f"then run {self.get_lane_reset_command(lane, 0.0)}.",
+            pause=self.afc.function.in_print(), gcmd=gcmd)
+        return True
+
+    def _clear_bmcu_jam(self) -> None:
+        """
+        Clear a jam a BMCU lane holds from its feed: until then it pulls back only 100mm.
+        """
+        if not pulls_home(self.fw_version, self.fw_model):
+            return
+        unit_id = mc_id_for_index(self.ams_index)
+        lanes = self._ask_bmcu(lane_status_frame(unit_id),
+                               lambda rx: lane_status_answer(rx, unit_id))
+        self._bmcu_lanes = lanes
+        for slot, lane in enumerate(lanes or []):
+            if lane.jammed:
+                self.logger.debug(f"{self.name}: slot {slot + 1} holds a jam from its feed; "
+                                  f"clearing it")
+                self._ask_bmcu(lane_status_frame(unit_id, reset=slot),
+                               lambda rx: lane_status_answer(rx, unit_id))
+                # That lets the lane go too, and it pulls back only a selected one.
+                self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
 
     def _set_pull_back(self, mm: float, home: bool = False) -> Optional[int]:
         """
@@ -9582,6 +9759,7 @@ class afcBambuAMS(afcUnit):
             or self._pull_back_misses >= PULL_BACK_TRIES
             or not takes_pull_back(self.fw_version, self.fw_model)):
             return None
+        self._clear_bmcu_jam()
         lo, hi = PULL_BACK_MM
         want = int(round(min(max(mm, lo), hi)))
         unit_id = mc_id_for_index(self.ams_index)
@@ -11030,7 +11208,8 @@ class afcBambuAMS(afcUnit):
             pos = self._feed_odom_mm(cur_lane)
             if pos is not None:
                 moved = pos - before
-                if (self._bmcu_stop_mm is not None
+                if ((self._bmcu_stop_mm is not None
+                     or self._bmcu_press_mm is not None)
                     and moved > stn + BMCU_GRIP_OVER_MM):
                     return (f"The BMCU fed {cur_lane.name} on after it stopped, so the filament "
                             f"was not at the extruder.")
@@ -11044,6 +11223,8 @@ class afcBambuAMS(afcUnit):
             self.logger.debug(f"{self.name}: no grip check for {cur_lane.name}: "
                               f"the {self._odom_unit_word()}'s odometer stopped reporting")
             return None
+        # It held still, so it is at the gears and they missed it.
+        self._bmcu_press_mm = None
         return (f"The extruder did not take {cur_lane.name}: it pulled "
                 f"{stn:.0f}mm, but the {self._odom_unit_word()}'s odometer saw only "
                 f"{max(moved, 0.0):.0f}mm leave the tray, so the filament is "
@@ -11188,8 +11369,8 @@ class afcBambuAMS(afcUnit):
                 pass
 
     def _grip_refeed(self, cur_lane: Any, cur_extruder: Any, feed_dist: float,
-                     timeout: float, gcmd: AFCGcmd
-                     ) -> Any:
+                     timeout: float, gcmd: AFCGcmd,
+                     expect_mm: Optional[float] = None) -> Any:
         """
         Back a lane off the gears and hand it to the extruder again.
 
@@ -11198,16 +11379,14 @@ class afcBambuAMS(afcUnit):
         :param feed_dist: how far the feed may run
         :param timeout: how long the feed may take to reach the sensor
         :param gcmd: command context the lane select runs through
+        :param expect_mm: how far the whole load should feed, or None when that is not known
         :return: the _grip_mark taken before the new advance (the odometer where that ends the
         load), or None when the feed never arrived
         """
         self._grip_back_off(cur_lane, cur_extruder, gcmd)
         self._load_full_path = False
         self.feed(cur_lane, feed_dist)
-        expect = (self.afc_bowden_length
-                  if (self._is_bmcu()
-                      and self.afc_bowden_length != DEFAULT_BOWDEN_MM) else None)
-        if not self._feed_until_sensor(cur_lane, timeout, expect_mm=expect):
+        if not self._feed_until_sensor(cur_lane, timeout, expect_mm=expect_mm):
             self._stop_feed(cur_lane)
             return None
         if not self._is_bmcu():
@@ -11308,7 +11487,8 @@ class afcBambuAMS(afcUnit):
 
     def _feed_until_sensor(self, cur_lane: Any, timeout: Optional[float] = None,
                            limit_mm: Optional[float] = None,
-                           expect_mm: Optional[float] = None) -> bool:
+                           expect_mm: Optional[float] = None,
+                           press_from: float = 0.0) -> bool:
         """
         Drive the AMS forward until the toolhead sensor triggers, then STOP it.
 
@@ -11318,6 +11498,7 @@ class afcBambuAMS(afcUnit):
         ``_load_overfed``); None for no limit
         :param expect_mm: How far an AMS Lite or BMCU lane should feed before it arrives, when that
         is known; None for no jam call
+        :param press_from: how far a BMCU's load has fed before a pressed buffer can end it
         :return bool: True once the sensor triggers (AMS stopped), else False
         """
         if timeout is None:
@@ -11327,6 +11508,7 @@ class afcBambuAMS(afcUnit):
         lite = self._is_lite()
         sensor = self._load_ends_at_sensor(cur_lane)
         self._bmcu_stop_mm = None
+        self._bmcu_press_mm = None
         self._lite_fault_err = None
         self._lite_stall_mm = None
         if (sensor
@@ -11490,13 +11672,15 @@ class afcBambuAMS(afcUnit):
                     pos = self._feed_odom_mm(cur_lane)
                     fed = self._load_fed_mm(cur_lane)
                     levels.append(f"{fed or 0.0:.0f}:{level}")
-                    if level < BMCU_ARRIVED_PCT:
+                    if (level < BMCU_ARRIVED_PCT
+                        or (fed or 0.0) < max(press_from, LITE_JAM_SHARE * (expect_mm or 0.0))):
                         pressed_t = None
                     elif pressed_t is None:
                         pressed_t = now
                     elif now - pressed_t >= BMCU_ARRIVED_S:
                         self.logger.debug(f"{self.name}: {cur_lane.name} pressed its buffer to "
                                           f"{level}%; mm:percent {' '.join(levels[-40:])}")
+                        self._bmcu_press_mm = fed
                         return _at_gears(pos, fed)
             if limit_mm is not None:
                 fed = self._load_fed_mm(cur_lane)
@@ -11869,6 +12053,11 @@ class afcBambuAMS(afcUnit):
                      else None)
         if by_odom:
             expect_mm = self.afc_bowden_length if path_known else self.ODOM_PATH_MIN_MM
+            if slot in self._bmcu_parked:
+                expect_mm = min(expect_mm, self._bmcu_parked.pop(slot))
+            elif (slot in self._bmcu_unsure
+                  and self.bmcu_unload_length):
+                expect_mm = min(expect_mm, self.bmcu_unload_length)
         self._load_overfed = None
         self._hold_odom_start(cur_lane)
         self._load_odom_at_sensor = None
@@ -12132,15 +12321,30 @@ class afcBambuAMS(afcUnit):
         else:
             grip_check: Any = self._odom_grip_check if by_odom else self._boxed_grip_check
             cause = grip_check(cur_lane, cur_extruder, mark)
+            retries = GRIP_RETRIES
+            while (cause is not None
+                   and self._bmcu_press_mm is not None):
+                # Drag pressed the buffer and the BMCU fed on: the extruder is still ahead.
+                self.logger.debug(f"{self.name}: {cur_lane.name} fed on past "
+                                  f"{self._bmcu_press_mm:.0f}mm, so drag pressed its buffer, not "
+                                  f"the extruder gears; feeding on")
+                if not self._feed_until_sensor(cur_lane, timeout, limit_mm, expect_mm,
+                                               self._bmcu_press_mm + BMCU_PRESS_AGAIN_MM):
+                    retries = 0
+                    break
+                mark = self._feed_odom_mm(cur_lane)
+                self._advance_into_extruder(cur_lane, cur_extruder)
+                cause = grip_check(cur_lane, cur_extruder, mark)
             stop_mm = self._bmcu_stop_mm
             tries = 0
             while (cause is not None
-                   and tries < GRIP_RETRIES):
+                   and tries < retries):
                 tries += 1
                 routine_info(self.logger, f"{self.name}: {cause} Backing it off "
                                           f"{GRIP_BACK_MM:.0f}mm and feeding it again "
                                           f"({tries}/{GRIP_RETRIES}).")
-                mark = self._grip_refeed(cur_lane, cur_extruder, feed_dist, timeout, gcmd)
+                mark = self._grip_refeed(cur_lane, cur_extruder, feed_dist, timeout, gcmd,
+                                         expect_mm)
                 if mark is None:
                     cause = (f"was backed off "
                              f"{GRIP_BACK_MM:.0f}mm because the extruder did "
@@ -12621,6 +12825,66 @@ class afcBambuAMS(afcUnit):
         afc.save_vars()
         return True
 
+    def _retract_with_follower(self, cur_lane: Any, cur_extruder: Any) -> None:
+        """
+        Turn the extruder back while a BMCU's assist takes the filament up, and note how its
+        odometer and buffer followed.
+
+        :param cur_lane: the lane being unloaded
+        :param cur_extruder: its extruder
+        """
+        if cur_extruder.tool_stn_unload <= 0:
+            return
+        afc = self.afc
+        slot = self._slot_of(cur_lane)
+        unit_id = mc_id_for_index(self.ams_index)
+        frame = lane_status_frame(unit_id)
+        reactor = afc.reactor
+        levels: List[str] = []
+
+        def note() -> None:
+            lanes = self._ask_bmcu(frame, lambda rx: lane_status_answer(rx, unit_id), 0.2)
+            if (lanes is not None
+                and slot is not None):
+                levels.append(f"{lanes[slot].mm}:{lanes[slot].buffer}")
+
+        note()
+        end = (reactor.monotonic()
+               + cur_extruder.tool_stn_unload / cur_extruder.tool_unload_speed)
+        afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
+                       "STN unload", wait_tool=False)
+        while reactor.monotonic() < end:
+            note()
+            reactor.pause(reactor.monotonic() + BMCU_STATUS_S)
+        afc.toolhead.wait_moves()
+        note()
+        self.logger.debug(f"{self.name}: {cur_lane.name}'s follower over the extruder's "
+                          f"{cur_extruder.tool_stn_unload:.0f}mm retract; mm:percent "
+                          f"{' '.join(levels)}")
+
+    def _start_toolhead_retract(self, cur_lane: Any, cur_extruder: Any) -> None:
+        """
+        Queue the toolhead retract that keeps the gears turning back while the unit reels.
+
+        :param cur_lane: the lane being unloaded
+        :param cur_extruder: its extruder
+        """
+        afc = self.afc
+        if cur_extruder.tool_stn_unload <= 0:
+            return
+        # move_e_pos ignores its log_string.
+        try:
+            _e0 = afc.gcode_move.last_position[3]
+        except Exception:
+            _e0 = None
+        self.logger.debug(f"{self.name}: toolhead retract issued for "
+                          f"{cur_lane.name}: {cur_extruder.tool_stn_unload:.0f}mm at "
+                          f"{cur_extruder.tool_unload_speed:.0f}mm/s from E="
+                          f"{'?' if _e0 is None else format(_e0, '.1f')} "
+                          f"(queued, overlaps the AMS reel)")
+        afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
+                       "STN unload (concurrent with AMS reel)", wait_tool=False)
+
     def unit_unload_lane(self, cur_lane: Any, cur_extruder: Any, gcmd: AFCGcmd) -> bool:
         """
         Full toolhead unload for a stepperless Bambu AMS lane.
@@ -12686,30 +12950,20 @@ class afcBambuAMS(afcUnit):
             self._clear_latched_error(cur_lane, "the toolhead retract")
 
             # 1) Drive the tip fully out of the gears before the AMS reels.
-            if cur_extruder.tool_stn_unload > 0:
+            if (bmcu
+                and pulls_home(self.fw_version, self.fw_model)):
+                self._retract_with_follower(cur_lane, cur_extruder)
+            elif cur_extruder.tool_stn_unload > 0:
                 afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
                                "STN unload", wait_tool=True)
-            if bmcu:
-                self.set_feed_assist(cur_lane, False)
-                self.stop()
             # 2) Reel while an async STN retract keeps the gears driving toward the AMS.
             retract_dist = self.afc_unload_bowden_length
             if bmcu:
                 retract_dist = (self.bmcu_unload_length
                                 or self._bmcu_pull_back_mm(retract_dist))
-            if cur_extruder.tool_stn_unload > 0:
-                # move_e_pos ignores its log_string.
-                try:
-                    _e0 = afc.gcode_move.last_position[3]
-                except Exception:
-                    _e0 = None
-                self.logger.debug(f"{self.name}: toolhead retract issued for "
-                                  f"{cur_lane.name}: {cur_extruder.tool_stn_unload:.0f}mm at "
-                                  f"{cur_extruder.tool_unload_speed:.0f}mm/s from E="
-                                  f"{'?' if _e0 is None else format(_e0, '.1f')} "
-                                  f"(queued, overlaps the AMS reel)")
-                afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
-                               "STN unload (concurrent with AMS reel)", wait_tool=False)
+            # A BMCU is asked things first, and its assist goes on taking up filament meanwhile.
+            if not bmcu:
+                self._start_toolhead_retract(cur_lane, cur_extruder)
             # Anything past this is a fault this unload provoked.
             fault0 = self._ams_fault_seq()
             tray0 = self._tray_release_seq()
@@ -12736,7 +12990,15 @@ class afcBambuAMS(afcUnit):
                                                   gcmd=gcmd)
                     return False
                 return self._finish_unload(cur_lane, gcmd)
-            home = self._pull_home(cur_lane, self.bmcu_unload_length) if bmcu else None
+
+            def extruder_back() -> None:
+                self.set_feed_assist(cur_lane, False)
+                self.stop()
+                self._start_toolhead_retract(cur_lane, cur_extruder)
+
+            self._bmcu_clear_at = None
+            home = (self._pull_home(cur_lane, self.bmcu_unload_length, extruder_back)
+                    if bmcu else None)
             if home is False:
                 afc.error.handle_lane_failure(
                     cur_lane, f"Unload failed: the BMCU did not pull {cur_lane.name} back far "
@@ -12745,8 +13007,12 @@ class afcBambuAMS(afcUnit):
                     pause=afc.function.in_print(), gcmd=gcmd)
                 return False
             if home:
+                if not self._clear_splitter(cur_lane, extruder_back, gcmd):
+                    return False
                 return self._finish_unload(cur_lane, gcmd)
             pulled = self._set_pull_back(retract_dist)
+            if bmcu:
+                extruder_back()
             # A BMCU is followed by its odometer. One that did not take the length pulls back its
             # own, so it is asked again.
             odom0 = self._feed_odom_mm(cur_lane) if bmcu else None
@@ -12868,6 +13134,9 @@ class afcBambuAMS(afcUnit):
                 return False
             # Or the unit answers "there is no tray" at ~2 Hz for ~34 s.
             self.stop()
+            if (bmcu
+                and self._bmcu_left_behind(cur_lane, gcmd)):
+                return False
             return self._finish_unload(cur_lane, gcmd)
         except Exception as e:
             afc.error.handle_lane_failure(cur_lane,
@@ -13444,11 +13713,21 @@ class afcBambuAMS(afcUnit):
             self.select_lane(lane, gcmd=gcmd)
             dist = self._eject_distance()
             # A BMCU pulls back that far or until its own lane switch clears.
-            pulled = self._set_pull_back(dist)
-            odom0 = self._feed_odom_mm(lane) if pulled else None
             fault0 = self._ams_fault_seq()
-            self.retract(lane, dist)
-            if odom0 is not None:
+            home = self._pull_home(lane)
+            pulled = odom0 = None
+            if home is None:
+                pulled = self._set_pull_back(dist)
+                odom0 = self._feed_odom_mm(lane) if self._is_bmcu() else None
+                self.retract(lane, dist)
+            if home is not None:
+                finished = home
+            elif (odom0 is not None
+                  and pulled is None):
+                # It pulls back a length of its own, so it is asked until its lane switch clears.
+                self._pull_back_in_steps(lane, dist, odom0, gcmd)
+                finished = True
+            elif odom0 is not None:
                 # It says nothing when its pull back ends.
                 self._wait_bmcu_pull_back(lane, pulled / PULL_BACK_MMPS + PULL_BACK_MARGIN_S)
                 finished = True

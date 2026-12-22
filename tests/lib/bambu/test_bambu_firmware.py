@@ -984,6 +984,13 @@ class TestAmsFirmwareNextUnread:
         assert mgr._next_unread() == (unit, bridge, 0)
         assert mgr._read == {"Bambu_AMS_1": (None, 1)}
 
+    def test_a_unit_that_did_not_answer_waits_its_turn(self):
+        unit, bridge, mgr = self._setup("uid-a")
+        mgr._take_answer(unit, bridge, 0, 3)
+        assert mgr._next_unread() is None
+        mgr.reactor.now += 30.0
+        assert mgr._next_unread() == (unit, bridge, 0)
+
     def test_an_offline_unit_forgets_its_read_and_the_next_is_asked(self):
         printer = make_printer()
         bridge = FakeBridge(online=[False, True])
@@ -1063,12 +1070,12 @@ class TestAmsFirmwareTakeAnswer:
         assert (mgr._read, unit.fw_version, unit.fw_model) == ({}, None, None)
         assert (offers.calls, printer.afc.logger.messages) == ([], [])
 
-    def test_no_answer_on_the_last_try_gives_up(self, monkeypatch):
+    def test_no_answer_on_the_last_try_is_asked_again_later(self, monkeypatch):
         printer, unit, bridge, mgr, offers = self._setup(monkeypatch)
         unit.unit_uid = "uid-a"
         mgr._take_answer(unit, bridge, 0, 3)
         assert (bridge.sent, mgr._asking) == ([], None)
-        assert mgr._read == {"Bambu_AMS_1": ("uid-a", 0)}
+        assert mgr._read == {}
         assert (unit.fw_version, unit.fw_model) == (None, None)
         assert offers.calls == []
         assert printer.afc.logger.messages == [
@@ -2089,6 +2096,17 @@ class TestLaneStatus:
         assert lane_status_answer(rx, 0) == [
             LaneStatus(True, True, False, -300), LaneStatus(True, True, False, 120),
             LaneStatus(False, True, False, 5), LaneStatus(False, False, True, 0)]
+
+    @pytest.mark.parametrize("flags,jammed", [(0x4F, True), (0x47, False)])
+    def test_it_tells_a_held_jam(self, flags, jammed):
+        lanes = lane_status_answer(lane_status_reply(0, (0, flags, 5)), 0)
+        assert lanes is not None
+        assert lanes[0].jammed is jammed
+
+    def test_it_can_clear_a_lane_first(self):
+        raw = bytes.fromhex(lane_status_frame(1, reset=2))
+        assert raw[4:9] == bytes((0x7D, 1, 1, 2, 0))
+        assert int.from_bytes(raw[9:], "little") == crc16(raw[:9])
 
     @pytest.mark.parametrize("rx", ["zz", "", lane_status_frame(0), lane_status_reply(1)])
     def test_anything_else_is_no_answer(self, rx):

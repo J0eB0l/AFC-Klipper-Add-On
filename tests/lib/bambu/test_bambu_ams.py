@@ -44,7 +44,7 @@ from afc_lib.bambu.ams import (
     prep_lane_state,
     unit_env,
 )
-from afc_lib.bambu.firmware import AmsFirmware, crc8, crc16
+from afc_lib.bambu.firmware import AmsFirmware, crc8, crc16, lane_status_frame
 from afc_lib.bambu.spoolman import BambuSpoolman
 import afc_lib.bambu.spoolman as rfid_mod
 from extras.AFC_lane import AFCLaneState
@@ -18776,6 +18776,13 @@ class TestAfcBambuAMSMaybeAutoScan:
                        "bay in (motion only, no scan/measure), then "
                        "re-engaging the loaded lane. Scan deferred.")
 
+    @pytest.mark.parametrize("present", [True, False])
+    def test_an_emptied_bay_is_no_longer_parked(self, monkeypatch, present):
+        unit = self._unit(monkeypatch, prev=True)
+        unit._bmcu_parked[0] = 1400.0
+        unit._maybe_auto_scan(0, present, slot_info(0), "callback")
+        assert unit._bmcu_parked == ({0: 1400.0} if present else {})
+
     # the insert edge
     def test_insertion_triggers_scan(self, monkeypatch):
         unit = self._unit(monkeypatch)
@@ -28985,7 +28992,10 @@ class TestAfcBambuAMSPullHome:
                 if takes:
                     br._last_raw_reply = (body + crc16(body).to_bytes(2, "little")).hex()
             elif raw[4] == 0x7D and said:
-                br._last_raw_reply = bmcu_lanes_reply(*(said.pop(0) if len(said) > 1 else said[0]))
+                # Asked before the pull back too, for a jam it holds.
+                pulls = any(f["cmd"] == "retract" for f in br.sent)
+                br._last_raw_reply = bmcu_lanes_reply(
+                    *(said.pop(0) if pulls and len(said) > 1 else said[0]))
         unit._bridge.on_send = on_send
         unit.logger.messages.clear()
         return unit, lane, sent
@@ -29004,9 +29014,29 @@ class TestAfcBambuAMSPullHome:
         unit, lane, sent = self._unit(monkeypatch, lanes)
         assert unit._pull_home(lane, park) is done
         assert sent == [park or 3000]
-        assert unit.logger.messages == [
-            ("debug", f"{unit.name}: the BMCU pulls back {park or 3000:.0f}mm"),
-            ("debug", f"{unit.name}: lane1 pulled back {mm}mm {how}")]
+        # The start is always in the trace of its odometer and buffer, a level in every four.
+        levels = [f"{at}:50" for _state, _flags, at in lanes][::4]
+        assert unit.logger.messages[0] == (
+            "debug", f"{unit.name}: the BMCU pulls back {park or 3000:.0f}mm")
+        again = [msg for msg in unit.logger.messages if "selecting it again" in msg[1]]
+        assert bool(again) is (lanes is self.IDLE)
+        kind, said = unit.logger.messages[-1]
+        assert kind == "debug"
+        assert said.startswith(f"{unit.name}: lane1 pulled back {mm}mm {how}; "
+                               f"mm:percent {levels[0]}")
+        assert len(unit.logger.messages) == 2 + len(again)
+        assert unit._bmcu_parked == ({0: 1400.0} if lanes is self.PARKED else {})
+
+    @pytest.mark.parametrize("flags,cleared", [(0x4F, True), (0x47, False)])
+    def test_a_jam_held_from_the_feed_is_cleared_first(self, monkeypatch, flags, cleared):
+        # A BMCU that holds one pulls back only 100mm.
+        unit, lane, _ = self._unit(monkeypatch, [(0, flags, 900)] + self.HOMES)
+        assert unit._pull_home(lane) is True
+        sent = [f.get("hex", f["cmd"]) for f in unit._bridge.sent]
+        before = sent[:sent.index("retract")]
+        assert before[1:-1] == ([lane_status_frame(0, reset=0), "select"] if cleared else [])
+        assert ("slot 1 holds a jam from its feed; clearing it" in str(
+            unit.logger.messages)) is cleared
 
     def test_it_gives_up_on_one_that_never_stops(self, monkeypatch):
         unit, lane, _ = self._unit(monkeypatch, self.PULLING)
@@ -29033,6 +29063,181 @@ class TestAfcBambuAMSPullHome:
             "handle_lane_failure", "Unload failed: the BMCU did not pull lane1 back far enough. "
             "Pull the filament back to the BMCU by hand, then run "
             f"{unit.get_lane_reset_command(lane, 0.0)}.")])
+
+    def test_an_unload_asks_first_and_then_turns_both_back(self, monkeypatch):
+        # An answer that is late must not leave the extruder pushing at a BMCU that holds still.
+        unit, lane, _ = self._unit(monkeypatch, self.HOMES)
+        order: List[str] = []
+        answer = unit._bridge.on_send
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            order.append(frame["cmd"] + (" off" if frame.get("on") is False else ""))
+            answer(br, frame)
+        unit._bridge.on_send = on_send
+        monkeypatch.setattr(unit, "_start_toolhead_retract",
+                            lambda *_a: order.append("extruder"))
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        at = order.index("retract")
+        assert order[at - 5:at + 1] == ["raw", "raw", "assist off", "stop", "extruder", "retract"]
+
+    @pytest.mark.parametrize("retract", [100.0, 0.0])
+    def test_the_first_retract_is_followed_and_noted(self, monkeypatch, retract):
+        unit, lane, _ = self._unit(monkeypatch, self.HOMES)
+        lane.extruder_obj.tool_stn_unload = retract
+        unit._retract_with_follower(lane, lane.extruder_obj)
+        if not retract:
+            assert unit.afc.e_moves == [] and unit.logger.messages == []
+            return
+        assert unit.afc.e_moves == [(-100.0, 25.0, "STN unload", False)]
+        (kind, said), = unit.logger.messages
+        assert kind == "debug"
+        assert said.startswith(f"{unit.name}: lane1's follower over the extruder's 100mm retract; "
+                               "mm:percent 900:50 900:50 ")
+
+    @pytest.mark.parametrize("inlet,reads,done", [
+        ("B", [True], False), ("B", [True, True, False], True), ("B", [False], True),
+        ("B", [None], True), (None, [True], True)],
+        ids=["stuck", "clears late", "clear", "no reading", "on another switch"])
+    def test_a_switch_that_still_sees_it_fails_the_unload(self, monkeypatch, inlet, reads, done):
+        # The odometer turned, but on filament the extruder held.
+        unit, lane, _ = self._unit(monkeypatch, self.HOMES)
+        seen = list(reads)
+        switch = SimpleNamespace(
+            name="Chain_1", inlet_of=lambda _unit: inlet,
+            get_status=lambda _now: {"inlets": {"B": {
+                "filament": seen.pop(0) if len(seen) > 1 else seen[0]}}})
+        monkeypatch.setitem(unit.printer._objects, "AFC_BridgeBox_switch Chain_1", switch)
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is done
+        assert unit.afc.error.messages == ([] if done else [(
+            "handle_lane_failure", "Unload failed: the BMCU pulled, but inlet B of filament "
+            "switch Chain_1 still sees lane1, so its filament did not come back that "
+            "far. Free it at the toolhead (heat, then retract), then run "
+            f"{unit.get_lane_reset_command(lane, 0.0)}.")])
+
+    @pytest.mark.parametrize("version", ["11.00.00.03", "10.40.00.00"])
+    @pytest.mark.parametrize("pin,state,done", [
+        ("PA1", True, False), ("PA1", False, True), ("virtual", True, True)],
+        ids=["stuck", "clear", "virtual hub"])
+    def test_a_hub_with_its_own_switch_does_too(self, monkeypatch, version, pin, state, done):
+        # Whichever way this BMCU's firmware pulls back.
+        unit, lane, _ = self._unit(monkeypatch, self.HOMES, version)
+        lane.hub_obj = SimpleNamespace(name="Hub_1", switch_pin=pin, state=state,
+                                       is_virtual_pin=lambda: pin == "virtual")
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is done
+        fails = [msg for _kind, msg in unit.afc.error.messages]
+        assert len(fails) == (0 if done else 1)
+        assert all("but [AFC_hub Hub_1] still sees lane1" in msg for msg in fails)
+
+    @pytest.mark.parametrize("lost", [1, 3])
+    def test_a_select_lost_on_the_bus_goes_out_again(self, monkeypatch, lost):
+        # Without it the BMCU ignores the pull back, and says it is idle.
+        unit, lane, _ = self._unit(monkeypatch, self.IDLE)
+        answer, before, said = unit._bridge.on_send, [], list(self.PARKED)
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            answer(br, frame)
+            if frame["cmd"] == "retract":
+                before.append(br.sent[-2]["cmd"])
+            elif frame["cmd"] == "raw" and len(before) > lost:
+                br._last_raw_reply = bmcu_lanes_reply(
+                    *(said.pop(0) if len(said) > 1 else said[0]))
+        unit._bridge.on_send = on_send
+        assert unit._pull_home(lane, 1400.0) is True
+        assert before[1:] == ["select"] * lost
+        assert str(unit.logger.messages).count("selecting it again") == lost
+
+    def test_a_pull_back_over_between_two_answers_is_not_sent_again(self, monkeypatch):
+        unit, lane, _ = self._unit(monkeypatch, [(0, 0x47, 900), (0, 0x47, 835)])
+        assert unit._pull_home(lane, 65.0) is True
+        assert [f["cmd"] for f in unit._bridge.sent].count("retract") == 1
+
+    @pytest.mark.parametrize("seen,past", [
+        ([True, True, False], 200), ([True], 0), ([False], 1400)],
+        ids=["clears on the way", "never clears", "no switch"])
+    def test_it_notes_how_far_past_the_splitter_it_went(self, monkeypatch, seen, past):
+        unit, lane, _ = self._unit(monkeypatch, [
+            (4, 0x47, 900), (4, 0x47, 100), (4, 0x47, -300), (0, 0x47, -500), (0, 0x47, -500)])
+        left = list(seen)
+        monkeypatch.setattr(unit, "_splitter_sees", lambda _lane: (
+            "hub" if (left.pop(0) if len(left) > 1 else left[0]) else ""))
+        assert unit._pull_home(lane, 1400.0) is True
+        assert (unit._bmcu_clear_at or unit._bmcu_ended) - unit._bmcu_ended == past
+
+    @pytest.mark.parametrize("clear_at,first,pulls,done,end", [
+        (1313.0, 1400.0, [], True, 1400.0),
+        (1370.0, 1400.0, [(35.0, False)], True, 1435.0),
+        (1450.0, 1400.0, [(65.0, True), (50.0, False)], True, 1515.0),
+        (1400.0, 1390.0, [(65.0, True)], True, 1455.0),
+        (9000.0, 1400.0, [(65.0, True)] * 4, False, 1660.0)],
+        ids=["far past already", "just past", "short of it", "near it", "stuck"])
+    def test_a_short_pull_back_goes_on_past_the_splitter(self, monkeypatch, clear_at, first,
+                                                         pulls, done, end):
+        # Like a hub's lanes: until its switch is empty, then `hub_clear_move_dis` more.
+        unit, lane, _ = self._unit(monkeypatch, self.PARKED)
+        out, made = [first], []
+
+        def note() -> None:
+            unit._bmcu_ended = -out[0]
+            if out[0] < clear_at:
+                unit._bmcu_clear_at = None
+            elif unit._bmcu_clear_at is None:
+                unit._bmcu_clear_at = -clear_at
+        unit._bmcu_parked[0] = first
+        note()
+
+        turned: List[int] = []
+
+        def pull(_lane: Any, mm: float, right_before: Any) -> bool:
+            # It is selected only once all is asked, as it feeds forward from then on.
+            assert not [f for f in unit._bridge.sent if f["cmd"] == "select"]
+            turned.clear()
+            right_before()
+            assert unit._bridge.sent.pop() == {"cmd": "select", "unit": 0, "slot": 0}
+            made.append((mm, bool(turned)))
+            out[0] += mm
+            unit._bmcu_parked[0] = mm
+            note()
+            return True
+        monkeypatch.setattr(unit, "_pull_home", pull)
+        monkeypatch.setattr(unit, "_splitter_sees",
+                            lambda _lane: "the hub" if out[0] < clear_at else "")
+        unit._bridge.sent.clear()
+        assert unit._clear_splitter(lane, lambda: turned.append(1), "callback") is done
+        assert made == pulls
+        assert unit._bmcu_parked[0] == end == out[0]
+        assert len(unit.afc.error.messages) == (0 if done else 1)
+
+    @pytest.mark.parametrize("parked,pulled", [(None, 0), (1400.0, 1)],
+                             ids=["back in its bay", "a pull that fails"])
+    def test_it_does_not_pull_on_at_no_use(self, monkeypatch, parked, pulled):
+        unit, lane, _ = self._unit(monkeypatch, self.PARKED)
+        if parked:
+            unit._bmcu_parked[0] = parked
+        pull = Recorder(result=False)
+        monkeypatch.setattr(unit, "_pull_home", pull)
+        monkeypatch.setattr(unit, "_splitter_sees", lambda _lane: "the hub")
+        assert unit._clear_splitter(lane, lambda: None, "callback") is False
+        assert len(pull.calls) == pulled
+        assert unit._bmcu_parked == ({0: parked} if parked else {})
+
+    def test_the_hub_says_how_far_past_it(self, monkeypatch):
+        unit, lane, _ = self._unit(monkeypatch, self.PARKED)
+        lane.hub_obj = SimpleNamespace(name="Hub_1", switch_pin="PA1", state=False,
+                                       is_virtual_pin=lambda: False, hub_clear_move_dis=120.0)
+        unit._bmcu_parked[0], unit._bmcu_clear_at, unit._bmcu_ended = 1400.0, 50, 0
+        pull = Recorder(result=False)
+        monkeypatch.setattr(unit, "_pull_home", pull)
+        assert unit._clear_splitter(lane, lambda: None, "callback") is True
+        assert pull.calls[0][0][1] == 70.0
+
+    @pytest.mark.parametrize("lanes,done", [(HOMES, True), (PULLED_OUT, False)])
+    def test_an_eject_goes_by_it(self, monkeypatch, lanes, done):
+        # Its odometer need not have been read yet.
+        unit, lane, sent = self._unit(monkeypatch, lanes)
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: None)
+        assert unit.eject_lane(lane, FakeGcmd()) is done
+        assert sent == [3000]
+        assert ("eject stopped on a timeout" in str(unit.logger.messages)) is not done
 
     @pytest.mark.parametrize("lanes,done", [(HOMES, True), (PULLED_OUT, False)])
     def test_a_failed_load_goes_all_the_way(self, monkeypatch, lanes, done):
@@ -29503,6 +29708,40 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert ("never held its buffer pressed" in said) is not arrived
         assert (getattr(unit, "_load_overfed", None) is None) is arrived
 
+    @pytest.mark.parametrize("expect,parked,set_mm,sure,end", [
+        (2000.0, None, 0.0, False, 1500.0), (None, None, 0.0, False, 225.0),
+        (2000.0, 1000.0, 0.0, True, 750.0), (2000.0, None, 1000.0, False, 750.0),
+        (2000.0, None, 1000.0, True, 1500.0)],
+        ids=["whole path", "path not known", "parked at a splitter",
+             "may be parked from before a restart", "in its bay"])
+    def test_a_buffer_pressed_early_on_the_way_is_not_the_gears(self, monkeypatch, expect, parked,
+                                                               set_mm, sure, end):
+        # A splitter's drag presses it from 200mm in.
+        path = {} if expect is None else {"path": expect}
+        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=2000.0, **path)
+        if expect is None:
+            unit.afc_bowden_length = bambu_mod.DEFAULT_BOWDEN_MM
+        unit.fw_version = "11.00.00.03"
+        if parked is not None:
+            unit._bmcu_parked[0] = parked
+        unit.bmcu_unload_length = set_mm
+        if sure:
+            unit._bmcu_unsure.discard(0)
+        rig_send = unit._bridge.on_send
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            raw = bytes.fromhex(frame["hex"]) if frame["cmd"] == "raw" else bytes(5)
+            if raw[4] != 0x7D:
+                rig_send(br, frame)
+                return
+            fed = unit._load_fed_mm(lane) or 0.0
+            br._last_raw_reply = bmcu_lanes_reply(1, 0x47, 0, 73 if fed > 200.0 else 50)
+        unit._bridge.on_send = on_send
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        fed_mm = unit._load_odom_at_sensor - unit._load_odom_start
+        assert end <= fed_mm < end + 100.0
+        assert unit._bmcu_parked == {}
+
     def test_a_bmcu_fed_on_past_the_grip_is_not_at_the_extruder(self, monkeypatch):
         unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1400.0)
         unit._bmcu_stop_mm = 600.0
@@ -29555,6 +29794,39 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         said = unit.afc.error.messages[0][1]
         assert "was backed off 50mm because the extruder did not take it" in said
         assert "mm into the 1500mm path" in said
+
+    @pytest.mark.parametrize("limit,loads", [(2250.0, True), (1190.0, False)])
+    def test_a_bmcu_that_feeds_on_at_a_pressed_buffer_is_not_at_the_gears(self, monkeypatch,
+                                                                         limit, loads):
+        # Drag presses its buffer from 1000mm in, and the extruder is at 1300.
+        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=9000.0, path=1300.0)
+        looks: List[float] = []
+        marks = [1000.0, 1100.0, 1300.0]
+
+        def feed(_lane: Any, _timeout: float, limit_mm: float, _expect: float,
+                 press_from: float = 0.0) -> bool:
+            looks.append(press_from)
+            at = marks[len(looks) - 1]
+            unit._bmcu_press_mm = at
+            unit._load_odom_at_sensor = at
+            unit._load_overfed = at if at > limit else None
+            return at <= limit
+        monkeypatch.setattr(unit, "_feed_until_sensor", feed)
+        monkeypatch.setattr(unit, "_odom_grip_check",
+                            lambda *_a: None if unit._bmcu_press_mm == 1300.0 else "fed on")
+        monkeypatch.setattr(unit, "_grip_refeed", lambda *_a: pytest.fail("backed off"))
+        monkeypatch.setattr(unit, "_grip_reel_back", lambda *_a: True)
+        assert unit._unit_load_lane(lane, gcmd="callback") is loads
+        assert looks == [0.0, 1100.0, 1200.0]
+        assert ("fed on past 1100mm, so drag pressed its buffer" in str(unit.logger.messages))
+
+    @pytest.mark.parametrize("fed,press", [(681.0, 600.0), (602.0, None)])
+    def test_a_grip_check_tells_drag_from_a_missed_grip(self, monkeypatch, fed, press):
+        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1400.0)
+        unit._bmcu_press_mm = 600.0
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: fed)
+        assert unit._odom_grip_check(lane, lane.extruder_obj, 600.0) is not None
+        assert unit._bmcu_press_mm == press
 
     def test_a_failed_bmcu_load_that_never_moved_only_goes_back_to_idle(self, monkeypatch):
         # It holds the lane as loaded otherwise, and feeds whatever is put in.
@@ -31819,20 +32091,20 @@ class TestAfcBambuAMSUnitUnloadLane:
     def test_the_length_goes_out_before_the_retract(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300)
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert unit._bridge.sent == [self.SELECT, self.ASSIST_ON, self.ASSIST_OFF, self.STOP,
-                                     self.PULL_BACK, self.RETRACT, self.STOP]
+        assert unit._bridge.sent == [self.SELECT, self.ASSIST_ON, self.PULL_BACK,
+                                     self.ASSIST_OFF, self.STOP, self.RETRACT, self.STOP]
         assert unit.logger.messages == [
-            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
+            ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.ISSUED, self.DEADLINE]
 
     def test_a_refused_length_is_warned_and_the_unload_goes_on(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.KEEPS_200)
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert unit._bridge.sent == self.TO_RETRACT[:4] + [self.PULL_BACK, self.RETRACT,
-                                                           self.STOP]
+        assert unit._bridge.sent == self.TO_RETRACT[:2] + [
+            self.PULL_BACK] + self.TO_RETRACT[2:] + [self.STOP]
         assert unit.logger.messages == [
-            self.ISSUED,
             ("warning", "Bambu_AMS_1: the BMCU refused a pull back of 300mm and pulls back "
                         "200mm"),
+            self.ISSUED,
             self.DEADLINE]
 
     def test_the_wait_lasts_the_bmcus_whole_pull_back(self, monkeypatch):
@@ -31844,7 +32116,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         unit.afc_unload_bowden_length = 5050.0
         unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
         assert unit.logger.messages == [
-            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 5000mm"),
+            ("debug", "Bambu_AMS_1: the BMCU pulls back 5000mm"), self.ISSUED,
             ("debug", "Bambu_AMS_1: move ended on the DEADLINE (110s) -- no signal arrived")]
 
     def test_a_unit_not_told_a_length_keeps_the_usual_ceiling(self, monkeypatch):
@@ -31866,7 +32138,7 @@ class TestAfcBambuAMSUnitUnloadLane:
             assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
             assert self.PULL_BACK in unit._bridge.sent
             # The toolhead retract line moves on with E each unload.
-            assert unit.logger.messages[1:] == [silent, self.DEADLINE]
+            assert unit.logger.messages[::2] == [silent, self.DEADLINE]
         unit._bridge.sent.clear()
         lane.tool_loaded = True
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
@@ -31887,7 +32159,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         assert raws == [self.PULL_BACK, self.PULL_BACK]
         assert unit.logger.messages == [
-            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.DEADLINE]
+            ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.ISSUED, self.DEADLINE]
         assert unit._pull_back_misses == 0
 
     def test_a_bmcu_that_took_the_length_is_waited_for_by_its_odometer(self, monkeypatch):
@@ -31896,7 +32168,7 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
         # It never moved, so the wait ended once it had not started in 10s.
         assert unit.logger.messages == [
-            self.ISSUED, ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"),
+            ("debug", "Bambu_AMS_1: the BMCU pulls back 300mm"), self.ISSUED,
             ("debug", "Bambu_AMS_1: lane1 pulled back 0mm")]
 
     @pytest.mark.parametrize("back,done", [(300.0, True), (225.0, True), (224.0, False)])
@@ -31924,8 +32196,8 @@ class TestAfcBambuAMSUnitUnloadLane:
     def test_the_v10_4_build_takes_the_length_too(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch, self.PULLS_300, version="10.40.00.01")
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
-        assert unit._bridge.sent == self.TO_RETRACT[:4] + [self.PULL_BACK, self.RETRACT,
-                                                           self.STOP]
+        assert unit._bridge.sent == self.TO_RETRACT[:2] + [
+            self.PULL_BACK] + self.TO_RETRACT[2:] + [self.STOP]
 
     def test_a_length_past_the_bmcus_range_is_sent_at_its_end(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch)
@@ -35842,16 +36114,28 @@ class TestAfcBambuAMSPullBackInSteps:
         assert unit.logger.messages == []
 
     def test_it_stops_asking_after_the_most_pull_backs(self, monkeypatch):
-        # 100mm a pull back: after 12 the unit has given 1200 of 10000mm.
-        steps = [(100.0 - 100.0 * k, -100.0 * k, -100.0 * k) for k in range(1, 13)]
+        # 100mm a pull back: after 60 the unit has given 6000 of 10000mm.
+        steps = [(100.0 - 100.0 * k, -100.0 * k, -100.0 * k) for k in range(1, 61)]
         unit, lane = self._steps(monkeypatch, steps)
-        assert unit._pull_back_in_steps(lane, 10000, 0.0, "callback") == 1200.0
-        assert unit.select_lane.calls == [((lane,), {"gcmd": "callback"})] * 11
-        assert unit.retract.calls == [((lane, 10000 - 100.0 * k), {}) for k in range(1, 12)]
+        assert unit._pull_back_in_steps(lane, 10000, 0.0, "callback") == 6000.0
+        assert unit.select_lane.calls == [((lane,), {"gcmd": "callback"})] * 59
+        assert unit.retract.calls == [((lane, 10000 - 100.0 * k), {}) for k in range(1, 60)]
         assert unit.logger.messages == [
             ("debug", f"Bambu_AMS_1: lane1 pulled back {100 * k} of 10000mm; asking the BMCU "
-                      f"for the rest (pull back {k + 1})") for k in range(1, 12)] + [
-            ("debug", "Bambu_AMS_1: lane1 pulled back 1200 of 10000mm in 12 pull back(s)")]
+                      f"for the rest (pull back {k + 1})") for k in range(1, 60)] + [
+            ("debug", "Bambu_AMS_1: lane1 pulled back 6000 of 10000mm in 60 pull back(s)")]
+
+    @pytest.mark.parametrize("version", ["10.40.00.00", "10.50.00.00"])
+    def test_an_eject_is_asked_again_until_its_lane_sensor(self, monkeypatch, version):
+        # One pull back of its own length would leave the filament in the tube.
+        unit, lane, bridge = _Bmcu._stepping(monkeypatch, [95.0] * 14 + [5.0])
+        unit.fw_version = version
+        unit.afc_unload_bowden_length = 2300.0
+        assert unit.eject_lane(lane, FakeGcmd()) is True
+        assert len([f for f in bridge.sent if f["cmd"] == "retract"]) == 15
+        assert [f for f in bridge.sent if f["cmd"] == "raw"] == []
+        assert unit.logger.messages[-1] == (
+            "debug", "Bambu_AMS_1: lane1 pulled back 1335mm, to the BMCU's own lane sensor")
 
 class TestAfcBambuAMSGcmdLaneSlot:
     def test_a_mapped_lane_gives_its_slot(self):

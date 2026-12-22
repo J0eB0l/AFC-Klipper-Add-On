@@ -49,6 +49,8 @@ FILE_NAME = re.compile(r"[\w.\-]+")
 TICK_S = 2.0
 ANSWER_S = 0.5
 READ_TRIES = 3
+#: How long after those a unit that never answered is asked again, in seconds.
+ASK_AGAIN_S = 30.0
 #: The longest the updater may hold a bridge link.
 HOLD_MAX_S = 3600
 #: How long the images found for a board are kept before the updater's folder is read again.
@@ -172,8 +174,9 @@ BMCU_FIRMWARE = (10,)
 class LaneStatus(NamedTuple):
     """
     One lane as a BMCU reports it: whether it is moving filament, whether its switches both hold
-    filament, whether staging it failed, its odometer in mm, and how far its buffer is pressed in
-    percent (50 is at rest, 100 pushed full).
+    filament, whether staging it failed, its odometer in mm, how far its buffer is pressed in
+    percent (50 is at rest, 100 pushed full), and whether it holds a jam: its buffer ran low while
+    it fed the extruder, and until that is cleared it pulls back only 100mm at a time.
     """
 
     busy: bool
@@ -181,6 +184,7 @@ class LaneStatus(NamedTuple):
     failed: bool
     mm: int
     buffer: int = 50
+    jammed: bool = False
 
 
 def pull_back_frame(unit_id: int, mm: int, home: bool = False) -> str:
@@ -225,15 +229,17 @@ def pull_back_answer(rx_hex: str, unit_id: int) -> Optional[Tuple[int, bool]]:
     return None
 
 
-def lane_status_frame(unit_id: int) -> str:
+def lane_status_frame(unit_id: int, reset: Optional[int] = None) -> str:
     """
     The frame that asks a BMCU for its lanes' status (op 7D).
 
     :param unit_id: the unit's bus id
+    :param reset: a lane to stop and clear first, 0-based, or None to only ask
     :return str: the whole frame in hex, as the bridge's raw command takes it
     """
     head = bytes((0x3D, 0xC5, 0x0B))
-    frame = head + bytes((crc8(head), LANE_STATUS_OP, unit_id & 0xFF, 0, 0xFF, 0))
+    frame = head + bytes((crc8(head), LANE_STATUS_OP, unit_id & 0xFF, int(reset is not None),
+                          0xFF if reset is None else reset, 0))
     return (frame + crc16(frame).to_bytes(2, "little")).hex()
 
 
@@ -267,7 +273,7 @@ def lane_status_answer(rx_hex: str, unit_id: int) -> Optional[List[LaneStatus]]:
                                         failed=bool(flags & 0x10),
                                         mm=int.from_bytes(f[at + 4:at + 8], "little",
                                                           signed=True),
-                                        buffer=pct))
+                                        buffer=pct, jammed=bool(flags & 0x08)))
             return lanes
     return None
 
@@ -460,6 +466,8 @@ class AmsFirmware:
         self.logger = self.afc.logger
         # Unit name -> the (uid, bus id) its version was read for.
         self._read: Dict[str, Tuple[Optional[str], int]] = {}
+        #: When each unit that did not answer is asked again.
+        self._again: Dict[str, float] = {}
         # The read waiting on an answer: (unit, bridge, bus id, tries).
         self._asking: Optional[Tuple[Any, Any, int, int]] = None
         self._timer: Any = None
@@ -531,7 +539,8 @@ class AmsFirmware:
                 self._read.pop(unit.name, None)
                 continue
             bridge, bus_id = target
-            if self._read.get(unit.name) != (unit.unit_uid, bus_id):
+            if (self._read.get(unit.name) != (unit.unit_uid, bus_id)
+                and self.reactor.monotonic() >= self._again.get(unit.name, 0.0)):
                 return unit, bridge, bus_id
         return None
 
@@ -565,10 +574,12 @@ class AmsFirmware:
             and tries < READ_TRIES):
             self._ask(unit, bridge, bus_id, tries + 1)
             return
-        self._read[unit.name] = (unit.unit_uid, bus_id)
         if got is None:
+            # A unit still starting up answers nothing, so it is asked again.
+            self._again[unit.name] = self.reactor.monotonic() + ASK_AGAIN_S
             self.logger.debug(f"{unit.name}: no answer to the firmware version query")
             return
+        self._read[unit.name] = (unit.unit_uid, bus_id)
         unit.take_firmware(*got)
         model = board_name(board_of_code(got[1])) or "unknown model"
         self.logger.debug(f"{unit.name}: {model} ({got[1]}) firmware {got[0]}")
