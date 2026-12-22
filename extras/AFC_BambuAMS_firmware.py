@@ -16,7 +16,7 @@ import re
 import shlex
 import time
 import zipfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from extras import AFC_BambuAMS_bridge as _bridge_mod
 from extras.AFC_respond import AFCprompt
@@ -158,22 +158,44 @@ PULL_BACK_MM = (20, 5000)
 PULL_BACK_FIRMWARE = (11, 0, 0, 1)
 #: The V10.4 BMCU build that takes it too.
 PULL_BACK_FIRMWARE_V10 = (10, 40, 0, 1)
+#: The first BMCU build that can end a pull back at the lane's inner switch, and that answers the
+#: lane status op.
+HOME_FIRMWARE = (11, 0, 0, 3)
+#: The short op that asks such a BMCU how its lanes are, and the length of its answer.
+LANE_STATUS_OP = 0x7D
+LANE_STATUS_LEN = 50
 #: A BMCU answers the version query as an AMS 1 (AMS08) on 10.00.00.00 or later; Bambu's own AMS 1
 #: images are 00.xx.
 BMCU_FIRMWARE = (10,)
 
 
-def pull_back_frame(unit_id: int, mm: int) -> str:
+class LaneStatus(NamedTuple):
+    """
+    One lane as a BMCU reports it: whether it is moving filament, whether its switches both hold
+    filament, whether staging it failed, its odometer in mm, and how far its buffer is pressed in
+    percent (50 is at rest, 100 pushed full).
+    """
+
+    busy: bool
+    staged: bool
+    failed: bool
+    mm: int
+    buffer: int = 50
+
+
+def pull_back_frame(unit_id: int, mm: int, home: bool = False) -> str:
     """
     The frame that sets a BMCU's pull back length (op 7C).
 
     :param unit_id: the unit's bus id
     :param mm: the length, in mm
+    :param home: end where the lane's inner switch lets go, at the most after ``mm``, and stage the
+    filament again
     :return str: the whole frame in hex, as the bridge's raw command takes it
     """
     head = bytes((0x3D, 0xC5, 0x0B))
     frame = head + bytes((crc8(head), PULL_BACK_OP, unit_id & 0xFF, mm & 0xFF, (mm >> 8) & 0xFF,
-                          0))
+                          int(home)))
     return (frame + crc16(frame).to_bytes(2, "little")).hex()
 
 
@@ -200,6 +222,53 @@ def pull_back_answer(rx_hex: str, unit_id: int) -> Optional[Tuple[int, bool]]:
             and f[5] == unit_id
             and crc16(f[:9]) == int.from_bytes(f[9:11], "little")):
             return f[6] | (f[7] << 8), f[8] == 1
+    return None
+
+
+def lane_status_frame(unit_id: int) -> str:
+    """
+    The frame that asks a BMCU for its lanes' status (op 7D).
+
+    :param unit_id: the unit's bus id
+    :return str: the whole frame in hex, as the bridge's raw command takes it
+    """
+    head = bytes((0x3D, 0xC5, 0x0B))
+    frame = head + bytes((crc8(head), LANE_STATUS_OP, unit_id & 0xFF, 0, 0xFF, 0))
+    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+
+
+def lane_status_answer(rx_hex: str, unit_id: int) -> Optional[List[LaneStatus]]:
+    """
+    A BMCU's answer to the lane status frame in a bridge capture.
+
+    :param rx_hex: the capture, in hex
+    :param unit_id: the unit asked
+    :return list: its four lanes, or None when it did not answer
+    """
+    try:
+        raw = bytes.fromhex(rx_hex)
+    except ValueError:
+        return None
+    size = LANE_STATUS_LEN
+    for i in range(len(raw) - size + 1):
+        f = raw[i:i + size]
+        if (f[0] == 0x3D
+            and f[1] & 0x87 == 0x80
+            and f[2] == size
+            and f[3] == crc8(f[:3])
+            and f[4] == LANE_STATUS_OP
+            and f[5] == unit_id
+            and crc16(f[:-2]) == int.from_bytes(f[-2:], "little")):
+            lanes = []
+            for at in range(16, 48, 8):
+                state, pct, flags, _motion = f[at:at + 4]
+                lanes.append(LaneStatus(busy=state != 0 or bool(flags & 0x20),
+                                        staged=bool(flags & 0x01),
+                                        failed=bool(flags & 0x10),
+                                        mm=int.from_bytes(f[at + 4:at + 8], "little",
+                                                          signed=True),
+                                        buffer=pct))
+            return lanes
     return None
 
 
@@ -262,6 +331,17 @@ def takes_pull_back(version: Optional[str], model: Optional[str]) -> bool:
         return False
     key = version_key(version)
     return key >= PULL_BACK_FIRMWARE or key == PULL_BACK_FIRMWARE_V10
+
+
+def pulls_home(version: Optional[str], model: Optional[str]) -> bool:
+    """
+    Whether a unit's firmware can end a pull back at the lane's own switch.
+
+    :param version: the version it answered, such as 11.00.00.03
+    :param model: the model code it answered
+    :return bool: True for a BMCU built to do it
+    """
+    return model == "AMS08" and version_key(version) >= HOME_FIRMWARE
 
 
 def updater_dir(printer: Any) -> Optional[str]:
