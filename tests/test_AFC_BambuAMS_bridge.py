@@ -13,7 +13,7 @@ import threading
 import time
 import types
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -7632,3 +7632,11 @@ class TestBambuBridgeQuietWithDebugOff:
                                        "hex": "3D00"}))
         assert bridge._nar_lg.messages == [
             ("debug", '0x---- u? {"evt":"tx","dir":"tx","us":5,"n":2,"hex":"3D00"}')]
+
+
+class TestBambuBridgeLed:
+    def test_the_led_is_handed_each_info_frame(self, bambu_bridge):
+        bambu_bridge.led = MagicMock()
+        frame = {"evt": "info", "chip": "ESP32C3", "rgb": 1}
+        bambu_bridge.handle_line(json.dumps(frame))
+        bambu_bridge.led.on_info.assert_called_once_with(bambu_bridge, frame)

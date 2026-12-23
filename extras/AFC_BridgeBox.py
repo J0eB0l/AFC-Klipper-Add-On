@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from extras.AFC_BambuAMS import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
 from extras.AFC_BambuAMS_bridge import routine_info
+from extras.AFC_utils import get_led_color
 
 #: Every option the chain master consumes.
 _MASTER_OPTIONS = frozenset({
@@ -37,6 +38,7 @@ _MASTER_OPTIONS = frozenset({
     "enroll_grace", "claim_grace", "flap_claim_grace", "flap_window",
     "afc_bowden_length", "td1_bowden_length", "dry_max_temp", "auto_vars_file",
     "state_file", "roster", "hotplug_poll", "connection", "wifi_ssid",
+    "led_bridge_ready", "led_bridge_tool_loaded",
     "wifi_password",
 })
 
@@ -577,6 +579,7 @@ class afcBridgeBox:
         self._wifi_password = (self._wifi_text(config, "wifi_password", 8, 63)
                                or "")
         self._register_wifi()
+        self.led = self._register_led(config)
         self.unit_prefix = self._resolve_unit_prefix(config)
         # Seconds a rostered unit must stay absent before its removal is recorded.
         self.removal_grace = config.getfloat("removal_grace", 120.0, minval=0.0)
@@ -4022,6 +4025,7 @@ class afcBridgeBox:
         afc = self.printer.lookup_object("AFC", None)
         if afc is not None:
             self.logger = afc.logger
+            afc.led_obj[self.name] = self.led
         for miss in getattr(self, "_unmatched_overrides", None) or []:
             self.logger.warning(f"{self.name}: [{miss}] overrides "
                                 f"nothing -- no unit and no model by that name, so its keys are "
@@ -4303,6 +4307,37 @@ class afcBridgeBox:
             usb_path=None if is_tcp else self.serial_port, addr=addr, ssid=self.wifi_ssid,
             password=self._wifi_password, give_key=self._key_over_usb if is_tcp else None)
 
+    def _register_led(self, config: Any) -> Any:
+        """
+        Register the colors of this chain's BridgeBox LED, for its bridge to send.
+
+        :param config: the master's section
+        :return BoardLed: the LED
+        """
+        import extras.AFC_BambuAMS_bridge as _bridge_mod
+        led = _bridge_mod.BoardLed(self._led_color(config, "led_bridge_ready"),
+                                   self._led_color(config, "led_bridge_tool_loaded"), self.name)
+        _bridge_mod._BOARD_LEDS[str(self.serial_port)] = led
+        return led
+
+    def _led_color(self, config: Any, option: str) -> str:
+        """
+        Read a BridgeBox LED color: R,G,B[,W] from 0 to 1 like AFC's other LEDs, or rainbow. White
+        is added to all three colors, as the LED has no white of its own.
+
+        :param config: the master's section
+        :param option: the option's name
+        :return str: RRGGBB, rainbow, or empty when it is not set
+        """
+        value = config.get(option, None)
+        if value is None:
+            return ""
+        if value.strip().lower() == "rainbow":
+            return "rainbow"
+        color = [float(part) for part in get_led_color(config, option).split(",")]
+        white = color[3] if len(color) == 4 else 0.0
+        return "".join(f"{round(min(1.0, part + white) * 255):02X}" for part in color[:3])
+
     def _key_over_usb(self, host: str, key: str) -> bool:
         """
         Give this chain's board a link key over USB. A chain on a tcp:// port never opens USB for
@@ -4502,6 +4537,7 @@ class afcBridgeBox:
             if self._tcp_key_store:
                 bridge.store_key = self.tcp_key
             _bridge_mod.attach_wifi(self.serial_port, bridge)
+            _bridge_mod.attach_led(self.serial_port, bridge)
             _bridge_mod._BRIDGES[self.serial_port] = bridge
             # A network bridge not up yet, or a board auto has not found, keeps retrying.
             bridge.start(defer_open=is_tcp
