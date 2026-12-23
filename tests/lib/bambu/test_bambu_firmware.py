@@ -27,8 +27,12 @@ from afc_lib.bambu.firmware import (
     load_catalog,
     local_images,
     manager,
+    LaneStatus,
+    lane_status_answer,
+    lane_status_frame,
     pull_back_answer,
     pull_back_frame,
+    pulls_home,
     read_json,
     takes_pull_back,
     updater_dir,
@@ -369,6 +373,9 @@ class TestPullBackFrame:
     def test_the_length_goes_lowest_byte_first(self):
         # 3D C5, 11 bytes, op 7C to unit 0: 300mm is 2C 01.
         assert pull_back_frame(0, 300) == "3dc50b677c002c01004474"
+
+    def test_home_is_the_last_byte(self):
+        assert bytes.fromhex(pull_back_frame(0, 300, home=True))[4:9] == bytes((0x7C, 0, 44, 1, 1))
 
     def test_it_names_the_unit(self):
         assert pull_back_frame(1, 1500) == "3dc50b677c01dc0500662d"
@@ -977,6 +984,13 @@ class TestAmsFirmwareNextUnread:
         assert mgr._next_unread() == (unit, bridge, 0)
         assert mgr._read == {"Bambu_AMS_1": (None, 1)}
 
+    def test_a_unit_that_did_not_answer_waits_its_turn(self):
+        unit, bridge, mgr = self._setup("uid-a")
+        mgr._take_answer(unit, bridge, 0, 3)
+        assert mgr._next_unread() is None
+        mgr.reactor.now += 30.0
+        assert mgr._next_unread() == (unit, bridge, 0)
+
     def test_an_offline_unit_forgets_its_read_and_the_next_is_asked(self):
         printer = make_printer()
         bridge = FakeBridge(online=[False, True])
@@ -1056,12 +1070,12 @@ class TestAmsFirmwareTakeAnswer:
         assert (mgr._read, unit.fw_version, unit.fw_model) == ({}, None, None)
         assert (offers.calls, printer.afc.logger.messages) == ([], [])
 
-    def test_no_answer_on_the_last_try_gives_up(self, monkeypatch):
+    def test_no_answer_on_the_last_try_is_asked_again_later(self, monkeypatch):
         printer, unit, bridge, mgr, offers = self._setup(monkeypatch)
         unit.unit_uid = "uid-a"
         mgr._take_answer(unit, bridge, 0, 3)
         assert (bridge.sent, mgr._asking) == ([], None)
-        assert mgr._read == {"Bambu_AMS_1": ("uid-a", 0)}
+        assert mgr._read == {}
         assert (unit.fw_version, unit.fw_model) == (None, None)
         assert offers.calls == []
         assert printer.afc.logger.messages == [
@@ -2047,3 +2061,53 @@ class TestAmsFirmwareGetStatus:
         assert mgr.get_status(100.0) == {"updater": True, "running": False, "waiting": "",
                                          "result": self.NO_RESULT,
                                          "units": self._units(self.NEWER)}
+
+
+class TestPullsHome:
+    @pytest.mark.parametrize("version, model, home", [
+        ("11.00.00.03", "AMS08", True), ("11.00.00.02", "AMS08", False),
+        ("10.40.00.01", "AMS08", False), ("11.00.00.03", "N3F05", False), (None, None, False)])
+    def test_a_bmcu_built_to_do_it(self, version, model, home):
+        assert pulls_home(version, model) is home
+
+
+def lane_status_reply(unit_id: int, *lanes: Tuple[int, int, int]) -> str:
+    """
+    :param unit_id: the unit answering
+    :param lanes: state, flags and odometer (mm) of each lane, the rest idle and empty
+    :return str: a BMCU's answer to the lane status frame, in hex
+    """
+    head = bytes((0x3D, 0xC0, 50))
+    body = head + bytes((ref_crc8(head), 0x7D, unit_id, 0, 1, 1, 0xFF, 0xFF, 0x0F, 0x0F, 0, 0, 0))
+    for state, flags, mm in list(lanes) + [(0, 0, 0)] * (4 - len(lanes)):
+        body += bytes((state, 50, flags, 0)) + mm.to_bytes(4, "little", signed=True)
+    return (body + ref_crc16(body).to_bytes(2, "little")).hex()
+
+
+class TestLaneStatus:
+    def test_the_frame_asks_for_every_lane(self):
+        raw = bytes.fromhex(lane_status_frame(1))
+        assert raw[4:9] == bytes((0x7D, 1, 0, 0xFF, 0))
+        assert int.from_bytes(raw[9:11], "little") == ref_crc16(raw[:9])
+
+    def test_the_lanes_are_read_behind_the_echo(self):
+        rx = lane_status_frame(0) + lane_status_reply(0, (4, 0x47, -300), (0, 0x67, 120),
+                                                      (0, 0x47, 5), (0, 0x16, 0))
+        assert lane_status_answer(rx, 0) == [
+            LaneStatus(True, True, False, -300), LaneStatus(True, True, False, 120),
+            LaneStatus(False, True, False, 5), LaneStatus(False, False, True, 0)]
+
+    @pytest.mark.parametrize("flags,jammed", [(0x4F, True), (0x47, False)])
+    def test_it_tells_a_held_jam(self, flags, jammed):
+        lanes = lane_status_answer(lane_status_reply(0, (0, flags, 5)), 0)
+        assert lanes is not None
+        assert lanes[0].jammed is jammed
+
+    def test_it_can_clear_a_lane_first(self):
+        raw = bytes.fromhex(lane_status_frame(1, reset=2))
+        assert raw[4:9] == bytes((0x7D, 1, 1, 2, 0))
+        assert int.from_bytes(raw[9:], "little") == crc16(raw[:9])
+
+    @pytest.mark.parametrize("rx", ["zz", "", lane_status_frame(0), lane_status_reply(1)])
+    def test_anything_else_is_no_answer(self, rx):
+        assert lane_status_answer(rx, 0) is None
