@@ -1506,6 +1506,13 @@ class TestAmsFirmwareStatusLine:
         assert self._line(tmp_path, "02.10.00.31", "N3S05", images, model="ht",
                           name="Bambu_AMS_HT_1") == "Bambu_AMS_HT_1: AMS HT, firmware 02.10.00.31"
 
+    def test_a_bmcu_with_a_set_pull_back_shows_it(self):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer)
+        unit.fw_version, unit.fw_model, unit._bmcu_set_pull = "10.50.00.00", "AMS08", 96.0
+        assert manager_of(printer)._status_line(None, unit) == (
+            "Bambu_AMS_1: AMS 1, firmware 10.50.00.00, pulls back 96mm on an unload")
+
     def test_a_code_of_no_known_model_reads_as_an_ams(self, tmp_path):
         # As on the versions page; an AMS 1 has no one board to fall back on.
         assert self._line(tmp_path, "01.02.03.04", "XYZ01", model="ams1") == \

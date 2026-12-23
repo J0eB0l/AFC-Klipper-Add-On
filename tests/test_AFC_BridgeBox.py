@@ -25239,6 +25239,16 @@ class TestAfcBridgeBoxApplyLearned:
         assert _p3_log(m) == [("debug", "chain1: Alpha takes the afc_bowden_length 1500mm "
                                         "that UID AAAA learned.")]
 
+    def test_a_bmcus_pull_back_is_saved_by_uid_and_handed_back(self, tmp_path):
+        m = self._master(tmp_path, {"afc_bowden_length": "1500"})
+        m.save_pull_back(types.SimpleNamespace(unit_uid=A.lower()), 96.0)
+        m.save_pull_back(types.SimpleNamespace(unit_uid=None), 200.0)
+        obj, got = self._unit()
+        m._apply_learned(obj, A, "boxed")
+        assert got == [{"afc_bowden_length": 1500.0, "bmcu_pull_back": 96.0}]
+        # Not an option, so it never reaches the unit's section.
+        assert m._learned_for(A) == {"afc_bowden_length": "1500"}
+
     def test_nothing_learned_or_set_says_nothing(self, tmp_path):
         m = self._master(tmp_path, {})
         obj, got = self._unit()
