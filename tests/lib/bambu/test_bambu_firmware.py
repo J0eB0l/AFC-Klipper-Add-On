@@ -34,6 +34,8 @@ from afc_lib.bambu.firmware import (
     pull_back_frame,
     pulls_home,
     read_json,
+    stage_answer,
+    stage_frame,
     takes_pull_back,
     updater_dir,
     version_answer,
@@ -375,7 +377,7 @@ class TestPullBackFrame:
         assert pull_back_frame(0, 300) == "3dc50b677c002c01004474"
 
     def test_home_is_the_last_byte(self):
-        assert bytes.fromhex(pull_back_frame(0, 300, home=True))[4:9] == bytes((0x7C, 0, 44, 1, 1))
+        assert bytes.fromhex(pull_back_frame(0, 300, home=2))[4:9] == bytes((0x7C, 0, 44, 1, 2))
 
     def test_it_names_the_unit(self):
         assert pull_back_frame(1, 1500) == "3dc50b677c01dc0500662d"
@@ -2065,10 +2067,40 @@ class TestAmsFirmwareGetStatus:
 
 class TestPullsHome:
     @pytest.mark.parametrize("version, model, home", [
-        ("11.00.00.03", "AMS08", True), ("11.00.00.02", "AMS08", False),
-        ("10.40.00.01", "AMS08", False), ("11.00.00.03", "N3F05", False), (None, None, False)])
+        ("11.00.00.04", "AMS08", True), ("11.00.00.03", "AMS08", False),
+        ("10.40.00.01", "AMS08", False), ("11.00.00.04", "N3F05", False), (None, None, False)])
     def test_a_bmcu_built_to_do_it(self, version, model, home):
         assert pulls_home(version, model) is home
+
+
+def stage_reply(unit_id: int, slot: int, mm: int) -> str:
+    """
+    :param unit_id: the unit answering
+    :param slot: the lane it answers for
+    :param mm: the length it stages it to
+    :return str: a BMCU's answer to the stage frame, in hex
+    """
+    head = bytes((0x3D, 0xC0, 0x0B))
+    body = head + bytes((ref_crc8(head), 0x7E, unit_id, slot, mm & 0xFF, mm >> 8))
+    return (body + ref_crc16(body).to_bytes(2, "little")).hex()
+
+
+class TestStageFrame:
+    def test_it_carries_the_lane_and_the_length(self):
+        raw = bytes.fromhex(stage_frame(1, 2, 1040))
+        assert raw[:3] == bytes((0x3D, 0xC5, 11)) and raw[3] == ref_crc8(raw[:3])
+        assert raw[4:9] == bytes((0x7E, 1, 2, 0x10, 0x04))
+        assert int.from_bytes(raw[9:], "little") == ref_crc16(raw[:9])
+
+    def test_the_answer_behind_the_echo_is_read(self):
+        assert stage_answer(stage_frame(0, 2, 1040) + stage_reply(0, 2, 1040), 0, 2) == 1040
+
+    @pytest.mark.parametrize("rx", [
+        "zz", "", stage_frame(0, 2, 1040), stage_reply(1, 2, 1040), stage_reply(0, 1, 1040),
+        stage_reply(0, 2, 1040)[:-2] + "00"],
+        ids=["not hex", "nothing", "echo", "other unit", "other lane", "bad crc"])
+    def test_anything_else_is_no_answer(self, rx):
+        assert stage_answer(rx, 0, 2) is None
 
 
 def lane_status_reply(unit_id: int, *lanes: Tuple[int, int, int]) -> str:
@@ -2094,7 +2126,7 @@ class TestLaneStatus:
         rx = lane_status_frame(0) + lane_status_reply(0, (4, 0x47, -300), (0, 0x67, 120),
                                                       (0, 0x47, 5), (0, 0x16, 0))
         assert lane_status_answer(rx, 0) == [
-            LaneStatus(True, True, False, -300), LaneStatus(True, True, False, 120),
+            LaneStatus(True, True, False, -300), LaneStatus(True, True, False, 120, staging=True),
             LaneStatus(False, True, False, 5), LaneStatus(False, False, True, 0)]
 
     @pytest.mark.parametrize("flags,jammed", [(0x4F, True), (0x47, False)])
@@ -2102,6 +2134,11 @@ class TestLaneStatus:
         lanes = lane_status_answer(lane_status_reply(0, (0, flags, 5)), 0)
         assert lanes is not None
         assert lanes[0].jammed is jammed
+
+    @pytest.mark.parametrize("flags,staging", [(0x67, True), (0x47, False)])
+    def test_it_tells_when_it_stages(self, flags, staging):
+        lanes = lane_status_answer(lane_status_reply(0, (0, flags, 0)), 0)
+        assert lanes[0].staging is staging
 
     def test_it_can_clear_a_lane_first(self):
         raw = bytes.fromhex(lane_status_frame(1, reset=2))

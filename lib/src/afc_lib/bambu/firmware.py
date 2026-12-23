@@ -160,12 +160,19 @@ PULL_BACK_MM = (20, 5000)
 PULL_BACK_FIRMWARE = (11, 0, 0, 1)
 #: The V10.4 BMCU build that takes it too.
 PULL_BACK_FIRMWARE_V10 = (10, 40, 0, 1)
-#: The first BMCU build that can end a pull back at the lane's inner switch, and that answers the
-#: lane status op.
-HOME_FIRMWARE = (11, 0, 0, 3)
+#: The first BMCU build that can end a pull back at the lane's inner switch, answers the lane status
+#: op, and is told how far to stage a lane.
+HOME_FIRMWARE = (11, 0, 0, 4)
 #: The short op that asks such a BMCU how its lanes are, and the length of its answer.
 LANE_STATUS_OP = 0x7D
 LANE_STATUS_LEN = 50
+#: The short op that sets how far such a BMCU stages a lane past its inner switch on an insert, and
+#: the lengths it takes, in mm. It stages the first of them until it is told, and after a power off.
+STAGE_OP = 0x7E
+STAGE_MM = (120, 5000)
+#: What a pull back ends at: its length, or the inner switch, with the filament staged again as far
+#: as an insert or only by the first of STAGE_MM, to be taken out.
+PULL_LENGTH, PULL_HOME, PULL_OUT = 0, 1, 2
 #: A BMCU answers the version query as an AMS 1 (AMS08) on 10.00.00.00 or later; Bambu's own AMS 1
 #: images are 00.xx.
 BMCU_FIRMWARE = (10,)
@@ -175,8 +182,9 @@ class LaneStatus(NamedTuple):
     """
     One lane as a BMCU reports it: whether it is moving filament, whether its switches both hold
     filament, whether staging it failed, its odometer in mm, how far its buffer is pressed in
-    percent (50 is at rest, 100 pushed full), and whether it holds a jam: its buffer ran low while
-    it fed the extruder, and until that is cleared it pulls back only 100mm at a time.
+    percent (50 is at rest, 100 pushed full), whether it holds a jam: its buffer ran low while
+    it fed the extruder, and until that is cleared it pulls back only 100mm at a time, and whether
+    it is staging the filament.
     """
 
     busy: bool
@@ -185,21 +193,22 @@ class LaneStatus(NamedTuple):
     mm: int
     buffer: int = 50
     jammed: bool = False
+    staging: bool = False
 
 
-def pull_back_frame(unit_id: int, mm: int, home: bool = False) -> str:
+def pull_back_frame(unit_id: int, mm: int, home: int = PULL_LENGTH) -> str:
     """
     The frame that sets a BMCU's pull back length (op 7C).
 
     :param unit_id: the unit's bus id
     :param mm: the length, in mm
-    :param home: end where the lane's inner switch lets go, at the most after ``mm``, and stage the
-    filament again
+    :param home: PULL_HOME or PULL_OUT to end where the lane's inner switch lets go, at the most
+    after ``mm``, and stage the filament again
     :return str: the whole frame in hex, as the bridge's raw command takes it
     """
     head = bytes((0x3D, 0xC5, 0x0B))
     frame = head + bytes((crc8(head), PULL_BACK_OP, unit_id & 0xFF, mm & 0xFF, (mm >> 8) & 0xFF,
-                          int(home)))
+                          home))
     return (frame + crc16(frame).to_bytes(2, "little")).hex()
 
 
@@ -226,6 +235,45 @@ def pull_back_answer(rx_hex: str, unit_id: int) -> Optional[Tuple[int, bool]]:
             and f[5] == unit_id
             and crc16(f[:9]) == int.from_bytes(f[9:11], "little")):
             return f[6] | (f[7] << 8), f[8] == 1
+    return None
+
+
+def stage_frame(unit_id: int, slot: int, mm: int) -> str:
+    """
+    The frame that sets how far a BMCU stages a lane past its inner switch (op 7E).
+
+    :param unit_id: the unit's bus id
+    :param slot: the lane, 0-based
+    :param mm: the length, in mm
+    :return str: the whole frame in hex, as the bridge's raw command takes it
+    """
+    head = bytes((0x3D, 0xC5, 0x0B))
+    frame = head + bytes((crc8(head), STAGE_OP, unit_id & 0xFF, slot, mm & 0xFF, (mm >> 8) & 0xFF))
+    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+
+
+def stage_answer(rx_hex: str, unit_id: int, slot: int) -> Optional[int]:
+    """
+    A BMCU's answer to the stage frame in a bridge capture.
+
+    :param rx_hex: the capture, in hex
+    :param unit_id: the unit asked
+    :param slot: the lane asked about, 0-based
+    :return int: how far it stages the lane now, in mm, or None when it did not answer
+    """
+    try:
+        raw = bytes.fromhex(rx_hex)
+    except ValueError:
+        return None
+    for i in range(len(raw) - 10):
+        f = raw[i:i + 11]
+        if (f[0] == 0x3D
+            and f[1] & 0x87 == 0x80
+            and f[2] == 11
+            and f[3] == crc8(f[:3])
+            and f[4:7] == bytes((STAGE_OP, unit_id, slot))
+            and crc16(f[:9]) == int.from_bytes(f[9:11], "little")):
+            return f[7] | (f[8] << 8)
     return None
 
 
@@ -273,7 +321,8 @@ def lane_status_answer(rx_hex: str, unit_id: int) -> Optional[List[LaneStatus]]:
                                         failed=bool(flags & 0x10),
                                         mm=int.from_bytes(f[at + 4:at + 8], "little",
                                                           signed=True),
-                                        buffer=pct, jammed=bool(flags & 0x08)))
+                                        buffer=pct, jammed=bool(flags & 0x08),
+                                        staging=bool(flags & 0x20)))
             return lanes
     return None
 
@@ -341,9 +390,10 @@ def takes_pull_back(version: Optional[str], model: Optional[str]) -> bool:
 
 def pulls_home(version: Optional[str], model: Optional[str]) -> bool:
     """
-    Whether a unit's firmware can end a pull back at the lane's own switch.
+    Whether a unit's firmware can end a pull back at the lane's own switch, and stages a lane as far
+    as it is told.
 
-    :param version: the version it answered, such as 11.00.00.03
+    :param version: the version it answered, such as 11.00.00.04
     :param model: the model code it answered
     :return bool: True for a BMCU built to do it
     """
