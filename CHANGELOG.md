@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12-09-2026]
+### Added
+- `finish_tail_on_runout`, `tail_size` and `purge_tail` options, set in `[AFC]` or per unit.
+  With `finish_tail_on_runout: True` the print uses up the tail of an empty spool before
+  changing to the runout lane or pausing. It pauses right away when there is no usable
+  toolhead sensor and the tail length is unknown.
+
 ## [12-05-2026]
 ### Fixed
 - Fixed breaking change from klipper(f7e0207c4)
