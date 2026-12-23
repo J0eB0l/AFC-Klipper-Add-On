@@ -31517,6 +31517,18 @@ class TestAfcBambuAMSBmcu:
         assert unit._bridge.sent == []
         assert unit.logger.messages == []
 
+    @pytest.mark.parametrize("version, material", [
+        (None, ""), ("11.00.00.01", ""), ("00.00.06.49", "PETG")])
+    def test_a_bmcu_uid_drops_the_spool_until_the_version_is_read(self, monkeypatch, version,
+                                                                  material):
+        unit = self._built(monkeypatch)
+        unit.unit_uid = "0EA000000000000000000001"
+        if version:
+            unit.take_firmware(version, "AMS08")
+        unit._read_slots({"slots": [{"unit": 0, "i": 3, "present": True,
+                                     "material": "PETG"}]})
+        assert (unit._slots[3]["material"] or "") == material
+
     def test_a_unit_read_after_a_bmcu_gets_them_back(self, monkeypatch):
         unit = self._built(monkeypatch)
         unit.take_firmware(*self.BMCU)

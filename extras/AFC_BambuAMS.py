@@ -177,6 +177,7 @@ from extras.AFC_BambuAMS_firmware import (  # noqa: E402
     crc8,
     crc16,
     is_bmcu,
+    is_bmcu_uid,
     LaneStatus,
     lane_status_answer,
     lane_status_frame,
@@ -2608,11 +2609,15 @@ class afcBambuAMS(afcUnit):
 
     def _is_bmcu(self) -> bool:
         """
-        Whether this unit answered the version query as a BMCU.
+        Whether this unit is a BMCU: by its answer to the version query, or by its UID until it
+        answers, so its bays are never read as a printer's AMS.
 
         :return bool: True for a BMCU
         """
-        return is_bmcu(getattr(self, "fw_version", None), getattr(self, "fw_model", None))
+        version = getattr(self, "fw_version", None)
+        if version is None:
+            return is_bmcu_uid(getattr(self, "unit_uid", None))
+        return is_bmcu(version, getattr(self, "fw_model", None))
 
     def firmware_target(self) -> Optional[Tuple[Any, int]]:
         """

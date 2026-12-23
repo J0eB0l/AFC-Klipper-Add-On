@@ -22,6 +22,7 @@ from extras.AFC_BambuAMS_firmware import (
     bus_frames,
     choices_for,
     is_bmcu,
+    is_bmcu_uid,
     crc16,
     crc8,
     load_catalog,
@@ -355,6 +356,16 @@ class TestIsBmcu:
         (None, None, False)])
     def test_an_ams_1_answer_from_10_on_is_a_bmcu(self, version, model, bmcu):
         assert is_bmcu(version, model) is bmcu
+
+
+class TestIsBmcuUid:
+    @pytest.mark.parametrize("uid, bmcu", [
+        ("0EA000000000000000000001", True), ("0EA300000000000000000001", True),
+        ("0EA800000000000000000001", False), ("AAAA00000000000000000001", False),
+        ("", False), (None, False),
+    ])
+    def test_0ea_and_a_bus_number_is_a_bmcu(self, uid, bmcu):
+        assert is_bmcu_uid(uid) is bmcu
 
 
 class TestPullBackFrame:
