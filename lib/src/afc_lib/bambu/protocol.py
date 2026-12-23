@@ -644,6 +644,8 @@ _WIFI_LINKS: Dict[str, "WifiLink"] = {}
 
 _WIFI_LINK_UP = 3
 
+_BOARD_LEDS: Dict[str, "BoardLed"] = {}
+
 _AUTO_FINDERS: Dict[str, Callable[[bool], Optional[str]]] = {}
 
 BRIDGE_USB_GLOBS = (
@@ -1084,6 +1086,82 @@ def attach_wifi(serial_port: Optional[str], bridge: "BambuBridge") -> None:
         bridge.use_wifi(link)
 
 
+class BoardLed:
+    def __init__(self, ready: str, loaded: str, name: str) -> None:
+        """
+        The colors of a BridgeBox's status LED, sent to the board each time it introduces itself. It
+        takes part in TURN_OFF_AFC_LED and TURN_ON_AFC_LED like an AFC_led.
+
+        :param ready: the color with units on the bus and none loaded: RRGGBB, rainbow, or empty for
+        the board's own
+        :param loaded: the color with a lane loaded to the toolhead, likewise
+        :param name: the chain, for messages
+        """
+        self.ready = ready
+        self.loaded = loaded
+        self.name = name
+        self.lit = True
+        self._bridge: Optional["BambuBridge"] = None
+        self._said = False
+
+    def on_info(self, bridge: "BambuBridge", info: Dict[str, Any]) -> None:
+        """
+        A board introduced itself: send it the colors when its LED has any to set.
+
+        :param bridge: the link it is on
+        :param info: its `info` frame
+        """
+        if not info.get("rgb"):
+            self._bridge = None
+            if ((self.ready or self.loaded)
+                and not self._said):
+                self._said = True
+                bridge.logger.info(f"{self.name}: led_bridge_ready and led_bridge_tool_loaded "
+                                   f"are not used: this BridgeBox's LED has no colors to set, "
+                                   f"or its firmware is too old to")
+            return
+        self._bridge = bridge
+        self._send()
+
+    def _send(self) -> None:
+        """
+        Send the colors, or black for both while the AFC LEDs are off.
+        """
+        if self._bridge is None:
+            return
+        cmd = {"cmd": "led"}
+        for state, color in (("ready", self.ready), ("loaded", self.loaded)):
+            if not self.lit:
+                color = "000000"
+            if color:
+                cmd[state] = color
+        self._bridge.send(cmd)
+
+    def turn_off_leds(self) -> None:
+        """
+        Turn the LED off while the BridgeBox works normally. Its fault and setup colors still show.
+        """
+        self.lit = False
+        self._send()
+
+    def turn_on_leds(self) -> None:
+        """
+        Give the LED its colors back.
+        """
+        self.lit = True
+        self._send()
+
+
+def attach_led(serial_port: Optional[str], bridge: "BambuBridge") -> None:
+    """
+    Give a bridge the LED colors set for its port, when there are any.
+
+    :param serial_port: the bridge's configured port
+    :param bridge: the bridge
+    """
+    bridge.led = _BOARD_LEDS.get(str(serial_port))
+
+
 class BambuBridge:
     NARRATION_CONSOLE_MAX_PER_S = 12
     RAW_NARRATION_CONSOLE = False
@@ -1104,6 +1182,7 @@ class BambuBridge:
         self.logger = logger
         self.store_key: Optional[str] = None
         self.wifi: Optional[WifiLink] = None
+        self.led: Optional[BoardLed] = None
         self.name = "bridge"
         self._unit_names: Dict[int, str] = {}
         self._listeners: List[Callable[[dict], None]] = []
@@ -2791,6 +2870,8 @@ class BambuBridge:
                 self._info = dict(obj)
             self.logger.debug(f"BridgeBox: info REPLY chip={obj.get('chip')} "
                               f"fw={obj.get('fw')} up={obj.get('up')}")
+            if self.led is not None:
+                self.led.on_info(self, obj)
             try:
                 up = obj.get("up")
                 up = None if up is None else int(up)

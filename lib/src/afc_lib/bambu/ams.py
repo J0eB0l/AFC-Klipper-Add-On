@@ -4678,6 +4678,7 @@ class afcBambuAMS(afcUnit):
             if self._tcp_key_store:
                 bridge.store_key = self.tcp_key
             _bridge_mod.attach_wifi(self.serial_port, bridge)
+            _bridge_mod.attach_led(self.serial_port, bridge)
             # One narration file per master: boxed units on different buses all narrate as 0x0700.
             try:
                 import os

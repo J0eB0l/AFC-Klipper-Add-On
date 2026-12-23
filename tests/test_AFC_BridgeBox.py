@@ -11,6 +11,7 @@ import sys
 import tempfile
 import types
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -1990,6 +1991,7 @@ class TestAfcBridgeBoxInit:
             :param logger: the logger AFC hands its units
             """
             self.logger = logger
+            self.led_obj: Dict[str, Any] = {}
 
     @staticmethod
     def _refuse_serial(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -25596,3 +25598,60 @@ class TestAfcBridgeBoxLearnedFor:
         m = _bbx_restart(tmp_path)
         assert m._learned_for(" ") == {}
         assert m._learned_for(B) == {}
+
+
+class TestAfcBridgeBoxLed:
+    """The colors of a C3 BridgeBox's LED: the options, and what the board is sent."""
+
+    RGB = {"evt": "info", "chip": "ESP32C3", "rgb": 1}
+
+    @staticmethod
+    def _bridge(master: afcBridgeBox) -> Any:
+        """A bridge as attach_led leaves it, keeping what it is sent."""
+        from afc_lib.bambu.protocol import attach_led
+        bridge = types.SimpleNamespace(sent=[], logger=MagicMock())
+        bridge.send = bridge.sent.append
+        attach_led(master.serial_port, bridge)
+        return bridge
+
+    def test_colors_and_rainbow_are_sent_when_the_board_answers(self, tmp_path):
+        m = _bbx_boot(tmp_path, led_bridge_ready="1,0.5,0", led_bridge_tool_loaded=" Rainbow")
+        bridge = self._bridge(m)
+        bridge.led.on_info(bridge, self.RGB)
+        assert bridge.sent == [{"cmd": "led", "ready": "FF8000", "loaded": "rainbow"}]
+
+    def test_white_goes_to_all_three_colors(self, tmp_path):
+        m = _bbx_boot(tmp_path, led_bridge_ready="0.5,0,0,0.6")
+        assert m.led.ready == "FF9999"
+
+    def test_unset_leaves_the_board_its_own_colors(self, tmp_path):
+        bridge = self._bridge(_bbx_boot(tmp_path))
+        bridge.led.on_info(bridge, self.RGB)
+        assert bridge.sent == [{"cmd": "led"}]
+
+    @pytest.mark.parametrize("value", ["purple", "1,2,0", "1,0"])
+    def test_a_bad_color_stops_the_start(self, tmp_path, value):
+        with pytest.raises(Exception, match="led_bridge_ready.*invalid LED color"):
+            _bbx_boot(tmp_path, led_bridge_ready=value)
+
+    def test_the_options_do_not_reach_the_units(self, tmp_path):
+        m = _bbx_boot(tmp_path, led_bridge_ready="rainbow")
+        assert "led_bridge_ready" not in m._chain_defaults
+
+    def test_a_board_with_no_colors_is_sent_nothing_and_said_once(self, tmp_path):
+        bridge = self._bridge(_bbx_boot(tmp_path, led_bridge_ready="rainbow"))
+        for _ in range(2):
+            bridge.led.on_info(bridge, {"evt": "info", "chip": "ESP32S3"})
+        assert bridge.sent == []
+        bridge.logger.info.assert_called_once()
+
+    def test_the_afc_led_commands_turn_it_off_and_on(self, tmp_path):
+        m = _bbx_boot(tmp_path, led_bridge_ready="0,0,1")
+        m._scout_ready()
+        led = m.printer.lookup_object("AFC").led_obj[m.name]
+        led.turn_off_leds()
+        bridge = self._bridge(m)
+        led.on_info(bridge, self.RGB)
+        led.turn_on_leds()
+        assert bridge.sent == [{"cmd": "led", "ready": "000000", "loaded": "000000"},
+                               {"cmd": "led", "ready": "0000FF"}]
