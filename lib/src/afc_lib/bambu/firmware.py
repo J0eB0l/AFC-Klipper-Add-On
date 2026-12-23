@@ -374,6 +374,16 @@ def is_bmcu(version: Optional[str], model: Optional[str]) -> bool:
             and version_key(version) >= BMCU_FIRMWARE)
 
 
+def is_bmcu_uid(uid: Optional[str]) -> bool:
+    """
+    Whether a unit's UID is one a BMCU makes up: 0EA and the number it takes on the bus.
+
+    :param uid: the unit's 24-hex UID
+    :return bool: True for a BMCU's
+    """
+    return re.match(r"0EA[0-7]", uid or "") is not None
+
+
 def takes_pull_back(version: Optional[str], model: Optional[str]) -> bool:
     """
     Whether a unit's firmware takes its pull back length from the host (op 7C).
