@@ -4356,6 +4356,18 @@ class afcBridgeBox:
                                 f"{unit_name}: {ex}")
             return False
 
+    def save_pull_back(self, unit: Any, mm: float) -> None:
+        """
+        Save how far a BMCU with a set pull back pulls back, with what its uid learned. It is not
+        an option, so it stays out of the unit's section.
+
+        :param unit: the unit
+        :param mm: the length in mm
+        """
+        uid = _norm_uid(unit.unit_uid)
+        if uid:
+            self._state_set({self._learned_section(uid): {"bmcu_pull_back": mm}})
+
     def _unlisted_floaters(self, before: Dict[str, str]) -> Dict[str, List[str]]:
         """
         The units roster: leaves out that ran on its spare bays: each uid the recorded roster lists
@@ -7443,6 +7455,9 @@ class afcBridgeBox:
                         mm = f"{val:.1f}".rstrip("0").rstrip(".")
                         used.append(f"{key} {mm}mm")
                     break
+        pull_back = _learned_length(self._state_get(self._learned_section(uid), "bmcu_pull_back"))
+        if pull_back is not None:
+            values["bmcu_pull_back"] = pull_back
         try:
             apply(values)
         except Exception as e:
