@@ -1000,6 +1000,8 @@ BMCU_PULLED_MM = 5
 BMCU_STATUS_S = 0.25
 #: How long after a BMCU did not answer how far to stage a lane it is told again.
 BMCU_TELL_AGAIN_S = 10.0
+#: A BMCU's set pull back is taken as changed when one differs from it by more than this, in mm.
+BMCU_SET_PULL_SAME_MM = 20.0
 #: The least of the length it was asked that counts as unloaded, where no sensor can say so.
 BMCU_PULL_SHARE = 0.75
 #: The bridge keeps its last odometer reading once one reaches 10 km. A BMCU's odometer counts from
@@ -4583,12 +4585,14 @@ class afcBambuAMS(afcUnit):
         """
         Take the bowden lengths the master resolved for the UID just claimed.
 
-        :param values: afc_bowden_length and afc_unload_bowden_length in mm; either may be missing
+        :param values: afc_bowden_length, afc_unload_bowden_length and bmcu_pull_back in mm; any
+        may be missing
         """
         self.afc_bowden_length = (values.get("afc_bowden_length")
                                   or DEFAULT_BOWDEN_MM)
         self.afc_unload_bowden_length = (
             values.get("afc_unload_bowden_length") or self.afc_bowden_length)
+        self._bmcu_set_pull = values.get("bmcu_pull_back")
         self._path_adopted = False
         self._load_odom_start = self._load_odom_at_sensor = None
         self._path_wait_load = True
@@ -8680,6 +8684,7 @@ class afcBambuAMS(afcUnit):
         status.update(self._bridge_identity())
         status["fw_version"] = self.fw_version
         status["fw_model"] = self.fw_model
+        status["pull_back_mm"] = self.set_pull_back_mm()
         status["bridge_held"] = self._bridge_call("held") is True
         # Surfaced so a fault is inspectable after the pause.
         if self._bridge is not None:
@@ -12877,6 +12882,7 @@ class afcBambuAMS(afcUnit):
                     and (slot := self._slot_of(cur_lane)) is not None):
                     self._bmcu_parked[slot] = back
                     self._bmcu_unsure.discard(slot)
+                    self._keep_set_pull(cur_lane, back)
                 if (pulled
                     and back is not None
                     and back < BMCU_PULL_SHARE * pulled
@@ -13236,6 +13242,46 @@ class afcBambuAMS(afcUnit):
         self.logger.debug(f"{self.name}: {lane.name} pulled back {top - low:.0f}mm")
         return top - low
 
+    def set_pull_back_mm(self) -> Optional[float]:
+        """
+        How far this unit pulls back at once, when it is a BMCU whose firmware sets that. It does
+        not report the length, so it is what its last unload measured.
+
+        :return float: the length in mm, or None on any other unit or before it was measured
+        """
+        if (self._bmcu_set_pull is None
+            or not self._is_bmcu()
+            or takes_pull_back(self.fw_version, self.fw_model)):
+            return None
+        return round(self._bmcu_set_pull, 1)
+
+    def _keep_set_pull(self, lane: Any, mm: float) -> None:
+        """
+        Keep how far a BMCU with a set pull back pulled an unloaded lane back, and save it for the
+        next start. Warns when that is new and leaves filament in a switch at the splitter.
+
+        :param lane: the lane that was unloaded
+        :param mm: how far it pulled back
+        """
+        was = self._bmcu_set_pull
+        if (takes_pull_back(self.fw_version, self.fw_model)
+            or mm < BMCU_STEP_MIN_MM
+            or (was is not None
+                and abs(mm - was) <= BMCU_SET_PULL_SAME_MM)):
+            return
+        self._bmcu_set_pull = mm
+        self.logger.info(f"{self.name}: this BMCU pulls back {mm:.0f}mm on an unload, as its "
+                         f"firmware sets")
+        master = getattr(self, "_master", None)
+        if master is not None:
+            master.save_pull_back(self, round(mm, 1))
+        where = self._splitter_holds(lane)
+        if where:
+            self.logger.warning(f"{self.name}: {mm:.0f}mm does not clear the splitter: {where} "
+                                f"still sees {lane.name}. No other lane can pass there until "
+                                f"LANE_UNLOAD LANE={lane.name}. BMCU firmware that pulls back "
+                                f"farther clears it.")
+
     def _pull_back_in_steps(self, lane: Any, want: float, gcmd: AFCGcmd) -> float:
         """
         Pull a BMCU's lane back ``want`` mm through as many of its own pull backs as that takes,
@@ -13267,7 +13313,8 @@ class afcBambuAMS(afcUnit):
                 or step == 1):
                 start = back = top if start is None else max(start, top)
             gained, back = back - low, min(back, low)
-            if gained >= BMCU_STEP_MIN_MM:
+            if (gained >= BMCU_STEP_MIN_MM
+                and self._bmcu_set_pull is None):
                 self._bmcu_set_pull = gained
             got = start - back
             if last - low > BMCU_STEP_FORWARD_MM:

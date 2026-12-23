@@ -29066,7 +29066,10 @@ class TestAfcBambuAMSUnitUnloadLane:
         assert unit._bmcu_parked == {0: 200.0}
         assert waits.calls == [((lane, 35.0), {})]
         assert unit._bridge.sent.count(self.RETRACT) == 1
-        assert unit.logger.messages == [self.ISSUED]
+        assert unit.logger.messages == [self.ISSUED, (
+            "info", "Bambu_AMS_1: this BMCU pulls back 200mm on an unload, as its firmware "
+                    "sets")]
+        assert unit.set_pull_back_mm() == 200.0
 
     def test_a_length_lost_on_the_bus_goes_out_again(self, monkeypatch):
         unit, lane = self._bmcu(monkeypatch)
@@ -31439,6 +31442,60 @@ class TestAfcBambuAMSTakesTheCommand:
         import inspect
         params = inspect.signature(getattr(afcBambuAMS, name)).parameters
         assert "gcmd" in params
+
+
+class TestAfcBambuAMSKeepSetPull:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, holds: str = "", version: str = "10.50.00.00"
+              ) -> Tuple[afcBambuAMS, Any, List[Any]]:
+        """:return tuple: a BMCU whose splitter reads ``holds``, lane1, and what it saved"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.fw_version, unit.fw_model = version, "AMS08"
+        saved: List[Any] = []
+        unit._master = SimpleNamespace(save_pull_back=lambda who, mm: saved.append((who, mm)))
+        monkeypatch.setattr(unit, "_splitter_holds", lambda _lane: holds)
+        return unit, unit.lanes["lane1"], saved
+
+    TOLD = ("info", "Bambu_AMS_1: this BMCU pulls back 96mm on an unload, as its firmware sets")
+
+    def test_a_new_length_is_kept_saved_and_shown(self, monkeypatch):
+        unit, lane, saved = self._unit(monkeypatch)
+        assert unit.set_pull_back_mm() is None
+        unit._keep_set_pull(lane, 95.96)
+        assert saved == [(unit, 96.0)]
+        assert unit.set_pull_back_mm() == 96.0
+        assert unit.get_status()["pull_back_mm"] == 96.0
+        assert unit.logger.messages == [self.TOLD]
+
+    def test_one_that_leaves_filament_in_the_splitter_is_warned_of_once(self, monkeypatch):
+        unit, lane, saved = self._unit(monkeypatch, holds="inlet B of filament switch Chain_1")
+        unit._keep_set_pull(lane, 96.0)
+        unit._keep_set_pull(lane, 99.0)
+        assert len(saved) == 1
+        assert unit.logger.messages == [self.TOLD, (
+            "warning", "Bambu_AMS_1: 96mm does not clear the splitter: inlet B of filament "
+                       "switch Chain_1 still sees lane1. No other lane can pass there until "
+                       "LANE_UNLOAD LANE=lane1. BMCU firmware that pulls back farther clears "
+                       "it.")]
+
+    @pytest.mark.parametrize("mm, kept", [(110.0, 96.0), (200.0, 200.0), (5.0, 96.0)])
+    def test_only_another_length_replaces_it(self, monkeypatch, mm, kept):
+        unit, lane, _saved = self._unit(monkeypatch)
+        unit._keep_set_pull(lane, 96.0)
+        unit._keep_set_pull(lane, mm)
+        assert unit.set_pull_back_mm() == kept
+
+    def test_a_bmcu_that_is_told_the_length_has_none(self, monkeypatch):
+        unit, lane, saved = self._unit(monkeypatch, version="11.00.00.06")
+        unit._keep_set_pull(lane, 96.0)
+        assert (unit._bmcu_set_pull, saved, unit.logger.messages) == (None, [], [])
+
+    def test_a_saved_length_comes_back_with_the_claim(self, monkeypatch):
+        unit, _lane, _saved = self._unit(monkeypatch)
+        unit.apply_learned({"bmcu_pull_back": 96.0})
+        assert unit.set_pull_back_mm() == 96.0
+        unit.apply_learned({})
+        assert unit.set_pull_back_mm() is None
 
 
 class TestAfcBambuAMSBmcu:

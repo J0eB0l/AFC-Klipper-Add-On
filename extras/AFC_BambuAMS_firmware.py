@@ -794,6 +794,9 @@ class AmsFirmware:
         elif choices:
             note = ", the newest"
         model = board_name(board) if board else "AMS"
+        pull_back = unit.set_pull_back_mm()
+        if pull_back is not None:
+            note += f", pulls back {pull_back:.0f}mm on an unload"
         return f"{unit.name}: {model}, firmware {unit.fw_version}{note}"
 
     def _show_units(self, gcmd: Any, folder: Optional[str]) -> None:

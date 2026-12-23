@@ -19409,3 +19409,16 @@ class TestAfcBridgeBoxCmdAFCBridgeboxForgetBoard:
             "respond_info", "chain1: forgot its BridgeBox. "
                             "RESTART, and the chain takes the next free "
                             "BridgeBox it finds on USB.")]
+
+
+class TestAfcBridgeBoxSavePullBack:
+    def test_a_bmcus_pull_back_is_saved_by_uid_and_handed_back(self, tmp_path):
+        m = _bbx_restart(tmp_path)
+        m.save_pull_back(types.SimpleNamespace(unit_uid=HT_UID.lower()), 96.0)
+        m.save_pull_back(types.SimpleNamespace(unit_uid=None), 200.0)
+        got = []
+        m._apply_learned(types.SimpleNamespace(name="Alpha", apply_learned=got.append), HT_UID,
+                         "ht")
+        assert got[0]["bmcu_pull_back"] == 96.0
+        # Not an option, so it never reaches the unit's section.
+        assert "bmcu_pull_back" not in m._learned_for(HT_UID)
