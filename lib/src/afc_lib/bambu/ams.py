@@ -894,6 +894,13 @@ ARRIVAL_PATH_MARGIN_MM = 100.0
 
 # Until the unit reports its own.
 DEFAULT_BOWDEN_MM = 3000.0
+# A printed tail ends this many mm early: a runout is seen a little after the spool's end passed,
+# and past the end the print would run dry.
+TAIL_SHORT_MM = 50.0
+
+# A toolhead sensor that still reads empty after this many mm more ends a tail that its own runout
+# event did not.
+TAIL_EMPTY_MM = 30.0
 
 # The unit's own figure moves a few mm between calibrations.
 PATH_ADOPT_TOLERANCE_MM = 25.0
@@ -1294,6 +1301,8 @@ class afcBambuAMS(afcUnit):
         """
         super().__init__(config)
         self.type = config.get("type", "BambuAMS")
+        # Left at 0, the tail length is this unit's own path, looked up when a spool runs out.
+        self._tail_from_path = self.tail_size <= 0
         # Optional: a renamed or removed unit can leave a section behind in AFC_auto_vars.cfg, and
         # that must not stop the printer booting.
         self.serial_port = config.get("serial_port", None)
@@ -1473,6 +1482,10 @@ class afcBambuAMS(afcUnit):
         self._bmcu_stage: Dict[int, Tuple[int, int]] = {}
         # Slots staged less or more than that, by how far past their home, in mm.
         self._bmcu_out: Dict[int, float] = {}
+        # Slots a BMCU still holds in use after their spool ran out, and those whose next spool went
+        # in meanwhile. It stages no spool in a slot that it holds.
+        self._bmcu_held: Set[int] = set()
+        self._bmcu_unstaged: Set[int] = set()
         # How far past its home this load of a BMCU began, None when that is not known.
         self._bmcu_load_out: Optional[float] = 0.0
         # Whether it is being told, and when to try again after it did not answer.
@@ -1486,6 +1499,14 @@ class afcBambuAMS(afcUnit):
         self._bmcu_clear_at: Optional[int] = None
         # Lanes whose spool ran out (handle_runout).
         self._runout_empty: Set[str] = set()
+        # Lanes whose tail is in the path, with the extruder position it is used up at.
+        self._tails: Dict[str, Optional[float]] = {}
+        self._tail_empty_at: Optional[float] = None
+        # Bay to toolhead in mm as the last load measured it, by extruder.
+        self._tail_paths: Dict[str, float] = {}
+        # Extruders with the last bit of a tail above them, where the next load stops short.
+        self._tail_ends: Set[str] = set()
+        self._load_retried = False
         # The lane an unload left half done.
         self._reeled_home_lane: Optional[str] = None
         # The AMS's words for the fault that ended the current load, kept because
@@ -4792,6 +4813,7 @@ class afcBambuAMS(afcUnit):
             values.get("afc_unload_bowden_length") or self.afc_bowden_length)
         self._bmcu_set_pull = values.get("bmcu_pull_back")
         self._path_adopted = False
+        self._tail_paths = {}
         self._load_odom_start = self._load_odom_at_sensor = None
         self._path_wait_load = True
 
@@ -5297,6 +5319,8 @@ class afcBambuAMS(afcUnit):
                                       f"startup on an unhomed machine with a de-energised "
                                       f"extruder; leaving the follower for the poll loop to "
                                       f"arm once either changes")
+                    continue
+                if self._refilled_behind_tail(lane):
                     continue
                 self.logger.debug(f"{self.name}: {lane.name} loaded at startup, "
                                   f"re-asserting AMS loaded state + follower")
@@ -5954,7 +5978,8 @@ class afcBambuAMS(afcUnit):
             if not info:
                 continue
             present = info.get("present", False)
-            lane.prep_state = present
+            # A spool put in behind a tail still printing is not the filament at the toolhead.
+            lane.prep_state = present and not getattr(lane, "tail_pending", False)
             # Before any gate and the insert edge, so a window opened here cannot exempt the stamp.
             afcBambuAMS._baseline_meas_stamp(self, slot, info)
             # Once the bay's sequence runs below the departed stamp, the counter restarted.
@@ -5987,8 +6012,11 @@ class afcBambuAMS(afcUnit):
                 # So a re-inserted spool re-runs the full load path.
                 lane.loaded_to_hub = False
                 self._afc_owned.discard(slot)
+                # The toolhead sensor ends a tail only for a lane whose status says loaded.
                 if (not active
-                    and status != AFCLaneState.NONE):
+                    and status != AFCLaneState.NONE
+                    and not (getattr(self, "finish_tail_on_runout", False)
+                             and lane.tool_loaded)):
                     try:
                         self.lane_not_ready(lane, gcmd)
                     except Exception:
@@ -6791,6 +6819,11 @@ class afcBambuAMS(afcUnit):
                 self.set_feed_assist(lane, False)
             except Exception:
                 pass
+            if lane.name in self._tails:
+                self.logger.info(f"{self.name}: {lane.name}'s tail has left the unit "
+                                 f"(0x{raw:02X}): stopped the follower, the extruder pulls "
+                                 f"the rest")
+                return
             self.logger.info(f"{self.name}: {lane.name} ran out and its hub "
                              f"sensor reads clear (0x{raw:02X}): stopped the follower. "
                              f"AFC still records {lane.name} at the toolhead: unload it, "
@@ -6847,11 +6880,184 @@ class afcBambuAMS(afcUnit):
             return False
         if not getattr(lane, "tool_loaded", False):
             return False
+        if getattr(lane, "tail_pending", False):
+            return False
         ext = getattr(lane, "extruder_obj", None)
         if (ext is not None
             and getattr(ext, "lane_loaded", None) != lane.name):
             return False
         return True
+
+    def _finishes_tail(self, lane: Any) -> bool:
+        """
+        Whether a lane that ran out prints its tail first, which takes `finish_tail_on_runout` and
+        a way to tell when the tail is used up. Without `tail_size` that is the lane's own path
+        length once it is known, set here for AFC to count. With a toolhead sensor the length only
+        has to be long enough for the sensor to read empty first.
+
+        :param lane: the lane that ran out
+        :return bool: True when the print goes on with the tail
+        """
+        if not getattr(self, "finish_tail_on_runout", False):
+            return False
+        if self._tail_from_path:
+            path = self._tail_path(lane)
+            if lane.tail_sensor_usable():
+                self.tail_size = (path or self.afc_bowden_length) + TAIL_SHORT_MM + STAGE_MM[0]
+            else:
+                self.tail_size = 0.0 if path is None else max(path - TAIL_SHORT_MM, 0.0)
+        return self.tail_size > 0 or lane.tail_sensor_usable()
+
+    def _tail_path(self, lane: Any) -> Optional[float]:
+        """
+        How far it is from a lane's bay to its toolhead, as the last load to that toolhead measured
+        it. The unit's own path length stands in when all of its lanes feed one extruder.
+
+        :param lane: the lane that ran out
+        :return float: the length in mm, or None when it is not known
+        """
+        measured = self._tail_paths.get(lane.extruder_obj.name)
+        if measured is not None:
+            return measured
+        if (self.afc_bowden_length == DEFAULT_BOWDEN_MM
+            or any(other.extruder_obj is not lane.extruder_obj for other in self.lanes.values())):
+            return None
+        return self.afc_bowden_length
+
+    def _note_tail_path(self, lane: Any, measured: Optional[float], source: str) -> None:
+        """
+        Remember how far a finished load fed a lane, for the length of its tail.
+
+        :param lane: the lane that was loaded
+        :param measured: the path length the load measured in mm, or None
+        :param source: what measured it
+        """
+        if (measured is None
+            or source != "odometer"
+            or self._load_retried):
+            return
+        if (self._is_bmcu()
+            and not self._bmcu_from_home):
+            # It began wherever the last unload left the tip.
+            return
+        self._tail_paths[lane.extruder_obj.name] = measured
+
+    def lane_refilled(self, lane: Any) -> bool:
+        """
+        Whether a new spool already sits in the bay of a lane that ran out.
+
+        :param lane: the lane that ran out
+        :return bool: True when the bay holds a spool again
+        """
+        slot = self._slot_of(lane)
+        return (lane.name in self._runout_empty
+                and slot is not None
+                and self._presence_ok
+                and bool((self._slots[slot] or {}).get("present"))
+                and self._inlet_ran_out_at(slot) is None)
+
+    def _refilled_behind_tail(self, lane: Any) -> bool:
+        """
+        Whether a new spool sits, or may sit, in the bay of a lane whose tail is still in the path.
+        Pushing it would send the new filament up behind the tail.
+
+        :param lane: a lane AFC records at the toolhead
+        :return bool: True when the bay must not be fed
+        """
+        return lane.name in self._tails and not afcBambuAMS._bay_ran_out(self, lane)
+
+    def lane_unloading(self, lane: Any, gcmd: AFCGcmd) -> None:
+        """
+        Have a tool change purge the whole of a tail that is printed short of its end, then set the
+        lane's LEDs.
+
+        :param lane: the lane that is unloaded
+        :param gcmd: command context the LED macro is run through, if any
+        """
+        end = self._tails.get(lane.name)
+        if (self._tail_from_path
+            and lane.tail_pending
+            and end is not None
+            and not lane.tail_sensor_usable()):
+            # A BMCU's path begins where it stages a spool, its tail at the lane's switch.
+            lane.tail_end_pos = end + TAIL_SHORT_MM + (STAGE_MM[0] if self._is_bmcu() else 0)
+        super().lane_unloading(lane, gcmd=gcmd)
+
+    def lane_tool_unloaded(self, lane: Any, gcmd: AFCGcmd) -> None:
+        """
+        Forget the tail of a lane that left the toolhead, then set its LEDs. A toolchanger calls
+        this for a lane that is still loaded too, whose tail stays.
+
+        :param lane: the lane that is unloaded
+        :param gcmd: command context the LED macro is run through, if any
+        """
+        if (not lane.tool_loaded
+            and lane.name in self._tails):
+            del self._tails[lane.name]
+            for unit in self.afc.units.values():
+                if isinstance(unit, afcBambuAMS):
+                    unit._tail_ends.add(lane.extruder_obj.name)
+        super().lane_tool_unloaded(lane, gcmd=gcmd)
+
+    def _check_tail(self, eventtime: float) -> None:
+        """
+        Go on counting a tail that an earlier print left in the path, and end one whose toolhead
+        sensor already reads empty. AFC itself acts only when that sensor changes.
+
+        :param eventtime: reactor time
+        """
+        for name in list(self._tails):
+            left = self.lanes.get(name)
+            if (left is None
+                or not left.tool_loaded):
+                del self._tails[name]
+            elif (left.tail_pending
+                  and left.status != AFCLaneState.TOOL_UNLOADING):
+                # A new print drops the length of a tail its toolhead sensor still sees, without
+                # which the tail can't be purged, and a purge that failed leaves a longer one.
+                left.tail_end_pos = self._tails[name]
+        if not self._tails:
+            return
+        lane = self.lanes.get(self.afc.current)
+        if (lane is None
+            or lane.name not in self._tails
+            or lane.status == AFCLaneState.TOOL_UNLOADING
+            or self.afc.in_toolchange
+            or self.afc.error_state
+            or not self.afc.function.is_printing()):
+            self._tail_empty_at = None
+            return
+        if not lane.tail_pending:
+            self._go_on_with_tail(lane)
+            return
+        if (not lane.tail_sensor_usable()
+            or lane.get_toolhead_pre_sensor_state()):
+            self._tail_empty_at = None
+            return
+        # Counted in filament, as a pause for the sensor's own event takes a while to come.
+        at = self.afc.function.get_extruder_pos(eventtime,
+                                                extruder=lane.extruder_obj.toolhead_extruder)
+        if self._tail_empty_at is None:
+            self._tail_empty_at = at
+        elif at - self._tail_empty_at >= TAIL_EMPTY_MM:
+            self._tail_empty_at = None
+            self.afc.reactor.register_callback(lambda _et: lane._end_tail(gcmd="callback"))
+
+    def _go_on_with_tail(self, lane: Any) -> None:
+        """
+        Print the rest of a tail that was still in the path when the last print ended.
+
+        :param lane: the lane whose tail it is
+        """
+        end = self._tails[lane.name]
+        size = self.tail_size
+        if end is not None:
+            used = self.afc.function.get_extruder_pos(extruder=lane.extruder_obj.toolhead_extruder)
+            self.tail_size = max(end - used, 1.0)
+        try:
+            lane._start_runout("callback")
+        finally:
+            self.tail_size = size
 
     def handle_runout(self, lane: Any, gcmd: AFCGcmd) -> bool:
         """
@@ -6865,6 +7071,9 @@ class afcBambuAMS(afcUnit):
         slot = afcBambuAMS._slot_of(self, lane)
         if slot is not None:
             where += f" bay {slot + 1}"
+        if afcBambuAMS._finishes_tail(self, lane):
+            self._runout_empty.add(lane.name)
+            return False
         target_name = getattr(lane, "runout_lane", None)
         target = None
         if target_name:
@@ -6982,10 +7191,12 @@ class afcBambuAMS(afcUnit):
         afc = self.afc
         try:
             if not afcBambuAMS.handle_runout(self, lane, gcmd):
-                if getattr(lane, "runout_lane", None) is not None:
-                    lane._perform_infinite_runout(gcmd)
+                if afcBambuAMS._finishes_tail(self, lane):
+                    lane._start_runout(gcmd)
+                    if lane.tail_pending:
+                        self._tails[lane.name] = lane.tail_end_pos
                 else:
-                    lane._perform_pause_runout(gcmd)
+                    lane._perform_runout(gcmd)
         except Exception as e:
             self.logger.error(f"{self.name}: runout handling for {lane.name} failed: {e}")
             try:
@@ -7466,11 +7677,20 @@ class afcBambuAMS(afcUnit):
             # A bay that fills again was not a runout.
             if afcBambuAMS._inlet_ran_out_at(self, slot) is None:
                 (getattr(self, "_runout_pending", None) or {}).pop(slot, None)
+            if slot in self._bmcu_held:
+                self._bmcu_held.discard(slot)
+                self._bmcu_unstaged.add(slot)
         else:
             (getattr(self, "_lite_fresh", None) or set()).discard(slot)
             (getattr(self, "_bmcu_parked", None) or {}).pop(slot, None)
             (getattr(self, "_bmcu_unsure", None) or set()).discard(slot)
             (getattr(self, "_bmcu_out", None) or {}).pop(slot, None)
+            gone = afcBambuAMS._lane_for_slot(self, slot)
+            if (slot in self._bmcu_unstaged
+                or (gone is not None
+                    and gone.tool_loaded)):
+                self._bmcu_unstaged.discard(slot)
+                self._bmcu_held.add(slot)
         # A scan moves filament past the bay switch.
         inflight = getattr(self, "_scan_in_flight", None)
         if (callable(inflight)
@@ -7509,6 +7729,10 @@ class afcBambuAMS(afcUnit):
             if (_dr is not None
                 and afcBambuAMS._slot_of(self, _dr) == slot):
                 afcBambuAMS._end_runout_drain(self, "a spool went into its bay")
+            _tail = afcBambuAMS._lane_for_slot(self, slot)
+            if (_tail is not None
+                and getattr(_tail, "tail_pending", False)):
+                self.set_feed_assist(_tail, False)
             # Only selects the one-time "fresh insert" INFO line.
             fi = getattr(self, "_fresh_insert", None)
             if fi is None:
@@ -7776,6 +8000,11 @@ class afcBambuAMS(afcUnit):
             return
         if self._is_ht():
             return
+        own = afcBambuAMS._lane_for_slot(self, slot)
+        if (own is not None
+            and own.name in self._tails):
+            # It would be pushed up behind the tail.
+            return
         # The loaded lane must keep its follower.
         afc = getattr(self, "afc", None)
         try:
@@ -7828,6 +8057,8 @@ class afcBambuAMS(afcUnit):
             :param _et: reactor event time
             """
             for ln in loaded:
+                if afcBambuAMS._refilled_behind_tail(self, ln):
+                    continue
                 try:
                     self._engage_follower(ln, "callback")
                 except Exception:
@@ -9498,7 +9729,8 @@ class afcBambuAMS(afcUnit):
         if (slot is None
             or self._bridge is None):
             return (False, -1)
-        self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
+        if not self._refilled_behind_tail(lane):
+            self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
         return (True, slot)
 
     # `mm` is not a distance: a feed is one frame repeated until stop.
@@ -9729,6 +9961,27 @@ class afcBambuAMS(afcUnit):
             waited = True
             reactor.pause(reactor.monotonic() + BMCU_STATUS_S)
 
+    def _stage_again(self, lane: Any, gcmd: AFCGcmd) -> None:
+        """
+        Have a BMCU stage a spool that went in while it still held the lane in use for the last
+        one. It does not do that by itself, so the load would begin short of where it leaves a lane.
+
+        :param lane: the lane that is loaded
+        :param gcmd: command context the lane select runs through
+        """
+        slot = self._slot_of(lane)
+        # Loading a lane lets the others go.
+        self._bmcu_held.clear()
+        if (slot not in self._bmcu_unstaged
+            or not self._is_bmcu()):
+            return
+        self.logger.debug(f"{self.name}: having the BMCU stage {lane.name}'s new spool")
+        self.select_lane(lane, gcmd=gcmd)
+        if not self._pull_home(lane):
+            # This load is not the length of the path.
+            self._bmcu_unsure.add(slot)
+        self._bmcu_unstaged.discard(slot)
+
     def _pull_home(self, lane: Any, short_of: float = 0.0,
                    extruder_back: Optional[Callable[[], None]] = None,
                    take_out: bool = False) -> Optional[bool]:
@@ -9827,6 +10080,8 @@ class afcBambuAMS(afcUnit):
                 self._bmcu_out[slot] = 0.0
         if home:
             self._bmcu_unsure.discard(slot)
+            self._bmcu_held.discard(slot)
+            self._bmcu_unstaged.discard(slot)
         self.logger.debug(f"{self.name}: {lane.name} pulled back {moved}mm {how}; "
                           f"mm:percent {' '.join(levels[::4])}")
         return home
@@ -10495,7 +10750,8 @@ class afcBambuAMS(afcUnit):
         if getattr(self, "_load_in_progress", False):
             return
         # The unit stalls once a run-out leftover leaves its feeder.
-        if afcBambuAMS._bay_ran_out(self, lane):
+        if (afcBambuAMS._bay_ran_out(self, lane)
+            or afcBambuAMS._refilled_behind_tail(self, lane)):
             try:
                 seq, _t, _a = self._bridge.last_fault(unit=getattr(self, "ams_index", None))
                 self._fault_seen = seq
@@ -10641,8 +10897,11 @@ class afcBambuAMS(afcUnit):
             and not getattr(self, '_unload_in_progress', False)):
             loaded = self._tool_loaded_lane()
             if (loaded is not None
-                and getattr(loaded, "status", "") == AFCLaneState.ERROR):
-                # A re-armed assist would push half-retracted filament forward again.
+                and getattr(loaded, "status", "") == AFCLaneState.ERROR
+                and not (loaded.name in self._tails
+                         and afcBambuAMS._bay_ran_out(self, loaded))):
+                # A re-armed assist would push half-retracted filament forward again. A tail that
+                # was not purged is pushed on, or its end stays held in the feeder.
                 loaded = None
             cleared = getattr(self, "_runout_cleared", None)
             if cleared is not None:
@@ -10651,6 +10910,9 @@ class afcBambuAMS(afcUnit):
                 elif loaded is cleared:
                     # Ran out and its hub reads clear: nothing left to push.
                     loaded = None
+            if (loaded is not None
+                and afcBambuAMS._refilled_behind_tail(self, loaded)):
+                loaded = None
             if loaded is not None:
                 if lane is not loaded:
                     self._engage_follower(loaded, gcmd)  # (re)engage mode:4.
@@ -10726,6 +10988,10 @@ class afcBambuAMS(afcUnit):
             self.logger.warning(f"{self.name}: link-loss check raised {e!r}; "
                                 f"detector tick continuing.")
         self._check_staging(eventtime)
+        try:
+            self._check_tail(eventtime)
+        except Exception as e:
+            self.logger.warning(f"{self.name}: tail check raised {e!r}; tick continuing.")
         # It also releases the hold on resume.
         try:
             if (getattr(self, "_loaded_restore_done", False)
@@ -10776,6 +11042,10 @@ class afcBambuAMS(afcUnit):
                 log.warning(f"{self.name}: link-loss check raised {e!r}; "
                             f"follower tick continuing.")
         self._check_staging(eventtime)
+        try:
+            self._check_tail(eventtime)
+        except Exception as e:
+            self.logger.warning(f"{self.name}: tail check raised {e!r}; tick continuing.")
         lane = self._auto_arm(eventtime, lane, "callback")
         # ENABLE=0 clears _following_lane, and running without assist is when the buffer starves.
         watch = lane
@@ -11621,6 +11891,7 @@ class afcBambuAMS(afcUnit):
         """
         self._grip_back_off(cur_lane, cur_extruder, gcmd)
         self._load_full_path = False
+        self._load_retried = True
         self.feed(cur_lane, feed_dist)
         if not self._feed_until_sensor(cur_lane, timeout, expect_mm=expect_mm):
             self._stop_feed(cur_lane)
@@ -12170,6 +12441,17 @@ class afcBambuAMS(afcUnit):
         """
         self._load_in_progress = True
         self._bmcu_reeled = False
+        if self._runout_empty:
+            # A unit stalls once a run-out tail leaves its feeder.
+            self._clear_latched_error(cur_lane, "the load")
+        self._runout_empty.discard(getattr(cur_lane, "name", None))
+        self._tails.pop(cur_lane.name, None)
+        before = self._following_lane
+        if (before is not None
+            and before is not cur_lane
+            and not before.tool_loaded):
+            # A printed tail ends without an unload, so its lane's assist can still be on.
+            self.set_feed_assist(before, False)
         # A fresh load puts filament back on the AMS side.
         if getattr(self, "_reeled_home_lane", None) == getattr(cur_lane, "name", None):
             self._reeled_home_lane = None
@@ -12223,6 +12505,7 @@ class afcBambuAMS(afcUnit):
                                 f"{cur_lane.name}")
             return False
 
+        self._stage_again(cur_lane, gcmd)
         self._wait_staged(cur_lane)
         # tube_len is narrated by the feeding unit.
         try:
@@ -12243,6 +12526,7 @@ class afcBambuAMS(afcUnit):
             feed_dist = self.afc_bowden_length + DIST_HUB_MM
         # Only a full-path load with no re-home may change an adopted path length.
         self._load_full_path = not getattr(cur_lane, "loaded_to_hub", False)
+        self._load_retried = False
 
         lite = self._is_lite()
         sensor = self._load_ends_at_sensor(cur_lane)
@@ -12406,6 +12690,7 @@ class afcBambuAMS(afcUnit):
             # The odometer moves with the re-home.
             self._hold_odom_start(cur_lane)
             self._load_full_path = False
+            self._load_retried = True
             self.feed(cur_lane, feed_dist)
             loaded = self._feed_until_sensor(cur_lane, timeout, limit_mm, expect_mm)
         fresh.discard(slot)
@@ -12641,7 +12926,13 @@ class afcBambuAMS(afcUnit):
         # The unit reports it at the end of a load.
         _mm, _src = self._path_measurement()
         self._path_wait_load = False
-        self._adopt_measured_path(_mm, _src, update=True)
+        if cur_extruder.name in self._tail_ends:
+            # It stopped at the end of a tail, so it is not the whole path.
+            self._tail_ends.discard(cur_extruder.name)
+            self._path_wait_load = True
+        else:
+            self._adopt_measured_path(_mm, _src, update=True)
+            self._note_tail_path(cur_lane, _mm, _src)
         afc.save_vars()
         return True
 
@@ -13035,35 +13326,45 @@ class afcBambuAMS(afcUnit):
                           f"re-home (state {before} -> {after}), continuing with {what}")
         return True
 
-    def _unload_ran_out(self, cur_lane: Any, cur_extruder: Any, gcmd: AFCGcmd) -> bool:
+    def _unload_ran_out(self, cur_lane: Any, cur_extruder: Any, refilled: bool,
+                        gcmd: AFCGcmd) -> bool:
         """
         The unload of a lane that ran out, after the tip is cut or formed.
 
         :param cur_lane: the lane that ran out
         :param cur_extruder: its extruder
+        :param refilled: True when its bay holds a new spool, which must not be pushed
         :param gcmd: command context the unload runs within
         :return bool: True; the toolhead side is done
         """
         afc = self.afc
         # A latched unit feeds nothing.
         self._clear_latched_error(cur_lane, "pushing the leftover out")
-        self.set_feed_assist(cur_lane, True)
+        self.set_feed_assist(cur_lane, not refilled)
         cur_lane.unsync_to_extruder(gcmd=gcmd)
         if cur_extruder.tool_stn_unload > 0:
             afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
                            "STN unload", wait_tool=True)
-        self.logger.warning(f"{self.name}: {cur_lane.name} ran out, so its leftover "
-                            f"filament cannot be reeled back into the AMS. Skipped the AMS "
-                            f"retract; the follower keeps pushing so the leftover can be "
-                            f"pulled out of {cur_lane.name}'s path, until the hub sensor reads "
-                            f"it gone, a spool goes into its bay, a lane on {self.name} "
-                            f"loads, or AFC_BAMBU_FOLLOWER LANE={cur_lane.name} ENABLE=0.")
+        if refilled:
+            self.logger.warning(f"{self.name}: {cur_lane.name} ran out and its bay already "
+                                f"holds a new spool, so its leftover filament was neither "
+                                f"reeled back nor pushed. Pull it out at the toolhead before "
+                                f"the next load.")
+        else:
+            self.logger.warning(f"{self.name}: {cur_lane.name} ran out, so its leftover "
+                                f"filament cannot be reeled back into the AMS. Skipped the AMS "
+                                f"retract; the follower keeps pushing so the leftover can be "
+                                f"pulled out of {cur_lane.name}'s path, until the hub sensor "
+                                f"reads it gone, a spool goes into its bay, a lane on "
+                                f"{self.name} loads, or AFC_BAMBU_FOLLOWER "
+                                f"LANE={cur_lane.name} ENABLE=0.")
         cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
         cur_lane.status = AFCLaneState.NONE
         cur_lane.loaded_to_hub = False
         if self._is_virtual_hub(cur_lane):
             cur_lane._load_state = False
-        afcBambuAMS._start_runout_drain(self, cur_lane)
+        if not refilled:
+            afcBambuAMS._start_runout_drain(self, cur_lane)
         afc.save_vars()
         return True
 
@@ -13161,6 +13462,7 @@ class afcBambuAMS(afcUnit):
         # The AMS cannot reel back a run-out lane or one whose bay reads empty after a restart.
         runout_empty = (cur_lane.name in self._runout_empty
                         or afcBambuAMS._bay_ran_out(self, cur_lane))
+        refilled = self.lane_refilled(cur_lane)
         self._runout_empty.discard(cur_lane.name)
         cur_lane.status = AFCLaneState.TOOL_UNLOADING
         self._unload_in_progress = True
@@ -13178,7 +13480,7 @@ class afcBambuAMS(afcUnit):
             afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd=gcmd)
 
             if runout_empty:
-                return afcBambuAMS._unload_ran_out(self, cur_lane, cur_extruder, gcmd)
+                return afcBambuAMS._unload_ran_out(self, cur_lane, cur_extruder, refilled, gcmd)
 
             # A unit still streaming mode 03 swallows the retract. A BMCU's motor holds still once
             # its assist is off, so its assist stays on until the gears have let go.
@@ -14052,6 +14354,13 @@ class afcBambuAMS(afcUnit):
             if self._is_virtual_hub(lane):
                 lane._load_state = False
             return True
+        ran_out = (lane.name in self._runout_empty
+                   and not lane.tool_loaded
+                   and not self.lane_refilled(lane))
+        if (ran_out
+            and not self._is_bmcu()):
+            # Its tail was printed, so there is nothing to reel back.
+            return True
         # Works whatever the lane's error state, so a stuck load can be recovered.
         done = False
         self._unload_in_progress = True
@@ -14097,7 +14406,8 @@ class afcBambuAMS(afcUnit):
                                     f"-- the AMS gave up and latched. The filament is still "
                                     f"out of the bay; free it by hand before loading this lane "
                                     f"again.\nAMS said: {_fault_reason(latched)}")
-            elif not finished:
+            elif (not finished
+                  and not ran_out):
                 # _wait_move may return on its deadline short of the bay.
                 self.logger.warning(f"{self.name}: "
                                     f"{getattr(lane, 'name', 'lane')} eject stopped on a "
@@ -14108,6 +14418,7 @@ class afcBambuAMS(afcUnit):
                 done = True
         finally:
             self._unload_in_progress = False
+        self._bmcu_held.discard(self._slot_of(lane))
         lane.loaded_to_hub = False
         if self._is_virtual_hub(lane):
             lane._load_state = False

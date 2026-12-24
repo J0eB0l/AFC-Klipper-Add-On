@@ -1066,6 +1066,17 @@ class afcUnit:
         """
         self._print_function_not_defined(self.prep_post_load.__name__)
 
+    def lane_refilled(self, lane: AFCLane) -> bool:
+        """
+        Whether a new spool already sits in a lane that ran out, put in while its tail was still
+        printing. AFC then leaves the spool in when it changes to the runout lane.
+        Override in units that can tell.
+
+        :param lane: AFCLane object that ran out
+        :return bool: True when the lane holds a new spool
+        """
+        return False
+
     def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd):
         """
         Method to eject spool from Unit/lane.

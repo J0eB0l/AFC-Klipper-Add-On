@@ -2100,6 +2100,16 @@ class TestChangeTool_InfiniteRunout:
         obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
         obj.LANE_UNLOAD.assert_not_called()
 
+    def test_force_unload_leaves_a_refilled_lane_in(self):
+        gcmd = MagicMock()
+        obj, cur_lane, current_lane = self._make_infinite_runout(same_extruder=False)
+        current_lane.extruder_obj.is_standalone.return_value = False
+        current_lane.unit_obj.lane_refilled.return_value = True
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+        current_lane.unit_obj.lane_refilled.assert_called_once_with(current_lane)
+        obj.LANE_UNLOAD.assert_not_called()
+        obj.TOOL_LOAD.assert_called_once()
+
 
 class TestChangeTool_ToolChangeUnloadEvent:
     """CHANGE_TOOL sends `afc:tool_change_unload` before it unloads the loaded lane."""
@@ -6064,9 +6074,31 @@ class TestUnloadSequenceMidTail:
         afc.run_script.assert_called_once_with("MY_POST_MACRO", gcmd=gcmd)
         lane.unit_obj.unit_unload_lane.assert_not_called()
 
+    @pytest.mark.parametrize("runout_lane, printing, next_lane, swapped", [
+        ("lane2", True, "lane3", True), ("lane2", True, None, True),
+        ("lane2", True, "lane2", False), ("lane2", False, "lane3", False),
+        ("gone", True, "lane3", False), (None, True, "lane3", False), (None, True, None, False)])
+    def test_the_next_change_to_the_lane_goes_to_its_runout_lane(self, runout_lane, printing,
+                                                                 next_lane, swapped):
+        gcmd = MagicMock()
+        afc, lane, hub, extruder = self._make()
+        afc.lanes = {lane.name: lane, "lane2": MagicMock()}
+        afc.function.in_print = MagicMock(return_value=printing)
+        lane.runout_lane = runout_lane
+        afc.next_lane_load = next_lane
+
+        assert afc.unload_sequence(lane, hub, extruder, gcmd=gcmd) is True
+
+        # Last, so an unload that fails and is done again does not swap back.
+        swap = [call(f"AFC_SWAP_MAPPING FROM={lane.name} TO=lane2", gcmd=gcmd)]
+        assert afc.run_script.call_args_list == [
+            call("MY_POST_MACRO", gcmd=gcmd)] + swap * swapped
+
     def test_a_failed_purge_stops_the_unload(self):
         gcmd = MagicMock()
         afc, lane, hub, extruder = self._make(purged=False)
+        lane.runout_lane = "lane2"
+        afc.lanes = {"lane2": MagicMock()}
 
         result = afc.unload_sequence(lane, hub, extruder, gcmd=gcmd)
 
