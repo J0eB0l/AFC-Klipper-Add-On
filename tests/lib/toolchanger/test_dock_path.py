@@ -770,6 +770,19 @@ class TestCmdAFCCalibrateDockPath:
         assert cal.session is None
         assert unit.transform.next_transform.moves == []
 
+    @pytest.mark.parametrize("homed", [True, False])
+    def test_only_a_start_that_moved_gives_up_a_failed_pickup(self, homed):
+        unit, exts, cal = _make(start=False)
+        unit.failed_pickup = exts[1]
+        unit.function.is_homed.return_value = homed
+        gcmd = _build_gcmd({"EXTRUDER": "extruder", "PATH": "pickup"})
+        if homed:
+            cal.cmd_AFC_CALIBRATE_DOCK_PATH(gcmd)
+        else:
+            _raises(cal.cmd_AFC_CALIBRATE_DOCK_PATH, gcmd,
+                    "Home the printer before calibrating a dock path")
+        assert unit.failed_pickup is (None if homed else exts[1])
+
 
 class TestCmdAFCDockPathJog:
     def test_moves_by_the_distance_and_remembers_it(self):

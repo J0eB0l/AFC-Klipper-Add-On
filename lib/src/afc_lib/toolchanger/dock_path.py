@@ -549,6 +549,8 @@ class AFCDockPathCalibration:
         self._check_tool(tool, kind, gcmd)
 
         session = AFCDockPathSession(tool, kind, self._approach(tool, kind))
+        # The toolhead left the dock, an earlier failed pickup can't be finished there anymore
+        self.unit.failed_pickup = None
         self.session = session
         self.logger.info(f"{tool.name} {kind} path calibration started, current path: "
                          f"{tool.params.get(session.option)}")
