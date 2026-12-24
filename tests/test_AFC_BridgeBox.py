@@ -4199,6 +4199,16 @@ class TestAfcBridgeBoxInit:
             "min_temp": "0", "max_temp": "90"}
         assert settings[section.lower()]["sensor_type"] == "aht2x"
 
+    def test_a_bmcu_claimed_onto_a_spare_gets_no_temperature_sensor(
+            self, tmp_path, monkeypatch):
+        _bbx_record(tmp_path, f"boxed:{A}")
+        bmcu = "0EA000000000000000000001"
+        m = self._live(tmp_path, monkeypatch,
+                       FakeBridge(uids=[A, bmcu], online=[False, True]))
+        self._tick(m, 100.0, 116.0)
+        assert m._name_map[bmcu] == "Bambu_AMS_2"
+        assert "temperature_sensor Bambu_AMS_2" not in [n for n, _c in m.printer.loaded]
+
     def test_migration_moves_a_name_value_to_the_pinned_uid(self, tmp_path):
         self._seed(tmp_path, {
             SEC: {"roster": f"boxed:{A}", "name_map": f"{A}:Bambu_AMS_1",
@@ -5380,6 +5390,14 @@ class TestAfcBridgeBoxRosterSections:
             "temperature_sensor Bambu_AMS_1": self._sensor("Bambu_AMS_1"),
             "temperature_sensor Bambu_AMS_HT_1": self._sensor(
                 "Bambu_AMS_HT_1")}
+
+    def test_a_bmcu_gets_no_temperature_card_sensor(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=f"ams1:{A}, ams1:0EA000000000000000000001")
+        assert list(self._sections(m)) == [
+            "AFC_BambuAMS Bambu_AMS_1", *_bbx_lanes_span(24, 27),
+            "AFC_hub Bambu_AMS_1", "temperature_sensor Bambu_AMS_1",
+            "AFC_BambuAMS Bambu_AMS_2", *_bbx_lanes_span(28, 31),
+            "AFC_hub Bambu_AMS_2"]
 
     def test_an_ams2_pin_gets_its_own_ceiling_not_the_hts(self, tmp_path):
         # The generation steers heater and ceiling but not the name.
