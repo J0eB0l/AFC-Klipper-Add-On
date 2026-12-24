@@ -27,7 +27,6 @@ except:
     raise error(error_str)
 
 from extras.AFC_rfid_readers import read_tag, Mfrc522, MifareClassic
-from extras.AFC_ACE import ACETimeoutError
 from extras.AFC_rfid_write import StageError, register_reader
 try: from extras.AFC_RFID import (sync_rfid_to_spoolman, apply_filament_defaults,
                                   build_filament_name, prompt_hold_spool,
@@ -262,19 +261,13 @@ class _Ace2RegLink:
 
     def _send(self, method: str, arg: int) -> Any:
         """
-        Send one register command, sending it again once if its reply is lost.
-
-        The ACE now and then drops a reply when its status poll lands in the
-        middle of a read; the command itself is safe to repeat.
+        Send one register command.
 
         :param method: mfrc522_reg_read or mfrc522_reg_write
         :param arg: the packed argument
         :return Any: the command's result
         """
-        try:
-            return self._conn().send_command(method, {"arg": arg}, timeout=self._reg_timeout)
-        except ACETimeoutError:
-            return self._conn().send_command(method, {"arg": arg}, timeout=self._reg_timeout)
+        return self._conn().send_command(method, {"arg": arg}, timeout=self._reg_timeout)
 
     def reader_power(self, on: bool) -> None:
         """
