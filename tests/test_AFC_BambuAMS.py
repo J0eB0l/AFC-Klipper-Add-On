@@ -20951,6 +20951,25 @@ class TestAfcBambuAMSGetStatus:
         assert spare["bridge_online"] is False
         assert claimed.logger.messages == []
 
+    @pytest.mark.parametrize("entry", [{"humidity": 20}, {"envh": 20}])
+    def test_a_bmcu_shows_no_humidity(self, monkeypatch, entry):
+        unit = make_bambu_unit(printer=make_printer(monkeypatch=monkeypatch),
+                               bridge=FakeBridge(status={"units": [{"n": 0, **entry}]}))
+        assert unit.get_status()["humidity"] == 20
+        unit.fw_version, unit.fw_model = TestAfcBambuAMSBmcu.BMCU
+        assert unit.get_status()["humidity"] is None
+
+    @pytest.mark.parametrize("uid, version, want", [
+        ("0EA000000000000000000001", None, False),
+        ("0EA000000000000000000001", "10.50.00.00", False),
+        ("B897000000000000000000AA", None, True),
+        ("B897000000000000000000AA", "00.00.06.49", True)])
+    def test_every_unit_but_a_bmcu_has_humidity(self, uid, version, want):
+        unit = make_bambu_unit(model="ams1")
+        unit.unit_uid = uid
+        unit.fw_version, unit.fw_model = version, "AMS08" if version else None
+        assert unit.has_humidity is want
+
     def test_get_status_publishes_it(self, monkeypatch):
         # A panel lets an unknown board through only for a printer too old to name its bridge, so
         # these must be published.

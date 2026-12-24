@@ -44,6 +44,8 @@ class TemperatureBambu:
         # Whether this unit reports a temperature at all (a regular AMS has no dryer).
         self._temp_capable: Optional[bool] = config.getboolean("report_temperature", None)
         self._temp_pinned = self._temp_capable is not None
+        # Whether this unit has a humidity sensor. A BMCU has none.
+        self._humidity_capable = True
         self._unit: Any = None
         self._callback: Optional[Callable[[float, float], None]] = None
         self._warned = False
@@ -127,6 +129,8 @@ class TemperatureBambu:
                 if not self._temp_pinned:
                     # Re-read each sample, since AFC_BridgeBox can add the dryer live.
                     self._temp_capable = bool(getattr(self._unit, "has_heater", True))
+                # Re-read each sample, since a unit can turn out to be a BMCU later.
+                self._humidity_capable = bool(getattr(self._unit, "has_humidity", True))
                 st = self._unit.get_status(eventtime) or {}
                 h = st.get("humidity")
                 if h is not None:
@@ -159,9 +163,11 @@ class TemperatureBambu:
         Return the values the web UI renders.
 
         :param eventtime: Reactor event time (unused)
-        :return dict: ``temperature`` and ``humidity``
+        :return dict: ``temperature`` and ``humidity``, without one the unit cannot measure
         """
-        out = {"humidity": round(self.humidity, 1)}
+        out: Dict[str, float] = {}
+        if self._humidity_capable:
+            out["humidity"] = round(self.humidity, 1)
         # Omit temperature entirely on a unit that cannot produce one, rather than publishing a flat
         # 0.0 next to a live humidity.
         if self._temp_capable is not False:
