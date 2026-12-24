@@ -83,9 +83,10 @@ as during `AFC_CALIBRATE_TOOL_Z`, so guard moves with for example
   toolchange. It first moves to the saved Z plus `z_hop`, then to the saved X and Y, then down to
   the saved Z. Remove the moves to `restore_position` from `pickup_gcode` if you only use that
   workflow, but keep the move to your safe Y and end the `ROUNDED_G0` chain with `D=0`, so the
-  toolhead is clear of the docks when AFC takes over. A direct `AFC_SELECT_TOOL` or
-  `AFC_UNSELECT_TOOL` restores the gcode state with `MOVE=0`, then returns the toolhead with
-  `restore_gcode`, see below.
+  toolhead is clear of the docks when AFC takes over. A direct `AFC_UNSELECT_TOOL` restores the
+  gcode state with `MOVE=0`, then returns the toolhead with `restore_gcode`. A direct
+  `AFC_SELECT_TOOL` returns the toolhead with `restore_gcode` first, then restores the gcode
+  state, see below.
 - `tool.params_*` values and `tool.detect_state` use the same names and values as KTC.
 - Replace `VERIFY_TOOL_DETECTED T={tool.tool_number}` with
   `AFC_VERIFY_TOOL_DETECTED EXTRUDER={tool.extruder}`.
@@ -108,9 +109,17 @@ set. A failed change does not run it. Selecting the mounted tool, or unselecting
 mounted, neither homes nor moves, unless the tool has a `custom_tool_swap` or `custom_unselect`
 macro.
 
-AFC's own toolchange workflow, such as `T0`, always returns all of XYZ itself. There
-`t_command_restore_axis` of the tool being picked up only selects the axes in the
-`restore_position` of the templates.
+`restore_gcode` only runs for AFC's own native swap, not for a `custom_tool_swap` macro. A
+`custom_tool_swap` macro is responsible for restoring the toolhead position itself: `RESTORE_AXIS`
+and `t_command_restore_axis` are not applied on its behalf. `custom_unselect` is unaffected, its
+restore still runs the same way as a native dock.
+
+AFC's own toolchange workflow, such as `T0`, always returns all of XYZ itself through its own
+saved position, separately from `restore_gcode`. The native pickup still runs its own
+`restore_gcode` right after mounting the tool, using the `t_command_restore_axis` of the tool
+being picked up for both the physical move and the `restore_position` of the templates.
+`CHANGE_TOOL(restore_pos=False)`, used during infinite spool runout, only skips AFC's own saved
+position restore. It does not stop this native restore.
 
 `restore_gcode` is a template on `[AFC_Toolchanger]`. The default lifts Z by `z_hop` when X or Y
 and Z are restored, moves X and Y, then lowers Z. It has the values below on top of the usual
@@ -123,13 +132,21 @@ and Z are restored, moves X and Y, then lowers Z. It has the values below on top
 | `restore_position` | Starting position by axis, only for the axes in `restore_axis` |
 | `z_hop` | The `z_hop` of `[AFC]`, reduced when the lift would pass the Z axis maximum |
 
-`restore_position` is in gcode coordinates, read before the tool changed. It is not the toolhead
-position given to the pickup and dropoff templates. The moves run after the gcode state and the
-offsets of the new tool are back, so the nozzle of the new tool ends up at the same gcode position.
+For `AFC_UNSELECT_TOOL`, `restore_position` is in gcode coordinates, read before the tool
+changed. It is not the toolhead position given to the pickup and dropoff templates. The moves
+run after the gcode state and the tool's offsets are restored, so the toolhead ends up at the
+same gcode position as before the unselect.
+
+For `AFC_SELECT_TOOL`, `restore_position` is in toolhead coordinates for the tool being picked
+up: the gcode position plus the homing origin plus that tool's gcode offsets. For example, a
+saved gcode X of 50 with a homing origin of 0 and a new tool X offset of 1.2 gives a
+`restore_position.X` of 51.2. The moves run before the gcode state and the new tool's offsets
+are restored, in the same toolhead coordinates as the pickup and dropoff templates.
 
 AFC's own toolchange workflow returns the toolhead itself, and `AFC_CALIBRATE_TOOL_Z` and the
-Snapmaker bowden calibration pass an empty `RESTORE_AXIS`. A macro that calls the commands inside
-such a workflow should do the same, or the toolhead moves twice.
+Snapmaker bowden calibration call `AFC_SELECT_TOOL`/`AFC_UNSELECT_TOOL` without `RESTORE_AXIS`, so
+each select and unselect restores using the tool's own `t_command_restore_axis` default. A macro
+that calls the commands inside such a workflow should account for that restore running.
 
 ## Built-in pickup and dropoff for ATC
 

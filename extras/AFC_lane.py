@@ -1209,7 +1209,9 @@ class AFCLane:
         empty_lane.skip_unload = self.tail_pending
 
         # Position will be restored after new lane loaded so that nozzle does not sit
-        # on print while lane is unloading
+        # on print while lane is unloading. This only defers AFC's own saved-position
+        # restore, a toolchanger swap to a different tool still restores position right
+        # after pickup, that part of the move is needed for the swap itself.
         try:
             self.afc.CHANGE_TOOL(change_lane, restore_pos=False, gcmd=gcmd)
         finally:
