@@ -2712,6 +2712,15 @@ class afcBambuAMS(afcUnit):
             return is_bmcu_uid(getattr(self, "unit_uid", None))
         return is_bmcu(version, getattr(self, "fw_model", None))
 
+    @property
+    def has_humidity(self) -> bool:
+        """
+        Whether this unit has a humidity sensor. A BMCU has none and always answers 20%.
+
+        :return bool: False for a BMCU
+        """
+        return not self._is_bmcu()
+
     def firmware_target(self) -> Optional[Tuple[Any, int]]:
         """
         The bridge and bus id this unit's firmware version is asked through, while it is online on
@@ -9250,6 +9259,8 @@ class afcBambuAMS(afcUnit):
                 status["humidity"] = int(eh)
         except Exception:
             pass
+        if not self.has_humidity:
+            status["humidity"] = None
 
         # The unit echoes rotate:0,0 even for ROTATE=1, so the command wins for our own cycles.
         if (self._drying
