@@ -25796,6 +25796,22 @@ class TestAfcBambuAMSPullHome:
         unit, lane, _ = self._unit(monkeypatch, [])
         assert unit._pull_home(lane) is False
 
+    @pytest.mark.parametrize("lanes, version, unsure", [
+        (HOMES, "11.00.00.04", set()), (PULLED_OUT, "11.00.00.04", {0}),
+        (HOMES, "10.50.00.00", {0})], ids=["staged", "ran out", "stock firmware"])
+    def test_a_spool_it_did_not_stage_is_staged_for_the_load(self, monkeypatch, lanes, version,
+                                                             unsure):
+        unit, lane, _ = self._unit(monkeypatch, lanes, version)
+        unit._bmcu_unsure = set()
+        unit._stage_again(lane, "callback")
+        assert unit._bridge.sent == []
+        unit._bmcu_unstaged.add(0)
+        unit._stage_again(lane, "callback")
+        assert unit._bridge.sent[0]["cmd"] == "select"
+        pulled = [f for f in unit._bridge.sent if f["cmd"] == "retract"]
+        assert bool(pulled) is (version == "11.00.00.04")
+        assert (unit._bmcu_unstaged, unit._bmcu_unsure) == (set(), unsure)
+
     @pytest.mark.parametrize("version,takes", [("11.00.00.03", True), ("11.00.00.04", False)])
     def test_one_that_cannot_is_left_to_the_counted_length(self, monkeypatch, version, takes):
         unit, lane, _ = self._unit(monkeypatch, self.HOMES, version, takes)
@@ -26671,6 +26687,23 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert unit.unit_load_lane(lane, gcmd="callback") is False
         assert reeled == [lane]
 
+    @pytest.mark.parametrize("after_tail", [False, True])
+    def test_a_load_onto_the_end_of_a_tail_is_not_the_path(self, monkeypatch, after_tail):
+        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=2500.0, path=3000.0)
+        unit._bmcu_unsure = set()
+        name = lane.extruder_obj.name
+        if after_tail:
+            unit._tail_ends.add(name)
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        path = 3000.0 if after_tail else pytest.approx(2500.0, abs=10.0)
+        assert unit.afc_bowden_length == path
+        assert unit._tail_paths == ({} if after_tail else {name: path})
+        assert unit._tail_ends == set()
+        # The next load does not take it for the path either, nor what the unit says of it.
+        monkeypatch.setattr(unit, "_dw_len_mm", lambda: 2450.0)
+        unit._adopt_measured_path()
+        assert unit.afc_bowden_length == path
+
     def test_a_bmcu_with_no_path_yet_learns_it_there(self, monkeypatch):
         unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=2500.0,
                                              path=3000.0)
@@ -27268,6 +27301,7 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert unit._bridge.sent[2] == self.BULK      # sized on the 100mm
         assert unit._path_wait_load is False
         assert unit.afc_bowden_length == 3346.0
+        assert unit._tail_paths == {lane.extruder_obj.name: 3346.0}
         assert unit.afc.afcDeltaTime.messages == _P6_ARRIVAL_MARKS
         assert unit.logger.messages == [
             self.KICKED, self.ARRIVED,
@@ -27995,6 +28029,7 @@ class TestAfcBambuAMSBoxedGrip:
                       "dropped 0.22 from 0.92 0.5s into the push")]
         assert unit.afc.error.calls == []
         assert unit._load_full_path is False
+        assert unit._load_retried is True
 
     def test_a_load_that_never_grips_is_reeled_into_the_bay(self, monkeypatch):
         unit, lane, bridge = self._unit(monkeypatch, pulls=[False, False],
@@ -29218,7 +29253,7 @@ class TestAfcBambuAMSUnitUnloadLane:
 
     def test_a_lane_that_ran_out_is_not_reeled(self, monkeypatch):
         # Its tail is past the feeder: the unload stops at the toolhead and the flag is spent.
-        unit, lane, _ = self._rig(monkeypatch, sensor=[True])
+        unit, lane, _ = self._rig(monkeypatch, sensor=[True], present=False)
         unit._runout_empty.add(lane.name)
         lane.loaded_to_hub = True
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
@@ -29284,7 +29319,7 @@ class TestAfcBambuAMSUnitUnloadLane:
     def test_a_leftover_behind_a_hub_with_its_own_switch_keeps_its_state(
             self, monkeypatch):
         unit, lane, _ = self._rig(monkeypatch, sensor=[True],
-                                  virtual_hub=False)
+                                  virtual_hub=False, present=False)
         unit._runout_empty.add(lane.name)
         lane._load_state = True
         assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
@@ -29307,7 +29342,7 @@ class TestAfcBambuAMSUnitUnloadLane:
 
     def test_the_push_has_no_timer(self, monkeypatch):
         # Nothing the host reads says the leftover is gone, so nothing ends the push on a clock.
-        unit, lane, _ = self._rig(monkeypatch, sensor=[True])
+        unit, lane, _ = self._rig(monkeypatch, sensor=[True], present=False)
         unit._runout_empty.add(lane.name)
         timers = list(unit.reactor.timers)
         unit.unit_unload_lane(lane, lane.extruder_obj, "callback")
@@ -32025,3 +32060,517 @@ class TestAfcBambuAMSWaitPullBackStep:
         unit, lane = self._unit(monkeypatch, [0.0, -5.0, -10.0, -15.0, -20.0, -25.0])
         assert unit._wait_pull_back_step(lane, max_s=0.45) == (0.0, -25.0, -25.0)
         assert len(unit.afc.reactor.pauses) == 5
+
+
+class TestAfcBambuAMSFinishTail:
+    """lane6 on bay 2 runs out with finish_tail_on_runout, a 1000 mm path and no toolhead
+    sensor. AFC's own lane prints the tail."""
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, path: float = 1000.0, sensor: bool = False,
+              runout_lane: Optional[str] = None, bridge: Optional[FakeBridge] = None
+              ) -> Tuple[afcBambuAMS, Any]:
+        """
+        :param path: the unit's own path length
+        :param sensor: True for a toolhead sensor, which sees filament
+        :param runout_lane: lane6's runout lane
+        :return tuple: the unit and lane6, which is printing
+        """
+        unit = _p4_printing_unit(monkeypatch, "lane6", bridge=bridge)
+        unit._presence_ok = True
+        unit._loaded_restore_done = True
+        unit.finish_tail_on_runout = True
+        unit.unload_on_runout = False
+        unit.afc_bowden_length = path
+        lane = unit.lanes["lane6"]
+        lane.runout_lane = runout_lane
+        lane.extruder_obj.has_toolhead_sensor = sensor
+        lane.extruder_obj.tool_start_state = sensor
+        return unit, lane
+
+    @staticmethod
+    def _run_out(unit: afcBambuAMS) -> None:
+        """Bay 2 empties, the lanes are synced and the runout is confirmed."""
+        unit._slots[2] = slot_info(2, present=False)
+        unit._sync_lanes("callback")
+        unit._runout_pending = {2: 100.0}
+        unit._confirm_presence_runout(2, 100.0, "callback")
+
+    @staticmethod
+    def _refill(unit: afcBambuAMS) -> None:
+        """A new spool goes into bay 2."""
+        unit._slots[2] = slot_info(2)
+        unit._sync_lanes("callback")
+
+    @staticmethod
+    def _printed(unit: afcBambuAMS, mm: float) -> None:
+        """The extruder is ``mm`` on from its start, and AFC's timers have run."""
+        unit.lanes["lane6"].extruder_obj.toolhead_extruder.position = mm
+        unit.afc.reactor.advance(5.0)
+        unit.afc.reactor.run_timers()
+        unit.afc.reactor.run_callbacks()
+
+    # The tail starts
+
+    @pytest.mark.parametrize("runout_lane", [None, "lane4"])
+    def test_the_tail_is_printed_for_the_units_own_path(self, monkeypatch, runout_lane):
+        unit, lane = self._unit(monkeypatch, runout_lane=runout_lane)
+        self._run_out(unit)
+        assert lane.tail_pending is True
+        assert lane.tail_end_pos == 950.0
+        assert unit._tails == {"lane6": 950.0}
+        assert unit.afc.error.messages == []
+
+    def test_a_tail_size_set_by_hand_is_kept(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit._tail_from_path = False
+        unit.tail_size = 700.0
+        self._run_out(unit)
+        assert (unit.tail_size, lane.tail_end_pos) == (700.0, 700.0)
+
+    @pytest.mark.parametrize("sensor", [True, False])
+    def test_an_unknown_path_needs_a_toolhead_sensor(self, monkeypatch, sensor):
+        # tail_size left from a unit that was on this bay before counts for nothing.
+        unit, lane = self._unit(monkeypatch, path=3000.0, sensor=sensor)
+        unit.tail_size = 700.0
+        self._run_out(unit)
+        assert unit.tail_size == (3170.0 if sensor else 0.0)
+        assert lane.tail_pending is sensor
+        assert len(unit.afc.error.messages) == int(not sensor)
+
+    def test_a_tail_being_printed_is_no_second_runout(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        lane.extruder_obj.toolhead_extruder.position = 400.0
+        self._run_out(unit)
+        assert lane.tail_end_pos == 950.0
+
+    @pytest.mark.parametrize("tick", ["_follow_tick", "_detector_tick"])
+    def test_each_tick_looks_after_the_tail(self, monkeypatch, tick):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        lane.clear_tail()
+        getattr(unit, tick)(200.0)
+        assert lane.tail_pending is True
+        monkeypatch.setattr(unit, "_check_tail", Recorder(raises=ValueError("torn")))
+        getattr(unit, tick)(201.0)
+        assert ("warning", "Bambu_AMS_1: tail check raised ValueError('torn'); tick "
+                           "continuing.") in unit.logger.messages
+
+    # Its length
+
+    def test_the_last_load_to_that_toolhead_gives_the_length(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, path=2000.0)
+        unit._note_tail_path(lane, 1200.0, "odometer")
+        assert unit._tail_path(lane) == 1200.0
+
+    def test_another_toolheads_path_is_not_taken(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        other = unit.lanes["lane4"]
+        other.extruder_obj = add_extruder(unit.printer, "extruder1")
+        assert unit._tail_path(lane) is None
+        unit._note_tail_path(other, 2600.0, "odometer")
+        assert unit._tail_path(lane) is None
+        assert unit._tail_path(other) == 2600.0
+
+    @pytest.mark.parametrize("measured, source, retried", [
+        (None, "", False), (1200.0, "tube_len", False), (1200.0, "odometer", True)])
+    def test_only_a_clean_odometer_reading_is_noted(self, monkeypatch, measured, source, retried):
+        unit, lane = self._unit(monkeypatch)
+        unit._load_retried = retried
+        unit._note_tail_path(lane, measured, source)
+        assert unit._tail_paths == {}
+
+    @pytest.mark.parametrize("version", ["10.01.00.00", "11.00.00.04"])
+    def test_a_bmcu_notes_only_a_load_from_home(self, monkeypatch, version):
+        unit, lane = self._unit(monkeypatch)
+        monkeypatch.setattr(unit, "_is_bmcu", lambda: True)
+        unit.fw_version, unit.fw_model = version, "AMS08"
+        unit._bmcu_from_home = False
+        unit._note_tail_path(lane, 900.0, "odometer")
+        assert unit._tail_paths == {}
+        unit._bmcu_from_home = True
+        unit._note_tail_path(lane, 1200.0, "odometer")
+        assert unit._tail_paths == {"extruder": 1200.0}
+
+    def test_a_new_unit_on_the_bay_forgets_the_old_paths(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit._note_tail_path(lane, 1200.0, "odometer")
+        unit.apply_learned({})
+        assert unit._tail_paths == {}
+
+    # The tail ends
+
+    @pytest.mark.parametrize("runout_lane", [None, "lane4"])
+    def test_an_empty_toolhead_sensor_ends_the_tail(self, monkeypatch, runout_lane):
+        unit, lane = self._unit(monkeypatch, sensor=True, runout_lane=runout_lane)
+        self._run_out(unit)
+        assert lane.status == AFCLaneState.TOOLED
+        lane.extruder_obj.tool_start_state = False
+        lane.handle_toolhead_runout("callback", sensor="tool_start")
+        assert unit.afc.CHANGE_TOOL.call_count == int(runout_lane is not None)
+        assert len(unit.afc.error.messages) == int(runout_lane is None)
+        assert lane.tail_pending is False
+
+    def test_an_emptied_bay_leaves_a_lane_unloaded_with_the_option_off(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit.finish_tail_on_runout = False
+        unit._slots[2] = slot_info(2, present=False)
+        unit._sync_lanes("callback")
+        assert lane.status == AFCLaneState.NONE
+
+    def test_a_missed_sensor_change_ends_the_tail_too(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, sensor=True, runout_lane="lane4")
+        self._run_out(unit)
+        unit._check_tail(200.0)
+        assert unit._tail_empty_at is None
+        lane.extruder_obj.tool_start_state = False
+        for at in (400.0, 429.9):
+            lane.extruder_obj.toolhead_extruder.position = at
+            unit._check_tail(300.0)
+            unit.afc.reactor.run_callbacks()
+        assert unit.afc.CHANGE_TOOL.calls == []
+        lane.extruder_obj.toolhead_extruder.position = 430.0
+        unit._check_tail(301.0)
+        unit.afc.reactor.run_callbacks()
+        assert unit.afc.CHANGE_TOOL.calls == [
+            ((unit.lanes["lane4"],), {"restore_pos": False, "gcmd": "callback"})]
+
+    @pytest.mark.parametrize("state", ["paused", "tool change", "unloading", "error"])
+    def test_an_empty_sensor_waits_for_the_print(self, monkeypatch, state):
+        unit, lane = self._unit(monkeypatch, sensor=True)
+        self._run_out(unit)
+        lane.extruder_obj.tool_start_state = False
+        lane.extruder_obj.toolhead_extruder.position = 500.0
+        unit._tail_empty_at = 100.0
+        if state == "unloading":
+            lane.status = AFCLaneState.TOOL_UNLOADING
+        elif state == "paused":
+            unit.printer.set_print_state("paused")
+        elif state == "tool change":
+            unit.afc.in_toolchange = True
+        else:
+            unit.afc.error_state = True
+        unit._check_tail(200.0)
+        assert unit._tail_empty_at is None
+        unit.afc.reactor.run_callbacks()
+        assert unit.afc.error.messages == []
+        assert lane.tail_pending is True
+
+    @pytest.mark.parametrize("sensor, bmcu, purged", [
+        (True, False, 1000.0), (True, True, 1120.0), (False, False, 1000.0),
+        (False, True, 1120.0)])
+    def test_a_tool_change_purges_the_whole_tail(self, monkeypatch, sensor, bmcu, purged):
+        # The sensor reads empty once the tail's last mm is past it. A BMCU's tail begins 120 mm
+        # before the 1000 mm path.
+        unit, lane = self._unit(monkeypatch, sensor=sensor)
+        monkeypatch.setattr(unit, "_is_bmcu", lambda: bmcu)
+        unit.afc.poop = True
+        extruder = lane.extruder_obj
+
+        def purge(_lane: Any, _extruder: Any, purge_length: float, gcmd: Any) -> None:
+            extruder.toolhead_extruder.position += purge_length
+            extruder.tool_start_state = sensor and extruder.toolhead_extruder.position < purged
+        monkeypatch.setattr(unit.afc, "do_poop_kick_wipe", purge, raising=False)
+        self._run_out(unit)
+        lane.status = AFCLaneState.TOOL_UNLOADING
+        unit.lane_unloading(lane, gcmd="callback")
+        unit._check_tail(200.0)
+        assert lane.purge_tail("callback") is True
+        assert unit.afc.error.messages == []
+        assert 0.0 <= extruder.toolhead_extruder.position - purged < 73.0
+
+    def test_a_tail_that_was_not_purged_is_printed_to_its_first_length(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        lane.status = AFCLaneState.TOOL_UNLOADING
+        unit.lane_unloading(lane, gcmd="callback")
+        assert lane.tail_end_pos == 1000.0
+        lane.status = AFCLaneState.ERROR
+        unit._check_tail(200.0)
+        assert lane.tail_end_pos == 950.0
+
+    def test_a_tail_size_set_by_hand_is_purged_as_set(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit._tail_from_path = False
+        unit.tail_size = 700.0
+        self._run_out(unit)
+        unit.lane_unloading(lane, gcmd="callback")
+        assert lane.tail_end_pos == 700.0
+
+    def test_a_tail_that_ends_in_a_pause_leaves_the_toolhead_free(self, monkeypatch):
+        # Or the T command says "already loaded" and the resumed print runs dry.
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        self._refill(unit)
+        self._printed(unit, 949.0)
+        assert unit.afc.error.messages == []
+        self._printed(unit, 950.0)
+        assert len(unit.afc.error.messages) == 1
+        assert lane.tool_loaded is False
+        assert lane.extruder_obj.lane_loaded is None
+        unit._check_tail(200.0)
+        assert unit._tails == {}
+        unit._sync_lanes("callback")
+        assert (lane.status, lane.prep_state) == (AFCLaneState.LOADED, True)
+
+    @pytest.mark.parametrize("refilled", [True, False])
+    def test_unload_on_runout_leaves_a_new_spool_in(self, monkeypatch, refilled):
+        unit, lane = self._unit(monkeypatch)
+        unit.unload_on_runout = True
+        unit.afc.LANE_UNLOAD = Recorder()
+
+        def tool_unload(cur_lane: Any, gcmd: Any) -> bool:
+            """AFC's unload of a lane whose tail was printed."""
+            assert cur_lane.skip_unload is True
+            cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+            return True
+        unit.afc.TOOL_UNLOAD = tool_unload
+        self._run_out(unit)
+        if refilled:
+            self._refill(unit)
+        self._printed(unit, 950.0)
+        assert unit.afc.LANE_UNLOAD.call_count == int(not refilled)
+        assert lane.tool_loaded is False
+
+    # A print that ends inside the tail
+
+    def test_the_next_print_counts_what_is_left(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        unit.printer.set_print_state("complete")
+        self._printed(unit, 300.0)
+        assert lane.tail_pending is False
+        unit._check_tail(200.0)
+        assert lane.tail_pending is False
+        unit.printer.set_print_state("printing")
+        unit._check_tail(300.0)
+        assert lane.tail_pending is True
+        assert lane.tail_end_pos == 950.0
+        assert unit.tail_size == 950.0
+        self._printed(unit, 950.0)
+        assert len(unit.afc.error.messages) == 1
+
+    def test_a_tail_ended_by_the_sensor_goes_on_too(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, path=3000.0, sensor=True)
+        self._run_out(unit)
+        unit._tails["lane6"] = None
+        lane.clear_tail()
+        unit._check_tail(200.0)
+        assert lane.tail_pending is True
+
+    @pytest.mark.parametrize("state", ["printing", "standby"])
+    def test_a_new_print_keeps_the_length_of_a_tail_the_sensor_sees(self, monkeypatch, state):
+        # A tool change right at its start purges the tail by that length.
+        unit, lane = self._unit(monkeypatch, sensor=True)
+        self._run_out(unit)
+        lane.reset_tail_for_print()
+        assert (lane.tail_pending, lane.tail_end_pos) == (True, None)
+        unit.printer.set_print_state(state)
+        unit.afc.in_toolchange = True
+        unit._check_tail(200.0)
+        assert lane.tail_end_pos == 1170.0
+
+    def test_a_lane_that_left_the_toolhead_has_no_tail(self, monkeypatch):
+        # Loaded by hand right away again, it is a new spool.
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        lane.set_tool_unloaded(gcmd="callback")
+        assert unit._tails == {}
+
+    def test_a_docked_lane_keeps_its_tail(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        unit.lane_tool_unloaded(lane, gcmd="callback")
+        assert unit._tails == {"lane6": 950.0}
+
+    def test_another_lane_at_the_toolhead_leaves_it_alone(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        lane.clear_tail()
+        lane.extruder_obj.lane_loaded = "lane4"
+        unit._check_tail(200.0)
+        assert lane.tail_pending is False
+
+    # A new spool behind the tail
+
+    def test_a_new_spool_behind_the_tail_is_not_fed(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        assert unit._refilled_behind_tail(lane) is False
+        assert unit._auto_arm(10.0, lane, "callback") is lane
+        self._refill(unit)
+        assert unit._refilled_behind_tail(lane) is True
+        assert unit._auto_arm(11.0, lane, "callback") is None
+        assert lane.prep_state is False
+
+    def test_a_unit_that_comes_back_does_not_feed_the_new_spool(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        engage = Recorder()
+        monkeypatch.setattr(unit, "_engage_follower", engage)
+        unit._startup_restore_loaded("callback")
+        assert engage.call_count == 1
+        self._refill(unit)
+        # The bays are not known yet when the link is back.
+        for known in (False, True):
+            unit._presence_ok = known
+            unit._startup_restore_loaded("callback")
+            assert unit._auto_arm(11.0, None, "callback") is None
+        assert engage.call_count == 1
+
+    def test_a_new_spool_is_not_primed_up_behind_the_tail(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        unit.printer.set_print_state("complete")
+        before = (list(unit._bridge.sent), list(unit.reactor.callbacks))
+        unit._maybe_insert_pullin(2)
+        assert (unit._bridge.sent, unit.reactor.callbacks) == before
+
+    def test_priming_another_bay_does_not_feed_it_either(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        self._refill(unit)
+        unit.printer.set_print_state("complete")
+        engage = Recorder()
+        monkeypatch.setattr(unit, "_engage_follower", engage)
+        unit._maybe_insert_pullin(1)
+        unit.reactor.run_callbacks(until=unit.reactor.now + 10.0)
+        assert engage.calls == []
+
+    @pytest.mark.parametrize("when, unstaged", [
+        ("in the tail", {2}), ("after the tail", {2}), ("not loaded", set()),
+        ("another lane loaded", set()), ("ejected", set())])
+    def test_a_bmcu_stages_no_spool_while_it_holds_the_lane(self, monkeypatch, when, unstaged):
+        unit, lane = self._unit(monkeypatch)
+        if when == "not loaded":
+            lane.tool_loaded = False
+            unit._slots[2] = slot_info(2, present=False)
+            unit._sync_lanes("callback")
+        else:
+            self._run_out(unit)
+            if when != "in the tail":
+                self._printed(unit, 950.0)
+                assert lane.tool_loaded is False
+        monkeypatch.setattr(unit, "_is_bmcu", lambda: True)
+        if when == "another lane loaded":
+            unit._stage_again(unit.lanes["lane4"], "callback")
+        elif when == "ejected":
+            monkeypatch.setattr(unit, "_pull_home", lambda *_a, **_k: False)
+            unit.eject_lane(lane, "callback")
+        self._refill(unit)
+        assert unit._bmcu_unstaged == unstaged
+        # Taken out and put in again, it still holds the lane.
+        unit._slots[2] = slot_info(2, present=False)
+        unit._sync_lanes("callback")
+        assert (unit._bmcu_unstaged, unit._bmcu_held) == (set(), unstaged)
+        self._refill(unit)
+        assert (unit._bmcu_unstaged, unit._bmcu_held) == (unstaged, set())
+
+    def test_picking_the_tool_up_does_not_select_the_new_spool(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        unit._bridge.sent.clear()
+        assert unit.select_lane(lane, gcmd="callback") == (True, 2)
+        assert [f["cmd"] for f in unit._bridge.sent] == ["select"]
+        self._refill(unit)
+        unit._bridge.sent.clear()
+        assert unit.select_lane(lane, gcmd="callback") == (True, 2)
+        assert unit._bridge.sent == []
+
+    def test_every_unit_on_the_extruder_knows_a_tail_ended_there(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        other = self._unit(monkeypatch)[0]
+        self._run_out(unit)
+        unit.afc.units = {"one": unit, "two": other, "turtle": SimpleNamespace(lanes={})}
+        assert (unit._tail_ends, other._tail_ends) == (set(), set())
+        lane.set_tool_unloaded(gcmd="callback")
+        assert (unit._tail_ends, other._tail_ends) == ({"extruder"}, {"extruder"})
+
+    def test_a_spool_an_ams_2_says_ran_out_is_no_new_one(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        self._refill(unit)
+        assert unit.lane_refilled(lane) is True
+        monkeypatch.setattr(unit, "_inlet_ran_out_at", lambda slot: 120.0)
+        assert unit.lane_refilled(lane) is False
+
+    def test_unloading_a_leftover_does_not_push_the_new_spool(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        self._refill(unit)
+        unit._bridge.sent.clear()
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is True
+        assert [f["on"] for f in unit._bridge.sent if f["cmd"] == "assist"] == [False]
+        assert unit._runout_drain is None
+        assert lane.tool_loaded is False
+        assert "Pull it out at the toolhead" in unit.logger.messages[-1][1]
+
+    def test_a_new_spool_can_be_ejected_by_hand(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        self._refill(unit)
+        lane.tool_loaded = False
+        unit._bridge.sent.clear()
+        monkeypatch.setattr(unit, "_wait_move", lambda *a, **k: True)
+        assert unit.eject_lane(lane, FakeGcmd()) is True
+        assert "retract" in [f["cmd"] for f in unit._bridge.sent]
+
+    def test_a_printed_tail_leaves_nothing_to_eject(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        lane.tool_loaded = False
+        unit._bridge.sent.clear()
+        assert unit.eject_lane(lane, "callback") is True
+        assert unit._bridge.sent == []
+
+    # The follower and the next load
+
+    def test_a_tail_left_in_an_error_is_still_pushed(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        lane.status = AFCLaneState.ERROR
+        assert unit._auto_arm(10.0, lane, "callback") is lane
+        unit._tails.clear()
+        assert unit._auto_arm(11.0, lane, "callback") is None
+
+    def test_a_tail_that_left_the_unit_asks_for_nothing(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        unit._runout_hub_clear_t = 0.0
+        unit._check_runout_drain(2, {"hub_raw": 0})
+        assert unit._runout_cleared is lane
+        assert unit.logger.messages[-1] == (
+            "info", "Bambu_AMS_1: lane6's tail has left the unit (0x00): stopped the "
+                    "follower, the extruder pulls the rest")
+
+    def test_the_next_load_forgets_the_runout(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        self._run_out(unit)
+        monkeypatch.setattr(unit, "_unit_load_lane", lambda *a, **k: True)
+        assert unit.unit_load_lane(lane, gcmd="callback") is True
+        assert "lane6" not in unit._runout_empty
+        assert unit._tails == {}
+
+    def test_a_load_after_a_runout_clears_a_stalled_unit_first(self, monkeypatch):
+        unit, _lane = self._unit(monkeypatch)
+        cleared = Recorder()
+        monkeypatch.setattr(unit, "_clear_latched_error", cleared)
+        monkeypatch.setattr(unit, "_unit_load_lane", lambda *a, **k: True)
+        other = unit.lanes["lane4"]
+        unit.unit_load_lane(other, gcmd="callback")
+        assert cleared.calls == []
+        self._run_out(unit)
+        unit.unit_load_lane(other, gcmd="callback")
+        assert cleared.calls == [((other, "the load"), {})]
+
+    @pytest.mark.parametrize("still_loaded", [True, False])
+    def test_a_load_first_stops_pushing_a_lane_that_is_gone(self, monkeypatch, still_loaded):
+        unit, lane = self._unit(monkeypatch)
+        monkeypatch.setattr(unit, "_unit_load_lane", lambda *a, **k: True)
+        unit.set_feed_assist(lane, True)
+        lane.tool_loaded = still_loaded
+        unit._bridge.sent.clear()
+        unit.unit_load_lane(unit.lanes["lane4"], gcmd="callback")
+        assert unit._bridge.sent == ([] if still_loaded else [
+            {"cmd": "assist", "unit": 0, "slot": 2, "on": False}])

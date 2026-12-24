@@ -206,6 +206,7 @@ def _make_afc_lane(fullname="AFC_stepper lane1"):
     lane.unit_obj.finish_tail_on_runout = False
     lane.unit_obj.tail_size = 0.0
     lane.unit_obj.purge_tail = True
+    lane.unit_obj.lane_refilled.return_value = False
     lane.hub_obj = None
     lane.buffer_obj = None
     lane.extruder_obj = MagicMock()
@@ -230,6 +231,7 @@ def _make_afc_lane(fullname="AFC_stepper lane1"):
     lane.short_moves_accel = 100
     lane._load_state = False
     lane.runout_lane = None
+    lane.status = AFCLaneState.NONE
     lane.tail_pending = False
     lane.skip_unload = False
     lane.map = ["T0"]
@@ -3504,6 +3506,7 @@ def _make_lane_for_pause_runout(auto_switch_triggered=False, unload_on_runout=Fa
     lane.afc.error_state = False
     lane.unit_obj = MagicMock()
     lane.unit_obj.unload_on_runout = unload_on_runout
+    lane.unit_obj.lane_refilled.return_value = False
     lane.auto_switch_triggered = auto_switch_triggered
     return lane
 
@@ -3609,6 +3612,32 @@ class TestPerformPauseRunout:
         lane._perform_pause_runout(MagicMock())
         assert lane.tail_pending is False
         lane.afc.TOOL_UNLOAD.assert_not_called()
+
+    def test_a_used_up_tail_leaves_the_toolhead_unloaded(self):
+        lane = _make_lane_for_pause_runout(unload_on_runout=False)
+        lane.tail_pending = True
+        lane.tool_loaded = True
+        lane.unsync_to_extruder = MagicMock()
+        gcmd = MagicMock()
+        lane._perform_pause_runout(gcmd)
+        assert lane.tool_loaded is False
+        assert lane.extruder_obj.lane_loaded is None
+        lane.unsync_to_extruder.assert_called_once_with(gcmd=gcmd)
+        lane.afc.save_vars.assert_called_once_with()
+
+    def test_no_tail_leaves_the_lane_in_the_toolhead(self):
+        lane = _make_lane_for_pause_runout(unload_on_runout=False)
+        lane.tool_loaded = True
+        lane._perform_pause_runout(MagicMock())
+        assert lane.tool_loaded is True
+
+    def test_a_new_spool_already_in_the_lane_is_not_ejected(self):
+        lane, _ = self._unload_lane(tail_pending=True)
+        lane.unit_obj.lane_refilled.return_value = True
+        lane._perform_pause_runout(MagicMock())
+        lane.unit_obj.lane_refilled.assert_called_once_with(lane)
+        lane.afc.LANE_UNLOAD.assert_not_called()
+        lane.afc.afc_stats.increase_unload_error_count.assert_not_called()
 
 # ── cmd_SET_LANE_LOADED ───────────────────────────────────────────────────────
 #
@@ -5118,6 +5147,14 @@ class TestEndTail:
 
     def test_checks_again_shortly_during_a_tool_change(self):
         lane = self._make(in_toolchange=True)
+        lane._end_tail(gcmd="callback")
+        lane._perform_runout.assert_not_called()
+        lane.reactor.update_timer.assert_called_once_with("timer", 101.0)
+        assert lane.tail_pending is True
+
+    def test_checks_again_shortly_while_the_lane_is_unloaded(self):
+        lane = self._make()
+        lane.status = AFCLaneState.TOOL_UNLOADING
         lane._end_tail(gcmd="callback")
         lane._perform_runout.assert_not_called()
         lane.reactor.update_timer.assert_called_once_with("timer", 101.0)
