@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from extras.AFC_BambuAMS import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
 from extras.AFC_BambuAMS_bridge import routine_info
+from extras.AFC_BambuAMS_firmware import is_bmcu_uid
 from extras.AFC_utils import get_led_color
 
 #: Every option the chain master consumes.
@@ -1065,8 +1066,10 @@ class afcBridgeBox:
                 "afc_unload_bowden_length": self.afc_bowden_length,
                 "td1_bowden_length": self.td1_bowden_length,
             }))
-            # A spare gets no temperature card, so it shows nothing until claimed.
-            if not b["spare"]:
+            # A spare gets no temperature card, so it shows nothing until claimed. A BMCU has no
+            # sensor and gets none.
+            if (not b["spare"]
+                and not is_bmcu_uid(b["uid"])):
                 sections.append((f"temperature_sensor {name}", {
                     "sensor_type": "aht2x",
                     "bambu_unit": name,

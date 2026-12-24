@@ -4848,6 +4848,14 @@ class TestAfcBridgeBoxRosterSections:
             "temperature_sensor Bambu_AMS_HT_1": self._sensor(
                 "Bambu_AMS_HT_1")}
 
+    def test_a_bmcu_gets_no_temperature_card_sensor(self, tmp_path):
+        m = _bbx_boot(tmp_path, roster=f"ams1:{A}, ams1:0EA000000000000000000001")
+        assert list(self._sections(m)) == [
+            "AFC_BambuAMS Bambu_AMS_1", *_bbx_lanes_span(24, 27),
+            "AFC_hub Bambu_AMS_1", "temperature_sensor Bambu_AMS_1",
+            "AFC_BambuAMS Bambu_AMS_2", *_bbx_lanes_span(28, 31),
+            "AFC_hub Bambu_AMS_2"]
+
     def test_an_ams2_pin_gets_its_own_ceiling_not_the_hts(self, tmp_path):
         # The generation steers heater and ceiling but not the name.
         m = _bbx_boot(tmp_path, roster=f"ht:{A}, ams2:{B}")
