@@ -23090,6 +23090,13 @@ class TestAfcBambuAMSGetStatus:
         status = unit.get_status()
         assert (status["temperature"], status["humidity"]) == (31.0, 45)
 
+    @pytest.mark.parametrize("entry", [{"humidity": 20}, {"envh": 20}])
+    def test_a_bmcu_shows_no_humidity(self, monkeypatch, entry):
+        unit = self._chamber_unit(monkeypatch, status={"units": [{"n": 0, **entry}]})
+        assert unit.get_status()["humidity"] == 20
+        unit.fw_version, unit.fw_model = "11.00.00.01", "AMS08"
+        assert unit.get_status()["humidity"] is None
+
     def _refused(self, monkeypatch: pytest.MonkeyPatch) -> afcBambuAMS:
         """
         :return afcBambuAMS: a unit whose dry was commanded at 100.0 and refused ("busy")
@@ -37279,6 +37286,19 @@ class TestAfcBambuAMSIsBmcu:
         unit = make_bambu_unit(model="ams1")
         unit.fw_version, unit.fw_model = version, model
         assert unit._is_bmcu() is want
+
+
+class TestAfcBambuAMSHasHumidity:
+    @pytest.mark.parametrize("uid, version, want", [
+        ("0EA000000000000000000001", None, False),
+        ("0EA000000000000000000001", "10.50.00.00", False),
+        ("B897000000000000000000AA", None, True),
+        ("B897000000000000000000AA", "00.00.06.49", True)])
+    def test_every_unit_but_a_bmcu(self, uid, version, want):
+        unit = make_bambu_unit(model="ams1")
+        unit.unit_uid = uid
+        unit.fw_version, unit.fw_model = version, "AMS08" if version else None
+        assert unit.has_humidity is want
 
 
 class TestAfcBambuAMSBridgeCallArg:
