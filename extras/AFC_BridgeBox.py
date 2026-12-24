@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 from afc_lib.bambu.ams import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
 import afc_lib.bambu.ams as bambu_ams
+from afc_lib.bambu.firmware import is_bmcu_uid
 from afc_lib.bambu.protocol import routine_info
 from afc_lib.utils import get_led_color
 
@@ -1220,8 +1221,10 @@ class afcBridgeBox:
                 "afc_unload_bowden_length": self.afc_bowden_length,
                 "td1_bowden_length": self.td1_bowden_length,
             }))
-            # A spare gets its temperature card when an AMS is claimed onto it.
-            if not b["spare"]:
+            # A spare gets its temperature card when an AMS is claimed onto it. A BMCU has no sensor
+            # and gets none.
+            if (not b["spare"]
+                and not is_bmcu_uid(b["uid"])):
                 sections.append((f"temperature_sensor {name}", self._sensor_keys(name)))
             self._pool_units.append({
                 "name": name,
@@ -6589,7 +6592,8 @@ class afcBridgeBox:
         self._replace_offered.discard(uid)
         self._apply_model_dryer(unit, model)
         self._apply_learned(unit, uid, model)
-        self._add_live_sensor(chosen["name"])
+        if not is_bmcu_uid(uid):
+            self._add_live_sensor(chosen["name"])
         self.logger.info(f"{self.name}: CLAIMED {uid} as {model} onto "
                          f"{chosen['name']} ({len(activated)} lanes) -- live, no restart.")
         return unit
