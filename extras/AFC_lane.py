@@ -1451,15 +1451,16 @@ class AFCLane:
 
     def _end_tail(self, gcmd: AFCGcmd) -> None:
         """
-        Change to the runout lane or pause once the tail is used up. While a tool change is
-        running, or another lane is active, the tail is checked again shortly. The change may not
-        unload this lane, and a runout only applies to the active lane.
+        Change to the runout lane or pause once the tail is used up. While a tool change or an
+        unload is running, or another lane is active, the tail is checked again shortly. The change
+        may not unload this lane, and a runout only applies to the active lane.
 
         :param gcmd: command context this runout was triggered through
         """
         if not self.tail_pending:
             return
         if (self.afc.in_toolchange
+            or self.status == AFCLaneState.TOOL_UNLOADING
             or self.afc.current != self.name):
             self.reactor.update_timer(self.cb_tail_size,
                                       self.reactor.monotonic() + self.TAIL_POLL_DELAY)
@@ -1500,9 +1501,15 @@ class AFCLane:
             finally:
                 self.skip_unload = False
             if unloaded and not self.afc.error_state:
-                self.afc.LANE_UNLOAD(self, gcmd=gcmd)
+                if not self.unit_obj.lane_refilled(self):
+                    self.afc.LANE_UNLOAD(self, gcmd=gcmd)
             else:
                 self.afc.afc_stats.increase_unload_error_count(self.afc)
+        elif self.tail_pending:
+            # The tail is used up, so the next load must not find this lane still loaded
+            self.unsync_to_extruder(gcmd=gcmd)
+            self.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
+            self.afc.save_vars()
         # Pause print
         self.tail_pending = False
         self.status = AFCLaneState.NONE

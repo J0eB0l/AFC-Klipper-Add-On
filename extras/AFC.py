@@ -2587,12 +2587,13 @@ class afc:
             self.afcDeltaTime.log_with_time("Done heating toolhead")
 
         skip_unload = cur_lane.skip_unload
+        purged = False
         if (cur_lane.tail_pending
             and not skip_unload):
             # A change came while the tail was still in the path, which the unit can't retract
             if not cur_lane.purge_tail(gcmd=gcmd):
                 return False
-            skip_unload = True
+            skip_unload = purged = True
 
         if skip_unload:
             # The tail was printed, so there is nothing left to cut or retract
@@ -2603,6 +2604,13 @@ class afc:
 
             cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
             cur_lane.status = AFCLaneState.NONE
+            if (purged
+                and self.function.in_print()
+                and cur_lane.runout_lane in self.lanes
+                and cur_lane.runout_lane != self.next_lane_load):
+                # The print's next change to this lane is meant for its runout lane
+                self.run_script(f"AFC_SWAP_MAPPING FROM={cur_lane.name} "
+                                f"TO={cur_lane.runout_lane}", gcmd=gcmd)
             self.save_vars()
         elif cur_lane.custom_unload_cmd:
             self.logger.info("Running custom unload command for lane {}".format(cur_lane.name))
@@ -3108,7 +3116,8 @@ class afc:
                             return
 
                         if (force_unload
-                            and not unload_lane.is_direct_hub()):
+                            and not unload_lane.is_direct_hub()
+                            and not unload_lane.unit_obj.lane_refilled(unload_lane)):
                             # Eject spool before loading next lane for infinite rollover
                             self.LANE_UNLOAD(unload_lane, gcmd=gcmd)
 

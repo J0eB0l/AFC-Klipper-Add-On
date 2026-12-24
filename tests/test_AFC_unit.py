@@ -1554,6 +1554,11 @@ class TestLaneLoadStateFollowsStaging:
         assert unit.lane_load_state_follows_staging(_cal_lane("lane1", load=True)) is False
 
 
+class TestLaneRefilled:
+    def test_base_unit_cannot_tell(self):
+        assert _make_unit().lane_refilled(_cal_lane("lane1", load=True)) is False
+
+
 class TestLaneReadyForLaneCalibration:
     def test_follows_the_load_sensor(self):
         unit = _make_unit()
