@@ -148,6 +148,14 @@ Snapmaker bowden calibration call `AFC_SELECT_TOOL`/`AFC_UNSELECT_TOOL` without 
 each select and unselect restores using the tool's own `t_command_restore_axis` default. A macro
 that calls the commands inside such a workflow should account for that restore running.
 
+## Extruder activation
+
+`activate_after_pickup` on `[AFC_Toolchanger]` sets when the Klipper extruder of the new tool is
+activated during a swap. It defaults to `True`, so the extruder is activated after `pickup_gcode`
+and the detection check, and a failed pickup leaves the previous extruder active. Set it to
+`False` to activate it before `pickup_gcode`, as klipper-toolchanger does. A ported pickup macro
+that heats or extrudes without naming a tool needs that order to act on the new tool.
+
 ## Built-in pickup and dropoff for ATC
 
 With `backend: atc` AFC does the dock moves itself. If neither the tool nor the unit sets
@@ -201,6 +209,56 @@ param is missing stops the change with an error naming the param.
 To use your own moves, set `pickup_gcode` and `dropoff_gcode`. They replace the built-in ones.
 `AFC_LOG MSG=<text> LEVEL=<info|debug>` writes a message to `AFC.log` from any gcode.
 
+## Calibrating the pickup and dropoff paths
+
+`AFC_CALIBRATE_DOCK_PATH` records `params_dropoff_path` and `params_pickup_path` while you jog the
+toolhead through the dock, with a dialog in Mainsail and Fluidd. First set `params_park_x/y/z`,
+`params_safe_y`, `params_fast_speed` and `params_path_speed`, and home the printer. Start with the
+dropoff, since it needs the tool mounted and leaves it in the dock for the pickup.
+
+It works with `backend: atc` and `backend: native`. With your own `pickup_gcode` or `dropoff_gcode`
+the gcode has to use `params_pickup_path` or `params_dropoff_path`, otherwise the calibration
+refuses to start. It approaches the dock and gives its warnings for the moves of the built-in ATC
+gcode: safe Y, then X and Z, then along Y to the first point, with all points relative to the park
+position. If your gcode moves in another order, check that the approach is clear of your docks
+before you start.
+
+1. Mount the tool and tell AFC with `AFC_SET_ACTIVE_TOOL EXTRUDER=extruder`. This is not needed
+   when every tool has its own detection pin.
+2. Run `AFC_CALIBRATE_DOCK_PATH`, or press `Dock Path Calibration` in the `AFC_CALIBRATION` menu,
+   and pick a tool and a path. The toolhead moves to `params_safe_y`, then to the park X, then to
+   the park Z. If a path is already set, Z is the height of its first point.
+3. Line up with the dock in X and Z first, then jog Y to where the head enters the dock and press
+   `Record`. A tool change moves to this point at `params_fast_speed`.
+4. Jog on and record a point at every corner. A tool change moves in a straight line between
+   points. A warning is shown when that line differs from the way you jogged.
+5. Finish with one of the save buttons, or `Try unsaved` to use the path for this tool until the
+   next restart. Jogs after the last point have to be recorded or undone first. The toolhead then
+   moves out to `params_safe_y`.
+
+| Button | Does |
+| --- | --- |
+| `X-`, `X+`, `Y-`, `Y+`, `Z-`, `Z+` | Jogs that axis by the selected step |
+| `Record slow` | Records the point with `f` 0.5. Tool changes move to it at half of `params_path_speed`, use it where the tool latches or releases. Not offered for the first point, which is reached at `params_fast_speed` |
+| `Record + verify` | Records the point with `verify`. Tool changes check there that the tool is mounted for a pickup or released for a dropoff, and stop with an error if not. The pin must already read as expected when you record it |
+| `Undo jog` | Moves back the way the toolhead came, up to the last recorded point |
+| `Remove last point` | Drops the last point without moving, `Undo jog` can then go back further |
+| `Save for all tools` | Writes the path to `[AFC_Toolchanger]`. Not offered if the tool has its own path |
+| `Save for <tool>` | Writes the path to the `[AFC_extruder]` of this tool |
+| `Cancel` | Drops the points and leaves the toolhead where it is. With detection the active tool follows the pins |
+
+Jogs run at 10 mm/s and log the new position in the console. The dialog does not refresh on a jog,
+only when the detection pin changes, and when you change the step or the points. Tool changes and
+loading or unloading a lane are refused while a calibration is running, also with
+`custom_tool_swap` or `custom_unselect`. If a print is started, only `Cancel` and
+`Remove last point` work until it is done. If the dialog was closed, run
+`AFC_CALIBRATE_DOCK_PATH` again to get it back. From the console,
+`AFC_DOCK_PATH_JOG X=<mm> Y=<mm> Z=<mm>` moves by any distance up to 50 mm, and
+`AFC_DOCK_PATH_RECORD F=<factor>` records a point with another speed factor.
+
+After saving, run `AFC_SELECT_TOOL` and `AFC_UNSELECT_TOOL` with a low `params_fast_speed` and
+`params_path_speed` before you use the path at full speed.
+
 ## Tool parameters and docking mode
 
 `AFC_SET_TOOL_PARAMETER` sets a tool's `gcode_x_offset`, `gcode_y_offset`, `gcode_z_offset` or any
@@ -230,19 +288,12 @@ path and moves to `params_safe_y` in toolhead coordinates, checks the tool again
 RESUME does not drive back into the dock. A later successful tool change also clears the failed
 pickup.
 
-## Extruder activation
-
-`activate_after_pickup` on `[AFC_Toolchanger]` sets when the Klipper extruder of the new tool is
-activated during a swap. It defaults to `True`, so the extruder is activated after `pickup_gcode`
-and the detection check, and a failed pickup leaves the previous extruder active. Set it to
-`False` to activate it before `pickup_gcode`, as klipper-toolchanger does. A ported pickup macro
-that heats or extrudes without naming a tool needs that order to act on the new tool.
-
 ## Without detection pins
 
 AFC assumes no tool is mounted after a restart. The first `AFC_SELECT_TOOL` then skips the dropoff.
-Mount nothing before starting, or give every tool a `detection_pin`. All tools in a unit need a
-`detection_pin`, or none of them.
+Mount nothing before starting, run `AFC_SET_ACTIVE_TOOL EXTRUDER=<extruder>` for the tool that is
+mounted, or give every tool a `detection_pin`. All tools in a unit need a `detection_pin`, or none
+of them.
 
 With detection pins the mounted tool is found a moment after startup, when the pins first report.
 Outside a swap the active tool follows the pins, so a tool that is detected as removed loses its
@@ -306,6 +357,10 @@ Home the printer first, with both tools docked or one mounted. The command picks
 it, touches the bed and turns the heater off again. `SAVE=0` only applies the offsets, by default
 they are also written to `gcode_z_offset` in each `[AFC_extruder]` section. A failed touch changes
 no offset.
+
+When a `z_probe` is set, the `AFC_CALIBRATION` menu has a `Tool Z Calibration` button. It asks for
+confirmation before anything heats or moves. `AFC_CALIBRATE_TOOL_Z PROMPT=1` opens the same dialog,
+without `PROMPT` the command starts right away.
 
 ### Mounted tool after a restart
 
