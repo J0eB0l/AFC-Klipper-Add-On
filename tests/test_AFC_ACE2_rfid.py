@@ -604,24 +604,12 @@ class TestAce2RegLinkRegRead:
 
 
 class TestAce2RegLinkSend:
-    def test_a_lost_read_reply_is_asked_again_once(self):
-        unit = make_ace2_unit()
-        unit._ace.set_reply("mfrc522_reg_read", TIMEOUT, {"val": 7})
-        assert make_ace2_reg_link(1, ace2=unit).reg_read(0x0D) == 7
-        assert unit._ace.commands == [("mfrc522_reg_read", {"arg": 0x1000D})] * 2
-
-    def test_a_lost_write_reply_is_sent_again_once(self):
-        unit = make_ace2_unit()
-        unit._ace.set_reply("mfrc522_reg_write", TIMEOUT, {})
-        make_ace2_reg_link(2, ace2=unit).reg_write(0x0A, 0x99)
-        assert unit._ace.commands == [("mfrc522_reg_write", {"arg": 0x20A99})] * 2
-
-    def test_two_lost_replies_in_a_row_still_raise(self):
+    def test_a_lost_reply_raises_and_is_asked_once(self):
         unit = make_ace2_unit()
         unit._ace.set_reply("mfrc522_reg_read", TIMEOUT)
         with pytest.raises(ACETimeoutError):
             make_ace2_reg_link(0, ace2=unit).reg_read(0x01)
-        assert len(unit._ace.commands) == 2
+        assert unit._ace.commands == [("mfrc522_reg_read", {"arg": 0x01})]
 
     def test_sends_the_arg_with_the_register_timeout(self):
         unit = make_ace2_unit()
@@ -630,12 +618,6 @@ class TestAce2RegLinkSend:
         assert link._send("mfrc522_reg_read", 0x20) == {"val": 3}
         assert unit._ace.commands == [("mfrc522_reg_read", {"arg": 0x20})]
         assert unit._ace.requests[-1][3] == 0.5
-
-    def test_a_timeout_is_retried_once_and_its_reply_returned(self):
-        unit = make_ace2_unit()
-        unit._ace.set_reply("mfrc522_reg_read", TIMEOUT, {"val": 9})
-        assert make_ace2_reg_link(0, ace2=unit)._send("mfrc522_reg_read", 0x21) == {"val": 9}
-        assert unit._ace.commands == [("mfrc522_reg_read", {"arg": 0x21})] * 2
 
 
 class TestAce2RegLinkRegWrite:
