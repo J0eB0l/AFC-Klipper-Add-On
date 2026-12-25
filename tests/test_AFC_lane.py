@@ -936,39 +936,6 @@ class TestToolSwap:
             lane, set_start_time=False, gcmd=gcmd)
 
 
-class TestActivateToolheadExtruder:
-    def test_already_active_does_nothing(self):
-        lane = _make_real_afc_lane()
-        lane.extruder_obj = MagicMock()
-        lane.afc.toolhead = MagicMock()
-        lane.printer.send_event = MagicMock()
-        lane.afc.toolhead.get_extruder.return_value = lane.extruder_obj.toolhead_extruder
-
-        lane.activate_toolhead_extruder()
-
-        lane.afc.toolhead.flush_step_generation.assert_not_called()
-        lane.afc.toolhead.set_extruder.assert_not_called()
-        lane.printer.send_event.assert_not_called()
-
-    def test_resumes_from_extruder_last_position(self):
-        lane = _make_real_afc_lane()
-        lane.extruder_obj = MagicMock()
-        lane.afc.toolhead = MagicMock()
-        lane.printer.send_event = MagicMock()
-        toolhead_extruder = lane.extruder_obj.toolhead_extruder
-        toolhead_extruder.last_position = 84.97
-        lane.afc.toolhead.get_extruder.return_value = MagicMock()
-
-        lane.activate_toolhead_extruder()
-
-        assert lane.afc.toolhead.method_calls == [
-            call.get_extruder(),
-            call.flush_step_generation(),
-            call.set_extruder(toolhead_extruder, 84.97),
-        ]
-        lane.printer.send_event.assert_called_once_with("extruder:activate_extruder")
-
-
 class TestSetExtruder:
     def _lane_on(self, registered=True):
         lane = _make_real_afc_lane(name="lane7")

@@ -771,9 +771,6 @@ class MockConfig:
     def getsection(self, section):
         return self._sections[section]
 
-    def get_prefix_options(self, prefix):
-        return [option for option in self._values if option.startswith(prefix)]
-
     def _require(self, option, default):
         """Raises like real Klipper's ConfigWrapper when `option` isn't set
         anywhere and the caller didn't pass a default; otherwise returns the

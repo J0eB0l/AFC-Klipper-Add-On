@@ -4125,6 +4125,20 @@ class TestResetFileCallback:
         obj._reset_file_callback()
         obj.save_vars.assert_called_once()
 
+    def test_a_new_print_drops_the_unfinished_tool_change(self):
+        obj = _make_afc()
+        obj.error = MagicMock()
+        obj.save_vars = MagicMock()
+        obj.print_data_metadata = None
+        obj.resume_toolchange = ("T16", "lane28", 269.0, "pizza.gcode")
+        obj.current_toolchange = 12
+        obj._reset_file_callback()
+        assert obj.resume_toolchange is None
+        assert obj.current_toolchange == -1
+        obj.error.reset_failure.assert_called_once_with()
+        obj.gcode.run_script_from_command.assert_called_once_with("CLEAR_PAUSE")
+        assert obj.logger.messages == []
+
 
 # in_print_reactor_timer: moonraker None guard
 
@@ -7238,22 +7252,6 @@ class TestChangeTool_CountChange:
         obj.CHANGE_TOOL(cur_lane, count_change=False, gcmd=MagicMock())
         assert obj.current_toolchange == 10
         assert obj.logger.messages == [("info", "Tool Change - lane1 -> lane2")]
-
-
-class TestResetFileCallback:
-    def test_a_new_print_drops_the_unfinished_tool_change(self):
-        obj = _make_afc()
-        obj.error = MagicMock()
-        obj.save_vars = MagicMock()
-        obj.print_data_metadata = None
-        obj.resume_toolchange = ("T16", "lane28", 269.0, "pizza.gcode")
-        obj.current_toolchange = 12
-        obj._reset_file_callback()
-        assert obj.resume_toolchange is None
-        assert obj.current_toolchange == -1
-        obj.error.reset_failure.assert_called_once_with()
-        obj.gcode.run_script_from_command.assert_called_once_with("CLEAR_PAUSE")
-        assert obj.logger.messages == []
 
 
 class TestAfcInitResumeToolchange:
