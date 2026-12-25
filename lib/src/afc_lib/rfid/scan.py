@@ -68,10 +68,8 @@ class RfidScan:
         self.printer = printer
         self._readers: List[Any] = []
         self.gcode = printer.lookup_object("gcode")
-        self.gcode.register_command(
-            "AFC_RFID_SCAN", self.cmd_AFC_RFID_SCAN,
-            desc="Read the tag of any lane with an RFID reader and apply it, with that reader's "
-                 "own scan. AFC_RFID_SCAN LANE=<lane>")
+        self.gcode.register_command("AFC_RFID_SCAN", self.cmd_AFC_RFID_SCAN,
+                                    desc=self.cmd_AFC_RFID_SCAN_help)
 
     def add_reader(self, reader: Any) -> None:
         """
@@ -121,6 +119,8 @@ class RfidScan:
                 lanes[name] = plan[1]
         return {"lanes": lanes}
 
+    cmd_AFC_RFID_SCAN_help = ("Read the tag of any lane with an RFID reader and apply it, with "
+                              "that reader's own scan. AFC_RFID_SCAN LANE=<lane>")
     def cmd_AFC_RFID_SCAN(self, gcmd: "GCodeCommand") -> None:
         """
         Read a lane's tag with the reader that covers it, and apply it to the lane.

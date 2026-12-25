@@ -84,7 +84,8 @@ def connection_label(sel: UnitSelection) -> str:
 
 def list_bridgebox_ports() -> List[str]:
     """
-    The ``/dev/serial/by-id`` ports named like a BridgeBox (an ESP32-S3 or a Pico), sorted.
+    The ``/dev/serial/by-id`` ports named like a BridgeBox (an ESP32-S3, an ESP32-C3 or a Pico),
+    sorted.
 
     :return List[str]: the port paths
     """
@@ -414,8 +415,8 @@ class BridgeBox(UnitType):
         cfg = ctx.afc_config_dir
         hardware = templates / "AFC_Hardware-AFC.cfg"
         safe_copy(ctx, console, prompter, hardware, cfg / "AFC_Hardware.cfg")
-        safe_copy(ctx, console, prompter, templates / _TEMPLATE, cfg / _TEMPLATE)
-        _edit_lines(cfg / _TEMPLATE, _chain_edits(sel))
+        if safe_copy(ctx, console, prompter, templates / _TEMPLATE, cfg / _TEMPLATE) == "copied":
+            _edit_lines(cfg / _TEMPLATE, _chain_edits(sel))
 
     def install_additional(self, ctx: Context, console: Console, prompter: Prompter,
                            sel: UnitSelection) -> None:
@@ -428,7 +429,9 @@ class BridgeBox(UnitType):
         :param sel: the user's unit choices
         """
         unit_file = ctx.afc_config_dir / chain_file(sel.unit_name)
-        safe_copy(ctx, console, prompter, ctx.afc_path / "templates" / _TEMPLATE, unit_file)
+        template = ctx.afc_path / "templates" / _TEMPLATE
+        if safe_copy(ctx, console, prompter, template, unit_file) != "copied":
+            return
         edits: List[_LineEdit] = [
             (re.compile(rf"\[AFC_BridgeBox {_FIRST_CHAIN}\]"), f"[AFC_BridgeBox {sel.unit_name}]"),
             (re.compile(r"(ams_names|ht_names):.*"), r"#\g<0>"),

@@ -50,10 +50,11 @@ except:
     error_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
     raise error(error_str)
 
-from afc_lib.rfid.readers import read_tag
+from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
 from afc_lib.rfid.write import StageError, register_reader
-from afc_lib.rfid.core import (AFCUnitRFID, map_tag_to_slot_info, resolve_rfid_keys)
-from afc_lib.rfid.config import PrefixedConfig, reader_indexes, unit_reader_config
+from afc_lib.rfid.core import AFCUnitRFID, log_fault
+from afc_lib.rfid.config import (PrefixedConfig, decode_key, option_name, reader_indexes,
+                                 unit_reader_config)
 from afc_lib.rfid.hub import hub_for
 
 if TYPE_CHECKING:
@@ -71,6 +72,18 @@ _OP_TIMEOUT_S = 0.25
 _RETRY_S = 5.0
 
 
+def _log_async(reactor: Any, log_fn: Callable[[str], None], message: str) -> None:
+    """
+    Log from a worker thread. AFC's logger also writes to the g-code console, which only the
+    reactor thread may do.
+
+    :param reactor: the Klipper reactor
+    :param log_fn: the logger method to call, such as self.logger.warning
+    :param message: the message
+    """
+    reactor.register_async_callback(lambda et: log_fn(message))
+
+
 class _BridgeSerial:
     """The rfid_bridge Pico's USB-CDC port, opened and owned by this module.
 
@@ -79,16 +92,20 @@ class _BridgeSerial:
     the protocol to one outstanding op across threads.
     """
 
-    def __init__(self, port: str, logger: Any) -> None:
+    def __init__(self, port: str, logger: Any, reactor: Any) -> None:
         """
         Store the port path; the port is opened later by connect().
 
         :param port: the /dev/serial/by-id path of the rfid_bridge Pico
         :param logger: module logger for connect/drop notes
+        :param reactor: the Klipper reactor, where the notes are logged
         """
         self.port = port
         self.logger = logger
+        self.reactor = reactor
         self._ser: Optional[Any] = None
+        #: Why the port did not open, said once while it stays the same.
+        self._open_error = ""
         self._lock = threading.Lock()
 
     def connected(self) -> bool:
@@ -113,11 +130,17 @@ class _BridgeSerial:
             try:
                 self._ser = serial.Serial(self.port, 115200, timeout=_OP_TIMEOUT_S,
                                           write_timeout=_OP_TIMEOUT_S)
-                self.logger.info(f"BT RFID: bridge connected on {self.port}")
-                return True
-            except Exception:
-                self._ser = None
+            except (OSError, ValueError) as e:
+                if str(e) != self._open_error:
+                    self._open_error = str(e)
+                    _log_async(self.reactor, self.logger.warning,
+                               f"BT RFID: the bridge port does not open ({e}), retrying in the "
+                               f"background")
                 return False
+            self._open_error = ""
+            _log_async(self.reactor, self.logger.info,
+                       f"BT RFID: bridge connected on {self.port}")
+            return True
 
     def _drop(self) -> None:
         """
@@ -131,8 +154,8 @@ class _BridgeSerial:
         except Exception:
             pass
         if self._ser is not None:
-            self.logger.warning(f"BT RFID: bridge dropped on {self.port}, retrying in "
-                                f"the background")
+            _log_async(self.reactor, self.logger.warning,
+                       f"BT RFID: bridge dropped on {self.port}, retrying in the background")
         self._ser = None
 
     def request(self, line: str) -> Optional[str]:
@@ -190,8 +213,7 @@ class _SerialRegLink:
         """
         resp = self.bridge.request(f"r{self.bus} {reg & 0xFF:02X}")
         if not resp:
-            error_str = f"rfid bridge bus {self.bus}: no answer reading " \
-                        f"reg 0x{reg:02X}"
+            error_str = f"rfid bridge bus {self.bus}: no answer reading reg 0x{reg:02X}"
             raise OSError(error_str)
         return int(resp, 16)
 
@@ -204,8 +226,7 @@ class _SerialRegLink:
         """
         resp = self.bridge.request(f"w{self.bus} {reg & 0xFF:02X} {val & 0xFF:02X}")
         if resp is None:
-            error_str = f"rfid bridge bus {self.bus}: no answer writing " \
-                        f"reg 0x{reg:02X}"
+            error_str = f"rfid bridge bus {self.bus}: no answer writing reg 0x{reg:02X}"
             raise OSError(error_str)
 
 
@@ -232,7 +253,7 @@ class AFC_BoxTurtle_rfid_reader:
             if ln:
                 self.lanes.append(ln)
         if not self.lanes:
-            error_str = f"AFC_BoxTurtle_rfid {self.name}: 'lanes' must name at least one lane"
+            error_str = f"{option_name(config, 'lanes')} must name at least one lane"
             raise config.error(error_str)
         self.version: Optional[int] = None
 
@@ -250,7 +271,8 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
     hunting for the lane's own tag.
     """
 
-    def __init__(self, config: "ConfigWrapper", commands: Any = None) -> None:
+    def __init__(self, config: "ConfigWrapper", unit: Any,
+                 readers: List[AFC_BoxTurtle_rfid_reader], commands: Any) -> None:
         """
         Parse the coordinator config and register the g-code commands.
 
@@ -258,8 +280,9 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         missing reader Pico can never fail startup.
 
         :param config: the BoxTurtle unit's ``rfid_`` options, read as one section
-        :param commands: where the g-code commands register: Klipper's gcode when None, or
-            the type's RfidHub when each unit has a coordinator of its own
+        :param unit: the BoxTurtle this coordinator reads for
+        :param readers: the unit's readers
+        :param commands: the type's RfidHub, which registers the g-code commands
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -270,14 +293,11 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         self.log_prefix = "BT RFID"
 
         self.serial_port = config.get("serial")
-        self.bridge = _BridgeSerial(self.serial_port, self.logger)
+        self.bridge = _BridgeSerial(self.serial_port, self.logger, self.reactor)
 
-        bmk = (config.get("bambu_master_key", "") or "").strip()
-        ck = (config.get("creality_key", "") or "").strip()
-        cek = (config.get("creality_encryption_key", "") or "").strip()
-        self.bambu_master_key = bytes.fromhex(bmk) if bmk else None
-        self.creality_key = bytes.fromhex(ck) if ck else None
-        self.creality_encryption_key = bytes.fromhex(cek) if cek else None
+        self.bambu_master_key = decode_key(config, "bambu_master_key")
+        self.creality_key = decode_key(config, "creality_key")
+        self.creality_encryption_key = decode_key(config, "creality_encryption_key")
         self.auto_create = config.getboolean("auto_spoolman_create", False)
 
         # The tag passes the reader once per turn (~630mm on a full 200mm spool).
@@ -290,7 +310,6 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         # Chunk size, the abort granularity. 0 (default) sizes it from the
         # lane's speed and acceleration (see _sweep_step_for).
         self.tag_sweep_step_mm = config.getfloat("tag_sweep_step_mm", 0.0, minval=0.0)
-        self.read_timeout_s = config.getfloat("read_timeout_s", 6.0, above=0.0)
         self.retract_after_read = config.getboolean("retract_after_read", True)
         self.tag_retract_speed = config.getfloat("tag_retract_speed", 0.0, minval=0.0)
         self.scan_on_insert = config.getboolean("scan_on_insert", True)
@@ -301,31 +320,20 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         self._probing = False
         self.printer.register_event_handler("afc:lane_prep_loaded", self._on_lane_prep_loaded)
 
-        self._readers: List[AFC_BoxTurtle_rfid_reader] = []
+        self.unit = unit
+        self._readers = readers
         self._reader_by_lane: Dict[str, AFC_BoxTurtle_rfid_reader] = {}
         self._last_uid_by_lane: Dict[str, str] = {}
-        # The parked sibling UID to exclude when the sister could not be moved off the antenna.
-        self._baseline_uid: Optional[str] = None
+        # The parked UIDs to exclude when the sister could not be moved off the antenna.
+        self._baseline_uids: List[str] = []
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
-        # The unit this coordinator reads for, and its own readers, when attach made it.
-        self.unit: Any = None
-        self._own_readers: Optional[List[Any]] = None
-        cmds = commands if commands is not None else self.gcode
-        cmds.register_command(
-            "AFC_BT_RFID_READ", self.cmd_AFC_BT_RFID_READ,
-            desc="Read the tag on a BoxTurtle lane's reader and apply it. "
-                 "AFC_BT_RFID_READ LANE=<lane>")
-        cmds.register_command(
-            "AFC_BT_RFID_STATUS", self.cmd_AFC_BT_RFID_STATUS,
-            desc="Report the BoxTurtle RFID readers: bridge link, chip "
-                 "versions, lane map, last reads. AFC_BT_RFID_STATUS")
-        cmds.register_command(
-            "AFC_BT_RFID_STAGE", self.cmd_AFC_BT_RFID_STAGE,
-            desc="Experiment feed: advance the lane so the spool spins the "
-                 "tag past the antenna, poll for a read while it moves, then "
-                 "retract. AFC_BT_RFID_STAGE LANE=<lane> [ADVANCE=mm] "
-                 "[SPEED=] [TIMEOUT=s] [RETRACT=0|1]")
+        commands.register_command("AFC_BT_RFID_READ", self.cmd_AFC_BT_RFID_READ,
+                                  desc=self.cmd_AFC_BT_RFID_READ_help)
+        commands.register_command("AFC_BT_RFID_STATUS", self.cmd_AFC_BT_RFID_STATUS,
+                                  desc=self.cmd_AFC_BT_RFID_STATUS_help)
+        commands.register_command("AFC_BT_RFID_STAGE", self.cmd_AFC_BT_RFID_STAGE,
+                                  desc=self.cmd_AFC_BT_RFID_STAGE_help)
 
     def _register_writers(self) -> None:
         """
@@ -492,7 +500,7 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
             found = self._read_once(lane_name, rdr) is not None
         if not found:
             return moved
-        # A write needs the tag nearer the centre than a read does.
+        # A write needs the tag nearer the center than a read does.
         for _ in range(6):
             self._lane_move(lane, -move, speed, assist=True, gcmd=gcmd)
             moved -= move
@@ -530,23 +538,12 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
 
     def _handle_ready(self) -> None:
         """
-        Collect the reader sections, resolve keys, wire each reader's
-        serial link, and start the connect timer.
+        Wire each reader's serial link and start the connect timer.
 
         No hardware I/O here: the timer owns the port.
         """
         self.afc = self.printer.lookup_object("AFC", None)
         self.bridge.logger = self.logger
-        (self.bambu_master_key, self.creality_key,
-         self.creality_encryption_key) = resolve_rfid_keys(
-            self.printer, self.bambu_master_key, self.creality_key,
-            self.creality_encryption_key)
-        if self._own_readers is not None:
-            self._readers = list(self._own_readers)
-        else:
-            self._readers = [
-                obj for name, obj in self.printer.lookup_objects("AFC_BoxTurtle_rfid")
-                if isinstance(obj, AFC_BoxTurtle_rfid_reader)]
         self._reader_by_lane = {}
         for rdr in self._readers:
             rdr.link = _SerialRegLink(self.bridge, rdr.bus)
@@ -569,20 +566,18 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
-        Report which reader covers each lane.
-
-        This also lists the module in Moonraker, which is how the BridgeBox
-        display learns to offer Scan Tag on these lanes.
+        Report which reader covers each lane, and the per-lane last-read records.
 
         :param eventtime: Reactor event time (unused; kept for the status API).
-        :return dict: lane_slot_map (lane -> reader name) and each reader's
-            online state.
+        :return dict: lane_slot_map (lane -> reader name), each reader's
+            online state and the last_reads records.
         """
         return {
             "lane_slot_map": {ln: rdr.name
                               for ln, rdr in self._reader_by_lane.items()},
             "readers": {rdr.name: rdr.version is not None
                         for rdr in self._readers},
+            "last_reads": self.last_reads_status(),
         }
 
     def _probe_all(self) -> Tuple[bool, List[Tuple[Any, bool, Optional[int], Optional[Exception]]]]:
@@ -605,7 +600,8 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
             return (True, [])
         probed = []
         for rdr in self._readers:
-            if not (fresh or rdr.version is None):
+            if not (fresh
+                    or rdr.version is None):
                 continue
             try:
                 ver = rdr.link.reg_read(_VERSION_REG)
@@ -691,8 +687,9 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                       rdr: AFC_BoxTurtle_rfid_reader) -> Optional[
                           Callable[[str], bool]]:
         """
-        Build the shared-antenna exclusion: the partner lane's last-known UID
-        answers "excluded", so the read stack keeps hunting past the sibling.
+        Build the shared-antenna exclusion: the last-known UID of a partner lane
+        that holds a spool answers "excluded", so the read stack keeps hunting
+        past the sibling.
 
         :param lane_name: the lane being read
         :param rdr: the reader both lanes share
@@ -701,36 +698,34 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         """
         sibling_uids = {
             uid.lower() for ln, uid in self._last_uid_by_lane.items()
-            if ln != lane_name and ln in rdr.lanes}
-        # Plus the parked tag the probe saw when the sister could not be moved,
-        # which has no last-known UID yet.
-        if self._baseline_uid:
-            sibling_uids.add(self._baseline_uid.lower())
+            if (ln != lane_name
+                and ln in rdr.lanes
+                and getattr(self._lane_obj(ln), "prep_state", True))}
+        # Plus the parked tags the probe saw when the sister could not be moved,
+        # which have no last-known UID yet.
+        sibling_uids.update(self._baseline_uids)
         if not sibling_uids:
             return None
         return lambda uid_hex: uid_hex.lower() in sibling_uids
 
-    def _parked_tag(self, rdr: AFC_BoxTurtle_rfid_reader) -> Optional[str]:
+    def _parked_tags(self, rdr: AFC_BoxTurtle_rfid_reader) -> List[str]:
         """
-        Raw probe with no excluder: whatever tag is on the antenna right now.
+        Raw probe with no excluder: whatever tags are on the antenna right now.
 
         Run before this lane's spool turns, so anything that answers is a
         parked tag. Worker thread only, like _read_blocking.
 
         :param rdr: the reader whose antenna both lanes share
-        :return Optional[str]: the parked tag's UID hex, or None if the antenna
-            is clear
+        :return List[str]: the parked tags' UID hex, empty if the antenna is
+            clear
         """
         if (rdr.link is None
             or not self.bridge.connected()):
-            return None
+            return []
         try:
-            tag = read_tag(rdr.link, bambu_master_key=self.bambu_master_key,
-                           creality_key=self.creality_key,
-                           creality_encryption_key=self.creality_encryption_key)
+            return MifareClassic(Mfrc522(rdr.link)).list_tags()
         except Exception:
-            return None                   # a probe that fails is "no collision"
-        return (tag or {}).get("uid") or None
+            return []                     # a probe that fails is "no collision"
 
     def _read_blocking(self, lane_name: str, rdr: AFC_BoxTurtle_rfid_reader) -> Optional[dict]:
         """
@@ -752,7 +747,7 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                             creality_key=self.creality_key,
                             creality_encryption_key=self.creality_encryption_key)
         except Exception as e:
-            self.logger.warning(f"BT RFID {rdr.name}: read failed: {e}")
+            _log_async(self.reactor, self.logger.warning, f"BT RFID {rdr.name}: read failed: {e}")
             return None
 
     def _read_once(self, lane_name: str, rdr: AFC_BoxTurtle_rfid_reader) -> Optional[dict]:
@@ -783,18 +778,18 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         completion.wait(self.reactor.monotonic() + 30.0)
         return result[0]
 
-    def _parked_tag_once(self, rdr: AFC_BoxTurtle_rfid_reader) -> Optional[str]:
+    def _parked_tags_once(self, rdr: AFC_BoxTurtle_rfid_reader) -> List[str]:
         """
-        Run _parked_tag on a worker thread, waited for reactor-friendly.
+        Run _parked_tags on a worker thread, waited for reactor-friendly.
 
         _clear_sibling runs on the reactor, and the probe takes as long as a
         read, so it must not run there directly.
 
         :param rdr: the reader whose antenna both lanes share
-        :return Optional[str]: the parked tag's UID hex, or None
+        :return List[str]: the parked tags' UID hex
         """
         completion = self.reactor.completion()
-        result: List[Any] = [None]
+        result: List[List[str]] = [[]]
 
         def worker() -> None:
             """
@@ -805,7 +800,7 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                 chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))
             except Exception:
                 pass
-            result[0] = self._parked_tag(rdr)
+            result[0] = self._parked_tags(rdr)
             self.reactor.register_async_callback(lambda et: completion.complete(None))
 
         threading.Thread(target=worker, daemon=True, name="afc_bt_rfid_rd").start()
@@ -828,15 +823,6 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
             return
         self.apply_to_lane(lane, tag, gcmd=gcmd)
 
-    def _map(self, tag: dict) -> dict:
-        """
-        Map a raw read to the shared slot_info shape (AFCUnitRFID hook).
-
-        :param tag: the raw read_tag result
-        :return dict: AFC slot_info
-        """
-        return map_tag_to_slot_info(tag)
-
     def _require_lane_reader(self, gcmd: Any) -> Tuple[str, AFC_BoxTurtle_rfid_reader]:
         """
         Resolve LANE= to (lane_name, reader) or raise the g-code error.
@@ -852,6 +838,8 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
             raise gcmd.error(error_str)
         return lane_name, rdr
 
+    cmd_AFC_BT_RFID_READ_help = ("Read the tag on a BoxTurtle lane's reader and apply it. "
+                                 "AFC_BT_RFID_READ LANE=<lane>")
     def cmd_AFC_BT_RFID_READ(self, gcmd: Any) -> None:
         """
         Read the tag in a lane's antenna right now and apply it.
@@ -878,6 +866,8 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
             return
         self._apply(lane_name, tag, gcmd)
 
+    cmd_AFC_BT_RFID_STATUS_help = ("Report the BoxTurtle RFID readers: bridge link, chip versions, "
+                                   "lane map, last reads. AFC_BT_RFID_STATUS")
     def cmd_AFC_BT_RFID_STATUS(self, gcmd: Any) -> None:
         """
         Report readers, chip versions, the lane map and last reads.
@@ -961,14 +951,16 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                                  f"({fed / (math.pi * self.spool_diameter_mm):.1f} turns); "
                                  f"filament restored.")
                 return
-            self.apply_to_lane(lane, tag, gcmd=gcmd)
+            # The load this scan belongs to has not used up the next spool yet.
+            keep = self._next_spool_stays(lane, self.afc.spool.next_spool_id)
+            self.apply_to_lane(lane, tag, gcmd=gcmd, keep=keep)
             self._last_uid_by_lane[name] = (tag.get("uid") or "").lower()
             self.logger.info(f"AFC_BT_RFID: {name} tag {tag.get('uid')} read after "
                              f"{fed:.0f}mm at {self.tag_sweep_speed:.0f}mm/s in "
                              f"{step:.0f}mm chunks; filament restored.")
         except Exception as e:
-            self.logger.warning(f"AFC_BT_RFID: tag scan failed for {name} ({e}), the insert "
-                                f"carries on without it.")
+            log_fault(self.logger, f"AFC_BT_RFID: tag scan failed for {name} ({e}), the insert "
+                                   f"carries on without it.")
         finally:
             self._restore_sibling(token, gcmd=gcmd)
             self._sweeping = False
@@ -995,9 +987,9 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         Roll the sister lane back so its parked tag leaves the shared antenna.
 
         UID exclusion cannot reject a sister tag seen for the first time, so
-        the tag is moved out of the field before the sweep instead. Same gates
-        as ACE2: only an idle, hub-staged sibling moves, never one loaded to
-        the toolhead or during a print.
+        the tag is moved out of the field before the sweep instead. Only an
+        idle, hub-staged sibling moves, never one loaded to the toolhead or
+        during a print.
 
         :param lane_name: the lane being scanned
         :param rdr: the reader both lanes share
@@ -1010,45 +1002,41 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         sib = self._sibling_lane(lane_name, rdr)
         if sib is None:
             return None
-        # Only move the sister when a tag is actually parked on the antenna,
-        # as ACE2 and ViViD do.
-        self._baseline_uid = None
-        parked = self._parked_tag_once(rdr)
-        if parked is None:
-            return None
-        # The parked tag may be this lane's own, so compare against
-        # _last_uid_by_lane (as ACE2's _is_sibling_tag does). An unknown UID
-        # stays a collision.
+        # Only move the sister when a tag is actually parked on the antenna.
+        self._baseline_uids = []
+        parked = self._parked_tags_once(rdr)
+        # A parked tag may be this lane's own, by the UID last read on it. An
+        # unknown UID stays a collision.
         mine = (self._last_uid_by_lane.get(lane_name) or "").lower()
-        if (mine
-            and parked.lower() == mine):
-            self.logger.info(f"AFC_BT_RFID: tag {parked} on {rdr.name}'s antenna is "
+        if parked == [mine]:
+            self.logger.info(f"AFC_BT_RFID: tag {mine} on {rdr.name}'s antenna is "
                              f"{lane_name}'s own, no collision, leaving {sib.name} alone.")
             return None
+        parked = [uid for uid in parked if uid != mine]
+        if not parked:
+            return None
+        tags = " and ".join(parked)
         # An empty or unseated sister cannot own the parked tag, so it is this
         # lane's: set no baseline and let the sweep read it.
         if (not getattr(sib, "prep_state", False)
             or not self._seated(sib)):
-            self.logger.info(f"AFC_BT_RFID: tag {parked} on {rdr.name}'s antenna, but "
+            self.logger.info(f"AFC_BT_RFID: tag {tags} on {rdr.name}'s antenna, but "
                              f"{sib.name} holds no seated spool: it is {lane_name}'s own, "
                              f"reading it.")
             return None
         # The tag is the seated sister's: exclude it as a baseline, since any
         # gate below may leave it on the coil. Cleared once she is rolled clear.
-        self._baseline_uid = parked
-        self.logger.info(f"AFC_BT_RFID: tag {parked} is parked on {rdr.name}'s antenna "
-                         f"while {lane_name} is read, clearing {sib.name} off it.")
+        self._baseline_uids = parked
+        self.logger.info(f"AFC_BT_RFID: tag {tags} parked on {rdr.name}'s antenna while "
+                         f"{lane_name} is read, clearing {sib.name} off it.")
         if getattr(sib, "tool_loaded", False):
             return None
         # loaded_to_hub is remembered, not measured; _seated above checked the
         # load switch, which has the last word.
         if not getattr(sib, "loaded_to_hub", False):
             return None
-        try:
-            if self.afc.function.is_printing():
-                return None
-        except Exception:
-            pass
+        if self.afc.function.is_printing():
+            return None
         want = self.sibling_tag_adjust_dist
         speed = getattr(sib, "long_moves_speed", None) or self.tag_sweep_speed
         step = getattr(sib, "short_move_dis", None) or 10.0
@@ -1062,12 +1050,12 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                 self._lane_move(sib, -hop, speed, assist=True, gcmd=gcmd)
                 moved += hop
         except Exception as e:
-            self.logger.warning(f"AFC_BT_RFID: could not roll {sib.name} back off the shared "
-                                f"antenna ({e}); reading {lane_name} anyway.")
+            log_fault(self.logger, f"AFC_BT_RFID: could not roll {sib.name} back off the "
+                                   f"shared antenna ({e}); reading {lane_name} anyway.")
             return (sib, moved, speed) if moved > 0.0 else None
         if moved <= 0.0:
             return None
-        self._baseline_uid = None
+        self._baseline_uids = []
         short = " (stopped early at its load switch)" if moved < want else ""
         self.logger.info(f"AFC_BT_RFID: rolled {sib.name} back {moved:.0f}mm to clear its "
                          f"tag off {rdr.name}'s antenna while {lane_name} is read{short}.")
@@ -1113,8 +1101,8 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
             self._restage_sibling(sib, dist, gcmd=gcmd)
         except Exception as e:
             sib.loaded_to_hub = False
-            self.logger.warning(f"AFC_BT_RFID: could not restore {sib.name} after the read "
-                                f"({e}); its next load will re-home it.")
+            log_fault(self.logger, f"AFC_BT_RFID: could not restore {sib.name} after the read "
+                                   f"({e}); its next load will re-home it.")
 
     def _home_back_to_load(self, lane: Any, dist: float, gcmd: AFCGcmd) -> None:
         """
@@ -1130,16 +1118,6 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         """
         lane.move_to(dist * MoveDirection.NEG, SpeedMode.LONG, endstop=lane.load_es,
                      assist_active=AssistActive.YES, use_homing=True, gcmd=gcmd)
-
-    def _homing_available(self, lane: Any) -> bool:
-        """
-        Whether AFC's own homing moves can be used on this lane.
-
-        :param lane: the AFC lane
-        :return bool: True when move_to and homing are both present
-        """
-        return (callable(getattr(lane, "move_to", None))
-                and bool(getattr(self.afc, "homing_enabled", False)))
 
     def _restage_sibling(self, lane: Any, given_back: float, gcmd: AFCGcmd) -> None:
         """
@@ -1194,21 +1172,6 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         self.logger.info(f"AFC_BT_RFID: re-staged {lane.name} the way a load does: "
                          f"homed to its load switch, then fed dist_hub "
                          f"({dist_hub:.0f}mm). The hub is untouched.")
-
-    def _seated(self, lane: Any) -> bool:
-        """
-        Whether the filament is still at the sensor the sweep started from.
-
-        The load sensor, not prep: prep_load homes the filament there, so it is
-        a real reference, whereas prep trips before the gears take hold.
-
-        :param lane: the AFC lane
-        :return bool: True while filament covers the load sensor
-        """
-        raw = getattr(lane, "raw_load_state", None)
-        if raw is not None:
-            return bool(raw)
-        return bool(getattr(lane, "load_state", False))
 
     def _restore(self, lane: Any, fed: float, speed: float, gcmd: AFCGcmd) -> float:
         """
@@ -1325,12 +1288,10 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         # A virtual hub's "switch" is every lane's load sensor, this one's
         # included, so only a real switch says anything here.
         virtual = getattr(hub, "is_virtual_pin", None)
-        try:
-            if (not (callable(virtual) and virtual())
-                and getattr(hub, "state", False)):
-                return "its switch reads filament"
-        except Exception:
-            pass
+        if (not (callable(virtual)
+                 and virtual())
+            and getattr(hub, "state", False)):
+            return "its switch reads filament"
         return None
 
     def _sweep_room(self, lane: Any, advance: float,
@@ -1425,13 +1386,8 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                          "Wait for it to finish or restart the firmware.")
             raise gcmd.error(error_str)
         idle = self.printer.lookup_object("idle_timeout", None)
-        if idle is None:
-            return
-        try:
-            state = idle.get_status(self.reactor.monotonic()).get("state")
-        except Exception:
-            return
-        if state == "Printing":
+        if (idle is not None
+            and idle.get_status(self.reactor.monotonic()).get("state") == "Printing"):
             error_str = ("AFC_BT_RFID_STAGE: the printer is moving something "
                          "already (idle_timeout says Printing): a TD-1 "
                          "capture, a toolchange or a print. Two filament "
@@ -1455,16 +1411,7 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
         :param gcmd: command context the move is run through
         """
         accel = getattr(lane, "long_moves_accel", 400)
-        active = False
-        if assist:
-            active = True
-            getter = getattr(lane, "get_active_assist", None)
-            if callable(getter):
-                try:
-                    active = getter(distance, AssistActive.YES)
-                except Exception:
-                    active = True
-        lane.move(distance, speed, accel, active, gcmd=gcmd)
+        lane.move(distance, speed, accel, assist, gcmd=gcmd)
 
     # Fraction of each chunk spent at speed rather than ramping; 0.6 reads as
     # continuous motion.
@@ -1547,6 +1494,10 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                 found[0], found[1] = tag, fed[0]
         return found[0], fed[0]
 
+    cmd_AFC_BT_RFID_STAGE_help = ("Experiment feed: advance the lane so the spool spins the tag "
+                                  "past the antenna, poll for a read while it moves, then retract. "
+                                  "AFC_BT_RFID_STAGE LANE=<lane> [REVS=2] [ADVANCE=mm] "
+                                  "[SPEED=mm/s] [STEP=mm] [RETRACT=0|1] [RETRACT_SPEED=mm/s]")
     def cmd_AFC_BT_RFID_STAGE(self, gcmd: Any) -> None:
         """
         Home on the lane's tag: feed slowly while polling the reader, stop as
@@ -1690,11 +1641,11 @@ def attach(unit: Any, config: "ConfigWrapper") -> AFC_BoxTurtle_rfid:
     :return AFC_BoxTurtle_rfid: the unit's coordinator
     """
     hub = hub_for(config.get_printer(), "AFC_BoxTurtle_rfid", "BoxTurtle")
-    coordinator = AFC_BoxTurtle_rfid(unit_reader_config(config, "AFC_BoxTurtle_rfid"), commands=hub)
-    coordinator.unit = unit
-    coordinator._own_readers = [
+    readers = [
         AFC_BoxTurtle_rfid_reader(PrefixedConfig(config, f"rfid_reader{idx}_",
-                                     f"AFC_BoxTurtle_rfid {unit.name}_reader{idx}"))
+                                                 f"AFC_BoxTurtle_rfid {unit.name}_reader{idx}"))
         for idx in reader_indexes(config)]
+    coordinator = AFC_BoxTurtle_rfid(unit_reader_config(config, "AFC_BoxTurtle_rfid"), unit,
+                                     readers, hub)
     hub.add(coordinator, unit)
     return coordinator

@@ -26,11 +26,10 @@ except:
 
 from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
 from afc_lib.rfid.write import StageError, register_reader
-from afc_lib.rfid.config import PrefixedConfig, reader_indexes, unit_reader_config
+from afc_lib.rfid.config import (PrefixedConfig, decode_key, lane_slots, reader_indexes,
+                                 slot_list, unit_reader_config)
 from afc_lib.rfid.hub import hub_for
-try: from afc_lib.rfid.core import (AFCUnitRFID,
-                                  map_tag_to_slot_info,
-                                  resolve_rfid_keys)
+try: from afc_lib.rfid.core import AFCUnitRFID
 except:
     error_str = ERROR_STR.format(import_lib="AFC_RFID", trace=traceback.format_exc())
     raise error(error_str)
@@ -39,6 +38,7 @@ if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
     from configfile import ConfigWrapper
     from gcode import GCodeCommand
+    from extras.AFC_lane import AFCLane
 
 # MFRC522 SPI mode 0: the address byte is (reg<<1) and a read sets the MSB (0x80).
 # 5 MHz is a safe default; the FM17580 SPI tops out at 10.
@@ -86,16 +86,6 @@ class _OamsSpiRegLink:
         """
         self.spi.spi_send([(reg << 1) & 0x7E, val & 0xFF])
 
-    def reader_power(self, on: bool) -> None:
-        """
-        No-op RF-field toggle (the OpenAMS readers have no coil-enable line).
-
-        The field is driven through the MFRC522 TxControlReg by the Mfrc522 class.
-
-        :param on: Requested power state (ignored).
-        """
-        return None
-
 
 class AFC_OpenAMS_rfid_reader:
     """
@@ -123,12 +113,6 @@ class AFC_OpenAMS_rfid_reader:
             from extras import bus
         except (ImportError, ValueError):
             import bus
-        # Only "spi" exists; still read so sections that spell it out keep loading.
-        transport = config.get("transport", "spi").strip().lower()
-        if transport != "spi":
-            error_str = (f"AFC_OpenAMS_rfid {config.get_name().split()[-1]}: "
-                         f"unknown transport {transport!r} (spi)")
-            raise config.error(error_str)
         self.spi = bus.MCU_SPI_from_config(config, _MFRC522_SPI_MODE, pin_option="cs_pin",
                                            default_speed=_MFRC522_SPI_SPEED, cs_active_high=False)
         self.link = _OamsSpiRegLink(self.spi)
@@ -140,16 +124,7 @@ class AFC_OpenAMS_rfid_reader:
             ppins = self.printer.lookup_object("pins")
             self._reset_pin = ppins.setup_pin("digital_out", reset_pin)
             self._reset_pin.setup_start_value(1, 1)
-        self.slots: List[int] = []
-        for s in (config.get("slots", "") or "").split(","):
-            s = s.strip()
-            if not s:
-                continue
-            try:
-                self.slots.append(int(s))
-            except ValueError:
-                error_str = f"AFC_OpenAMS_rfid {self.name}: bad slot number {s!r} in 'slots'"
-                raise config.error(error_str)
+        self.slots = slot_list(config)
 
 
 class AFC_OpenAMS_rfid(AFCUnitRFID):
@@ -165,13 +140,15 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         section.
     """
 
-    def __init__(self, config: ConfigWrapper, commands: Any = None) -> None:
+    def __init__(self, config: ConfigWrapper, unit: Any,
+                 readers: List[AFC_OpenAMS_rfid_reader], commands: Any) -> None:
         """
         Set up the OpenAMS RFID coordinator: readers, keys and commands.
 
         :param config: the OpenAMS unit's ``rfid_`` options
-        :param commands: where the g-code commands register: Klipper's gcode when None, or
-            the type's RfidHub when each unit has a coordinator of its own
+        :param unit: the OpenAMS this coordinator reads for
+        :param readers: the unit's readers
+        :param commands: the type's RfidHub, which registers the g-code commands
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -182,15 +159,12 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         self.log_prefix = "OpenAMS RFID"
         self.auto_create = config.getboolean("auto_spoolman_create", False)
 
-        bk = config.get("bambu_master_key", None)
-        ck = config.get("creality_key", None)
-        cek = config.get("creality_encryption_key", None)
-        self.bambu_master_key = bytes.fromhex(bk) if bk else None
-        self.creality_key = bytes.fromhex(ck) if ck else None
-        self.creality_encryption_key = bytes.fromhex(cek) if cek else None
-        self.bambu_master_key, self.creality_key, self.creality_encryption_key = \
-            resolve_rfid_keys(self.printer, self.bambu_master_key,
-                              self.creality_key, self.creality_encryption_key)
+        self.unit = unit
+        self.readers = readers
+
+        self.bambu_master_key = decode_key(config, "bambu_master_key")
+        self.creality_key = decode_key(config, "creality_key")
+        self.creality_encryption_key = decode_key(config, "creality_encryption_key")
         # Warn loudly: a missing key makes every Bambu tag uid-only, which looks
         # like an antenna/positioning problem.
         if self.bambu_master_key is None:
@@ -198,30 +172,13 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
                                 "option or [AFC_RFID]). Bambu tags will not decode")
 
         # lane -> physical slot (e.g. "lane4:0, lane5:1, ...").
-        self._lane_slot: Dict[str, int] = {}
-        for pair in (config.get("lane_slot_map", "") or "").split(","):
-            pair = pair.strip()
-            if not pair:
-                continue
-            try:
-                lane, slot = pair.split(":")
-                self._lane_slot[lane.strip()] = int(slot)
-            except ValueError:
-                error_str = ("AFC_OpenAMS_rfid: 'lane_slot_map' entries must be "
-                             f"'lane:slot'. Bad entry {pair!r}")
-                raise config.error(error_str)
+        self._lane_slot = lane_slots(config)
 
         self._slot_reader: Dict[int, AFC_OpenAMS_rfid_reader] = {}
-        self._last: Dict[int, dict] = {}
         self._no_reader_warned: set[int] = set()
 
-        # The unit this coordinator reads for, and its own readers, when attach made it.
-        self.unit: Any = None
-        self._own_readers: Optional[List[Any]] = None
-        cmds = commands if commands is not None else self.gcode
-        cmds.register_command(
-            "OAMS_RFID_READ", self.cmd_OAMS_RFID_READ,
-            desc="Read an OpenAMS RFID tag: OAMS_RFID_READ LANE=<name> | SLOT=<n>")
+        commands.register_command("OAMS_RFID_READ", self.cmd_OAMS_RFID_READ,
+                                  desc=self.cmd_OAMS_RFID_READ_help)
         self.printer.register_event_handler("klippy:connect", self._on_connect)
 
     def _on_connect(self) -> None:
@@ -231,17 +188,13 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         Indexing by physical slot lets a lane's slot map straight to its reader.
         """
         self.afc = self.printer.lookup_object("AFC", None)
-        found = (self._own_readers if self._own_readers is not None else
-                 [obj for name, obj in self.printer.lookup_objects()
-                  if name.startswith("AFC_OpenAMS_rfid ")])
-        for obj in found:
-            if isinstance(obj, AFC_OpenAMS_rfid_reader):
-                for slot in obj.slots:
-                    if slot in self._slot_reader:
-                        self.logger.warning(f"AFC_OpenAMS_rfid: slot {slot} served by "
-                                            f"more than one reader "
-                                            f"({self._slot_reader[slot].name} and {obj.name})")
-                    self._slot_reader[slot] = obj
+        for reader in self.readers:
+            for slot in reader.slots:
+                if slot in self._slot_reader:
+                    self.logger.warning(f"AFC_OpenAMS_rfid: slot {slot} served by "
+                                        f"more than one reader "
+                                        f"({self._slot_reader[slot].name} and {reader.name})")
+                self._slot_reader[slot] = reader
         # Offer every reader to the shared tag writer (AFC_RFID_WRITE).
         for rdr in dict.fromkeys(self._slot_reader.values()):
             register_reader(
@@ -354,19 +307,16 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
                 self._no_reader_warned.add(slot)
                 self.logger.warning(f"AFC_OpenAMS_rfid: no reader configured for slot {slot}")
             return None
-        tag = read_tag(reader.link, bambu_master_key=self.bambu_master_key,
-                       creality_key=self.creality_key,
-                       creality_encryption_key=self.creality_encryption_key)
-        if tag:
-            self._last[slot] = tag
-        return tag
+        return read_tag(reader.link, bambu_master_key=self.bambu_master_key,
+                        creality_key=self.creality_key,
+                        creality_encryption_key=self.creality_encryption_key)
 
     def scan_slot_uids(self, slot: int) -> List[str]:
         """
         Enumerate every tag UID currently in a slot's reader field.
 
         Used before a scan feed to take the sister-tag baseline: on the shared
-        antenna a seated neighbour spool's tag may already be in range, and
+        antenna a seated neighbor spool's tag may already be in range, and
         only a new uid appearing during the feed belongs to the moving spool.
         Each found tag is HALTed so the next request reaches the one behind it.
 
@@ -380,36 +330,15 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         try:
             MifareClassic(Mfrc522(reader.link)).activate(is_excluded=lambda h: True, seen=seen)
         except Exception as e:
-            self.logger.debug(f"scan_slot_uids failed on slot {slot}: {e}")
+            self.logger.debug(f"scan_slot_uids failed on slot {slot}: {e}",
+                              traceback=traceback.format_exc())
         return [u for (u, _sak, _ex) in seen]
-
-    def detect_slot_tag(self, slot: int, exclude: Any) -> Optional[str]:
-        """
-        Light presence probe: REQA/anticollision/select only, with no auth or
-        block reads, so it is fast enough to poll while the spool turns. Sister
-        tags (uids in ``exclude``) are HALTed per the shared-reader protocol so
-        the moving spool's own tag can answer.
-
-        :param slot: Physical OpenAMS slot index.
-        :param exclude: container of uid hex strings to ignore (sisters).
-        :return str: a NEW tag's uid hex, or None.
-        """
-        reader = self._slot_reader.get(slot)
-        if reader is None:
-            return None
-        try:
-            uid, _sak = MifareClassic(Mfrc522(reader.link)).activate(
-                is_excluded=lambda h: h in exclude)
-        except Exception as e:
-            self.logger.debug(f"detect_slot_tag failed on slot {slot}: {e}")
-            return None
-        return uid.hex() if uid is not None else None
 
     def read_slot_excluding(self, slot: int, exclude: Any) -> Optional[dict]:
         """
         Full tag read on a slot with sister uids excluded (HALTed), so the
         stationary read after a scan-feed detection can't decode the
-        neighbour's seated tag by mistake.
+        neighbor's seated tag by mistake.
 
         :param slot: Physical OpenAMS slot index.
         :param exclude: container of uid hex strings to ignore (sisters).
@@ -418,13 +347,10 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         reader = self._slot_reader.get(slot)
         if reader is None:
             return None
-        tag = read_tag(reader.link, bambu_master_key=self.bambu_master_key,
-                       creality_key=self.creality_key,
-                       creality_encryption_key=self.creality_encryption_key,
-                       is_excluded=lambda h: h in exclude)
-        if tag:
-            self._last[slot] = tag
-        return tag
+        return read_tag(reader.link, bambu_master_key=self.bambu_master_key,
+                        creality_key=self.creality_key,
+                        creality_encryption_key=self.creality_encryption_key,
+                        is_excluded=lambda h: h in exclude)
 
     def read_lane(self, lane_name: str, gcmd: AFCGcmd) -> Optional[dict]:
         """
@@ -459,14 +385,20 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
             return slot_info
         return self.apply_to_lane(lane, tag, gcmd=gcmd)
 
-    def _map(self, tag: dict) -> dict:
+    def apply_to_lane(self, lane: AFCLane, tag: dict, gcmd: AFCGcmd, keep: bool = False) -> dict:
         """
-        Map a read_tag() result to AFC slot_info (shared rich shape, AFC_RFID).
+        Put a read tag on its lane. The scan after an insert, the only read not run by a command,
+        leaves the lane the spool that was set for that insert.
 
-        :param tag: Raw read_tag() dict.
-        :return dict: AFC slot_info (uid, brand, material, color_hex, ...).
+        :param lane: AFC lane the tag was read for
+        :param tag: Raw read_tag() result
+        :param gcmd: Command context the read runs through.
+        :param keep: the lane keeps the spool it has, and the tag only fills in what that lacks
+        :return dict: The decoded slot_info
         """
-        return map_tag_to_slot_info(tag)
+        if gcmd == "callback":
+            keep = self._next_spool_stays(lane, lane._afc_staged_spool_id)
+        return super().apply_to_lane(lane, tag, gcmd=gcmd, keep=keep)
 
     def get_status(self, eventtime: Optional[float] = None) -> dict:
         """
@@ -481,6 +413,7 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
             "last_reads": self.last_reads_status(),
         }
 
+    cmd_OAMS_RFID_READ_help = "Read an OpenAMS RFID tag: OAMS_RFID_READ LANE=<name> | SLOT=<n>"
     def cmd_OAMS_RFID_READ(self, gcmd: GCodeCommand) -> None:
         """
         Read an OpenAMS RFID tag and apply it to the lane.
@@ -531,11 +464,11 @@ def attach(unit: Any, config: ConfigWrapper) -> AFC_OpenAMS_rfid:
     :return AFC_OpenAMS_rfid: the unit's coordinator
     """
     hub = hub_for(config.get_printer(), "AFC_OpenAMS_rfid", "OpenAMS")
-    coordinator = AFC_OpenAMS_rfid(unit_reader_config(config, "AFC_OpenAMS_rfid"), commands=hub)
-    coordinator.unit = unit
-    coordinator._own_readers = [
+    readers = [
         AFC_OpenAMS_rfid_reader(PrefixedConfig(config, f"rfid_reader{idx}_",
-                                     f"AFC_OpenAMS_rfid {unit.name}_reader{idx}"))
+                                               f"AFC_OpenAMS_rfid {unit.name}_reader{idx}"))
         for idx in reader_indexes(config)]
+    coordinator = AFC_OpenAMS_rfid(unit_reader_config(config, "AFC_OpenAMS_rfid"), unit, readers,
+                                   hub)
     hub.add(coordinator, unit)
     return coordinator

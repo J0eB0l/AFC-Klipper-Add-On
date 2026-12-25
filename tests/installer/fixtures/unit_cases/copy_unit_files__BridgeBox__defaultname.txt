@@ -23,8 +23,8 @@
 # Write none of them for Bambu units, and keep your other sections off the
 # Bambu lane numbers and bay names. There is no bowden length to set.
 #
-# The chain saves its state at the end of this file as lines starting with
-# #~#. Leave them alone and keep your own lines above them.
+# The chain saves its state at the end of this file, in lines that start
+# with #~#. Leave them alone.
 #
 # BridgeBoxes ship flashed. To update one, follow
 # firmwares/BridgeBox/BRIDGE_FLASH_HOWTO.md with the signed_s3.bin or
@@ -97,8 +97,9 @@ pool_ht: 8
 # Lowest lanes first. A name is what UNIT= takes in the AFC_BAMBU_*
 # commands and what the panel shows. Unset, the bays are Bambu_AMS_1 to
 # Bambu_AMS_4 and Bambu_AMS_HT_1 to Bambu_AMS_HT_8, and past the end of a
-# list the default names carry on. Only four ams_names are used. Renaming
-# or reordering them later can move a unit to other lanes.
+# list the default names carry on. Only four ams_names are used. A name
+# cannot hold a space or a colon. Renaming or reordering them later can
+# move a unit to other lanes.
 ams_names: Bambu_AMS_1, Bambu_AMS_2, Bambu_AMS_3, Bambu_AMS_4
 ht_names: Bambu_AMS_HT_1, Bambu_AMS_HT_2, Bambu_AMS_HT_3, Bambu_AMS_HT_4, Bambu_AMS_HT_5, Bambu_AMS_HT_6, Bambu_AMS_HT_7, Bambu_AMS_HT_8
 # Prefix of the default names. Unset, it is Bambu_AMS, or
@@ -138,9 +139,8 @@ auto_drop: True
 #release_grace: 10
 
 # ---- State file ----
-# Where the #~# lines are kept. Default: the file that holds this section
-# (found in your config folder), else
-# ~/printer_data/config/AFC/AFC_BridgeBox_1.cfg.
+# Where the #~# lines are kept. Default: the file that holds this section,
+# or AFC/AFC_BridgeBox_1.cfg when the section is in printer.cfg.
 #state_file:
 
 # ---- Buffer ----
@@ -149,6 +149,17 @@ auto_drop: True
 # for a toolhead filament sensor: use it with pin_tool_start: buffer in the
 # [AFC_extruder] named above. FPS_PSF follows the tension only.
 #buffer_type: bambu
+
+# ---- BridgeBox LED ----
+# The color LED on a C3 BridgeBox. Set each color as R,G,B,W from 0 (off) to
+# 1 (full brightness) like AFC's other LEDs, or as rainbow to fade through
+# all the colors. led_bridge_ready shows with units connected and none
+# loaded, led_bridge_tool_loaded with a lane loaded to the toolhead, blinking
+# while it feeds. Not set, they are half bright green and blue. Red (no
+# units), purple (WiFi setup hotspot) and yellow (firmware update) stay as
+# they are. TURN_OFF_AFC_LED and TURN_ON_AFC_LED work on it too.
+#led_bridge_ready: 0,0.5,0,0
+#led_bridge_tool_loaded: rainbow
 
 # ---- Dryer ----
 # Drying ceiling for every heated unit, in C. 0 (the default) uses each
@@ -178,6 +189,29 @@ auto_drop: True
 # never resume).
 #auto_error_recovery: True
 #auto_error_recovery_limit: 1
+#
+# Print the tail of an empty spool before changing to its runout lane or
+# pausing. An AMS or BMCU cannot pull a tail back, so with this off a runout
+# pauses for you to pull it out, unless the runout lane is on another
+# extruder. The toolhead sensor ends the tail; without one its length does,
+# which is the unit's own measured path unless tail_size gives it in mm.
+# Until the unit has measured its path, a runout with neither pauses. A tool
+# change while the tail is still in the path purges the rest of it;
+# purge_tail: False pauses for you to pull it out. A new spool can go into the
+# empty bay meanwhile: it is fed at its next load. All three can also be set
+# in [AFC], for every unit.
+#finish_tail_on_runout: False
+#tail_size: 0
+#purge_tail: True
+#
+# How far past its own lane switch a BMCU stages a lane, in mm, as other
+# units stage to their hub. The BMCU feeds a new spool that far by itself, and
+# an unload stops there. Behind a splitter, set it a little short of the
+# splitter so the next load is shorter. Under 120 (the default is 60) the BMCU
+# stages 120 and an unload goes all the way back. SET_HUB_DIST LANE=<lane>
+# LENGTH=<mm> sets one lane and SAVE_HUB_DIST LANE=<lane> keeps it. It needs
+# the AFC firmware on the BMCU; stock firmware has lengths of its own.
+#dist_hub: 60
 
 # ---- Filament switch ----
 # A filament switch on the chain's bus sends each of its two inlets to one
@@ -299,7 +333,7 @@ auto_drop: True
 # that finds every heated unit by itself. From the console:
 #   AFC_BAMBU_HEATER_START UNIT=Bambu_AMS_HT_1 TEMP=65 TIME=480
 #   AFC_BAMBU_HEATER_STOP UNIT=Bambu_AMS_HT_1
-# TEMP is in C, capped at the unit's ceiling; TIME is in minutes.
+# TEMP is in C, capped at the unit's ceiling; TIME is in minutes, up to 1440.
 #
 #   AFC_BRIDGEBOX_ASSIGN  move a unit to another bay
 #   AFC_BRIDGEBOX_FORGET  retire a unit and free its bay

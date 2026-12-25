@@ -26,29 +26,10 @@ from configfile import error
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
 
-try: from afc_lib.rfid.config import PrefixedConfig, SHARED_OPTIONS
+try: from afc_lib.rfid.config import PrefixedConfig, SHARED_OPTIONS, decode_key
 except:
     error_str = f"Error when trying to import afc_lib.rfid.config\n{traceback.format_exc()}"
     raise error(error_str)
-
-
-def _hex_key(config: "ConfigWrapper", name: str) -> Optional[bytes]:
-    """
-    Parse a hex key config value to bytes, or None when unset. Raises a config
-    error on a non-hex value so a typo is caught at startup, not on the first read.
-
-    :param config: Klipper config wrapper for the section.
-    :param name: Config option name to read.
-    :return Optional[bytes]: Parsed key bytes, or None when unset.
-    """
-    raw = (config.get(name, "") or "").strip()
-    if not raw:
-        return None
-    try:
-        return bytes.fromhex(raw)
-    except ValueError:
-        error_str = f"AFC_RFID: '{name}' must be hex characters, got {raw!r}"
-        raise config.error(error_str)
 
 
 class AFC_RFID:
@@ -61,9 +42,9 @@ class AFC_RFID:
         :param config: Klipper config wrapper for the section.
         """
         self.printer = config.get_printer()
-        self.bambu_master_key = _hex_key(config, "bambu_master_key")
-        self.creality_key = _hex_key(config, "creality_key")
-        self.creality_encryption_key = _hex_key(config, "creality_encryption_key")
+        self.bambu_master_key = decode_key(config, "bambu_master_key")
+        self.creality_key = decode_key(config, "creality_key")
+        self.creality_encryption_key = decode_key(config, "creality_encryption_key")
         self.auto_spoolman_create = config.getboolean("auto_spoolman_create", False)
         self.u1: Any = None
         if config.getboolean("u1_reader", False):

@@ -2475,6 +2475,37 @@ class TestAfcBridgeBoxSwitchWatch:
             ("info", "Switch_1: lane_Turtle_1 is back on extruder, the print that put it on "
                      "extruder1 is over")]
 
+    @pytest.mark.parametrize("left", [False, True])
+    def test_a_lane_whose_load_failed_in_a_print_goes_back_when_the_print_ends(self, left):
+        chain = SimChain(route=2)
+        switch = plumbed(chain)
+        switch.afc.prep_done = True
+        switch._reported = switch.live_units()
+        lane = lane_of(switch, "Turtle_1")
+        lane.set_extruder(extruder_of(switch, "extruder1"))
+        switch._by_print = ["lane_Turtle_1"]
+        switch.afc.function.in_print.return_value = True
+        # The switch is pointed, then the load fails and leaves its filament or not.
+        assert switch.handle_tool_load_prepare(lane, MagicMock()) is True
+        chain.fill(a=left)
+        switch._watch(55.0)
+        assert (chain.routes, lane.extruder_obj.name) == ([0], "extruder1")
+        switch.afc.function.in_print.return_value = False
+        switch._watch(56.0)
+        assert lane.extruder_obj is extruder_of(switch, "extruder")
+        assert (switch._by_print, switch._due_back) == ([], [])
+        back = ("info", "Switch_1: lane_Turtle_1 is back on extruder, the print that put it on "
+                        "extruder1 is over")
+        if left:
+            assert chain.routes == [0]
+            assert switch.logger.messages == [back, (
+                "warning", "Switch_1: inlet A holds filament and none of its lanes is loaded, "
+                           "so it is left where it is. Run LANE_UNLOAD on the lane that is in "
+                           "it.")]
+        else:
+            assert chain.routes == [0, 2]
+            assert switch.logger.messages == [back]
+
     def test_a_unit_that_came_in_since_the_section_has_it_printed_again(self):
         switch = plumbed(SimChain(route=2))
         switch.afc.prep_done = True
@@ -2883,12 +2914,21 @@ class TestAfcBridgeBoxSwitchOfferSetup:
 class TestAfcBridgeBoxSwitchRelease:
     @staticmethod
     def _switch(printing: bool) -> afcBridgeBoxSwitch:
-        """:return afcBridgeBoxSwitch: a switch with a lane a print moved and one due back"""
+        """
+        :return afcBridgeBoxSwitch: a switch with a lane a print moved, one due back, and one
+        the inlet was pointed for that never reached its toolhead
+        """
         switch = plumbed()
         switch._by_print = ["lane_Turtle_1"]
         switch._due_back = ["lane_Ace2_1"]
+        switch._routed["A"] = lane_of(switch, "Turtle_1")
         switch._printing = printing
         return switch
+
+    @staticmethod
+    def _on_the_way(switch: afcBridgeBoxSwitch) -> Dict[str, Optional[str]]:
+        """:return dict: inlet letter -> the lane the inlet is held for, by name"""
+        return {letter: getattr(lane, "name", None) for letter, lane in switch._routed.items()}
 
     def test_the_lanes_of_a_print_that_ended_are_due_back_and_that_is_saved(self):
         switch = self._switch(True)
@@ -2896,6 +2936,8 @@ class TestAfcBridgeBoxSwitchRelease:
         assert switch._by_print == []
         assert switch._due_back == ["lane_Ace2_1", "lane_Turtle_1"]
         assert switch._printing is False
+        # Its load failed, so it is on its way nowhere.
+        assert self._on_the_way(switch) == {"A": None, "B": None}
         switch.afc.save_vars.assert_called_once_with()
 
     def test_a_print_that_still_runs_keeps_its_lanes(self):
@@ -2904,6 +2946,7 @@ class TestAfcBridgeBoxSwitchRelease:
         assert switch._by_print == ["lane_Turtle_1"]
         assert switch._due_back == ["lane_Ace2_1"]
         assert switch._printing is True
+        assert self._on_the_way(switch) == {"A": "lane_Turtle_1", "B": None}
         switch.afc.save_vars.assert_not_called()
 
     def test_with_no_print_seen_running_the_lanes_of_a_print_stay(self):
@@ -2913,6 +2956,8 @@ class TestAfcBridgeBoxSwitchRelease:
         assert switch._by_print == ["lane_Turtle_1"]
         assert switch._due_back == ["lane_Ace2_1"]
         assert switch._printing is False
+        # The lane may be on its way in a load that no print asked for.
+        assert self._on_the_way(switch) == {"A": "lane_Turtle_1", "B": None}
         switch.afc.save_vars.assert_not_called()
 
     def test_a_print_that_starts_is_noted(self):
@@ -2921,6 +2966,7 @@ class TestAfcBridgeBoxSwitchRelease:
         assert switch._by_print == ["lane_Turtle_1"]
         assert switch._due_back == ["lane_Ace2_1"]
         assert switch._printing is True
+        assert self._on_the_way(switch) == {"A": "lane_Turtle_1", "B": None}
         switch.afc.save_vars.assert_not_called()
 
     def test_a_print_that_moved_no_lane_saves_nothing_when_it_ends(self):
@@ -2929,7 +2975,42 @@ class TestAfcBridgeBoxSwitchRelease:
         switch._release(False)
         assert switch._due_back == ["lane_Ace2_1"]
         assert switch._printing is False
+        # A lane whose load failed is let go all the same.
+        assert self._on_the_way(switch) == {"A": None, "B": None}
         switch.afc.save_vars.assert_not_called()
+
+
+class TestAfcBridgeBoxSwitchHoldFor:
+    @staticmethod
+    def _switch(printing: bool) -> Tuple[afcBridgeBoxSwitch, FakeLane, FakeLane]:
+        """
+        :return tuple: a switch that saw a print run, whose inlet A is held for a lane that print
+        moved, then that lane and the one of inlet B
+        """
+        switch = plumbed()
+        held = lane_of(switch, "Turtle_1")
+        switch._by_print = ["lane_Turtle_1"]
+        switch._routed["A"] = held
+        switch._printing = True
+        switch.afc.function.in_print.return_value = printing
+        return switch, held, lane_of(switch, "Ace2_1")
+
+    def test_the_inlet_is_held_for_the_lane_and_the_other_one_stays_held(self):
+        switch, held, lane = self._switch(True)
+        switch._hold_for("B", lane)
+        assert switch._routed == {"A": held, "B": lane}
+        assert (switch._printing, switch._by_print, switch._due_back) == (
+            True, ["lane_Turtle_1"], [])
+
+    def test_a_print_that_ended_unseen_is_noted_first(self):
+        switch, _held, lane = self._switch(False)
+        switch._hold_for("B", lane)
+        assert switch._routed == {"A": None, "B": lane}
+        assert (switch._printing, switch._by_print, switch._due_back) == (
+            False, [], ["lane_Turtle_1"])
+        # The next look finds no end any more, so the lane is not let go under its load.
+        switch._release(False)
+        assert switch._routed == {"A": None, "B": lane}
 
 
 class TestAfcBridgeBoxSwitchAttend:
@@ -3576,6 +3657,42 @@ class TestAfcBridgeBoxSwitchTube:
         unit = add_path_unit(switch, lane)
         assert switch._tube(lane) is unit
 
+    def test_a_lane_that_loads_by_its_dist_hub_has_none(self):
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        add_hub(lane).use_dist_hub = True
+        assert switch._tube(lane) is None
+
+
+class TestAfcBridgeBoxSwitchByDistHub:
+    @staticmethod
+    def _lane(use_dist_hub: bool) -> Tuple[afcBridgeBoxSwitch, FakeLane]:
+        """:return tuple: a switch and Turtle_1's lane, its hub with use_dist_hub on or off"""
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        add_hub(lane).use_dist_hub = use_dist_hub
+        return switch, lane
+
+    def test_a_lane_on_a_hub_with_use_dist_hub(self):
+        switch, lane = self._lane(True)
+        assert switch._by_dist_hub(lane) is True
+
+    def test_not_a_lane_on_any_other_hub(self):
+        switch, lane = self._lane(False)
+        assert switch._by_dist_hub(lane) is False
+
+    def test_not_a_lane_without_a_hub(self):
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        assert lane.hub_obj is None
+        assert switch._by_dist_hub(lane) is False
+
+    def test_not_a_lane_whose_unit_has_a_load_of_its_own(self):
+        # An ACE feeds by the length of the hub's tube on such a hub too.
+        switch, lane = self._lane(True)
+        lane.unit_obj.unit_load_lane = MagicMock()
+        assert switch._by_dist_hub(lane) is False
+
 
 class TestAfcBridgeBoxSwitchByFeed:
     def test_a_unit_that_counts_the_way_of_its_own_feed(self):
@@ -3657,6 +3774,16 @@ class TestAfcBridgeBoxSwitchSetLength:
         lane = lane_of(switch, "Turtle_1")
         lane.set_extruder(extruder_of(switch, "extruder1"))
         switch._set_length(lane)
+        assert switch._offsets == {}
+
+    def test_a_lane_that_loads_by_its_dist_hub_leaves_its_hub_alone(self):
+        switch = plumbed(**LENGTHS)
+        lane = lane_of(switch, "Turtle_1")
+        hub = add_hub(lane)
+        hub.use_dist_hub = True
+        lane.set_extruder(extruder_of(switch, "extruder1"))
+        switch._set_length(lane)
+        assert tube_of(hub) == (900.0, 880.0)
         assert switch._offsets == {}
 
     def test_a_lane_on_an_extruder_the_switch_does_not_feed_is_left_alone(self):
@@ -4254,6 +4381,21 @@ class TestAfcBridgeBoxSwitchHandleToolLoadPrepare:
         assert switch.handle_tool_load_prepare(lane, MagicMock()) is True
         assert remembered[0] is lane
 
+    def test_a_load_that_starts_right_after_a_print_ended_keeps_its_outlet(self):
+        chain = SimChain(route=2)
+        switch = plumbed(chain)
+        switch.afc.prep_done = True
+        switch._reported = switch.live_units()
+        lane = lane_of(switch, "Turtle_1")
+        lane.set_extruder(extruder_of(switch, "extruder1"))
+        # The watch saw the print run and has not looked since it ended.
+        switch._printing = True
+        assert switch.handle_tool_load_prepare(lane, MagicMock()) is True
+        # It looks while AFC still changes the toolhead for the load.
+        switch._watch(55.0)
+        assert switch._routed == {"A": lane, "B": None}
+        assert chain.routes == [0]
+
     @pytest.mark.parametrize("printing", [True, False])
     def test_a_path_that_cannot_be_set_stops_the_load_with_an_afc_error(self, printing):
         chain = SimChain(route=0, a=True)
@@ -4268,6 +4410,20 @@ class TestAfcBridgeBoxSwitchHandleToolLoadPrepare:
         assert switch._routed == {"A": None, "B": None}
         assert switch._moving is False
         # No tube is given a length for a load that does not happen.
+        assert switch._offsets == {}
+
+    def test_an_outlet_with_the_other_inlets_filament_in_it_stops_the_load(self):
+        # Both inlets are at outlet A, and a load of inlet B's lane stopped half way.
+        chain = SimChain(route=3, b=True)
+        switch = plumbed(chain)
+        add_hub(lane_of(switch, "Turtle_1"))
+        gcmd = MagicMock()
+        assert switch.handle_tool_load_prepare(lane_of(switch, "Turtle_1"), gcmd) is False
+        switch.afc.error.AFC_error.assert_called_once_with(
+            "Switch_1: outlet A holds the filament of inlet B, so no lane of inlet A is fed into "
+            "it. Run LANE_UNLOAD on the lane that is in inlet B.", pause=False, gcmd=gcmd)
+        assert chain.routes == []
+        assert switch._routed == {"A": None, "B": None}
         assert switch._offsets == {}
 
     def test_a_lane_in_the_way_that_does_not_unload_stops_the_load(self):
@@ -4454,6 +4610,29 @@ class TestAfcBridgeBoxSwitchRoute:
         assert chain.routes == [2]
         assert switch.logger.messages == []
 
+    def test_the_other_inlets_filament_is_given_time_to_leave_the_outlet_too(self):
+        chain = SimChain(route=3, a=True)
+        switch = plumbed(chain)
+        lane = lane_of(switch, "Ace2_1")
+        lane.set_extruder(extruder_of(switch, "extruder"))
+        polls = self._clears_on_the_third_poll(switch)
+        assert switch._route(lane, "B", MagicMock()) is True
+        assert polls == [100.1] * 3
+        # Inlet B is at outlet A already.
+        assert chain.routes == []
+
+    def test_an_outlet_that_keeps_the_other_inlets_filament_is_refused(self):
+        chain = SimChain(route=2, a=True)
+        switch = plumbed(chain)
+        lane = lane_of(switch, "Ace2_1")
+        lane.set_extruder(extruder_of(switch, "extruder"))
+        with pytest.raises(SwitchError) as err:
+            switch._route(lane, "B", MagicMock())
+        assert str(err.value) == (
+            "Switch_1: outlet A holds the filament of inlet A, so no lane of inlet B is fed into "
+            "it. Run LANE_UNLOAD on the lane that is in inlet A.")
+        assert chain.routes == []
+
     def test_an_inlet_with_a_lane_loaded_is_not_waited_for(self):
         chain = SimChain(route=2, a=True)
         switch = plumbed(chain)
@@ -4471,6 +4650,26 @@ class TestAfcBridgeBoxSwitchRoute:
             switch._route(lane, "A", MagicMock())
         assert str(err.value) == ("Switch_1: lane_Turtle_1 is on extruder2, which this switch "
                                   "does not feed")
+
+
+class TestAfcBridgeBoxSwitchCheckOutlet:
+    def test_an_outlet_with_the_other_inlets_filament_in_it_is_refused(self):
+        # Inlet A is at outlet A already, so it would not have to move.
+        switch = plumbed(SimChain(route=3, b=True))
+        with pytest.raises(SwitchError) as err:
+            switch._check_outlet("A", "A")
+        assert str(err.value) == (
+            "Switch_1: outlet A holds the filament of inlet B, so no lane of inlet A is fed into "
+            "it. Run LANE_UNLOAD on the lane that is in inlet B.")
+
+    def test_filament_of_the_other_inlet_in_the_other_outlet_is_fine(self):
+        plumbed(SimChain(route=2, b=True))._check_outlet("A", "A")
+
+    def test_an_empty_inlet_at_the_same_outlet_is_fine(self):
+        plumbed(SimChain(route=3))._check_outlet("A", "A")
+
+    def test_the_inlets_own_filament_is_left_to_the_load(self):
+        plumbed(SimChain(route=3, a=True))._check_outlet("A", "A")
 
 
 class TestAfcBridgeBoxSwitchInTheWay:
@@ -4527,6 +4726,16 @@ class TestAfcBridgeBoxSwitchUnload:
         lane.tool_swap.assert_called_once_with(gcmd=gcmd)
         switch.afc.TOOL_UNLOAD.assert_called_once_with(lane, set_start_time=False,
                                                        force_unload=True, gcmd=gcmd)
+
+    def test_a_swap_that_fails_leaves_the_lane_loaded(self):
+        switch = plumbed()
+        lane = lane_of(switch, "Ace2_1")
+        lane.tool_swap.return_value = False
+        switch.afc.function.get_current_extruder.return_value = "th_extruder"
+        switch.afc.TOOL_UNLOAD = MagicMock(return_value=True)
+        assert switch._unload(lane, MagicMock()) is False
+        # It would unload with the other toolhead on the shuttle.
+        switch.afc.TOOL_UNLOAD.assert_not_called()
 
     def test_a_lane_afc_left_in_its_toolhead_was_not_unloaded(self):
         switch = plumbed()
@@ -5247,7 +5456,7 @@ class TestAfcBridgeBoxSwitchAssign:
         switch.afc.function.get_current_extruder.return_value = "other_extruder"
         calls = []
         switch.afc.function.check_homed.side_effect = lambda **_kwargs: calls.append("home") or True
-        lane.tool_swap.side_effect = lambda **_kwargs: calls.append("swap")
+        lane.tool_swap.side_effect = lambda **_kwargs: calls.append("swap") or True
 
         def tool_unload(held: FakeLane, **_kwargs: Any) -> bool:
             held.tool_loaded = False
@@ -6082,6 +6291,13 @@ class TestAfcBridgeBoxSwitchMeasuringLanes:
         lane_of(switch, "Ace2_1").load_state = True
         assert switch._measuring_lanes() == {}
 
+    def test_a_lane_that_loads_by_its_dist_hub_is_not_offered(self):
+        switch = plumbed()
+        lane = lane_of(switch, "Ace2_1")
+        lane.load_state = True
+        add_hub(lane).use_dist_hub = True
+        assert switch._measuring_lanes() == {}
+
     def test_a_lane_of_a_unit_that_keeps_its_own_length_needs_no_hub(self):
         switch = plumbed()
         lane = lane_of(switch, "Ace2_1")
@@ -6162,6 +6378,16 @@ class TestAfcBridgeBoxSwitchMeasure:
                       "Switch_1: lane_Turtle_1 has no hub that holds a tube length. Use a lane "
                       "of another unit, or set outlet_a_length and outlet_b_length by hand.")
 
+    def test_a_lane_that_loads_by_its_dist_hub_cannot_measure(self):
+        switch, lane, hub = self._switch()
+        hub.use_dist_hub = True
+        self._refused(switch, lane,
+                      "Switch_1: lane_Turtle_1 cannot measure. Its length cannot follow the "
+                      "outlet, because its hub uses dist_hub. Use a lane of another unit, or "
+                      "set outlet_a_length and outlet_b_length by hand.")
+        assert lane.dist_hub == 60.0
+        assert tube_of(hub) == (900.0, 880.0)
+
     def test_a_lane_of_the_switch_that_is_in_a_toolhead_has_to_come_out_first(self):
         switch, lane, _hub = self._switch()
         lane_of(switch, "Ace2_1").tool_loaded = True
@@ -6231,12 +6457,44 @@ class TestAfcBridgeBoxSwitchMeasure:
             call("AFC_hub Turtle_1", "afc_bowden_length", 852.0),
             call("AFC_hub Turtle_1", "afc_unload_bowden_length", 852.0)]
         assert switch.confirmed == ["Turtle_1"]
-        switch.afc.save_vars.assert_called_once_with()
+        assert switch.afc.save_vars.call_count == 2
         assert switch._moving is False
         # The watch then sends the inlet back to the outlet it rests on.
         assert chain_of(switch).routes == [0]
         switch._watch(0.0)
         assert chain_of(switch).routes == [0, 2]
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_a_lane_its_calibration_saved_on_the_other_extruder_is_saved_back_on_its_own(
+            self, fails):
+        switch, lane, _hub = self._switch()
+        # Nothing else would be saved after the runs.
+        switch.confirmed = ["Turtle_1"]
+        measuring(switch, lane, Run(852.0), Run(1013.0, done=not fails))
+        saved: List[Dict[str, str]] = []
+
+        def save_vars() -> None:
+            data: Dict[str, Any] = {"system": {}}
+            switch.handle_save_vars(data)
+            saved.append(data["system"]["switches"]["Switch_1"]["lanes"])
+
+        switch.afc.save_vars = MagicMock(side_effect=save_vars)
+        scripted = lane.unit_obj.calibrate_bowden.side_effect
+
+        def calibrate_and_save(cur_lane: FakeLane, dis: float, tol: float,
+                               gcmd: Any) -> Tuple[bool, str, float]:
+            answer = scripted(cur_lane, dis, tol, gcmd)
+            switch.afc.save_vars()
+            return answer
+
+        lane.unit_obj.calibrate_bowden = MagicMock(side_effect=calibrate_and_save)
+        if fails:
+            with pytest.raises(SwitchError):
+                switch._measure(lane, MockGCodeCommand())
+        else:
+            switch._measure(lane, MockGCodeCommand())
+        assert saved == [{}, {"lane_Turtle_1": "extruder1"}, {}]
+        assert lane.extruder_obj is extruder_of(switch, "extruder")
 
     def test_a_watch_that_came_by_during_the_runs_leaves_no_difference_on_the_tube(self):
         # With both lengths set the watch adds their difference to the tube of a lane that
@@ -6290,7 +6548,7 @@ class TestAfcBridgeBoxSwitchMeasure:
         switch.afc.function.ConfigRewrite.assert_not_called()
         assert switch._routed == {"A": None, "B": None}
         assert switch.confirmed == []
-        switch.afc.save_vars.assert_not_called()
+        switch.afc.save_vars.assert_called_once_with()
 
     def test_a_unit_that_measures_no_length_stops_at_its_own_outlet(self):
         switch, lane, hub = self._switch()
@@ -6415,7 +6673,7 @@ class TestAfcBridgeBoxSwitchMeasure:
             switch._measure(lane, MockGCodeCommand())
         assert str(err.value) == (
             "Switch_1: lane_Bambu_AMS_1 did not measure the tube to extruder through outlet "
-            "A. Bambu_AMS_1 counted no length to the toolhead, and pulled it back.")
+            "A. Bambu_AMS_1 counted no length to the toolhead.")
         assert unit.measure_to.call_count == 1
         assert tube_of(unit) == (2000.0, 1990.0)
         assert unit.kept == []
@@ -6430,7 +6688,7 @@ class TestAfcBridgeBoxSwitchMeasure:
             switch._measure(lane, MockGCodeCommand())
         assert str(err.value) == (
             "Switch_1: lane_Bambu_AMS_1 did not measure the tube to extruder1 through outlet "
-            "B. Bambu_AMS_1 counted no length to the toolhead, and pulled it back.")
+            "B. Bambu_AMS_1 counted no length to the toolhead.")
         assert unit.measure_to.call_count == 2
         assert tube_of(unit) == (2000.0, 1990.0)
         assert lane.extruder_obj is extruder_of(switch, "extruder")
@@ -6468,6 +6726,17 @@ class TestAfcBridgeBoxSwitchMeasureOutlet:
         assert through == [("extruder", "A")]
         assert chain_of(switch).routes == []
 
+    def test_an_outlet_that_holds_the_other_inlets_filament_is_not_measured(self):
+        switch, lane = self._switch(SimChain(route=3, b=True))
+        with pytest.raises(SwitchError) as err:
+            switch._measure_outlet(lane, "A", "A", MockGCodeCommand())
+        assert str(err.value) == (
+            "Switch_1: outlet A holds the filament of inlet B, so no lane of inlet A is fed into "
+            "it. Run LANE_UNLOAD on the lane that is in inlet B.")
+        lane.unit_obj.calibrate_bowden.assert_not_called()
+        assert chain_of(switch).routes == []
+        assert switch._moving is False
+
     def test_the_inlet_is_kept_for_the_lane_and_the_switch_let_go_during_the_run(self):
         switch, lane = self._switch()
         during = []
@@ -6487,6 +6756,24 @@ class TestAfcBridgeBoxSwitchMeasureOutlet:
             "Switch_1: lane_Turtle_1 reached extruder1 and inlet A never read filament. "
             "Neither inlet did. Check where Turtle_1 is plumbed.")
         assert switch._seen == {"A": False, "B": False}
+
+    def test_a_measurement_that_starts_right_after_a_print_ended_keeps_its_outlet(self):
+        switch, lane = self._switch()
+        switch.afc.prep_done = True
+        switch._reported = switch.live_units()
+
+        def calibrate_bowden(cur_lane: FakeLane, dis: float, tol: float,
+                             gcmd: Any) -> Tuple[bool, str, float]:
+            # The first look since the print ended, with the lane still on its way to the inlet.
+            switch._watch(55.0)
+            chain_of(switch).fill(a=True)
+            return True, "ok", 1013.0
+
+        lane.unit_obj.calibrate_bowden = MagicMock(side_effect=calibrate_bowden)
+        switch._printing = True
+        assert switch._measure_outlet(lane, "A", "B", MockGCodeCommand()) == 1013.0
+        assert switch._routed == {"A": lane, "B": None}
+        assert chain_of(switch).routes == [0]
 
     def test_filament_that_is_still_at_the_inlet_when_the_run_ends_counts(self):
         switch, lane = self._switch()
@@ -6563,13 +6850,12 @@ class TestAfcBridgeBoxSwitchMeasureOutlet:
 
     def test_a_feed_that_fails_has_pulled_the_lane_back_so_no_reset_is_asked_for(self):
         switch, lane = self._switch()
-        self._fed(switch, lane, (False, "Turtle_1 counted no length to the toolhead, and "
-                                        "pulled it back", 0.0))
+        self._fed(switch, lane, (False, "Turtle_1 counted no length to the toolhead", 0.0))
         with pytest.raises(SwitchError) as err:
             switch._measure_outlet(lane, "A", "B", MockGCodeCommand())
         assert str(err.value) == (
             "Switch_1: lane_Turtle_1 did not measure the tube to extruder1 through outlet B. "
-            "Turtle_1 counted no length to the toolhead, and pulled it back.")
+            "Turtle_1 counted no length to the toolhead.")
 
     @pytest.mark.parametrize("moved", [300.0, -300.0])
     def test_a_run_that_fails_past_the_hub_offers_the_lane_reset(self, moved):
@@ -6771,7 +7057,7 @@ class TestAfcBridgeBoxSwitchFeedToMeasure:
     def test_a_feed_that_counted_no_length_measured_nothing(self):
         switch, lane, unit = self._switch(None)
         assert switch._feed_to_measure(lane, "A", MockGCodeCommand()) == (
-            False, "Turtle_1 counted no length to the toolhead, and pulled it back", 0.0)
+            False, "Turtle_1 counted no length to the toolhead", 0.0)
         unit.measure_to.assert_called_once()
 
     def test_the_inlet_is_given_time_to_read_empty_once_the_lane_was_fed(self):
@@ -7824,6 +8110,14 @@ class TestAfcBridgeBoxSwitchLimit:
         lane = lane_of(switch, "Turtle_1")
         add_hub(lane, length=900.0)
         assert switch._limit(lane) == 60.0 + 900.0 + 500.0
+
+    def test_a_lane_that_loads_by_its_dist_hub_is_fed_past_that(self):
+        # On such a hub dist_hub is the whole way to the toolhead.
+        switch = plumbed()
+        lane = lane_of(switch, "Turtle_1")
+        add_hub(lane, length=900.0).use_dist_hub = True
+        lane.dist_hub = 2000.0
+        assert switch._limit(lane) == 2000.0 + 500.0
 
     def test_but_not_what_the_outlet_the_lane_goes_through_added_to_the_tube(self):
         switch = plumbed(**LENGTHS)

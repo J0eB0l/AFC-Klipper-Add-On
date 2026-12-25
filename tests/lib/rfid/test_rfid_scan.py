@@ -99,7 +99,7 @@ class PlanReader:
 
 def _lane(name: str, unit: Any = None, tool_loaded: bool = False) -> SimpleNamespace:
     """An AFC lane of ``unit``."""
-    return SimpleNamespace(name=name, unit_obj=unit, tool_loaded=tool_loaded)
+    return SimpleNamespace(name=name, unit_obj=unit, tool_loaded=tool_loaded, status=None)
 
 
 def _unit(name: str = "Turtle_1", rfid: Any = None, unit_read: Any = None) -> SimpleNamespace:
@@ -296,9 +296,11 @@ class TestAFCBoxTurtlerfidScanCommand:
 
 class TestAFCOpenAMSRfidScanCommand:
     def test_openams_scans_on_its_unit_and_not_in_the_toolhead(self) -> None:
-        oams = AFC_OpenAMS_rfid(MockConfig(name="AFC_OpenAMS_rfid", printer=MockPrinter(),
-                                           values={"lane_slot_map": "lane4:0"}))
+        printer = MockPrinter()
         unit = _unit("OpenAMS_1")
+        oams = AFC_OpenAMS_rfid(MockConfig(name="AFC_OpenAMS_rfid", printer=printer,
+                                           values={"lane_slot_map": "lane4:0"}),
+                                unit, [], printer._gcode)
         assert oams.scan_command(_lane("lane4", unit)) == (
             "AFC_OAMS_RFID_SCAN UNIT=OpenAMS_1 LANE=lane4", True)
         assert oams.scan_command(_lane("lane4", unit, tool_loaded=True)) == (

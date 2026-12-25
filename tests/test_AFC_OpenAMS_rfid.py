@@ -22,10 +22,11 @@ import extras
 import afc_lib.rfid.openams as oams_rfid
 import afc_lib.rfid.core as afc_rfid_mod
 from afc_lib.rfid.write import StageError
+from tests.bambu_helpers import BambuLogger
 from tests.conftest import CommandError, MockConfig, MockGCodeCommand, MockPrinter
 
 BAMBU_HEX = "00112233445566778899aabbccddeeff"
-CREALITY_HEX = "0102030405060708"
+CREALITY_HEX = "0102030405060708090a0b0c0d0e0f10"
 CREALITY_ENC_HEX = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
 KEYS = {
     "bambu_master_key": BAMBU_HEX,
@@ -34,7 +35,7 @@ KEYS = {
 }
 BAMBU_BYTES = bytes([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
                      0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
-CREALITY_BYTES = bytes([1, 2, 3, 4, 5, 6, 7, 8])
+CREALITY_BYTES = bytes(range(1, 17))
 CREALITY_ENC_BYTES = bytes(range(0xA0, 0xB0))
 
 NO_BAMBU_WARNING = ("AFC_OpenAMS_rfid: no bambu_master_key resolved (section "
@@ -109,23 +110,21 @@ def _make_reader(monkeypatch, printer, name="RFID_A", values=None):
     return oams_rfid.AFC_OpenAMS_rfid_reader(config)
 
 
-def _make_coord(printer=None, values=None):
+def _make_coord(printer=None, values=None, readers=()):
     printer = printer or MockPrinter()
     config = MockConfig(name="AFC_OpenAMS_rfid", printer=printer,
                         values=values or {})
-    return oams_rfid.AFC_OpenAMS_rfid(config), printer
+    unit = SimpleNamespace(name="AMS_1", lanes={})
+    return oams_rfid.AFC_OpenAMS_rfid(config, unit, list(readers), printer._gcode), printer
 
 
 def _connected(monkeypatch, readers=(("RFID_A", "0, 1"), ("RFID_B", "2, 3")),
                lane_map="lane1:0, lane2:2"):
-    """A coordinator after klippy:connect, with real reader sections."""
+    """A coordinator after klippy:connect, with real readers."""
     printer = MockPrinter()
-    built = {}
-    for name, slots in readers:
-        rdr = _make_reader(monkeypatch, printer, name, {"slots": slots})
-        printer._objects[f"AFC_OpenAMS_rfid {name}"] = rdr
-        built[name] = rdr
-    coord, _ = _make_coord(printer, {**KEYS, "lane_slot_map": lane_map})
+    built = {name: _make_reader(monkeypatch, printer, name, {"slots": slots})
+             for name, slots in readers}
+    coord, _ = _make_coord(printer, {**KEYS, "lane_slot_map": lane_map}, built.values())
     printer.send_event("klippy:connect")
     printer._afc.logger.messages.clear()
     return coord, printer, built
@@ -292,17 +291,6 @@ class TestOamsSpiRegLinkRegWrite:
         assert spi.sends == [[0x02, 0xAB]]
 
 
-class TestOamsSpiRegLinkReaderPower:
-    def test_power_on_and_off_are_no_ops(self):
-        spi = _FakeSpi()
-        link = oams_rfid._OamsSpiRegLink(spi)
-        assert link.reader_power(True) is None
-        assert link.reader_power(False) is None
-        assert spi.transfers == []
-        assert spi.sends == []
-        assert link.spi is spi
-
-
 # AFC_OpenAMS_rfid_reader
 
 class _FakePin:
@@ -363,24 +351,6 @@ class TestAFCOpenAMSRfidReaderInit:
         assert reader.spi is top_built[0]["spi"]
         assert reader.slots == [2]
 
-    def test_transport_spelled_out_with_case_and_space_is_accepted(self, monkeypatch):
-        reader, _, _, built = self._build(monkeypatch, {"transport": " SPI "})
-        assert len(built) == 1
-        assert reader.spi is built[0]["spi"]
-
-    def test_unknown_transport_raises(self, monkeypatch):
-        with pytest.raises(configparser.Error) as exc:
-            self._build(monkeypatch, {"transport": " I2C "})
-        assert str(exc.value) == "AFC_OpenAMS_rfid RFID_A: unknown transport 'i2c' (spi)"
-
-    def test_unknown_transport_builds_no_spi(self, monkeypatch):
-        built = _install_bus(monkeypatch)
-        config = MockConfig(name="AFC_OpenAMS_rfid RFID_A", printer=MockPrinter(),
-                            values={"transport": "uart"})
-        with pytest.raises(configparser.Error):
-            oams_rfid.AFC_OpenAMS_rfid_reader(config)
-        assert built == []
-
     def test_reset_pin_is_set_up_high(self, monkeypatch):
         built = _install_bus(monkeypatch)
         printer = MockPrinter()
@@ -420,23 +390,18 @@ class TestAFCOpenAMSRfidReaderInit:
     def test_bad_slot_number_raises(self, monkeypatch):
         with pytest.raises(configparser.Error) as exc:
             self._build(monkeypatch, {"slots": "0, x"})
-        assert str(exc.value) == "AFC_OpenAMS_rfid RFID_A: bad slot number 'x' in 'slots'"
+        assert str(exc.value) == "[AFC_OpenAMS_rfid RFID_A] slots: 'x' is not a slot number"
 
 
 # AFC_OpenAMS_rfid.__init__
 
-class _SharedKeys:
-    """[AFC_RFID] stand-in."""
-
-    def __init__(self):
-        self.bambu_master_key = b"shared-bambu"
-        self.creality_key = b"shared-creality"
-        self.creality_encryption_key = b"shared-enc"
-
-
 class TestAFCOpenAMSRfidInit:
-    def test_attributes_and_registration(self):
-        coord, printer = _make_coord(values=dict(KEYS))
+    def test_attributes_and_registration(self, monkeypatch):
+        printer = MockPrinter()
+        reader = _make_reader(monkeypatch, printer)
+        coord, _ = _make_coord(printer, dict(KEYS), [reader])
+        assert coord.unit.name == "AMS_1"
+        assert coord.readers == [reader]
         assert coord.printer is printer
         assert coord.reactor is printer._reactor
         assert coord.gcode is printer._gcode
@@ -446,7 +411,6 @@ class TestAFCOpenAMSRfidInit:
         assert coord.auto_create is False
         assert coord._lane_slot == {}
         assert coord._slot_reader == {}
-        assert coord._last == {}
         assert coord._no_reader_warned == set()
         assert printer._gcode._commands == {"OAMS_RFID_READ": coord.cmd_OAMS_RFID_READ}
         assert printer._event_handlers == {"klippy:connect": [coord._on_connect]}
@@ -470,15 +434,12 @@ class TestAFCOpenAMSRfidInit:
         assert coord.creality_encryption_key is None
         assert printer._afc.logger.messages == [("warning", NO_BAMBU_WARNING)]
 
-    def test_shared_keys_fill_unset_section_keys(self):
-        printer = MockPrinter()
-        printer._objects["AFC_RFID"] = _SharedKeys()
-        coord, _ = _make_coord(printer, {"creality_key": CREALITY_HEX})
-        assert coord.bambu_master_key == b"shared-bambu"
-        # The section's own key wins over the shared one.
-        assert coord.creality_key == CREALITY_BYTES
-        assert coord.creality_encryption_key == b"shared-enc"
-        assert printer._afc.logger.messages == []
+    @pytest.mark.parametrize("option", list(KEYS))
+    def test_a_bad_key_is_a_config_error_naming_the_option(self, option):
+        with pytest.raises(configparser.Error) as exc:
+            _make_coord(values={option: "0102"})
+        assert str(exc.value) == (
+            f"[AFC_OpenAMS_rfid] {option} must be 32 hex characters, but has 4")
 
     def test_lane_slot_map_is_parsed(self):
         coord, _ = _make_coord(values={**KEYS, "lane_slot_map": "lane4:0, lane5:1"})
@@ -496,9 +457,8 @@ class TestAFCOpenAMSRfidInit:
     def test_bad_lane_slot_map_entry_raises(self, entry):
         with pytest.raises(configparser.Error) as exc:
             _make_coord(values={**KEYS, "lane_slot_map": f"lane1:0, {entry}"})
-        expected = ("AFC_OpenAMS_rfid: 'lane_slot_map' entries must be "
-                    f"'lane:slot'. Bad entry '{entry}'")
-        assert str(exc.value) == expected
+        assert str(exc.value) == (f"[AFC_OpenAMS_rfid] lane_slot_map: '{entry}' is not a lane "
+                                  f"and its slot number, such as lane1:0")
 
 
 # AFC_OpenAMS_rfid._on_connect
@@ -518,19 +478,16 @@ class TestAFCOpenAMSRfidOnConnect:
 
     def _setup(self, monkeypatch, readers, lane_map="lane1:0, lane2:2"):
         printer = MockPrinter()
-        built = {}
-        for key, name, slots in readers:
-            rdr = _make_reader(monkeypatch, printer, name, {"slots": slots})
-            printer._objects[key] = rdr
-            built[name] = rdr
-        coord, _ = _make_coord(printer, {**KEYS, "lane_slot_map": lane_map})
+        built = {name: _make_reader(monkeypatch, printer, name, {"slots": slots})
+                 for name, slots in readers}
+        coord, _ = _make_coord(printer, {**KEYS, "lane_slot_map": lane_map}, built.values())
         return coord, printer, built
 
     def test_indexes_readers_by_slot_and_offers_each_once(self, monkeypatch):
         calls = self._record_register(monkeypatch)
         coord, printer, rdrs = self._setup(monkeypatch, [
-            ("AFC_OpenAMS_rfid RFID_A", "RFID_A", "0, 1"),
-            ("AFC_OpenAMS_rfid RFID_B", "RFID_B", "2, 3")])
+            ("RFID_A", "0, 1"),
+            ("RFID_B", "2, 3")])
         coord._on_connect()
         assert coord.afc is printer._afc
         assert coord._slot_reader == {0: rdrs["RFID_A"], 1: rdrs["RFID_A"],
@@ -545,8 +502,8 @@ class TestAFCOpenAMSRfidOnConnect:
     def test_open_link_returns_each_readers_link(self, monkeypatch):
         calls = self._record_register(monkeypatch)
         coord, _, rdrs = self._setup(monkeypatch, [
-            ("AFC_OpenAMS_rfid RFID_A", "RFID_A", "0"),
-            ("AFC_OpenAMS_rfid RFID_B", "RFID_B", "2")])
+            ("RFID_A", "0"),
+            ("RFID_B", "2")])
         coord._on_connect()
         assert calls[0]["open_link"]() is rdrs["RFID_A"].link
         assert calls[1]["open_link"]() is rdrs["RFID_B"].link
@@ -554,8 +511,8 @@ class TestAFCOpenAMSRfidOnConnect:
     def test_serves_matches_the_lanes_mapped_slot(self, monkeypatch):
         calls = self._record_register(monkeypatch)
         coord, _, _ = self._setup(monkeypatch, [
-            ("AFC_OpenAMS_rfid RFID_A", "RFID_A", "0, 1"),
-            ("AFC_OpenAMS_rfid RFID_B", "RFID_B", "2, 3")])
+            ("RFID_A", "0, 1"),
+            ("RFID_B", "2, 3")])
         coord._on_connect()
         serves_a, serves_b = calls[0]["serves"], calls[1]["serves"]
         assert serves_a("lane1") is True
@@ -567,8 +524,8 @@ class TestAFCOpenAMSRfidOnConnect:
     def test_stage_around_routes_to_stage_write_with_its_reader(self, monkeypatch):
         calls = self._record_register(monkeypatch)
         coord, printer, _ = self._setup(monkeypatch, [
-            ("AFC_OpenAMS_rfid RFID_A", "RFID_A", "0"),
-            ("AFC_OpenAMS_rfid RFID_B", "RFID_B", "2")])
+            ("RFID_A", "0"),
+            ("RFID_B", "2")])
         coord._on_connect()
         # The lane's tag passes slot 2, so only RFID_B's hook may proceed.
         unit = _FakeScanUnit(rfid_slot=2, excluder="ex")
@@ -585,8 +542,8 @@ class TestAFCOpenAMSRfidOnConnect:
     def test_duplicate_slot_warns_and_last_reader_wins(self, monkeypatch):
         calls = self._record_register(monkeypatch)
         coord, printer, rdrs = self._setup(monkeypatch, [
-            ("AFC_OpenAMS_rfid RFID_A", "RFID_A", "0, 1"),
-            ("AFC_OpenAMS_rfid RFID_B", "RFID_B", "1, 2")])
+            ("RFID_A", "0, 1"),
+            ("RFID_B", "1, 2")])
         coord._on_connect()
         assert coord._slot_reader == {0: rdrs["RFID_A"], 1: rdrs["RFID_B"],
                                       2: rdrs["RFID_B"]}
@@ -595,30 +552,10 @@ class TestAFCOpenAMSRfidOnConnect:
                         "(RFID_A and RFID_B)")]
         assert [c["name"] for c in calls] == ["oams:RFID_A", "oams:RFID_B"]
 
-    def test_object_under_reader_name_that_is_not_a_reader_is_ignored(self, monkeypatch):
-        calls = self._record_register(monkeypatch)
-        coord, printer, _ = self._setup(monkeypatch, [])
-        printer._objects["AFC_OpenAMS_rfid RFID_X"] = types.SimpleNamespace(
-            name="RFID_X", slots=[5])
-        coord._on_connect()
-        assert coord._slot_reader == {}
-        assert calls == []
-        assert printer._afc.logger.messages == [("warning", NO_READERS_WARNING)]
-
-    def test_reader_under_another_name_is_ignored(self, monkeypatch):
-        calls = self._record_register(monkeypatch)
-        coord, printer, _ = self._setup(monkeypatch, [
-            ("AFC_OpenAMS_rfid", "RFID_A", "0"),
-            ("other_reader RFID_C", "RFID_C", "4")])
-        coord._on_connect()
-        assert coord._slot_reader == {}
-        assert calls == []
-        assert printer._afc.logger.messages == [("warning", NO_READERS_WARNING)]
-
     def test_reader_with_no_slots_is_not_offered(self, monkeypatch):
         calls = self._record_register(monkeypatch)
         coord, printer, _ = self._setup(monkeypatch, [
-            ("AFC_OpenAMS_rfid RFID_A", "RFID_A", "")])
+            ("RFID_A", "")])
         coord._on_connect()
         assert coord._slot_reader == {}
         assert calls == []
@@ -797,17 +734,14 @@ class TestAFCOpenAMSRfidReadSlot:
         assert rec.calls == [(rdrs["RFID_B"].link, {
             "bambu_master_key": BAMBU_BYTES, "creality_key": CREALITY_BYTES,
             "creality_encryption_key": CREALITY_ENC_BYTES})]
-        assert coord._last == {3: TAG_PLA}
         assert printer._afc.logger.messages == []
 
-    def test_no_tag_is_not_remembered(self, monkeypatch):
+    def test_no_tag_is_none(self, monkeypatch):
         coord, printer, _ = _connected(monkeypatch)
-        coord._last[0] = TAG_PLA
         rec = _ReadTagRecorder(None)
         monkeypatch.setattr(oams_rfid, "read_tag", rec)
         assert coord.read_slot(0) is None
         assert len(rec.calls) == 1
-        assert coord._last == {0: TAG_PLA}
         assert printer._afc.logger.messages == []
 
     def test_slot_without_reader_warns_once(self, monkeypatch):
@@ -822,7 +756,6 @@ class TestAFCOpenAMSRfidReadSlot:
         assert printer._afc.logger.messages == [
             ("warning", "AFC_OpenAMS_rfid: no reader configured for slot 7")]
         assert rec.calls == []
-        assert coord._last == {}
 
 
 # AFC_OpenAMS_rfid.scan_slot_uids
@@ -860,6 +793,7 @@ class TestAFCOpenAMSRfidScanSlotUids:
 
     def test_reader_failure_logs_and_keeps_uids_seen_so_far(self, monkeypatch):
         coord, printer, _ = _connected(monkeypatch)
+        coord.logger = logger = BambuLogger()
 
         def flaky(is_excluded, seen):
             seen.append(("aabb", 8, True))
@@ -867,49 +801,11 @@ class TestAFCOpenAMSRfidScanSlotUids:
 
         _install_activate(monkeypatch, flaky)
         assert coord.scan_slot_uids(2) == ["aabb"]
-        assert printer._afc.logger.messages == [
-            ("debug", "scan_slot_uids failed on slot 2: spi timeout")]
-
-
-# AFC_OpenAMS_rfid.detect_slot_tag
-
-class TestAFCOpenAMSRfidDetectSlotTag:
-    def test_returns_new_tags_uid_hex(self, monkeypatch):
-        coord, printer, rdrs = _connected(monkeypatch)
-        calls = _install_activate(monkeypatch,
-                                  lambda ex, seen: (bytes([0xAA, 0xBB, 0x0C]), 8))
-        assert coord.detect_slot_tag(2, {"5157e12"}) == "aabb0c"
-        assert calls[0]["link"] is rdrs["RFID_B"].link
-        assert calls[0]["seen"] is None
-        assert printer._afc.logger.messages == []
-
-    def test_excluder_tests_membership_in_exclude(self, monkeypatch):
-        coord, _, _ = _connected(monkeypatch)
-        calls = _install_activate(monkeypatch, lambda ex, seen: (None, None))
-        coord.detect_slot_tag(0, {"5157e12"})
-        assert calls[0]["is_excluded"]("5157e12") is True
-        assert calls[0]["is_excluded"]("aabb") is False
-
-    def test_no_new_tag_returns_none(self, monkeypatch):
-        coord, printer, _ = _connected(monkeypatch)
-        calls = _install_activate(monkeypatch, lambda ex, seen: (None, None))
-        assert coord.detect_slot_tag(0, set()) is None
-        assert len(calls) == 1
-        assert printer._afc.logger.messages == []
-
-    def test_slot_without_reader_returns_none(self, monkeypatch):
-        coord, printer, _ = _connected(monkeypatch)
-        calls = _install_activate(monkeypatch, _boom)
-        assert coord.detect_slot_tag(9, set()) is None
-        assert calls == []
-        assert printer._afc.logger.messages == []
-
-    def test_reader_failure_logs_and_returns_none(self, monkeypatch):
-        coord, printer, _ = _connected(monkeypatch)
-        _install_activate(monkeypatch, _boom)
-        assert coord.detect_slot_tag(1, set()) is None
-        assert printer._afc.logger.messages == [
-            ("debug", "detect_slot_tag failed on slot 1: boom")]
+        failed = "scan_slot_uids failed on slot 2: spi timeout"
+        assert logger.messages == [("debug", failed)]
+        (message, trace), = logger.tracebacks
+        assert message == failed
+        assert trace.endswith("RuntimeError: spi timeout\n")
 
 
 # AFC_OpenAMS_rfid.read_slot_excluding
@@ -928,16 +824,14 @@ class TestAFCOpenAMSRfidReadSlotExcluding:
                           "creality_encryption_key": CREALITY_ENC_BYTES}
         assert excluder("5157e12") is True
         assert excluder("aabbccdd") is False
-        assert coord._last == {1: TAG_PLA}
         assert printer._afc.logger.messages == []
 
-    def test_no_tag_is_not_remembered(self, monkeypatch):
+    def test_no_tag_is_none(self, monkeypatch):
         coord, _, _ = _connected(monkeypatch)
         rec = _ReadTagRecorder(None)
         monkeypatch.setattr(oams_rfid, "read_tag", rec)
         assert coord.read_slot_excluding(0, set()) is None
         assert len(rec.calls) == 1
-        assert coord._last == {}
 
     def test_slot_without_reader_returns_none(self, monkeypatch):
         coord, printer, _ = _connected(monkeypatch)
@@ -945,7 +839,6 @@ class TestAFCOpenAMSRfidReadSlotExcluding:
         monkeypatch.setattr(oams_rfid, "read_tag", rec)
         assert coord.read_slot_excluding(9, set()) is None
         assert rec.calls == []
-        assert coord._last == {}
         # Unlike read_slot, the excluding read stays silent.
         assert coord._no_reader_warned == set()
         assert printer._afc.logger.messages == []
@@ -1039,24 +932,26 @@ class TestAFCOpenAMSRfidReadLane:
         assert coord.last_reads_status()["lane1"]["decoded"] is True
 
 
-# AFC_OpenAMS_rfid._map
+# AFC_OpenAMS_rfid.apply_to_lane
 
-class TestAFCOpenAMSRfidMap:
-    def test_maps_basic_tag(self):
-        coord, _ = _make_coord(values=dict(KEYS))
-        assert coord._map(TAG_PLA) == SLOT_INFO_PLA
+class TestAFCOpenAMSRfidApplyToLane:
+    KEPT = ("info", "OpenAMS RFID: lane1 keeps spool #7, which was set for this load")
 
-    def test_maps_hotend_range_to_midpoint(self):
-        coord, _ = _make_coord(values=dict(KEYS))
-        tag = {"uid": "01020304", "tag_type": None,
-               "filament": {"type": "PETG", "hotend_min_c": 190,
-                            "hotend_max_c": 230, "bed_temp_c": 70}}
-        # A tag with no tag_type maps to a record without one.
-        assert coord._map(tag) == {
-            "material": "PETG", "color_hex": "", "multi_color": [], "is_dual_color": False,
-            "sku": "", "brand": "", "sub_type": "", "diameter": 1.75, "extruder_temp": 210,
-            "bed_temp": 70, "mfg_date": "", "uid": "01020304", "weight_g": None,
-            "extruder_temp_min": 190, "extruder_temp_max": 230}
+    @pytest.mark.parametrize("from_command, staged, replaced", [
+        (False, 7, False), (False, None, True), (True, 7, True)])
+    def test_only_the_scan_after_an_insert_keeps_the_spool_set_for_it(
+            self, monkeypatch, from_command, staged, replaced):
+        coord, printer, _ = _connected(monkeypatch)
+        printer._afc.spoolman = "http://spoolman"
+        put = []
+        monkeypatch.setattr(afc_rfid_mod, "put_tag_on_lane",
+                            lambda afc, lane, *args, **kwargs: put.append(lane))
+        lane = SimpleNamespace(name="lane1", _afc_staged_spool_id=staged)
+        gcmd = MockGCodeCommand() if from_command else "callback"
+        assert coord.apply_to_lane(lane, TAG_PLA, gcmd=gcmd) == SLOT_INFO_PLA
+        assert put == ([lane] if replaced else [])
+        assert getattr(lane, "material", None) == (None if replaced else "PLA")
+        assert printer._afc.logger.messages == ([] if replaced else [self.KEPT])
 
 
 # AFC_OpenAMS_rfid.get_status
@@ -1140,16 +1035,14 @@ class TestAFCOpenAMSRfidCmdOamsRfidRead:
         gcmd = MockGCodeCommand(params={"LANE": "lane1", "SLOT": "3"})
         coord.cmd_OAMS_RFID_READ(gcmd)
         gcmd.respond_info.assert_called_once_with("OpenAMS RFID: lane1 -> Bambu PLA")
-        assert len(rec.calls) == 1
         # lane1 maps to slot 0, so the slot-3 reader was never read.
-        assert coord._last == {0: TAG_PLA}
+        assert [link for link, _ in rec.calls] == [coord._slot_reader[0].link]
 
     def test_slot_with_tag_reports_mapped_info(self, monkeypatch):
         coord, _, rec = self._setup(monkeypatch, TAG_PLA)
         gcmd = MockGCodeCommand(params={"SLOT": "3"})
         coord.cmd_OAMS_RFID_READ(gcmd)
         gcmd.respond_info.assert_called_once_with(f"OpenAMS RFID: slot 3 -> {SLOT_INFO_PLA}")
-        assert coord._last == {3: TAG_PLA}
         # A raw slot read is reported only, never recorded against a lane.
         assert coord.last_reads_status() == {}
 
@@ -1177,7 +1070,7 @@ class TestAttach:
         assert coord._lane_slot == {"lane4": 0}
         assert coord.unit is unit
         assert printer.lookup_object("AFC_OpenAMS_rfid").members == [(coord, unit)]
-        reader = coord._own_readers[1]
+        reader = coord.readers[1]
         assert isinstance(reader, oams_rfid.AFC_OpenAMS_rfid_reader)
         assert reader.name == "AMS_1_reader1"
         assert reader.slots == [2, 3]

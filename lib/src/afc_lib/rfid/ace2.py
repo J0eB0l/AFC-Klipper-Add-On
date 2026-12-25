@@ -4,15 +4,16 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# ACE 2 Pro RFID. Ace2Link speaks the ACE2 V2 frame and the firmware passthrough
-# (MFRC522 register read/write and reader power); _Ace2RegLink sends it over the live
-# ACE2 serial object; AFC_ACE2_RFID reads a slot's tag and applies it to the lane.
-# The MIFARE, crypto and brand logic stays host side in AFC_rfid_readers.
+# ACE 2 Pro RFID. _Ace2RegLink reaches the unit's MFRC522 readers through the firmware
+# passthrough (register read/write and reader power) on the unit's own serial link;
+# AFC_ACE2_RFID reads a slot's tag and applies it to the lane. The MIFARE, crypto and
+# brand logic stays host side in afc_lib.rfid.readers.
 from __future__ import annotations
-import struct
+import contextlib
+import math
 import traceback
 from configparser import Error as error
-from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple)
 
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
@@ -26,177 +27,16 @@ except:
     error_str = f"Error when trying to import afc_lib.utils.ERROR_STR\n{traceback.format_exc()}"
     raise error(error_str)
 
-from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
+from afc_lib.rfid.readers import MAX_FIELD_TAGS, read_tag, Mfrc522, MifareClassic
 from afc_lib.rfid.write import StageError, register_reader
-from afc_lib.rfid.config import unit_reader_config
+from afc_lib.rfid.config import decode_key, lane_slots, unit_reader_config
 from afc_lib.rfid.hub import hub_for
 try: from afc_lib.rfid.core import (sync_rfid_to_spoolman, apply_filament_defaults,
                                   build_filament_name, prompt_hold_spool,
-                                  dismiss_prompt, AFCUnitRFID,
-                                  map_tag_to_slot_info, SpoolmanClient,
-                                  get_auto_spoolman_create, resolve_rfid_keys)
+                                  dismiss_prompt, AFCUnitRFID, log_fault)
 except:
     error_str = ERROR_STR.format(import_lib="AFC_RFID", trace=traceback.format_exc())
     raise error(error_str)
-
-
-# ACE2 V2 frame
-PREAMBLE = b"\xff\xaa"
-END = b"\xfe"
-
-
-def crc16_kermit(data: bytes, init: int = 0xFFFF) -> int:
-    """
-    CRC-16/KERMIT over a frame body.
-
-    :param data: bytes to checksum
-    :param init: starting register value
-    :return int: 16-bit CRC
-    """
-    c = init
-    for b in data:
-        c ^= b
-        for _ in range(8):
-            c = (c >> 1) ^ 0x8408 if (c & 1) else c >> 1
-    return c & 0xFFFF
-
-
-CMD_MFRC522_REG_READ = 0x50
-CMD_MFRC522_REG_WRITE = 0x51
-CMD_MFRC522_READER_POWER = 0x52     # v2: host-owned reader power (Bambu reads)
-
-
-def _varint(n: int) -> bytes:
-    """
-    Encode an unsigned protobuf base-128 varint.
-
-    :param n: value to encode
-    :return bytes: the varint bytes
-    """
-    out = bytearray()
-    while True:
-        b = n & 0x7F
-        n >>= 7
-        out.append(b | 0x80 if n else b)
-        if not n:
-            return bytes(out)
-
-
-def _varint_decode(data: bytes, i: int = 0) -> Tuple[int, int]:
-    """
-    Decode one protobuf varint.
-
-    :param data: buffer to read from
-    :param i: offset of the first byte
-    :return tuple: (value, offset after the varint)
-    """
-    result = shift = 0
-    while True:
-        b = data[i]
-        i += 1
-        result |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            return result, i
-        shift += 7
-
-
-class Ace2Link:
-    """Frames the ACE2 protocol and issues the passthrough commands.
-
-    `transport(frame:bytes) -> bytes` sends a framed request and returns the
-    raw response frame (whatever your serial layer does). For unit tests, a
-    fake transport / a fake Mfrc522 is injected higher up instead.
-    """
-    def __init__(self, transport: Callable[[bytes], bytes], slot: int = 0,
-                 ftype: int = 0x0000) -> None:
-        """
-        Frame builder for an MFRC522 register link over a raw transport.
-
-        :param transport: callable that sends a frame and returns the reply
-        :param slot: ACE2 reader slot this link drives
-        :param ftype: frame type word
-        """
-        self._tx = transport
-        self._ftype = ftype
-        self._seq = 0
-        self.slot = slot
-
-    def _next_seq(self) -> int:
-        """
-        Advance the 8-bit frame sequence number.
-
-        :return int: the next sequence value
-        """
-        self._seq = (self._seq + 1) & 0xFF
-        return self._seq
-
-    def build_frame(self, cmd: int, payload: bytes) -> bytes:
-        """
-        Wrap a command and payload in a framed, CRC'd packet.
-
-        :param cmd: command byte
-        :param payload: payload bytes
-        :return bytes: the complete frame
-        """
-        body = struct.pack(">H", self._ftype) + bytes([cmd, len(payload)]) + payload
-        crc = crc16_kermit(body)
-        return PREAMBLE + bytes([self._next_seq()]) + body + struct.pack("<H", crc) + END
-
-    # Firmware request/response are a single protobuf field #1 (varint):
-    #   reg-read     req arg = (slot<<16) | reg               -> resp{val}
-    #   reg-write    req arg = (slot<<16) | (reg<<8) | val     -> resp{} (empty)
-    #   reader-power req arg = (reader_index<<16) | on          -> resp{} (empty)
-    def reg_read(self, reg: int) -> int:
-        """
-        Read one MFRC522 register on this slot's reader.
-
-        :param reg: register address
-        :return int: register value
-        """
-        arg = (self.slot << 16) | (reg & 0xFF)
-        resp = self._tx(self.build_frame(CMD_MFRC522_REG_READ, b"\x08" + _varint(arg)))
-        return self._parse_field1(resp)
-
-    def reg_write(self, reg: int, val: int) -> None:
-        """
-        Write one MFRC522 register on this slot's reader.
-
-        :param reg: register address
-        :param val: value to write
-        """
-        arg = (self.slot << 16) | ((reg & 0xFF) << 8) | (val & 0xFF)
-        self._tx(self.build_frame(CMD_MFRC522_REG_WRITE, b"\x08" + _varint(arg)))
-
-    def reader_power(self, on: bool) -> None:
-        """
-        Switch the slot's reader power.
-
-        :param on: True to power the reader
-        """
-        arg = (self.slot << 16) | (1 if on else 0)
-        self._tx(self.build_frame(CMD_MFRC522_READER_POWER, b"\x08" + _varint(arg)))
-
-    @staticmethod
-    def _parse_field1(resp: bytes) -> int:
-        """
-        Pull field 1 (a varint) out of a response frame's payload.
-
-        Frame: FF AA seq TYPE(2) CMD LEN PAYLOAD CRC(2) FE, where PAYLOAD is
-        protobuf {field1: varint val} = 08 <varint>.
-
-        :param resp: raw response frame
-        :return int: decoded value
-        """
-        if (not resp
-            or resp[:2] != PREAMBLE):
-            error_str = "bad ACE2 response preamble"
-            raise IOError(error_str)
-        ln = resp[6]
-        payload = resp[7:7 + ln]
-        if (len(payload) >= 2
-            and payload[0] == 0x08):
-            return _varint_decode(payload, 1)[0] & 0xFF
-        return 0
 
 
 class _Ace2RegLink:
@@ -300,41 +140,85 @@ class _Ace2RegLink:
                                 {"index": phys_slot & 0xFF, "enable": bool(enable)})
 
 
-class _StageCmd:
-    """Stands in for the g-code command in the rescan motion when a tag write
-    runs it: a failure becomes a StageError, which the write command reports
-    as its own error."""
+class _SpoolTurn:
+    """Moves a staged lane to turn its spool past the reader. The unit's encoder
+    says how far the lane stands from where it was."""
+    #: A move can end this many mm short, so that close to a place is there.
+    NEAR_MM = 3.0
 
-    @staticmethod
-    def error(msg: str) -> StageError:
+    def __init__(self, ace2: Any, slot: int,
+                 room: Tuple[float, float] = (-math.inf, math.inf)) -> None:
         """
-        Build the error a failed rescan move raises.
+        Start where the lane stands.
 
-        :param msg: what went wrong
-        :return StageError: the exception to raise
+        :param ace2: the afcACE2 printer object
+        :param slot: physical slot
+        :param room: how far back and on the search for a tag may take the lane, mm
+            past where it stands now
         """
-        return StageError(msg)
+        self._ace2 = ace2
+        self._slot = slot
+        self.room = room
+        #: mm past where the lane was, None once the unit could not say
+        self.pos: Optional[float] = 0.0
 
-    @staticmethod
-    def respond_info(msg: str) -> None:
+    def move(self, mm: float, speed: float, stop: Callable[[], bool] = lambda: False) -> None:
         """
-        Nothing to answer; the write command reports the outcome.
+        Feed the lane on or wind it back.
 
-        :param msg: ignored
+        :param mm: how far; negative winds back
+        :param speed: mm/s
+        :param stop: called while the lane moves, True to stop it there
+        :raises StageError: when the lane did not move as asked
         """
+        moved, reason = self._ace2._run_until(self._slot, mm, speed, stop)
+        self.pos = None if moved is None else self.pos + moved
+        if reason:
+            error_str = (f"the {abs(mm):.0f}mm {'feed' if mm > 0 else 'wind back'} on slot "
+                         f"{self._slot} failed: {reason}")
+            raise StageError(error_str)
+
+    def go_to(self, target: float, speed: Optional[float] = None) -> None:
+        """
+        Move the lane to a place. A move can end a little short, so a second
+        one covers the rest.
+
+        :param target: mm past where the lane was
+        :param speed: mm/s; None for the unit's feed or retract speed
+        :raises StageError: when a move did not run as asked
+        """
+        for _ in range(2):
+            mm = target - self.pos
+            if abs(mm) <= self.NEAR_MM:
+                return
+            self.move(mm, speed or (self._ace2.feed_speed if mm > 0
+                                    else self._ace2.retract_speed))
+
+    def where(self) -> str:
+        """
+        Where the lane was left, for the message of a failed scan.
+
+        :return str: the end of a sentence
+        """
+        if self.pos is None:
+            return "how far the lane stands from where it was is unknown, check it before loading"
+        if abs(self.pos) <= self.NEAR_MM:
+            return "the lane is back where it was"
+        return (f"the lane stands {abs(self.pos):.0f}mm "
+                f"{'past' if self.pos > 0 else 'short of'} where it was, check it before loading")
 
 
 class AFC_ACE2_RFID(AFCUnitRFID):
     """Reads ACE 2 Pro spool tags via the firmware passthrough and applies them
     to AFC lanes. Turned on with ``rfid: True`` in the ACE 2 unit section."""
 
-    def __init__(self, config: "ConfigWrapper", commands: Any = None) -> None:
+    def __init__(self, config: "ConfigWrapper", unit: Any, commands: Any) -> None:
         """
         Set up the ACE2 RFID section: keys, options, lane map and commands.
 
         :param config: the ACE 2 unit's ``rfid_`` options, read as one section
-        :param commands: where the g-code commands register: Klipper's gcode when None, or
-            the type's RfidHub when each unit has a coordinator of its own
+        :param unit: the ACE 2 this coordinator reads for
+        :param commands: the type's RfidHub, which registers the g-code commands
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -343,13 +227,12 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         self._scan_running = False
         self.gcode = self.printer.lookup_object("gcode")
 
-        key = (config.get("bambu_master_key", "") or "").strip()
-        self.bambu_master_key = bytes.fromhex(key) if key else None
+        self.unit = self.ace2 = unit
+
+        self.bambu_master_key = decode_key(config, "bambu_master_key")
         # Creality CFS keys, both needed: key is the u_key, encryption_key the d_key.
-        ck = (config.get("creality_key", "") or "").strip()
-        cek = (config.get("creality_encryption_key", "") or "").strip()
-        self.creality_key = bytes.fromhex(ck) if ck else None
-        self.creality_encryption_key = bytes.fromhex(cek) if cek else None
+        self.creality_key = decode_key(config, "creality_key")
+        self.creality_encryption_key = decode_key(config, "creality_encryption_key")
         self.auto_create = config.getboolean("auto_spoolman_create", False)
         self.log_prefix = "ACE2 RFID"
         # The insert feed spins the spool past the reader; retries catch the tag as it settles.
@@ -367,13 +250,6 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         # Slower coasts less past the antenna after the stop.
         self.stage_scan_speed = min(90.0, config.getfloat("stage_scan_speed", 25.0, minval=1.0))
         self.stage_read_hold_attempts = config.getint("stage_read_hold_attempts", 3, minval=1)
-        # If the parked read misses, retract in small steps up to this total; 0 disables it.
-        self.stage_recenter_max = config.getfloat("stage_recenter_max", 42.0, minval=0.0)
-        self.stage_recenter_step = config.getfloat("stage_recenter_step", 3.0, minval=0.5)
-        # Only an idle, hub-staged sibling is moved, never during a print; when off, the
-        # console asks the user to turn the sibling spool by hand.
-        self.auto_tag_adjust = config.getboolean("auto_tag_adjust", True)
-        self.auto_tag_adjust_dist = config.getfloat("auto_tag_adjust_dist", 75.0, minval=1.0)
         # It must exceed one spool revolution so the tag sweeps past.
         self.stage_scan_dist = config.getfloat("stage_scan_dist", 600.0, minval=0.0)
         # Two slots share one reader, so a UID matching the loaded sibling's tag is rejected.
@@ -382,17 +258,8 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         # Restore factory identify after each read; unset, only when the unit
         # leaves the factory autostage on (see probe_restore_identify).
         self._restore_identify = config.getboolean("restore_identify", None)
-        self.probe_power_off = config.getboolean("probe_power_off", True)
-        self.probe_settle = config.getfloat("probe_settle", 0.2, minval=0.0)
-        self.ace2_name = config.get("ace2_object", "AFC_ACE2")
         # "lane1:0, lane2:1" -> {lane_name: physical slot}
-        self._lane_slot: Dict[str, int] = {}
-        for pair in (config.get("lane_slot_map", "") or "").split(","):
-            pair = pair.strip()
-            if not pair:
-                continue
-            name, _, slot = pair.partition(":")
-            self._lane_slot[name.strip()] = int(slot or 0)
+        self._lane_slot = lane_slots(config)
 
         # Scanner lanes: ACE_RFID_SCAN reads a presented tag on the lane's reader
         # and stages it as the next spool id. Each needs a slot in lane_slot_map.
@@ -408,142 +275,63 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         self.scanner_confirm_reads = config.getint("scanner_confirm_reads", 2, minval=1)
 
         self.afc: Optional["afc"] = None
-        self.ace2: Optional[Any] = None
         self.printer.register_event_handler("klippy:ready", self._on_ready)
         self.printer.register_event_handler("afc_ace:post_insert", self._on_post_insert)
-        self._probe: Optional[dict] = None
         self._assist_slots: Optional[Tuple[int, ...]] = None
-        # (sibling_slot, dist, speed) of a sister retracted off the antenna this stage;
-        # _stage_probe_end re-feeds it.
-        self._sister_retracted: Optional[Tuple[Any, float, float]] = None
-        self._sister_hint_shown = False
         self.printer.register_event_handler("afc_ace:stage_probe_begin", self._stage_probe_begin)
         self.printer.register_event_handler("afc_ace:stage_probe_end", self._stage_probe_end)
         # No digit in the command names: Klipper parses a token like "ACE2" as a
         # G/M-style command ("Unknown command ACE2").
-        # The unit this coordinator reads for, and its own readers, when attach made it.
-        self.unit: Any = None
-        self._own_readers: Optional[List[Any]] = None
-        cmds = commands if commands is not None else self.gcode
-        cmds.register_command(
-            "ACE_RFID_READ", self.cmd_ACE_RFID_READ,
-            desc="Read the ACE 2 Pro RFID tag for a lane (LANE=) or slot (SLOT=)")
-        cmds.register_command(
-            "ACE_RFID_SCAN", self.cmd_ACE_RFID_SCAN,
-            desc="Scan a scanner lane's RFID for a presented tag and stage it as "
-                 "the next spool id (LANE=, optional SECONDS=)")
-        cmds.register_command(
-            "ACE_RFID_BLOCKS", self.cmd_ACE_RFID_BLOCKS,
-            desc="Dump raw MIFARE blocks of a Bambu tag (LANE=/SLOT=, optional "
-                 "BLOCKS=5,16), shows color count + second color for dual-color")
+        commands.register_command("ACE_RFID_READ", self.cmd_ACE_RFID_READ,
+                                  desc=self.cmd_ACE_RFID_READ_help)
+        commands.register_command("ACE_RFID_SCAN", self.cmd_ACE_RFID_SCAN,
+                                  desc=self.cmd_ACE_RFID_SCAN_help)
+        commands.register_command("ACE_RFID_BLOCKS", self.cmd_ACE_RFID_BLOCKS,
+                                  desc=self.cmd_ACE_RFID_BLOCKS_help)
+
+    def _reader_key(self, slot: int) -> str:
+        """
+        The name the tag commands know a slot's reader by, as READER= takes it.
+
+        :param slot: physical slot
+        :return str: the reader's registry name
+        """
+        return f"ace2:{self.unit.name}:slot{slot}"
 
     def _register_writers(self) -> None:
         """
         Offer each slot's reader to the shared tag writer (AFC_RFID_WRITE).
 
         Registered per slot, since a blank sticker is held against one slot's
-        antenna. prepare and release mirror the managed read: stop the firmware
-        identify loop on both slots of the pair (it would tear a multi-page write
-        apart), take the power, and put both back afterwards.
+        antenna. A write takes the reader from the firmware as a read does:
+        the identify loop would tear a multi-page write apart.
         """
-        n = int(getattr(self.ace2, "slot_count", 4) or 4)
-
-        def _open(slot: int) -> Optional[_Ace2RegLink]:
-            """
-            Build a link for a slot, or None when the unit is gone.
-
-            :param slot: physical slot
-            :return Optional[_Ace2RegLink]: the link, or None
-            """
-            if self.ace2 is None:
-                return None
-            return self._new_link(self._reg_index(slot) & 0xFF, power_index=(slot >> 1) & 0xFF)
-
-        def _prepare(link: _Ace2RegLink, slot: int) -> None:
-            """
-            Take the reader off the firmware and power it, as a read does.
-
-            :param link: the slot's register link
-            :param slot: physical slot
-            """
-            pair = (slot >> 1) & 0xFF
-            for s in (pair * 2, pair * 2 + 1):
-                link.set_rfid_enable(s, False)
-            self._dwell(0.1)
-            link.reader_power(True)
-            self._dwell(0.1)
-
-        def _release(link: _Ace2RegLink, slot: int) -> None:
-            """
-            Hand the reader back.
-
-            Best-effort: a wedged serial here must not mask the write's own
-            result.
-
-            :param link: the slot's register link
-            :param slot: physical slot
-            """
-            try:
-                link.reader_power(False)
-            except Exception:
-                self.logger.error("ACE2 RFID: reader power-off failed",
-                                  traceback=traceback.format_exc())
-            if not self.probe_restore_identify:
-                return
-            pair = (slot >> 1) & 0xFF
-            for s in (pair * 2, pair * 2 + 1):
-                try:
-                    link.set_rfid_enable(s, True)
-                except Exception:
-                    self.logger.error("ACE2 RFID: re-enable identify failed",
-                                      traceback=traceback.format_exc())
-
-        # A unit's name keeps each ACE 2's slots apart when more than one has RFID.
-        unit = getattr(self.unit, "name", None)
-        key, label = (f"ace2:{unit}:", f"ACE2 Pro {unit} ") if unit else ("ace2:", "ACE2 Pro ")
-        for slot in range(n):
+        for slot in range(self.ace2.SLOTS_PER_UNIT):
             register_reader(
-                self.printer, f"{key}slot{slot}", f"{label}slot {slot}",
-                self, lambda s=slot: _open(s),
-                prepare=lambda link, s=slot: _prepare(link, s),
-                release=lambda link, s=slot: _release(link, s),
+                self.printer, self._reader_key(slot), f"ACE2 Pro {self.unit.name} slot {slot}",
+                self, lambda s=slot: self._slot_link(s),
+                prepare=lambda link, s=slot: self._claim_reader(link, s),
+                release=lambda link, s=slot: self._release_reader(link, s),
                 stage_around=lambda ln, body, gcmd, s=slot: self._stage_write_around(
                     ln, s, body),
                 serves=lambda ln, s=slot: self._physical_slot(ln) == s)
 
     def _on_ready(self) -> None:
         """
-        Resolve AFC and the ACE2 unit at klippy:ready and finish wiring.
+        Resolve AFC at klippy:ready and offer the slots' readers to the tag writer.
         """
         self.afc = self.printer.lookup_object("AFC", None)
-        (self.bambu_master_key, self.creality_key,
-         self.creality_encryption_key) = resolve_rfid_keys(
-            self.printer, self.bambu_master_key, self.creality_key,
-            self.creality_encryption_key)
-        # Try the configured name, else the first AFC_ACE2* object.
-        self.ace2 = (self.printer.lookup_object(self.ace2_name, None)
-                     or self.printer.lookup_object("AFC_ACE2", None))
-        if self.ace2 is None:
-            for name, obj in self.printer.lookup_objects():
-                if (name == self.ace2_name
-                    or name.startswith("AFC_ACE2 ")):
-                    self.ace2 = obj
-                    break
-        if self.ace2 is None:
-            self.logger.warning("ACE2 object not found; RFID disabled")
-        else:
-            self.logger.info(f"ACE2 RFID bound to {getattr(self.ace2, 'name', self.ace2)}")
-            self._register_writers()
+        self.logger.info(f"ACE2 RFID bound to {self.unit.name}")
+        self._register_writers()
 
     @property
     def skip_factory_autostage(self) -> bool:
         """
-        Whether the bound unit skips the factory autostage (its
-        skip_factory_autostage), True while no unit is bound.
+        Whether the unit skips the factory autostage (its skip_factory_autostage).
 
         :return bool: True when AFC stages inserts itself
         """
-        return bool(getattr(self.ace2, "skip_factory_autostage", True))
+        return bool(self.ace2.skip_factory_autostage)
 
     @property
     def probe_restore_identify(self) -> bool:
@@ -570,15 +358,6 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         """
         return self._physical_slot(lane_name)
 
-    def _map(self, tag: dict) -> dict:
-        """
-        Map a read_tag() result to AFC's shared slot_info shape.
-
-        :param tag: raw tag dict from read_tag
-        :return dict: slot_info for AFC_RFID
-        """
-        return map_tag_to_slot_info(tag)
-
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """
         Report the lane->slot map and the per-lane last-read records.
@@ -602,22 +381,32 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         return _Ace2RegLink(self.ace2, reg_idx, power_index=power_index,
                             reg_timeout=self.read_reg_timeout)
 
-    def _probe_uid(self, link: Any,
-                   is_excluded: Optional[Callable[[str], bool]] = None) -> Optional[str]:
+    def _slot_link(self, slot: int) -> _Ace2RegLink:
         """
-        Return the UID of the tag in the reader's field, without decoding it.
+        Build a register link to a slot's reader.
 
-        :param link: reader link
-        :param is_excluded: predicate for UIDs to halt so a tag behind them answers
-        :return Optional[str]: UID hex, None when no tag
+        :param slot: physical slot
+        :return _Ace2RegLink: the link
+        """
+        return self._new_link(self._reg_index(slot), power_index=slot >> 1)
+
+    @staticmethod
+    def _poll_tag(tags: MifareClassic, is_excluded: Callable[[str], bool],
+                  wake: bool = False) -> Optional[str]:
+        """
+        Name a tag that came to the reader. Polled while a spool turns, so an
+        answer that got lost stays silent.
+
+        :param tags: the reader, whose list_tags() ran before
+        :param is_excluded: predicate for UIDs to pass over
+        :param wake: True to ask the tags too that were there before
+        :return Optional[str]: UID hex, None when no other tag came
         """
         try:
-            tag = MifareClassic(Mfrc522(link))
-            uid, _sak = (tag.activate(is_excluded=is_excluded) if is_excluded is not None
-                         else tag.activate())
+            uid = tags.next_tag(wake)
         except Exception:
             return None
-        return uid.hex() if uid is not None else None
+        return None if uid is None or is_excluded(uid) else uid
 
     def _read_tag(self, link: Any, is_excluded: Optional[Callable[[str], bool]] = None,
                   seen: Optional[List[Any]] = None, dump_blocks: Any = None) -> Optional[dict]:
@@ -635,90 +424,96 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                         creality_encryption_key=self.creality_encryption_key,
                         is_excluded=is_excluded, seen=seen, dump_blocks=dump_blocks)
 
-    def read_slot(self, slot: int, manage_power: bool = True, reg_slot: Optional[int] = None,
+    def read_slot(self, slot: int, reg_slot: Optional[int] = None,
                   dump_blocks: Any = None) -> Optional[dict]:
         """
         Read the tag on a physical slot (0..3).
 
         Two readers cover the four slots, so the reader index is ``slot >> 1``.
-        With ``manage_power`` the host owns the reader for the read: it stops the
-        firmware identify loop (which power-cycles the reader and breaks an
-        encrypted Bambu read), powers the reader via the firmware command
-        (0x52), reads, then restores power-off and identify.
+        The host owns the reader for the read: it stops the firmware identify
+        loop (which power-cycles the reader and breaks an encrypted Bambu read),
+        powers the reader via the firmware command (0x52), reads, then restores
+        power-off and identify.
 
         :param slot: physical slot
-        :param manage_power: take the reader from the firmware; False reads
-            without taking it, best-effort
         :param reg_slot: diagnostic reg index override, powering that same reader
         :param dump_blocks: MIFARE blocks to dump raw, when given
         :return Optional[dict]: raw tag dict, or None when nothing read
         """
-        if self.ace2 is None:
-            error_str = "ACE2 not available"
-            raise self.printer.command_error(error_str)
-        # reg chip-select index (per-slot); REG= overrides it for diagnostics.
-        # Power is per-reader-pair (slot>>1), independent of the reg index.
-        if reg_slot is None:
-            reg_idx = self._reg_index(slot) & 0xFF
-            power_idx = (slot >> 1) & 0xFF
-        else:
-            reg_idx = int(reg_slot) & 0xFF
-            power_idx = reg_idx
-        link = self._new_link(reg_idx, power_index=power_idx)
-        if not manage_power:
-            return self._read_tag(link, dump_blocks=dump_blocks)
-        # Disable identify on both slots of the pair: it frees the reader and
-        # suppresses the firmware autostage. Re-enabling is optional.
-        pair = (slot >> 1) & 0xFF
-        sib = pair * 2
-        shared = (sib, sib + 1)
-        for s in shared:
+        link = self._slot_link(slot) if reg_slot is None else self._new_link(reg_slot)
+        with self._host_reader(link, slot):
+            # Halt the sibling's parked tag so this slot's own tag is read.
+            excluder = self._probe_excluder(slot)
+            tag = self._read_tag(link, is_excluded=excluder, dump_blocks=dump_blocks)
+            uid = (tag or {}).get("uid")
+            if (uid is not None
+                and self._sibling_ruled_out(slot)):
+                self._slot_uid[slot] = uid
+            return tag
+
+    def _claim_reader(self, link: _Ace2RegLink, slot: int) -> None:
+        """
+        Take a slot's reader from the firmware: stop its identify loop, which
+        power-cycles the reader, on both slots of the pair, and power it.
+
+        :param link: register link to the reader
+        :param slot: physical slot
+        """
+        for s in (slot & ~1, slot | 1):
             link.set_rfid_enable(s, False)
-        sibling = sib if sib + 1 == slot else sib + 1
         self._dwell(0.1)
         link.reader_power(True)
         self._dwell(0.1)
+
+    def _release_reader(self, link: _Ace2RegLink, slot: int) -> None:
+        """
+        Give a slot's reader back to the firmware. Best-effort: a wedged link
+        must not hide what the reader was used for or add another failure.
+
+        :param link: register link to the reader
+        :param slot: physical slot
+        """
         try:
-            # Halt the sibling's parked tag so this slot's own tag is read.
-            excluder = self._probe_excluder(slot, sibling)
-            tag = self._read_tag(link, is_excluded=excluder, dump_blocks=dump_blocks)
-            uid = (tag or {}).get("uid")
-            if uid is not None:
-                if self._is_sibling_tag(slot, sibling, uid):
-                    self.logger.warning(
-                        f"ACE2 RFID: slot {slot} read matches shared sibling slot {sibling}'s tag ("
-                        f"uid={uid}), check the spool is in slot {slot}, not {sibling}")
-                self._slot_uid[slot] = uid
-            return tag
-        finally:
-            # Best-effort restore, a wedged serial during restore must not mask
-            # the result or add another hard failure.
+            link.reader_power(False)
+        except Exception:
+            self.logger.error("ACE2 RFID: reader power-off failed",
+                              traceback=traceback.format_exc())
+        # Identify stays off for skip_factory_autostage, else the next
+        # insert would autostage.
+        if not self.probe_restore_identify:
+            return
+        for s in (slot & ~1, slot | 1):
             try:
-                link.reader_power(False)
+                link.set_rfid_enable(s, True)
             except Exception:
-                self.logger.error("ACE2 RFID: reader power-off failed",
+                self.logger.error("ACE2 RFID: re-enable identify failed",
                                   traceback=traceback.format_exc())
-            # Re-enable identify only when not keeping it off for
-            # skip_factory_autostage (else the next insert would autostage).
-            if self.probe_restore_identify:
-                for s in shared:
-                    try:
-                        link.set_rfid_enable(s, True)
-                    except Exception:
-                        self.logger.error("ACE2 RFID: re-enable identify failed",
-                                          traceback=traceback.format_exc())
+
+    @contextlib.contextmanager
+    def _host_reader(self, link: _Ace2RegLink, slot: int) -> Iterator[None]:
+        """
+        Let the host drive a slot's reader while the body runs.
+
+        :param link: register link to the reader
+        :param slot: physical slot
+        :return Iterator[None]: a context manager
+        """
+        try:
+            self._claim_reader(link, slot)
+            yield
+        finally:
+            self._release_reader(link, slot)
 
     def _dwell(self, seconds: float) -> None:
         """
-        Yield to the reactor for a short settle delay (no-op without one).
+        Yield to the reactor for a short settle delay.
 
         :param seconds: how long to wait
         """
-        r = getattr(self, "reactor", None)
-        if r is not None:
-            r.pause(r.monotonic() + seconds)
+        self.reactor.pause(self.reactor.monotonic() + seconds)
 
-    def read_lane(self, lane_name: str, gcmd: AFCGcmd) -> Optional[dict]:
+    def read_lane(self, lane_name: str, gcmd: AFCGcmd,
+                  next_spool: Optional[int] = None) -> Optional[dict]:
         """
         Read the tag on the reader slot mapped to the given lane and, when
         that lane exists in AFC, apply the tag's filament to it. Raises a command
@@ -726,6 +521,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
 
         :param lane_name: Name of the AFC lane to read the tag for
         :param gcmd: command context the spool assignment is run through
+        :param next_spool: spool set for the insert this read belongs to, which the lane keeps
         :return dict: Tag data that was read, or None when no tag is present
         """
         slot = self._slot_for_lane(lane_name)
@@ -740,7 +536,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         if self.afc is not None:
             lane = self.afc.lanes.get(lane_name) if hasattr(self.afc, "lanes") else None
         if lane is not None:
-            self.apply_to_lane(lane, tag, gcmd=gcmd)
+            self.apply_to_lane(lane, tag, gcmd=gcmd, keep=self._next_spool_stays(lane, next_spool))
         return tag
 
     def _scan_slot(self, slot: int, duration: float, lane_name: str = "") -> Optional[dict]:
@@ -748,40 +544,31 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         Power the slot's reader and read repeatedly for up to ``duration`` seconds.
 
         The tag is read at rest, so it must be presented within the antenna's
-        range. The reader stays powered for the whole scan, since no feed runs.
-        The first sight of the tag shows a "hold the spool" popup, dismissed on
-        a timeout or replaced by the result notification.
+        range. The first sight of the tag shows a "hold the spool" popup,
+        dismissed on a timeout or replaced by the result notification.
 
         :param slot: physical slot
         :param duration: how long to scan, seconds
         :param lane_name: label for the popup
         :return Optional[dict]: the confirmed tag, or None
         """
-        reg_idx = self._reg_index(slot) & 0xFF
-        power_idx = (slot >> 1) & 0xFF
-        link = self._new_link(reg_idx, power_index=power_idx)
-        pair = (slot >> 1) & 0xFF
-        sib = pair * 2
-        shared = (sib, sib + 1)
-        sibling = sib if sib + 1 == slot else sib + 1
-        # Free the reader for host control (and suppress firmware autostage);
-        # reader_power(OFF) is the sync barrier that flushes the async disable.
-        for s in shared:
-            link.set_rfid_enable(s, False)
-        link.reader_power(False)
-        self._dwell(0.1)
-        link.reader_power(True)
-        self._dwell(0.1)
-        deadline = self.reactor.monotonic() + max(0.0, duration)
-        excluder = self._probe_excluder(slot, sibling)
+        link = self._slot_link(slot)
+        lane_name = lane_name or f"slot {slot}"
+        excluder = self._probe_excluder(slot)
         seen_uids: Dict[str, bool] = {}
-        confirm = max(1, self.scanner_confirm_reads)
         cand_uid = None
         streak = 0
         detected_shown = False
-        self._sister_retracted = None
-        self._sister_hint_shown = False
-        try:
+        with self._host_reader(link, slot):
+            if (not self._sibling_ruled_out(slot)
+                and len(MifareClassic(Mfrc522(link)).list_tags()) > 1):
+                sibling = getattr(self._lane_at_slot(slot ^ 1), "name", f"slot {slot ^ 1}")
+                self.gcode.respond_info(
+                    f"ACE2 RFID scan: {sibling}'s tag is at the reader it shares with "
+                    f"{lane_name} too. Turn {sibling}'s spool about a quarter turn by hand and "
+                    f"scan again.")
+                return None
+            deadline = self.reactor.monotonic() + duration
             while self.reactor.monotonic() < deadline:
                 seen: List[Any] = []
                 try:
@@ -795,16 +582,13 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                 # First sight of the presented tag: ask the user to hold it
                 # steady while the confirmation reads complete. Once per scan.
                 if (not detected_shown
-                    and (any(not e for _h, _s, e in seen) or (tag and tag.get("uid")))):
-                    prompt_hold_spool(self.gcode.respond_raw, lane_name or f"slot {slot}")
+                    and (any(not e for _h, _s, e in seen)
+                         or (tag
+                             and tag.get("uid")))):
+                    prompt_hold_spool(self.gcode.respond_raw, lane_name)
                     detected_shown = True
-                # Only the sister's tag in the field: it blocks the coil. Clear
-                # it if allowed, otherwise ask the user once to nudge it.
-                if (any(e for _h, _s, e in seen)
-                    and not any(not e for _h, _s, e in seen)):
-                    self._handle_sister_domination(sibling)
-                # Only trust a full decode, and only once the same UID has
-                # decoded `confirm` times in a row, so a stray tag can't win.
+                # Only trust a full decode, and only once the same UID has decoded
+                # scanner_confirm_reads times in a row, so a stray tag can't win.
                 if (tag
                     and tag.get("filament")):
                     uid = tag.get("uid")
@@ -812,9 +596,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                         streak += 1
                     else:
                         cand_uid, streak = uid, 1
-                    if streak >= confirm:
-                        if uid is not None:
-                            self._slot_uid[slot] = uid
+                    if streak >= self.scanner_confirm_reads:
                         return tag
                     self._dwell(self.scan_interval)
                     continue
@@ -823,33 +605,20 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                     and tag.get("uid")):
                     seen_uids[tag["uid"]] = True
                 self._dwell(self.scan_interval)
-            # Diagnostic: report exactly what the antenna saw so a misread UID
-            # (differs from another reader) or a decode-that-never-completes is
-            # visible instead of a bare "no tag".
-            if seen_uids:
-                saw = ", ".join(
-                    f"{h}{' (uid-only, no decode)' if v else ''}"
-                    for h, v in sorted(seen_uids.items()))
-                self.logger.info(f"ACE2 RFID scan: no full decode; saw UID(s) {saw}")
-            # Nothing to report -> close the "hold the spool" popup (on success
-            # the result notification replaces it instead).
-            if detected_shown:
-                dismiss_prompt(self.gcode.respond_raw)
-            return None
-        finally:
-            try:
-                link.reader_power(False)
-            except Exception:
-                self.logger.error("ACE2 RFID scan: reader power-off failed",
-                                  traceback=traceback.format_exc())
-            self._restore_sister()
-            if self.probe_restore_identify:
-                for s in shared:
-                    try:
-                        link.set_rfid_enable(s, True)
-                    except Exception:
-                        self.logger.error("ACE2 RFID scan: re-enable identify failed",
-                                          traceback=traceback.format_exc())
+        # Diagnostic: report exactly what the antenna saw so a misread UID
+        # (differs from another reader) or a decode-that-never-completes is
+        # visible instead of a bare "no tag".
+        if seen_uids:
+            saw = ", ".join(
+                f"{h}{' (uid-only, no decode)' if v else ''}"
+                for h, v in sorted(seen_uids.items()))
+            self.logger.info(f"ACE2 RFID scan: no full decode; saw UID(s) {saw}")
+        # Nothing to report -> close the "hold the spool" popup (on success
+        # the result notification replaces it instead).
+        if detected_shown:
+            dismiss_prompt(self.gcode.respond_raw)
+        self.logger.info(f"ACE2 RFID scan: no tag on {lane_name} in {duration:.0f}s")
+        return None
 
     def scan_lane(self, lane_name: str, seconds: Optional[float] = None, *,
                   gcmd: AFCGcmd) -> Optional[dict]:
@@ -864,9 +633,6 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         :param gcmd: command context the spool staging is run through
         :return Optional[dict]: the tag read, or None
         """
-        if self.ace2 is None:
-            error_str = "ACE2 not available"
-            raise self.printer.command_error(error_str)
         slot = self._slot_for_lane(lane_name)
         if slot is None:
             error_str = f"lane {lane_name!r} has no ACE2 reader slot (set lane_slot_map)"
@@ -874,40 +640,43 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         duration = self.scan_seconds if seconds is None else float(seconds)
         tag = self._scan_slot(int(slot), duration, lane_name=lane_name)
         if not tag:
-            self.logger.info(f"ACE2 RFID scan: no tag on lane {lane_name} in {duration:.0f}s")
             return None
-        lane = None
-        if (self.afc is not None
-            and hasattr(self.afc, "lanes")):
-            lane = self.afc.lanes.get(lane_name)
+        lane = self.afc.lanes.get(lane_name)
         slot_info = self._map(tag)
         self.record_tag_read(lane_name, slot_info)
-        allow_create = self.auto_create
-        if lane is not None:
-            try:
-                allow_create = get_auto_spoolman_create(lane, self.auto_create)
-            except Exception:
-                pass
-        if (self.afc is not None
-            and getattr(self.afc, "spoolman", None)):
-            try:
-                sync_rfid_to_spoolman(self.afc, lane, slot_info, self.logger, "ACE2 RFID scan",
-                                      allow_create=allow_create, set_next=True, gcmd=gcmd)
-            except Exception as e:
-                self.logger.warning(f"ACE2 RFID scan Spoolman sync failed: {e}")
-        spool = getattr(self.afc, "spool", None) if self.afc is not None else None
-        self._notify_scan(slot_info, lane_name, getattr(spool, "next_spool_id", None))
+        spool: Dict[str, Any] = {}
+        sync_rfid_to_spoolman(self.afc, lane, slot_info, self.logger, "ACE2 RFID scan",
+                              allow_create=self._resolve_auto_create(lane), set_next=True,
+                              reactor=self.reactor,
+                              on_done=lambda: self._scan_done(slot_info, lane_name, spool),
+                              spool_out=spool, gcmd=gcmd)
         return tag
 
-    def _spool_details(self, spool_id: Any, slot_info: dict) -> dict:
+    def _scan_done(self, slot_info: dict, lane_name: str, spool: dict) -> None:
+        """
+        Report a scan once Spoolman answered: the tag, and the spool it staged if any.
+
+        :param slot_info: the decoded tag
+        :param lane_name: the scanner lane
+        :param spool: Spoolman's record of the staged spool, empty when the scan staged none
+        """
+        self._notify_scan(slot_info, lane_name, spool)
+        tag = f"uid={slot_info['uid']} type={slot_info['material']}"
+        if spool:
+            result = f"staged next spool from {lane_name}, {tag} (spool #{spool.get('id')})"
+        else:
+            result = f"read {tag} on {lane_name}, but staged no spool for the next load"
+        self.gcode.respond_info(f"ACE2 RFID scan: {result}")
+
+    def _spool_details(self, slot_info: dict, spool: dict) -> dict:
         """
         Build the richest spool description available for the scan popup.
 
         Prefers the matched Spoolman spool's record (complete even when the tag
         read only got the UID), falling back to the tag decode.
 
-        :param spool_id: matched Spoolman spool id, if any
         :param slot_info: the decoded tag
+        :param spool: the matched spool's Spoolman record, empty when there is none
         :return dict: brand, material, color, diameter, temps, weight and name
         """
         d = {
@@ -920,20 +689,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             "weight": slot_info.get("weight_g"),
             "name": "",
         }
-        mr = getattr(self.afc, "moonraker", None) if self.afc is not None else None
-        if (not spool_id
-            or mr is None):
-            return d
-        try:
-            # SpoolmanClient's, not moonraker's: upstream's get_spool is a
-            # fire-and-forget queue that takes a callback and returns None,
-            # and this needs the record on the next line to build the popup.
-            sp = SpoolmanClient(mr).get_spool(spool_id)
-        except Exception:
-            sp = None
-        if not isinstance(sp, dict):
-            return d
-        fil = sp.get("filament") or {}
+        fil = spool.get("filament") or {}
         vendor = (fil.get("vendor") or {}).get("name")
         d["name"] = fil.get("name") or d["name"]
         d["brand"] = vendor or d["brand"]
@@ -942,23 +698,23 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         d["diameter"] = fil.get("diameter") or d["diameter"]
         d["ext"] = fil.get("settings_extruder_temp") or d["ext"]
         d["bed"] = fil.get("settings_bed_temp") or d["bed"]
-        rem = sp.get("remaining_weight")
+        rem = spool.get("remaining_weight")
         d["weight"] = rem if rem is not None else (fil.get("weight") or d["weight"])
         return d
 
-    def _notify_scan(self, slot_info: dict, lane_name: str, spool_id: Any) -> None:
+    def _notify_scan(self, slot_info: dict, lane_name: str, spool: dict) -> None:
         """
         Show a popup and console summary of the scanned spool, like the U1 scanner.
 
-        Enriched from the matched Spoolman spool. Best-effort: the popup or the
-        Spoolman lookup never faults the scan.
+        Enriched from the matched Spoolman spool. Best-effort: the popup never
+        faults the scan.
 
         :param slot_info: the decoded tag
         :param lane_name: the scanner lane, for the title
-        :param spool_id: matched Spoolman spool id, if any
+        :param spool: the matched spool's Spoolman record, empty when there is none
         """
         try:
-            d = self._spool_details(spool_id, slot_info)
+            d = self._spool_details(slot_info, spool)
             color = d["color"]
             name = d["name"] or build_filament_name(d["brand"], d["material"],
                                                     slot_info.get("sub_type", ""))
@@ -979,12 +735,11 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                 lines.append(f'Bed temp: {d["bed"]}°C')
             if d["weight"]:
                 lines.append(f'Remaining: {round(float(d["weight"]))}g')
-            if spool_id:
-                lines.append(f"Spoolman ID: {spool_id}")
+            if spool:
+                lines.append(f"Spoolman ID: {spool.get('id')}")
             if not lines:
                 lines.append(f'uid: {slot_info.get("uid", "")}')
-            title = f"Spool Scanned on {lane_name}" if lane_name else \
-                "Spool Scanned"
+            title = f"Spool Scanned on {lane_name}" if lane_name else "Spool Scanned"
             body = "\n  ".join(lines)
             self.gcode.respond_info(f"{title}:\n  {body}")
             respond = self.gcode.respond_raw
@@ -997,7 +752,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             self.reactor.register_callback(lambda e: self.gcode.respond_raw("// action:prompt_end"),
                                            self.reactor.monotonic() + 10.0)
         except Exception as e:
-            self.logger.warning(f"ACE2 RFID scan: notification error: {e}")
+            log_fault(self.logger, f"ACE2 RFID scan: notification error: {e}")
 
     def _on_post_insert(self, lane: "AFCLane") -> None:
         """
@@ -1010,20 +765,28 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         """
         if self.disable_rfid:
             return
+        name = getattr(lane, "name", None)
+        slot = None if name is None else self._physical_slot(name)
+        if (slot is not None
+            and not lane.loaded_to_hub):
+            # Not staged, so no scan forgot the last spool's UID.
+            self._slot_uid.pop(int(slot), None)
         # When stage_read is on, the tag is read during staging (stage_probe*),
         # so skip the after-staging read to avoid a redundant reader-power cycle.
         if (self.stage_read
             or not self.read_on_insert):
             return
-        name = getattr(lane, "name", None)
         if (name is None
             or not self._rfid_enabled(name)):
             return
-        self.reactor.register_callback(lambda et, n=name: self._auto_read(n, gcmd="callback"))
+        # The unit forgets the spool set for this insert once the event returns.
+        next_spool = lane._afc_staged_spool_id
+        self.reactor.register_callback(
+            lambda et: self._auto_read(name, gcmd="callback", next_spool=next_spool))
 
     def _apply_untagged_defaults(self, lane: Any) -> None:
         """
-        Give a spool with no readable tag AFC's default material and colour.
+        Give a spool with no readable tag AFC's default material and color.
 
         On an ACE 2 the insert leaves the lane's filament to this module:
         AFC_ACE clears it and skips the V1 path's defaults, since the tag read
@@ -1061,17 +824,18 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             self.logger.error("ACE2 RFID: applying defaults failed",
                               traceback=traceback.format_exc())
 
-    def _auto_read(self, name: str, gcmd: AFCGcmd) -> None:
+    def _auto_read(self, name: str, gcmd: AFCGcmd, next_spool: Optional[int] = None) -> None:
         """
         Read the lane's tag, retrying a few times to catch the tag as the
         spool settles. Stops on the first successful read.
 
         :param name: lane name
         :param gcmd: command context the spool assignment is run through
+        :param next_spool: spool set for this insert, which the lane keeps
         """
         for attempt in range(self.read_on_insert_attempts):
             try:
-                tag = self.read_lane(name, gcmd=gcmd)
+                tag = self.read_lane(name, gcmd=gcmd, next_spool=next_spool)
             except self.printer.command_error as e:
                 self.logger.info(f"ACE2 RFID auto-read {name}: {e}")
                 return
@@ -1147,7 +911,8 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         if self._lane_slot:
             return name in self._lane_slot
         sm = getattr(self.ace2, "_slot_map", None)
-        return isinstance(sm, dict) and name in sm
+        return (isinstance(sm, dict)
+                and name in sm)
 
     def _lane_at_slot(self, slot: int) -> Optional["AFCLane"]:
         """
@@ -1186,110 +951,127 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             return True
         return bool(getattr(lane, "prep_state", True))
 
-    def _is_sibling_tag(self, active_slot: int, sibling_slot: Optional[int],
-                        uid: Optional[str]) -> bool:
+    def _is_sibling_tag(self, slot: int, uid: str) -> bool:
         """
-        Whether ``uid`` belongs to the shared sibling slot, not the active lane.
+        Whether a tag belongs to the slot that shares this one's reader.
 
         True when this session already read that UID on the sibling slot and the
         sibling still holds a spool, so assigning it here would duplicate it.
 
-        :param active_slot: slot being read
-        :param sibling_slot: slot sharing the reader, if any
+        :param slot: slot being read
         :param uid: UID hex just read
         :return bool: True when the UID is the sibling's
         """
-        if (not self.shared_reader_dedup
-            or not uid
-            or sibling_slot is None):
-            return False
-        if not self._sibling_present(sibling_slot):
-            return False
-        return self._slot_uid.get(sibling_slot) == uid
+        sibling = slot ^ 1
+        return (self.shared_reader_dedup
+                and self._slot_uid.get(sibling) == uid
+                and self._sibling_present(sibling))
+
+    def _sibling_ruled_out(self, slot: int) -> bool:
+        """
+        Whether a tag at a slot's reader is that slot's unless it is known to
+        be the sibling's: the sibling holds no spool, or its tag is known.
+
+        :param slot: physical slot
+        :return bool: False when a tag there may be the sibling's
+        """
+        sibling = slot ^ 1
+        return (not self._sibling_present(sibling)
+                or (self.shared_reader_dedup
+                    and sibling in self._slot_uid))
+
+    def _sibling_may_turn(self, slot: int) -> bool:
+        """
+        Whether the sibling's spool may turn while this slot's does: a print
+        pulls filament off the one in the toolhead.
+
+        :param slot: physical slot
+        :return bool: True when a tag that moves may be the sibling's
+        """
+        return (self._is_printing()
+                and getattr(self._lane_at_slot(slot ^ 1), "tool_loaded", False))
 
     def _stage_probe_begin(self, lane: "AFCLane", ctx: dict, gcmd: AFCGcmd) -> None:
         """
-        Run the scan-and-read when ``afc_ace:stage_probe_begin`` fires.
+        Read an inserted spool's tag when ``afc_ace:stage_probe_begin`` fires,
+        on the way to the hub.
 
-        Arms the reader, feeds at scan speed while polling, stops on the first
-        UID, reads the tag at rest and applies it. Sets ``ctx['fed']`` (net
-        distance fed) and ``ctx['initial']`` so the feeder stages the remainder
-        at full speed, and ``ctx['done']`` on a successful read.
+        The lane feeds at stage_scan_speed until its own tag is found and read
+        at rest, stage_scan_dist at the most. It never goes back past where the
+        insert left it, or the unit's gear could lose the filament. Sets
+        ``ctx['fed']``, how far on the lane stands then, so the unit stages the
+        rest at full speed.
 
         :param lane: the lane being staged
         :param ctx: shared staging context, updated in place
         :param gcmd: command context of the load that fired the event
         """
+        slot = self._physical_slot(lane.name)
+        if slot is None:
+            return
+        # Another spool is in the slot now.
+        self._slot_uid.pop(slot, None)
+        # RFID off: the unit stages the lane in one feed, no scan, no reads.
+        if (not self.stage_read
+            or self.disable_rfid
+            or not self._rfid_enabled(lane.name)):
+            return
+        way = ctx["initial"] + lane.dist_hub
+        dist = min(self.stage_scan_dist, way)
+        turn = _SpoolTurn(self.ace2, slot, room=(0.0, way))
+        tag = None
+        ctx["active"] = True
+        # Only the reader's two slots: a print may need another one's. Back on
+        # at stage_probe_end, once the lane is staged.
+        self._suppress_assist((slot, slot ^ 1))
         try:
-            if (not self.stage_read
-                or self.ace2 is None):
-                return
-            name = getattr(lane, "name", None)
-            if name is None:
-                return
-            # RFID off: stage as a plain feed of the unit's initial load plus
-            # dist_hub, no scan, no reads.
-            if self.disable_rfid:
-                return
-            if not self._rfid_enabled(name):
-                return
-            slot = self._physical_slot(name)
-            if slot is None:
-                return
-            slot = int(slot)
-            pair = (slot >> 1) & 0xFF
-            link = self._new_link(self._reg_index(slot) & 0xFF, power_index=pair)
-            shared = (pair * 2, pair * 2 + 1)
-            sibling = shared[0] if shared[1] == slot else shared[1]
-            for s in shared:
-                link.set_rfid_enable(s, False)
-            # set_rfid_enable is fire-and-forget; a synchronous reader_power(off)
-            # makes sure the disable lands before the feed, or the firmware would
-            # autostage the insert. _run_stage_scan powers the reader back on.
-            link.reader_power(False)
-            self._dwell(0.1)
-            # Fresh spool in the active slot: forget its old UID so its own new
-            # tag is never mistaken for stale history.
-            self._slot_uid.pop(slot, None)
-            self._probe = {"link": link, "shared": shared, "lane": lane, "slot": slot,
-                           "sibling": sibling}
-            self._sister_retracted = None
-            self._sister_hint_shown = False
-            # Stop + suppress the ACE feed assist on these slots for the whole
-            # stage read: the read pauses the feed for seconds, and if assist is
-            # watching the encoder it trips the stuck-spool error (fast flash).
-            self._suppress_assist(shared)
-            ctx["active"] = True
-            ctx["fed"] = self._run_stage_scan(lane, ctx, gcmd=gcmd)
+            tag, _ = self._turn_and_read(lane.name, slot, turn, dist, self.stage_scan_speed)
+            if tag:
+                self._slot_uid[slot] = tag["uid"]
+                keep = self._next_spool_stays(lane, lane._afc_staged_spool_id)
+                self.apply_to_lane(lane, tag, gcmd=gcmd, keep=keep)
+        except StageError as e:
+            self.logger.info(f"ACE2 RFID {lane.name}: {e}")
         except Exception:
-            self.logger.error("ACE2 RFID: stage_probe_begin failed",
+            self.logger.error(f"ACE2 RFID: reading {lane.name}'s tag at the insert failed",
                               traceback=traceback.format_exc())
-            self._safe_probe_teardown()
+        # When the unit can't say how far it went, count all of it: the lane
+        # must not be fed past the hub.
+        ctx["fed"] = dist if turn.pos is None else max(0.0, turn.pos)
+        ctx["done"] = tag is not None
+        ctx["removed"] = tag is None and self.ace2._slot_reports_empty(slot)
+        if not (tag or ctx["removed"]):
+            self._apply_untagged_defaults(lane)
+
+    def _stage_probe_end(self, lane: "AFCLane", ctx: dict) -> None:
+        """
+        Let feed assist run again after ``afc_ace:stage_probe_end`` (the whole
+        staging feed).
+
+        :param lane: the lane that was staged
+        :param ctx: shared staging context (unused)
+        """
+        if not self._foreign(lane.name):
             self._restore_assist()
 
-    def _suppress_assist(self, slots: Any) -> None:
+    def _suppress_assist(self, slots: Sequence[int]) -> None:
         """
-        Stop feed assist on the given slots and suppress the watchdog so it
-        stays off until we restore it (mirrors AFC_ACE_FEED_ASSIST ENABLE=0).
+        Stop feed assist on the given slots and keep the watchdog from starting
+        it until _restore_assist (mirrors AFC_ACE_FEED_ASSIST ENABLE=0).
 
         :param slots: physical slots to stop assist on
         """
         ace2 = self.ace2
-        if ace2 is None:
-            return
-        self._assist_slots = tuple(slots)
-        sup = getattr(ace2, "_assist_suppressed", None)
-        active = getattr(ace2, "_feed_assist_active", None)
-        conn = getattr(ace2, "_ace", None)
+        held = ace2._assist_suppressed
+        # A slot AFC_ACE_FEED_ASSIST turned off stays off afterwards.
+        self._assist_slots = tuple(s for s in slots if s not in held)
         for s in slots:
+            held.add(s)
             try:
-                if isinstance(sup, set):
-                    sup.add(s)
-                if (isinstance(active, set)
-                    and s in active):
+                if s in ace2._feed_assist_active:
                     ace2._stop_feed_assist(s)
-                elif conn is not None:
-                    conn.stop_feed_assist_sync(s)
+                else:
+                    ace2._ace.stop_feed_assist_sync(s)
                 self.logger.debug(f"ACE2 RFID: feed assist stopped on slot {s}")
             except Exception:
                 self.logger.error(f"ACE2 RFID: failed to stop feed assist on slot {s}",
@@ -1297,500 +1079,253 @@ class AFC_ACE2_RFID(AFCUnitRFID):
 
     def _restore_assist(self) -> None:
         """
-        Un-suppress feed assist on the slots we stopped, letting the ACE's
-        watchdog reconcile it normally again.
+        Let the ACE's watchdog run feed assist again on the slots we held it off.
         """
-        slots = self._assist_slots
+        for s in self._assist_slots or ():
+            self.ace2._assist_suppressed.discard(s)
+            self.logger.debug(f"ACE2 RFID: feed assist restored on slot {s}")
         self._assist_slots = None
-        if (not slots
-            or self.ace2 is None):
-            return
-        sup = getattr(self.ace2, "_assist_suppressed", None)
-        for s in slots:
-            try:
-                if isinstance(sup, set):
-                    sup.discard(s)
-                self.logger.debug(f"ACE2 RFID: feed assist restored on slot {s}")
-            except Exception:
-                self.logger.error(f"ACE2 RFID: failed to restore feed assist on slot {s}",
-                                  traceback=traceback.format_exc())
 
-    def _probe_excluder(self, active_slot: int,
-                        sibling_slot: Optional[int]) -> Optional[Callable[[str], bool]]:
+    def _probe_excluder(self, slot: int) -> Optional[Callable[[str], bool]]:
         """
         Build a ``uid_hex -> bool`` predicate that flags the sibling's tag.
 
-        Passed into read_tag so a neighbour tag is halted, not decoded, and this
+        Passed into read_tag so a neighbor tag is halted, not decoded, and this
         lane's own tag is read instead.
 
-        :param active_slot: slot being read
-        :param sibling_slot: slot sharing the reader, if any
+        :param slot: slot being read
         :return Optional[Callable[[str], bool]]: the predicate, or None when
             there is nothing to exclude
         """
         if (not self.shared_reader_dedup
-            or sibling_slot is None):
+            or slot ^ 1 not in self._slot_uid):
             return None
-        return lambda uid: self._is_sibling_tag(active_slot, sibling_slot, uid)
-
-    def _run_stage_scan(self, lane: "AFCLane", ctx: dict, gcmd: AFCGcmd) -> float:
-        """
-        Feed the lane at scan speed while polling, and read its own tag.
-
-        Stops on the first of this lane's tags, reads it at rest (re-centering
-        if it coasted past) and applies it. A sister tag dominating the antenna
-        is retracted out of the way (auto_tag_adjust). Sets ``ctx['done']`` on a
-        successful read and ``ctx['removed']`` if the spool was pulled mid-scan.
-
-        :param lane: the lane being staged
-        :param ctx: shared staging context, updated in place
-        :param gcmd: command context the spool assignment is run through
-        :return float: net distance fed, less any re-centering retract
-        """
-        p = self._probe
-        if not p:
-            return 0.0
-        link, slot, sibling = p["link"], p["slot"], p["sibling"]
-        conn = getattr(self.ace2, "_ace", None)
-        if conn is None:
-            return 0.0
-        speed = float(self.stage_scan_speed)
-        # Scan window, bounded to the net load so a tagless spool never overshoots
-        # the hub (the remainder is what's left of initial + dist_hub).
-        initial = float(ctx.get("initial") or 0.0)
-        total = initial + float(getattr(lane, "dist_hub", 0.0) or 0.0)
-        scan_dist = float(self.stage_scan_dist)
-        if total > 0:
-            scan_dist = min(scan_dist, total)
-        if scan_dist <= 0:
-            return 0.0
-        sib_lane = self._lane_at_slot(sibling)
-        sib_has_spool = (sib_lane is not None
-                         and bool(getattr(sib_lane, "prep_state", False)))
-        link.reader_power(True)
-        self._dwell(0.1)
-        try:
-            self.ace2._wait_for_ace_ready(timeout=self.read_reg_timeout + 20.0)
-        except Exception:
-            pass
-        # Probe the antenna once before our spool spins: any tag seen now is the
-        # sister's, parked. Retract a movable sister, else exclude that UID for
-        # the scan (dedup alone misses a sister staged in an earlier session).
-        baseline = None
-        blocked_sib = None
-        if sib_has_spool:
-            parked = None
-            for _ in range(3):
-                parked = self._probe_uid(link)
-                if parked is not None:
-                    break
-                self._dwell(0.05)
-            if parked is not None:
-                self.logger.info(f"ACE2 RFID: stage scan slot {slot}, tag {parked} "
-                                 f"parked on the shared reader (sibling slot {sibling}); "
-                                 f"clearing it before the read")
-                # Unmovable: exclude its tag and try anyway; the user is only
-                # asked to move it if the read comes up empty.
-                self._maybe_retract_sister(sibling)
-                if self._sister_retracted is None:
-                    baseline = parked
-                    blocked_sib = sibling
-        t0 = self.reactor.monotonic()
-        try:
-            conn.feed_filament(slot, scan_dist, speed)
-        except Exception:
-            self.logger.error("ACE2 RFID: stage scan feed failed", traceback=traceback.format_exc())
-            self._reader_power_off(link)
-            return 0.0
-        eff = min(max(speed, 1.0), 90.0)
-        expected = scan_dist / eff
-        deadline = self.reactor.monotonic() + expected * 1.5 + 15.0
-        slot_moving = getattr(self.ace2, "_slot_is_moving", None)
-        slot_empty = getattr(self.ace2, "_slot_reports_empty", None)
-        get_status = getattr(conn, "get_status", None)
-        detected = None
-        net_fed = 0.0
-        started = False
-        idle = 0
-        while self.reactor.monotonic() < deadline:
-            self.reactor.pause(self.reactor.monotonic() + 0.1)
-            # Spool pulled back out mid-scan (fumbled insert), stop and bail so
-            # the feeder resets prep instead of ramming an empty slot.
-            if callable(slot_empty):
-                try:
-                    if slot_empty(slot):
-                        try:
-                            conn.stop_feed_filament(slot)
-                        except Exception:
-                            pass
-                        ctx["removed"] = True
-                        self._reader_power_off(link)
-                        return min(scan_dist, (self.reactor.monotonic() - t0) * eff)
-                except Exception:
-                    pass
-            # Halt the parked sibling tag so this lane's own tag can answer
-            # while both sit in the field.
-            uidhex = self._probe_uid(link, (lambda uid: uid == baseline) if baseline else None)
-            # The stationary parked sibling tag captured at baseline is never
-            # this lane's; keep feeding so our own tag sweeps in (and still
-            # watch the slot below, so a finished feed ends the scan).
-            if (uidhex is not None
-                and baseline is not None
-                and uidhex == baseline):
-                uidhex = None
-            # A neighbour's tag on the antenna: retract the idle sibling and
-            # keep feeding so our tag sweeps in. Restored in _stage_probe_end.
-            if (uidhex is not None
-                and self._is_sibling_tag(slot, sibling, uidhex)):
-                self.logger.info(
-                    f"ACE2 RFID: stage scan slot {slot} saw sibling slot {sibling}'s tag (uid="
-                    f"{uidhex}), clearing it and continuing")
-                self._maybe_retract_sister(sibling)
-                if self._sister_retracted is None:
-                    blocked_sib = sibling
-                uidhex = None
-            if uidhex is not None:
-                detected = uidhex
-                net_fed = min(scan_dist, (self.reactor.monotonic() - t0) * eff)
-                try:
-                    conn.stop_feed_filament(slot)
-                except Exception as e:
-                    self.logger.info(f"ACE2 RFID: stage scan stop_feed err: {e}")
-                break
-            if (callable(slot_moving)
-                and callable(get_status)):
-                try:
-                    moving = slot_moving(get_status(timeout=2.0), slot)
-                except Exception:
-                    moving = True
-                if moving:
-                    started = True
-                    idle = 0
-                elif started:
-                    idle += 1
-                    if idle >= 2:
-                        net_fed = scan_dist
-                        break
-        if (not detected
-            and net_fed == 0.0):
-            net_fed = scan_dist
-        if detected:
-            # A slow feed takes seconds to come up to speed, so its timed
-            # distance runs long and the lane would stage short of the hub.
-            # The unit's own count of the feed it just stopped is what went in.
-            counted = self.ace2._last_feed_length(slot)
-            if (counted is not None
-                and counted > 0.0):
-                net_fed = min(scan_dist, counted)
-            tag, extra_retract = self._parked_read(link, slot, sibling, baseline)
-            net_fed -= extra_retract
-            if (tag
-                and tag.get("filament")):
-                uid = tag.get("uid")
-                if uid is not None:
-                    self._slot_uid[int(slot)] = uid
-                ctx["done"] = True
-                self._safe_probe_teardown()
-                try:
-                    if (self.afc is not None
-                        and hasattr(self.afc, "lanes")):
-                        lane = self.afc.lanes.get(getattr(lane, "name", None), lane)
-                    self.apply_to_lane(lane, tag, gcmd=gcmd)
-                    f = tag.get("filament") or {}
-                    self.logger.debug(
-                        f"ACE2 RFID: read {getattr(lane, 'name', '?')} during staging, uid="
-                        f"{tag.get('uid', '')} type={tag.get('tag_type', '')} {f.get('type', '')}")
-                except Exception:
-                    self.logger.error("ACE2 RFID: apply after stage read failed",
-                                      traceback=traceback.format_exc())
-            else:
-                self.logger.info(
-                    f"ACE2 RFID: stage scan slot {slot} detected uid={detected} but the tag did "
-                    f"not decode, staging without RFID")
-                self._reader_power_off(link)
-                self._sister_blocked_hint(lane, blocked_sib)
-                self._apply_untagged_defaults(lane)
-        else:
-            self.logger.info(
-                f"ACE2 RFID: stage scan slot {slot}, no tag seen in {scan_dist:.0f}mm; staging "
-                f"without RFID")
-            self._reader_power_off(link)
-            self._sister_blocked_hint(lane, blocked_sib)
-            self._apply_untagged_defaults(lane)
-        return max(0.0, net_fed)
-
-    def _parked_read(self, link: Any, slot: int, sibling: Optional[int],
-                     baseline: Optional[str] = None) -> Tuple[Optional[dict], float]:
-        """
-        Read the just-stopped tag at rest.
-
-        The tag coasts past the antenna after the stop, so if the first reads
-        miss, small retracts step it back into the read zone, reading at each
-        step. The retract is fed back when the remainder stages.
-
-        :param link: register link to the reader
-        :param slot: physical slot being read
-        :param sibling: slot sharing the reader, if any
-        :param baseline: the parked sibling UID, never returned as this lane's
-        :return Tuple[Optional[dict], float]: (tag or None, total mm retracted)
-        """
-        conn = getattr(self.ace2, "_ace", None)
-        sib_excluder = self._probe_excluder(slot, sibling)
-
-        def excluder(u: str) -> bool:
-            """
-            Return true when a read UID should be ignored, either the parked
-            baseline UID or a UID the stationary sibling lane already owns.
-
-            :param u: UID read from the tag being evaluated
-            :return bool: True when the UID should be excluded from this lane's read
-            """
-            if (baseline is not None
-                and u == baseline):
-                return True
-            return bool(sib_excluder and sib_excluder(u))
-
-        def _try() -> Optional[dict]:
-            """
-            One parked-read attempt; errors are logged and become None.
-
-            :return Optional[dict]: decoded tag or None
-            """
-            try:
-                t = self._read_tag(link, is_excluded=excluder)
-            except Exception:
-                self.logger.debug("ACE2 RFID: parked read error", traceback=traceback.format_exc())
-                return None
-            return t if (t and t.get("filament")) else None
-
-        for _ in range(max(1, self.stage_read_hold_attempts)):
-            tag = _try()
-            if tag:
-                return tag, 0.0
-            self._dwell(0.12)
-        retracted = 0.0
-        step = max(0.5, float(self.stage_recenter_step))
-        rspeed = float(getattr(self.ace2, "retract_speed", self.stage_scan_speed))
-        while (retracted + 1e-6 < self.stage_recenter_max
-               and conn is not None):
-            try:
-                conn.unwind_filament(slot, step, rspeed)
-            except Exception:
-                self.logger.error("ACE2 RFID: re-center retract failed",
-                                  traceback=traceback.format_exc())
-                break
-            retracted += step
-            self._dwell(0.15)
-            tag = _try()
-            if tag:
-                self.logger.debug(f"ACE2 RFID: re-centered tag after {retracted:.0f}mm retract")
-                return tag, retracted
-        return None, retracted
-
-    def _stage_probe_end(self, lane: "AFCLane", ctx: dict) -> None:
-        """
-        Tear down after ``afc_ace:stage_probe_end`` (the whole staging feed).
-
-        Ensures the reader is down and puts a retracted sister back, then
-        restores feed assist, which stays off through the remaining feed.
-
-        :param lane: the lane that was staged
-        :param ctx: shared staging context (unused)
-        """
-        if self._foreign(getattr(lane, "name", None)):
-            return
-        self._safe_probe_teardown()
-        self._restore_sister()
-        self._restore_assist()
-
-    def _foreign(self, lane_name: Optional[str]) -> bool:
-        """
-        :param lane_name: a lane name from an event every ACE 2's coordinator hears
-        :return bool: True when the lane is another unit's
-        """
-        return (self.unit is not None
-                and lane_name not in (getattr(self.unit, "lanes", None) or {}))
+        return lambda uid: self._is_sibling_tag(slot, uid)
 
     def _is_printing(self) -> bool:
         """
-        Whether AFC reports a print in progress (best-effort).
-
-        Gates the sister retract: never move loaded filament mid-print.
+        Whether AFC reports a print in progress.
 
         :return bool: True while printing
         """
-        try:
-            return bool(self.afc.function.is_printing())
-        except Exception:
-            return False
+        return bool(self.afc.function.is_printing())
 
-    def _maybe_retract_sister(self, sibling_slot: Optional[int]) -> str:
+    #: A tag that turns with its spool is away from the reader after this much
+    #: filament, whether the spool is full or nearly empty.
+    TAG_GONE_MM = 80.0
+    #: The feed runs on while a tag that came is named. So many seconds of the
+    #: feed back, the tag stands in the middle of the reader's field.
+    TAG_NAMING_S = 0.7
+    #: The read at rest's search around the spot the tag was seen at: step size
+    #: and how far either way it looks (mm of filament).
+    SEEK_STEP_MM = 5.0
+    SEEK_SPAN_MM = 30.0
+
+    def _turn_and_read(self, lane_name: str, slot: int, turn: _SpoolTurn, dist: float,
+                       speed: float, back: float = 0.0,
+                       hold: Optional[Callable[[Callable[[str], bool]], Any]] = None
+                       ) -> Tuple[Optional[dict], bool]:
         """
-        Retract the shared-reader sister spool so its tag leaves the antenna.
+        Turn a lane's spool until its own tag is at the reader, and read it at
+        rest. The lane stays where that ends.
 
-        Only when enabled and the sibling is idle and hub-staged: never one
-        loaded to the toolhead, and never while printing. _restore_sister feeds
-        it back the same distance.
-
-        :param sibling_slot: the sister's physical slot, if any
-        :return str: "retracted" (moved now or earlier this stage) or "blocked"
-            (not movable, so the user should nudge it by hand)
+        :param lane_name: the lane, for the log
+        :param slot: its physical slot
+        :param turn: moves the lane
+        :param dist: how far to feed for the tag at the most, mm
+        :param speed: the feed speed past the reader, mm/s
+        :param back: how far to wind back first, mm
+        :param hold: run with the tag at rest in the field, which then does not
+            have to decode
+        :return tuple: (the tag read at rest, or None; whether one of the tags
+            is the lane's)
         """
-        if sibling_slot is None:
-            return "blocked"
-        if self._sister_retracted is not None:
-            return "retracted"
-        if (not self.auto_tag_adjust
-            or self.ace2 is None):
-            return "blocked"
-        lane = self._lane_at_slot(sibling_slot)
-        if lane is None:
-            return "blocked"
-        if getattr(lane, "tool_loaded", False):
-            return "blocked"
-        if not getattr(lane, "loaded_to_hub", False):
-            return "blocked"
-        if self._is_printing():
-            return "blocked"
-        dist = float(self.auto_tag_adjust_dist)
-        speed = float(getattr(self.ace2, "feed_speed", 80.0))
-        conn = getattr(self.ace2, "_ace", None)
-        if conn is None:
-            return "blocked"
-        try:
-            conn.unwind_filament(sibling_slot, dist, speed)
-            self.ace2._wait_for_feed_complete(sibling_slot, dist, speed)
-        except Exception:
-            self.logger.error(f"ACE2 RFID: sister retract on slot {sibling_slot} failed",
-                              traceback=traceback.format_exc())
-            return "blocked"
-        self._sister_retracted = (sibling_slot, dist, speed)
-        self.logger.info(
-            f"ACE2 RFID: retracted sister slot {sibling_slot} by {dist:.0f}mm to clear its tag off "
-            f"the shared antenna")
-        return "retracted"
+        def log(msg: str) -> None:
+            """
+            Log one step of the scan to AFC.log.
 
-    def _restore_sister(self) -> None:
+            :param msg: step text
+            """
+            self.logger.info(f"ACE2 RFID {lane_name}: {msg}")
+
+        link = self._slot_link(slot)
+        with self._host_reader(link, slot):
+            if back:
+                log(f"the way to its toolhead is taken, winding back {back:.0f}mm first")
+                turn.go_to(-back)
+            own = self._find_own_tag(slot, MifareClassic(Mfrc522(link)), turn, dist, speed, log)
+            if own is None:
+                return None, False
+
+            def others(uid: str) -> bool:
+                """
+                Whether a tag is not the lane's.
+
+                :param uid: UID hex
+                :return bool: True to pass it over
+                """
+                return uid != own
+
+            tag = self._read_at_rest(link, turn, speed, others, log, need_decode=hold is None)
+            if (tag
+                and hold is not None):
+                log(f"holding tag {own} at the reader for the write")
+                hold(others)
+            return tag, True
+
+    def _find_own_tag(self, slot: int, tags: MifareClassic, turn: _SpoolTurn, dist: float,
+                      speed: float, log: Callable[[str], None]) -> Optional[str]:
         """
-        Re-feed a sister spool we retracted during the stage back to its
-        staged position (mirrors the retract). Best-effort, a failure just
-        leaves the sibling slightly short, which the next load corrects.
+        Turn a lane's spool until it is known which tag is the lane's, and end
+        with that one at the reader.
+
+        Two slots share a reader, and only this lane's tag moves with it.
+        Unless the sibling is ruled out, every tag seen is noted, and the one
+        that is gone TAG_GONE_MM away from there went along with the spool.
+        When they are all still there, they stand still, and the next tag to
+        come is the lane's.
+
+        :param slot: the lane's physical slot
+        :param tags: its reader
+        :param turn: moves the lane
+        :param dist: how far to feed at the most, mm
+        :param speed: the feed speed past the reader, mm/s
+        :param log: step logger
+        :return Optional[str]: UID hex, None when no tag is the lane's for sure
         """
-        info = self._sister_retracted
-        self._sister_retracted = None
-        if (not info
-            or self.ace2 is None):
-            return
-        slot, dist, speed = info
-        conn = getattr(self.ace2, "_ace", None)
-        if conn is None:
-            return
-        try:
-            conn.feed_filament(slot, dist, speed)
-            self.ace2._wait_for_feed_complete(slot, dist, speed)
-            self.logger.info(
-                f"ACE2 RFID: restored sister slot {slot} (+{dist:.0f}mm) after stage read")
-        except Exception:
-            self.logger.error(f"ACE2 RFID: sister restore on slot {slot} failed",
-                              traceback=traceback.format_exc())
+        start = turn.pos
+        end = start + dist
+        # A fifth more than it takes, since a move ends a little short.
+        away = 1.2 * self.TAG_GONE_MM
+        #: where the lane stood as each tag was seen, mm
+        spots: Dict[str, float] = {}
+        coming: List[str] = []
 
-    def _handle_sister_domination(self, sibling_slot: Optional[int]) -> None:
+        def known(uid: str) -> bool:
+            """
+            Whether a tag is noted already, or known to be the sibling's.
+
+            :param uid: UID hex
+            :return bool: False for a new tag
+            """
+            return (uid in spots
+                    or self._is_sibling_tag(slot, uid))
+
+        def comes() -> bool:
+            """
+            Whether a new tag came to the reader.
+
+            :return bool: True to stop the feed
+            """
+            uid = self._poll_tag(tags, known)
+            if uid is not None:
+                coming.append(uid)
+            return bool(coming)
+
+        next_is_ours = self._sibling_ruled_out(slot)
+        # A sibling whose spool may turn can bring its tag at any time, so an
+        # empty field says nothing about the next one.
+        still = not self._sibling_may_turn(slot)
+        spots.update({uid: start for uid in tags.list_tags() if not known(uid)})
+        if (spots
+            and next_is_ours):
+            own = next(iter(spots))
+            log(f"tag {own} is at the reader")
+            return own
+        if spots:
+            log(f"tag {' and '.join(spots)} at the reader, turning the spool to see what goes "
+                f"along with it")
+        for _ in range(2 * MAX_FIELD_TAGS):
+            last = max(spots.values(), default=start)
+            goal = end
+            if (not next_is_ours
+                and (spots
+                     or still)):
+                # Near the end of the way there is more room to look from behind.
+                on, back = min(away, end - last), min(away, last - start)
+                goal = last + on if on >= back else last - back
+            if abs(goal - turn.pos) <= turn.NEAR_MM:
+                break
+            if goal > turn.pos:
+                turn.move(goal - turn.pos, speed, comes)
+            else:
+                turn.go_to(goal)
+            spot = turn.pos
+            gone: List[str] = []
+            if coming:
+                spot = max(start, spot - speed * self.TAG_NAMING_S)
+            else:
+                there = tags.list_tags()
+                coming += [uid for uid in there if not known(uid)]
+                gone = [uid for uid in spots if uid not in there]
+            if (len(gone) == 1
+                and not coming
+                and not next_is_ours):
+                log(f"tag {gone[0]} went along with the spool, going back to it")
+                turn.go_to(spots[gone[0]])
+                return gone[0]
+            if (coming
+                and next_is_ours):
+                log(f"tag {coming[0]} came to the reader after {spot - start:.0f}mm")
+                turn.go_to(spot)
+                return coming[0]
+            if (not coming
+                and not gone
+                and abs(turn.pos - last) >= self.TAG_GONE_MM
+                and (spots
+                     or still)):
+                next_is_ours = True
+            spots.update(dict.fromkeys(coming, spot))
+            coming.clear()
+        log(f"no tag of its own came to the reader in {turn.pos - start:.0f}mm")
+        return None
+
+    def _read_at_rest(self, link: _Ace2RegLink, turn: _SpoolTurn, speed: float,
+                      excluded: Callable[[str], bool], log: Callable[[str], None],
+                      need_decode: bool = True) -> Optional[dict]:
         """
-        Clear a sibling tag that blocks the read, or ask the user to.
-
-        Retracts it when allowed; otherwise tells the user once per stage to
-        nudge that spool by hand. Used by the manual scanner; the stage read
-        uses _sister_blocked_hint after a failed read instead.
-
-        :param sibling_slot: the sister's physical slot, if any
-        """
-        if self._maybe_retract_sister(sibling_slot) != "blocked":
-            return
-        if self._sister_hint_shown:
-            return
-        self._sister_hint_shown = True
-        lane = self._lane_at_slot(sibling_slot)
-        lname = getattr(lane, "name", None) or (f"slot {sibling_slot}")
-        self.gcode.respond_info(
-            f"AFC ACE2: the tag on lane {lname} is sitting on the shared reader and blocking this "
-            f"read. Give that spool about a quarter turn by hand to move its tag off the "
-            f"reader, then it should read.")
-
-    def _sister_blocked_hint(self, active_lane: "AFCLane", sibling_slot: Optional[int]) -> None:
-        """
-        Tell the user a parked sibling probably blocked an empty stage read.
-
-        Once per stage, asks them to move that sister spool and re-stage, or set
-        the spool id by hand. No-op without a blocking sibling.
-
-        :param active_lane: the lane whose read failed
-        :param sibling_slot: the sibling that could not be moved, if any
-        """
-        if (sibling_slot is None
-            or self._sister_hint_shown):
-            return
-        self._sister_hint_shown = True
-        sib_lane = self._lane_at_slot(sibling_slot)
-        sib_name = getattr(sib_lane, "name", None) or (f"slot {sibling_slot}")
-        act = getattr(active_lane, "name", None) or "this lane"
-        self.gcode.respond_info(
-            f"AFC ACE2: couldn't read {act}'s RFID, lane {sib_name}'s spool is on the shared "
-            f"reader blocking it. Manually move lane {sib_name}'s spool a little and re-stage "
-            f"{act}, or set {act}'s spool id by hand.")
-
-    def _reader_power_off(self, link: Any) -> None:
-        """
-        Power the reader down without tearing the probe down.
-
-        Best-effort: a wedged power-off must not add another hard failure.
+        Read the tag at rest where the feed stopped for it, then step either
+        way around that spot (SEEK_STEP_MM up to SEEK_SPAN_MM) until it reads.
 
         :param link: register link to the reader
+        :param turn: moves the lane
+        :param speed: speed of the steps, mm/s
+        :param excluded: predicate for UIDs to ignore (the sibling's)
+        :param log: step logger
+        :param need_decode: False to settle for a tag that answers without
+            decoding, such as a blank one about to be written
+        :return Optional[dict]: the tag, or None
         """
-        try:
-            link.reader_power(False)
-        except Exception:
-            self.logger.error("ACE2 RFID: stage read reader power-off failed",
-                              traceback=traceback.format_exc())
-
-    def _safe_probe_teardown(self) -> None:
-        """
-        Release the active probe: settle, power the reader off, and restore
-        firmware identify when configured. Best-effort and instrumented.
-        """
-        p = self._probe
-        self._probe = None
-        if not p:
-            return
-        link, shared = p["link"], p["shared"]
-        # Instrumented so the klippy.log shows exactly which teardown step ran
-        # last before a lock-up. Each step is logged before and after.
-        if self.probe_settle:
-            self._dwell(self.probe_settle)
-        if self.probe_power_off:
-            self.logger.debug("ACE2 RFID teardown: reader_power(off)...")
-            try:
-                link.reader_power(False)
-                self.logger.debug("ACE2 RFID teardown: reader_power(off) done")
-            except Exception:
-                self.logger.error("ACE2 RFID: probe power-off failed",
-                                  traceback=traceback.format_exc())
-        if self.probe_restore_identify:
-            for s in shared:
-                self.logger.debug(f"ACE2 RFID teardown: set_rfid_enable({s},on)...")
+        aim = turn.pos
+        back, on = turn.room
+        steps = [0.0]
+        for k in range(1, int(self.SEEK_SPAN_MM / self.SEEK_STEP_MM) + 1):
+            steps += [step for step in (k * self.SEEK_STEP_MM, -k * self.SEEK_STEP_MM)
+                      if back <= aim + step <= on]
+        for step in steps:
+            turn.go_to(aim + step, speed)
+            for _ in range(self.stage_read_hold_attempts):
                 try:
-                    link.set_rfid_enable(s, True)
-                    self.logger.debug(f"ACE2 RFID teardown: set_rfid_enable({s},on) done")
+                    tag = self._read_tag(link, is_excluded=excluded)
                 except Exception:
-                    self.logger.error("ACE2 RFID: probe re-enable identify failed",
-                                      traceback=traceback.format_exc())
-        else:
-            self.logger.debug("ACE2 RFID teardown: identify NOT restored (config)")
+                    tag = None
+                if (tag
+                    and (tag.get("filament")
+                         or (not need_decode
+                             and tag.get("uid")))):
+                    if step:
+                        log(f"read the tag {step:+.0f}mm from where it was seen")
+                    return tag
+                self._dwell(0.12)
+        log("the tag was seen but did not read at rest")
+        return None
 
+    cmd_ACE_RFID_READ_help = "Read the ACE 2 Pro RFID tag for a lane (LANE=) or slot (SLOT=)"
     def cmd_ACE_RFID_READ(self, gcmd: "GCodeCommand") -> None:
         """
         Read the tag for a lane, or a raw slot for diagnostics, and report it.
 
-        Responds with the decoded uid, type, brand, material and colour. REG=
+        Responds with the decoded uid, type, brand, material and color. REG=
         overrides the MFRC522 chip-select index. Reader glitches are caught so a
         bad read never shuts Klipper down.
 
@@ -1833,12 +1368,14 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                           f'brand={f.get("manufacturer", "")} material={f.get("type", "")} '
                           f'color={color}')
 
+    cmd_ACE_RFID_BLOCKS_help = ("Dump raw MIFARE blocks of a Bambu tag (LANE=/SLOT=, optional "
+                                "BLOCKS=5,16), shows color count + second color for dual-color")
     def cmd_ACE_RFID_BLOCKS(self, gcmd: "GCodeCommand") -> None:
         """
-        Dump raw MIFARE blocks of a Bambu tag to confirm dual colour.
+        Dump raw MIFARE blocks of a Bambu tag to confirm dual color.
 
-        Reads block 5 (primary colour) and block 16 (colour count @258, second
-        colour @260 in reversed ABGR) by default. Named to avoid the V1 unit's
+        Reads block 5 (primary color) and block 16 (color count @258, second
+        color @260 in reversed ABGR) by default. Named to avoid the V1 unit's
         firmware AFC_ACE_RFID_DUMP.
 
         Usage
@@ -1901,132 +1438,151 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                                      for c in f["colors_argb"]))
         gcmd.respond_info("\n".join(lines))
 
-    #: What a rescan leaves between the tip and the slot when it winds back, so
-    #: the slot never reads empty under it.
+    #: How far a rescan feeds for a tag at the most, when DIST does not say: a
+    #: little more than a turn of a full spool.
+    RESCAN_DIST_MM = 700.0
+    #: What a rescan leaves between the tip and the toolhead, or the slot when it
+    #: winds back. The search around a tag's spot stays within it.
     RESCAN_MARGIN_MM = 50.0
-    #: The parked read's search around the aimed tag position: step size and
-    #: how far either way it looks (mm of filament).
-    RESCAN_SEEK_STEP_MM = 5.0
-    RESCAN_SEEK_SPAN_MM = 30.0
+    #: A feed moves a little less than it is told, so of the length staging fed
+    #: this share is surely there.
+    RESCAN_STAGED_SHARE = 0.95
 
     def rescan_lane(self, lane_name: str, gcmd: "GCodeCommand") -> None:
         """
         AFC_ACE_RFID_RESCAN on an ACE 2 lane: turn the spool past the reader
         and apply the tag it reads to the lane.
 
-        Every move runs to completion, so the lane's position is known exactly
-        and it ends where it started; the ACE takes a second or two to start a
-        move, so a move stopped part-way cannot be measured by time.
+        1. Feed the lane on at SPEED (default stage_scan_speed), DIST at the
+           most (default RESCAN_DIST_MM), until it is known which tag at the
+           reader turns with its spool (see _find_own_tag). A lane whose way to
+           the toolhead is taken winds back first (see _rescan_room).
+        2. Read the tag at rest (see _read_at_rest).
+        3. Go back to where the lane was, by the unit's encoder, and apply the
+           tag.
 
-        1. Wind the filament back DIST (default 500, never more than staging
-           fed less RESCAN_MARGIN_MM).
-        2. Feed it all back at SPEED (default stage_scan_speed) while polling
-           the reader, noting where in the move this lane's tag went past. The
-           lane is now where it started.
-        3. Wind back to where the tag was seen, read it at rest (searching
-           RESCAN_SEEK_SPAN_MM either way in RESCAN_SEEK_STEP_MM steps), feed
-           back what was wound, and apply the tag.
-
-        The shared-reader sibling's known tag is passed over. Refused while
-        printing, on a lane loaded to the toolhead, on a lane that is not
-        staged, and while the ACE is loading or unloading.
+        Refused while printing, on a lane loaded to the toolhead, on a lane
+        that is not staged, and while the ACE is loading or unloading.
 
         :param lane_name: the lane to rescan
         :param gcmd: the command, for DIST=/SPEED=, the console and the spool assignment
         """
-        lane, slot = self._rescan_target(lane_name, gcmd.error)
-        dist = self._rescan_dist(lane, lane_name,
-                                 gcmd.get_float("DIST", 500.0, minval=10.0), gcmd.error)
+        dist = gcmd.get_float("DIST", self.RESCAN_DIST_MM, minval=10.0)
         speed = gcmd.get_float("SPEED", float(self.stage_scan_speed), minval=1.0, maxval=140.0)
-        gcmd.respond_info(f"ACE2 RFID: winding {lane_name} back {dist:.0f}mm "
-                          f"and feeding it past the reader...")
-        tag, seen = self._rescan_run(lane_name, slot, dist, speed, gcmd)
+        try:
+            lane, slot = self._rescan_target(lane_name)
+            back, dist = self._rescan_room(lane, slot, dist)
+            gcmd.respond_info(f"ACE2 RFID: turning {lane_name}'s spool past the reader...")
+            tag, seen = self._rescan_run(lane_name, slot, back, dist, speed)
+        except StageError as e:
+            raise gcmd.error(str(e))
         if not tag:
-            gcmd.respond_info(
-                f"ACE2 RFID: no tag read on {lane_name}"
-                + ("" if seen is not None else " (none came past the reader)")
-                + "; the lane is back where it was")
+            gcmd.respond_info(f"ACE2 RFID: no tag read on {lane_name}"
+                              f"{'' if seen else ' (none came past the reader)'}"
+                              f"; the lane is back where it was")
             return
         uid = tag.get("uid")
         if uid is not None:
             self._slot_uid[slot] = uid
         self.apply_to_lane(lane, tag, gcmd=gcmd)
 
-    def _rescan_target(self, lane_name: str, fail: Callable[[str], Exception]) -> Tuple[Any, int]:
+    def _rescan_target(self, lane_name: str) -> Tuple[Any, int]:
         """
-        The lane and slot a rescan or a staged tag write turns, or ``fail``
-        raised with why it may not.
+        The lane and slot a rescan or a staged tag write turns.
 
         :param lane_name: the lane to turn
-        :param fail: builds the exception to raise (gcmd.error, StageError)
         :return tuple: (lane, physical slot)
+        :raises StageError: with why its spool may not be turned
         """
         ace2 = self.ace2
-        if ace2 is None:
-            error_str = "ACE2 not available"
-            raise fail(error_str)
         slot = self._physical_slot(lane_name)
         if slot is None:
             error_str = f"lane {lane_name!r} has no ACE2 slot (set lane_slot_map)"
-            raise fail(error_str)
+            raise StageError(error_str)
         if (self.disable_rfid
             or not self._rfid_enabled(lane_name)):
             error_str = f"ACE2 RFID is off for {lane_name}"
-            raise fail(error_str)
+            raise StageError(error_str)
         lane = (getattr(self.afc, "lanes", None) or {}).get(lane_name)
         if lane is None:
             error_str = f"{lane_name} is not an AFC lane"
-            raise fail(error_str)
+            raise StageError(error_str)
         if getattr(lane, "tool_loaded", False):
             error_str = (f"{lane_name} is loaded to the toolhead; unload it "
                          f"before its spool is turned past the reader")
-            raise fail(error_str)
+            raise StageError(error_str)
         if self._is_printing():
             error_str = "turning the spool past the reader moves filament; not while printing"
-            raise fail(error_str)
+            raise StageError(error_str)
         if not getattr(lane, "loaded_to_hub", False):
             error_str = f"{lane_name} is not staged, so there is no filament to turn the spool with"
-            raise fail(error_str)
+            raise StageError(error_str)
         conn = getattr(ace2, "_ace", None)
         if (conn is None
             or not getattr(conn, "connected", False)):
             error_str = "ACE serial not connected"
-            raise fail(error_str)
+            raise StageError(error_str)
         if getattr(ace2, "_operation_active", False):
             error_str = "the ACE is loading or unloading; try again when it is done"
-            raise fail(error_str)
+            raise StageError(error_str)
         return lane, int(slot)
 
-    def _rescan_dist(self, lane: Any, lane_name: str, dist: float,
-                     fail: Callable[[str], Exception]) -> float:
+    def _rescan_room(self, lane: Any, slot: int, dist: float) -> Tuple[float, float]:
         """
-        How far a rescan winds back: ``dist``, never more than staging fed
-        less RESCAN_MARGIN_MM.
+        Where a rescan starts, and how far it can feed from there.
+
+        With the way to the lane's toolhead free it starts where the lane
+        stands. With another filament in it the lane has to wind back first,
+        which pulls it out of the slot when too little is staged. What staging
+        fed is known, what an unload leaves is not, so only a lane that still
+        stands where staging left it winds back.
 
         :param lane: the lane
-        :param lane_name: its name, for the message
-        :param dist: the distance wanted, mm
-        :param fail: builds the exception to raise when too little is staged
-        :return float: the distance to wind back, mm
+        :param slot: its physical slot
+        :param dist: how far to feed at the most, mm
+        :return tuple: (mm to wind back first, mm to feed)
+        :raises StageError: when the lane can move neither way
         """
-        staged = float(getattr(lane, "dist_hub", 0.0) or 0.0)
-        staged += float(getattr(self.ace2, "stage_initial_dist", 0.0))
-        if staged > 0:
-            dist = min(dist, staged - self.RESCAN_MARGIN_MM)
+        hub = lane.hub_obj
+        ahead = getattr(hub, "afc_bowden_length", 0.0) - self.RESCAN_MARGIN_MM
+        if (ahead >= 10.0
+            and not hub.state
+            and not lane.extruder_obj.lane_loaded):
+            return 0.0, min(dist, ahead)
+        if not self._still_staged(lane, slot):
+            error_str = (f"{lane.name}'s spool can't be turned past the reader now: the way to "
+                         f"its toolhead is taken, and winding it back could pull it out of its "
+                         f"slot. Unload the toolhead and scan again")
+            raise StageError(error_str)
+        staged = self.RESCAN_STAGED_SHARE * (lane.dist_hub + self.ace2.stage_initial_dist)
+        dist = min(dist, staged - self.RESCAN_MARGIN_MM)
         if dist < 10.0:
-            error_str = (f"{lane_name} has too little filament staged to turn "
+            error_str = (f"{lane.name} has too little filament staged to turn "
                          f"its spool past the reader")
-            raise fail(error_str)
-        return dist
+            raise StageError(error_str)
+        return dist, dist
 
-    def _rescan_run(self, lane_name: str, slot: int, dist: float, speed: float,
-                    gcmd: Any,
-                    hold: Optional[Callable[[Optional[Callable[[str], bool]]],
-                                            Any]] = None
-                    ) -> Tuple[Optional[dict], Optional[float]]:
+    def _still_staged(self, lane: Any, slot: int) -> bool:
         """
-        The rescan's motion: wind back, feed past the reader noting where
-        the tag went by, wind back to it and read it at rest, feed back.
+        Whether a lane's filament stands where staging left it: AFC has not
+        unloaded it since, and the slot's last move was a feed by the unit's
+        own count, which outlasts a Klipper restart.
+
+        :param lane: the lane
+        :param slot: its physical slot
+        :return bool: True when nothing pulled it back since
+        """
+        counts = self.ace2._settled_counts(slot)
+        return (lane.name not in self.ace2._hub_load_suppressed
+                and counts is not None
+                and counts["decoder"] > 0)
+
+    def _rescan_run(self, lane_name: str, slot: int, back: float, dist: float, speed: float,
+                    hold: Optional[Callable[[Callable[[str], bool]], Any]] = None
+                    ) -> Tuple[Optional[dict], bool]:
+        """
+        Turn a lane's spool past the reader, read its tag at rest and put the
+        lane back where it was, whatever came of the read.
 
         With ``hold`` (a staged tag write), the tag at rest only has to answer,
         not decode (a blank tag has nothing to decode), and hold(excluded)
@@ -2035,82 +1591,37 @@ class AFC_ACE2_RFID(AFCUnitRFID):
 
         :param lane_name: the lane, for the log
         :param slot: its physical slot
-        :param dist: how far to wind back, mm
+        :param back: how far to wind back first, mm
+        :param dist: how far to feed for the tag at the most, mm
         :param speed: the feed speed past the reader, mm/s
-        :param gcmd: gives .error for a move that does not complete
         :param hold: run with the tag at rest in the field
-        :return tuple: (the tag read at rest, or None; mm into the feed where
-            the tag went past, or None)
+        :return tuple: (the tag read at rest, or None; whether one came to the
+            reader)
+        :raises StageError: with what failed and where that left the lane
         """
-        ace2 = self.ace2
-        pair = (slot >> 1) * 2
-        sibling = pair if pair + 1 == slot else pair + 1
-        excluded = self._probe_excluder(slot, sibling)
-        link = self._new_link(self._reg_index(slot) & 0xFF, power_index=pair >> 1)
-
-        def log(msg: str) -> None:
-            """
-            Log one rescan step to AFC.log.
-
-            :param msg: step text
-            """
-            self.logger.info(f"ACE2 RFID rescan {lane_name}: {msg}")
-
-        # Keep the heartbeat from re-staging, runout-checking or re-asserting
-        # feed assist while the lane is wound back, and assist off on the pair.
-        ace2._operation_active = True
-        self._suppress_assist((pair, pair + 1))
-        pos = 0.0
+        turn = _SpoolTurn(self.ace2, slot)
         tag = None
-        seen = None
-        hold_error: Optional[Exception] = None
-        try:
-            self._rescan_move(slot, -dist, gcmd)
-            pos = -dist
-            # Host owns the reader for the pass and the read (firmware identify
-            # off on both slots of the pair, then power it ourselves).
-            for s in (pair, pair + 1):
-                link.set_rfid_enable(s, False)
-            self._dwell(0.1)
-            link.reader_power(True)
-            self._dwell(0.1)
+        seen = False
+        failed: List[str] = []
+        with self.ace2._operation():
+            self._suppress_assist(range(self.ace2.SLOTS_PER_UNIT))
             try:
-                seen = self._rescan_pass(slot, link, dist, speed, excluded, log, gcmd)
-                pos = 0.0
-                if seen is not None:
-                    back = dist - seen
-                    log(f"tag went past ~{seen:.0f}mm into the {dist:.0f}mm "
-                        f"feed; winding back {back:.0f}mm to it")
-                    if back > 0.5:
-                        self._rescan_move(slot, -back, gcmd)
-                        pos = -back
-                    tag, pos = self._rescan_seek(slot, link, pos, excluded, log, gcmd,
-                                                 need_decode=hold is None)
-                    if (tag
-                        and hold is not None):
-                        log(f"holding tag {tag.get('uid')} at the reader for the write")
-                        try:
-                            hold(excluded)
-                        except Exception as e:
-                            # Raised once the lane is back, so a failed
-                            # write still leaves it where it started.
-                            hold_error = e
+                tag, seen = self._turn_and_read(lane_name, slot, turn, dist, speed, back=back,
+                                                hold=hold)
+            except Exception as e:
+                failed.append(str(e))
+                self.logger.debug(f"ACE2 RFID: the scan of {lane_name} failed: {e}",
+                                  traceback=traceback.format_exc())
+            try:
+                if turn.pos is not None:
+                    turn.go_to(0.0)
+            except StageError as e:
+                failed.append(str(e))
             finally:
-                self._reader_power_off(link)
-                if self.probe_restore_identify:
-                    for s in (pair, pair + 1):
-                        try:
-                            link.set_rfid_enable(s, True)
-                        except Exception:
-                            pass
-            if pos < -0.5:
-                self._rescan_move(slot, -pos, gcmd)
-                pos = 0.0
-        finally:
-            ace2._operation_active = False
-            self._restore_assist()
-        if hold_error is not None:
-            raise hold_error
+                self._restore_assist()
+        if failed:
+            error_str = "; ".join(failed + [turn.where()])
+            raise StageError(error_str)
         return tag, seen
 
     def _stage_write_around(self, lane_name: str, slot: int, body: Callable[..., Any]) -> None:
@@ -2124,19 +1635,18 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         :param body: the write, called with the sibling excluder
         :raises StageError: when the spool must not or cannot be turned
         """
-        lane, lane_slot = self._rescan_target(lane_name, StageError)
+        lane, lane_slot = self._rescan_target(lane_name)
         if lane_slot != slot:
             error_str = (f"{lane_name} is on slot {lane_slot}; write it "
-                         f"with READER=ace2:slot{lane_slot}")
+                         f"with READER={self._reader_key(lane_slot)}")
             raise StageError(error_str)
-        dist = self._rescan_dist(lane, lane_name, 500.0, StageError)
-        tag, seen = self._rescan_run(lane_name, slot, dist, float(self.stage_scan_speed),
-                                     _StageCmd(), hold=body)
+        back, dist = self._rescan_room(lane, slot, self.RESCAN_DIST_MM)
+        tag, seen = self._rescan_run(lane_name, slot, back, dist, float(self.stage_scan_speed),
+                                     hold=body)
         if not tag:
             error_str = (f"no tag on {lane_name} "
-                         + ("came to rest at the reader" if seen is not None
-                            else "came past the reader")
-                         + "; the lane is back where it was")
+                         f"{'came to rest at' if seen else 'came past'} the reader; the lane is "
+                         f"back where it was")
             raise StageError(error_str)
 
     def apply_written_tag(self, lane_name: str, tag: dict, gcmd: AFCGcmd) -> None:
@@ -2158,185 +1668,8 @@ class AFC_ACE2_RFID(AFCUnitRFID):
             self._slot_uid[int(slot)] = tag["uid"]
         self.apply_to_lane(lane, tag, gcmd=gcmd)
 
-    def _rescan_move(self, slot: int, mm: float, gcmd: "GCodeCommand",
-                     speed: Optional[float] = None,
-                     poll: Optional[Callable[[], None]] = None) -> Tuple[float, float]:
-        """
-        Move a rescan lane ``mm`` (negative winds back) and wait until the
-        ACE reports the move started and finished, calling ``poll`` between
-        status reads. A move that never starts or never ends leaves the lane's
-        position unknown, so the rescan stops there and says so rather than
-        guess.
-
-        :param slot: physical ACE2 slot
-        :param mm: distance; negative winds back, positive feeds
-        :param gcmd: the command, for the error
-        :param speed: mm/s; defaults to the unit's retract or feed speed
-        :param poll: called on every pass of the wait (the reader poll)
-        :return tuple: when the ACE was first seen moving, and first seen
-            stopped again (reactor time)
-        """
-        ace2 = self.ace2
-        conn = ace2._ace
-        if speed is None:
-            speed = float(getattr(ace2, "retract_speed" if mm < 0
-                                  else "feed_speed", 80.0))
-        send = conn.unwind_filament if mm < 0 else conn.feed_filament
-        dist = abs(mm)
-        what = "wind back" if mm < 0 else "feed"
-        try:
-            ace2._wait_for_ace_ready(timeout=self.read_reg_timeout + 20.0)
-            send(slot, dist, speed)
-        except Exception as e:
-            error_str = f"ACE2 RFID: the {dist:.0f}mm {what} was refused: {e}"
-            raise gcmd.error(error_str)
-        now = self.reactor.monotonic
-        deadline = now() + dist / min(max(speed, 1.0), 90.0) * 1.5 + 15.0
-        # The ACE takes a second or two to start a move.
-        depart = now() + float(getattr(ace2, "feed_departure_timeout", 3.0)) + 3.0
-        # A move cannot end sooner than this, so a busy blip before it starts
-        # (the unit finishing the previous command) is not taken for the move.
-        shortest = 0.5 * dist / min(max(speed, 1.0), 140.0)
-        t_start = t_end = None
-        idle = 0
-        while now() < deadline:
-            self.reactor.pause(now() + 0.05)
-            if poll is not None:
-                poll()
-            try:
-                moving = ace2._slot_is_moving(conn.get_status(timeout=2.0), slot)
-            except Exception:
-                continue
-            t = now()
-            if moving:
-                if t_start is None:
-                    t_start = t
-                t_end, idle = None, 0
-            elif t_start is not None:
-                idle += 1
-                if t_end is None:
-                    t_end = t
-                if idle >= 2:
-                    if (t_end - t_start >= shortest
-                        or shortest < 1.0):
-                        return t_start, t_end
-                    t_start = t_end = None
-                    idle = 0
-            elif t > depart:
-                # A short move can start and end between two status reads.
-                if dist / min(max(speed, 1.0), 90.0) <= 2.0:
-                    return t, t
-                break
-        error_str = (f"ACE2 RFID: the {dist:.0f}mm {what} on slot {slot} was "
-                     f"not seen to run to completion, so the lane's position "
-                     f"is unknown; check it before loading")
-        raise gcmd.error(error_str)
-
-    def _rescan_pass(self, slot: int, link: Any, dist: float, speed: float,
-                     excluded: Optional[Callable[[str], bool]], log: Callable[[str], None],
-                     gcmd: "GCodeCommand") -> Optional[float]:
-        """
-        Feed ``dist`` at ``speed`` to completion while polling the reader,
-        and say where in the move this slot's tag last went past.
-
-        The position is the middle of the last run of sightings, as a share of
-        the time the ACE reported the move running, times ``dist``: both ends
-        are seen the same way, so the ACE's start-up delay drops out.
-
-        :param slot: physical slot
-        :param link: register link to the reader
-        :param dist: how far to feed, mm
-        :param speed: feed speed, mm/s
-        :param excluded: predicate for UIDs to ignore (the sibling's)
-        :param log: step logger
-        :param gcmd: gives .error for a move that does not complete
-        :return Optional[float]: mm into the move where the tag was last seen,
-            or None when no tag of this slot went past
-        """
-        sightings: List[float] = []
-
-        def poll() -> None:
-            """
-            Note the time whenever this slot's tag is in the reader's field.
-            """
-            uidhex = self._probe_uid(link)
-            if (uidhex is not None
-                and not (excluded and excluded(uidhex))):
-                sightings.append(self.reactor.monotonic())
-
-        t_start, t_end = self._rescan_move(slot, dist, gcmd, speed=speed, poll=poll)
-        sightings = [t for t in sightings if t_start <= t <= t_end]
-        if not sightings:
-            log(f"no tag went past in {dist:.0f}mm")
-            return None
-        # The last run of sightings: consecutive polls are well under a second
-        # apart, a new pass of the tag is a revolution later.
-        last = first = sightings[-1]
-        for t in reversed(sightings[:-1]):
-            if first - t > 1.0:
-                break
-            first = t
-        run = max(t_end - t_start, 1e-3)
-        seen = ((first + last) / 2.0 - t_start) / run * dist
-        return max(0.0, min(dist, seen))
-
-    def _rescan_seek(self, slot: int, link: Any, pos: float,
-                     excluded: Optional[Callable[[str], bool]], log: Callable[[str], None],
-                     gcmd: "GCodeCommand",
-                     need_decode: bool = True) -> Tuple[Optional[dict], float]:
-        """
-        Read the tag at rest where the pass saw it, then step either way
-        around that spot (RESCAN_SEEK_STEP_MM up to RESCAN_SEEK_SPAN_MM) until
-        it reads. Every step is a whole move, so the position stays exact.
-
-        :param slot: physical slot
-        :param link: register link to the reader
-        :param pos: the lane's position (mm from its start) at the aimed spot
-        :param excluded: predicate for UIDs to ignore (the sibling's)
-        :param log: step logger
-        :param gcmd: gives .error for a move that does not complete
-        :param need_decode: False to settle for a tag that answers without
-            decoding, such as a blank one about to be written
-        :return tuple: (tag or None, the lane's position afterwards)
-        """
-        def _read() -> Optional[dict]:
-            """
-            A few read attempts at rest; errors become None.
-
-            :return Optional[dict]: decoded tag or None
-            """
-            for _ in range(max(1, self.stage_read_hold_attempts)):
-                try:
-                    t = self._read_tag(link, is_excluded=excluded)
-                except Exception:
-                    t = None
-                if (t
-                    and (t.get("filament") or (not need_decode and t.get("uid")))):
-                    return t
-                self._dwell(0.12)
-            return None
-
-        aim = pos
-        tag = _read()
-        step = self.RESCAN_SEEK_STEP_MM
-        k = 1
-        while (not tag
-               and k * step <= self.RESCAN_SEEK_SPAN_MM + 1e-6):
-            for off in (-k * step, k * step):
-                target = aim + off
-                if target > 0.0:
-                    continue
-                self._rescan_move(slot, target - pos, gcmd)
-                pos = target
-                tag = _read()
-                if tag:
-                    log(f"read the tag {off:+.0f}mm from where it was seen")
-                    break
-            k += 1
-        if not tag:
-            log("the tag was seen going past but did not read at rest")
-        return tag, pos
-
+    cmd_ACE_RFID_SCAN_help = ("Scan a scanner lane's RFID for a presented tag and stage it as the "
+                              "next spool id (LANE=, optional SECONDS=)")
     def cmd_ACE_RFID_SCAN(self, gcmd: "GCodeCommand") -> None:
         """
         Watch a scanner lane for a presented tag and stage it as the next spool id.
@@ -2383,26 +1716,15 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         :param seconds: how long to watch for
         :param gcmd: command context the spool staging is run through
         """
-        say = self.gcode.respond_info
         try:
-            tag = self.scan_lane(lane_name, seconds, gcmd=gcmd)
+            self.scan_lane(lane_name, seconds, gcmd=gcmd)
         except Exception as e:
             # A reader glitch must never shut Klipper down, and there is no
             # command left to raise to, so even a command_error is reported.
             self.logger.error("ACE2 RFID scan failed", traceback=traceback.format_exc())
-            say(f"ACE2 RFID scan: error: {e}")
-            return
+            self.gcode.respond_info(f"ACE2 RFID scan: error: {e}")
         finally:
             self._scan_running = False
-        if not tag:
-            say(f"ACE2 RFID scan: no tag found on {lane_name}")
-            return
-        f = tag.get("filament") or {}
-        spool = getattr(self.afc, "spool", None) if self.afc is not None else None
-        nid = getattr(spool, "next_spool_id", None)
-        say(f'ACE2 RFID scan: staged next spool from {lane_name}, uid={tag.get("uid", "")} type='
-            f'{f.get("type", "")}{((f" (spool #{nid})") if nid else "")}')
-
 
 
 def attach(unit: Any, config: "ConfigWrapper") -> AFC_ACE2_RFID:
@@ -2416,8 +1738,6 @@ def attach(unit: Any, config: "ConfigWrapper") -> AFC_ACE2_RFID:
     :return AFC_ACE2_RFID: the unit's coordinator
     """
     hub = hub_for(config.get_printer(), "AFC_ACE2_rfid", "ACE 2")
-    coordinator = AFC_ACE2_RFID(unit_reader_config(config, "AFC_ACE2_rfid"), commands=hub)
-    coordinator.unit = unit
-    coordinator.ace2_name = config.get_name()
+    coordinator = AFC_ACE2_RFID(unit_reader_config(config, "AFC_ACE2_rfid"), unit, hub)
     hub.add(coordinator, unit)
     return coordinator

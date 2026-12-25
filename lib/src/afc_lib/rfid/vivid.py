@@ -16,7 +16,7 @@
 from __future__ import annotations
 import traceback
 from configparser import Error as error
-from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 try: from afc_lib.utils import ERROR_STR
 except:
@@ -26,10 +26,10 @@ except:
 
 from afc_lib.rfid.readers import read_tag, Mfrc522, MifareClassic
 from afc_lib.rfid.write import register_reader
-from afc_lib.rfid.config import PrefixedConfig, reader_indexes, unit_reader_config
+from afc_lib.rfid.config import (PrefixedConfig, decode_key, lane_slots, reader_indexes,
+                                 slot_list, unit_reader_config)
 from afc_lib.rfid.hub import hub_for
-try: from afc_lib.rfid.core import (format_tag_summary, AFCUnitRFID,
-                                  map_tag_to_slot_info, resolve_rfid_keys)
+try: from afc_lib.rfid.core import format_tag_summary, log_fault, AFCUnitRFID
 except:
     error_str = ERROR_STR.format(import_lib="AFC_RFID", trace=traceback.format_exc())
     raise error(error_str)
@@ -88,15 +88,6 @@ class _VividSpiRegLink:
         """
         self.spi.spi_send([(reg << 1) & 0x7E, val & 0xFF])
 
-    def reader_power(self, on: bool) -> None:
-        """
-        No-op: the ViViD has no reader-power line; the RF field is driven
-        through the MFRC522 TxControlReg by the Mfrc522 class.
-
-        :param on: Requested power state (ignored).
-        """
-        return None
-
 
 class AFC_Vivid_rfid_reader:
     """One MFRC522 reader on the ViViD, wrapping a Klipper ``MCU_SPI``.
@@ -123,16 +114,7 @@ class AFC_Vivid_rfid_reader:
         self.spi = bus.MCU_SPI_from_config(config, _MFRC522_SPI_MODE, pin_option="cs_pin",
                                            default_speed=_MFRC522_SPI_SPEED, cs_active_high=False)
         self.link = _VividSpiRegLink(self.spi)
-        self.slots: List[int] = []
-        for s in (config.get("slots", "") or "").split(","):
-            s = s.strip()
-            if not s:
-                continue
-            try:
-                self.slots.append(int(s))
-            except ValueError:
-                error_str = f"AFC_Vivid_rfid {self.name}: bad slot number {s!r} in 'slots'"
-                raise config.error(error_str)
+        self.slots = slot_list(config)
 
 
 class AFC_Vivid_rfid(AFCUnitRFID):
@@ -143,20 +125,23 @@ class AFC_Vivid_rfid(AFCUnitRFID):
     the result to the lane + Spoolman.
 
     A tag is only in range while the spool spins during a feed, and each
-    antenna sees both of its slots. So on afc_vivid:stage_read_begin/end this
-    module polls the reader on a reactor timer during the unit's normal load
-    feed, with a shared-antenna sibling dedup; the first confirmed read wins.
+    antenna sees both of its slots. So between afc_vivid:stage_read_begin and
+    stage_read_end this module polls the reader on a reactor timer, with a
+    shared-antenna sibling dedup. A tag in range stops the feed and is read in
+    place on afc_vivid:stage_feed_ended, then the unit feeds the lane on.
     ``VIVID_RFID_READ`` also does an on-demand read.
     """
 
-    def __init__(self, config: "ConfigWrapper", commands: Any = None) -> None:
+    def __init__(self, config: "ConfigWrapper", unit: Any,
+                 readers: List[AFC_Vivid_rfid_reader], commands: Any) -> None:
         """
         Parse the coordinator config, build the lane/slot maps and register the
         stage-read event handlers and the ``VIVID_RFID_READ`` command.
 
         :param config: the ViViD unit's ``rfid_`` options, read as one section.
-        :param commands: where the g-code commands register: Klipper's gcode when None, or
-            the type's RfidHub when each unit has a coordinator of its own
+        :param unit: the ViViD this coordinator reads for
+        :param readers: the unit's readers
+        :param commands: the type's RfidHub, which registers the g-code commands
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
@@ -164,12 +149,12 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         # self.afc stays None until klippy:ready; guards use it as the ready marker.
         self.logger = self.printer.load_object(config, "AFC").logger
 
-        bmk = (config.get("bambu_master_key", "") or "").strip()
-        self.bambu_master_key = bytes.fromhex(bmk) if bmk else None
-        ck = (config.get("creality_key", "") or "").strip()
-        cek = (config.get("creality_encryption_key", "") or "").strip()
-        self.creality_key = bytes.fromhex(ck) if ck else None
-        self.creality_encryption_key = bytes.fromhex(cek) if cek else None
+        self.unit = unit
+        self.readers = readers
+
+        self.bambu_master_key = decode_key(config, "bambu_master_key")
+        self.creality_key = decode_key(config, "creality_key")
+        self.creality_encryption_key = decode_key(config, "creality_encryption_key")
         self.auto_create = config.getboolean("auto_spoolman_create", False)
         self.log_prefix = "ViViD RFID"
 
@@ -186,26 +171,11 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         self.auto_tag_adjust_dist = config.getfloat("auto_tag_adjust_dist", 75.0, minval=1.0)
 
         # lane_slot_map: "lane0:0, lane1:1, lane2:2, lane3:3" -> {lane: slot}
-        self._lane_slot: Dict[str, int] = {}
-        for pair in (config.get("lane_slot_map", "") or "").split(","):
-            pair = pair.strip()
-            if not pair:
-                continue
-            name, sep, slot = pair.partition(":")
-            if not sep:
-                error_str = ("AFC_Vivid_rfid: 'lane_slot_map' entries must be "
-                             f"'lane:slot', got {pair!r}")
-                raise config.error(error_str)
-            try:
-                self._lane_slot[name.strip()] = int(slot.strip())
-            except ValueError:
-                error_str = f"AFC_Vivid_rfid: bad slot number in {pair!r}"
-                raise config.error(error_str)
+        self._lane_slot = lane_slots(config)
 
         self.afc: Any = None
         self._slot_reader: Dict[int, AFC_Vivid_rfid_reader] = {}
         self._slot_lane: Dict[int, str] = {}
-        self._last: Dict[int, dict] = {}
         # Last decoded UID per physical slot, used to halt a shared-antenna
         # sibling's parked tag so a read returns this slot's own tag.
         self._slot_uid: Dict[int, str] = {}
@@ -214,39 +184,25 @@ class AFC_Vivid_rfid(AFCUnitRFID):
 
         self.printer.register_event_handler("klippy:ready", self._on_ready)
         self.printer.register_event_handler("afc_vivid:stage_read_begin", self._stage_read_begin)
+        self.printer.register_event_handler("afc_vivid:stage_feed_ended", self._stage_feed_ended)
         self.printer.register_event_handler("afc_vivid:stage_read_end", self._stage_read_end)
-        # The unit this coordinator reads for, and its own readers, when attach made it.
-        self.unit: Any = None
-        self._own_readers: Optional[List[Any]] = None
-        cmds = commands if commands is not None else self.gcode
-        cmds.register_command(
-            "VIVID_RFID_READ", self.cmd_VIVID_RFID_READ,
-            desc="Read the ViViD RFID tag for a lane (LANE=) or slot (SLOT=) and "
-                 "apply it to the lane / Spoolman")
+        commands.register_command("VIVID_RFID_READ", self.cmd_VIVID_RFID_READ,
+                                  desc=self.cmd_VIVID_RFID_READ_help)
 
     def _on_ready(self) -> None:
         """
-        Resolve the AFC object and shared brand keys, then discover every reader
-        section and index it by physical slot (klippy:ready handler).
+        Resolve the AFC object and index each reader by the slots it serves.
         """
         self.afc = self.printer.lookup_object("AFC", None)
-        (self.bambu_master_key, self.creality_key,
-         self.creality_encryption_key) = resolve_rfid_keys(
-            self.printer, self.bambu_master_key, self.creality_key,
-            self.creality_encryption_key)
         self._slot_reader = {}
-        found = (self._own_readers if self._own_readers is not None else
-                 [obj for name, obj in self.printer.lookup_objects()
-                  if name.startswith("AFC_Vivid_rfid ")])
-        for obj in found:
-            if isinstance(obj, AFC_Vivid_rfid_reader):
-                for slot in obj.slots:
-                    if slot in self._slot_reader:
-                        self.logger.warning(
-                            f"AFC_Vivid_rfid: slot {slot} served by more than one reader; keeping "
-                            f"{self._slot_reader[slot].name}")
-                        continue
-                    self._slot_reader[slot] = obj
+        for reader in self.readers:
+            for slot in reader.slots:
+                if slot in self._slot_reader:
+                    self.logger.warning(
+                        f"AFC_Vivid_rfid: slot {slot} served by more than one reader; keeping "
+                        f"{self._slot_reader[slot].name}")
+                    continue
+                self._slot_reader[slot] = reader
         # Offer every reader to the shared tag writer (AFC_RFID_WRITE).
         for rdr in dict.fromkeys(self._slot_reader.values()):
             register_reader(self.printer, f"vivid:{rdr.name}", f"ViViD {rdr.name} (slots "
@@ -260,14 +216,6 @@ class AFC_Vivid_rfid(AFCUnitRFID):
             readers = len({id(r) for r in self._slot_reader.values()})
             self.logger.info(f"AFC_Vivid_rfid: {len(self._slot_reader)} slot(s) mapped "
                              f"across {readers} reader(s)")
-
-    def _foreign(self, lane_name: Optional[str]) -> bool:
-        """
-        :param lane_name: a lane name from an event every ViViD's coordinator hears
-        :return bool: True when the lane is another unit's
-        """
-        return (self.unit is not None
-                and lane_name not in (getattr(self.unit, "lanes", None) or {}))
 
     def _get_slot(self, lane_name: str) -> Optional[int]:
         """
@@ -350,58 +298,58 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         return _excluded
 
     def _excluder_with(self, slot: int,
-                       extra: Optional[str] = None) -> Optional[Callable[[str], bool]]:
+                       extra: Sequence[str] = ()) -> Optional[Callable[[str], bool]]:
         """
-        Combine the sibling excluder with an optional extra UID to halt (a
-        parked sibling tag captured at the stage baseline). Either may be None.
+        Combine the sibling excluder with extra UIDs to halt (the parked tags
+        captured at the stage baseline).
 
         :param slot: The physical slot being read.
-        :param extra: An extra UID hex to also halt, or None.
+        :param extra: Extra UIDs, hex, to also halt.
         :return Optional[Callable[[str], bool]]: The combined predicate, or None.
         """
         base = self._sibling_excluder(slot)
         if not extra:
             return base
-        ex = extra.lower()
 
         def _c(uid_hex: str) -> bool:
             """
-            Combined excluder: this UID or whatever the base excluder rejects.
+            Combined excluder: these UIDs or whatever the base excluder rejects.
 
             :param uid_hex: UID as hex
             :return bool: True to exclude it
             """
             u = (uid_hex or "").lower()
-            return u == ex or (base is not None and base(u))
+            return (u in extra
+                    or (base is not None
+                        and base(u)))
         return _c
 
-    def _parked_tag(self, slot: int) -> Optional[str]:
+    def _parked_tags(self, slot: int) -> List[str]:
         """
         Raw tag probe without an excluder. Called before the spool spins, so
         anything read is a parked tag, usually the stationary sibling's.
 
         :param slot: The physical slot to probe.
-        :return Optional[str]: The parked tag UID hex, or None.
+        :return List[str]: The parked tags' UID hex.
         """
         reader = self._slot_reader.get(slot)
         if reader is None:
-            return None
+            return []
         try:
-            uid, _sak = MifareClassic(Mfrc522(reader.link)).activate()
+            return MifareClassic(Mfrc522(reader.link)).list_tags()
         except Exception:
-            return None
-        return uid.hex() if uid is not None else None
+            return []
 
-    def read_slot(self, slot: int, extra_excluded: Optional[str] = None) -> Optional[dict]:
+    def read_slot(self, slot: int, extra_excluded: Sequence[str] = ()) -> Optional[dict]:
         """
         Read the tag on a physical slot via its reader; return the raw tag dict
         (uid + decoded filament) or None.
 
-        The sibling excluder halts the neighbour slot's known tag on the shared
+        The sibling excluder halts the neighbor slot's known tag on the shared
         antenna. A successful read's UID is remembered for the sibling's dedup.
 
         :param slot: The physical slot to read.
-        :param extra_excluded: An extra parked-sibling UID hex to halt, or None.
+        :param extra_excluded: Extra parked UIDs, hex, to halt.
         :return Optional[dict]: The raw tag dict, or None.
         """
         reader = self._slot_reader.get(slot)
@@ -416,15 +364,6 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         if uid:
             self._slot_uid[slot] = uid
         return tag
-
-    def _map(self, tag: dict) -> dict:
-        """
-        Convert a read_tag() result to AFC slot_info (shared rich shape, AFC_RFID).
-
-        :param tag: The raw tag dict from read_tag().
-        :return dict: The AFC slot_info dict.
-        """
-        return map_tag_to_slot_info(tag)
 
     def read_lane(self, lane_name: str, gcmd: AFCGcmd) -> Optional[dict]:
         """
@@ -449,7 +388,6 @@ class AFC_Vivid_rfid(AFCUnitRFID):
                 self.record_tag_read(lane_name, None, decoded=False, uid=tag.get("uid", "") or "",
                                      tag_type=tag.get("tag_type", "") or "")
             return None
-        self._last[slot] = tag
         lane = None
         if (self.afc is not None
             and hasattr(self.afc, "lanes")):
@@ -463,7 +401,7 @@ class AFC_Vivid_rfid(AFCUnitRFID):
     def _stage_read_begin(self, lane: "AFCLane", gcmd: AFCGcmd) -> None:
         """
         Start polling the reader on a reactor timer as the unit's load feed
-        begins for this lane. The feed itself is not touched.
+        begins for this lane.
 
         :param lane: The AFC lane whose load feed is starting.
         :param gcmd: Command context the load feed runs through.
@@ -478,8 +416,8 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         if (slot is None
             or slot not in self._slot_reader):
             return
-        self._probe = {"slot": slot, "lane": lane_name, "uid": None, "count": 0, "done": False,
-                       "sib_lane": None, "sib_dist": 0.0, "baseline": None, "blocked_sib": None,
+        self._probe = {"slot": slot, "lane": lane_name, "stopped": False, "attempts": 0,
+                       "sib_lane": None, "sib_dist": 0.0, "baseline": [], "blocked_sib": None,
                        "read_ok": False}
         # Probe once before the spool spins: a tag read now is parked on the
         # shared antenna. Retract a movable idle sibling, or else exclude that UID
@@ -494,101 +432,120 @@ class AFC_Vivid_rfid(AFCUnitRFID):
                         else None)
             if (sib_lane is not None
                 and getattr(sib_lane, "prep_state", False)):
-                parked = self._parked_tag(slot)
-                # The parked tag may be this slot's own, so compare against
-                # _slot_uid (as ACE2's _is_sibling_tag does). An unknown UID
-                # stays a collision on purpose.
+                parked = self._parked_tags(slot)
+                # A parked tag may be this slot's own, by the UID last read on
+                # it. An unknown UID stays a collision on purpose.
                 mine = (self._slot_uid.get(slot) or "").lower()
-                if (parked
-                    and mine
-                    and parked.lower() == mine):
+                if parked == [mine]:
                     self.logger.info(
-                        f"ViViD RFID: tag {parked} on the shared reader for slot {slot} is this "
+                        f"ViViD RFID: tag {mine} on the shared reader for slot {slot} is this "
                         f"slot's own, no collision, leaving the sibling alone")
-                    parked = None
+                parked = [uid for uid in parked if uid != mine]
                 if parked:
                     self.logger.info(
-                        f"ViViD RFID: tag {parked} parked on the shared reader for slot {slot}, "
-                        f"clearing the sibling before the read")
+                        f"ViViD RFID: tag {' and '.join(parked)} parked on the shared reader for "
+                        f"slot {slot}, clearing the sibling before the read")
                     self._retract_sibling(self._probe, gcmd=gcmd)
                     if self._probe.get("sib_lane") is None:
                         # Could not move it: exclude its UID for the whole read.
                         self._probe["baseline"] = parked
                         self._probe["blocked_sib"] = sib_name
         except Exception as e:
-            self.logger.warning(f"ViViD RFID: sibling pre-check failed: {e}")
-        try:
-            self._poll_timer = self.reactor.register_timer(
-                self._stage_poll, self.reactor.monotonic() + self.stage_poll_interval)
-        except Exception as e:
-            self.logger.warning(f"ViViD RFID: could not start stage poll: {e}")
-            self._restore_sibling(self._probe, gcmd=gcmd)
-            self._probe = None
+            log_fault(self.logger, f"ViViD RFID: sibling pre-check failed: {e}")
+        self._poll_timer = self.reactor.register_timer(
+            self._stage_poll, self.reactor.monotonic() + self.stage_poll_interval)
 
     def _stage_poll(self, eventtime: float) -> float:
         """
-        Reactor-timer tick during the load feed.
-
-        Runs a cheap UID detect; once a tag is in range, stops the feed so the
-        spool parks with the tag held there, then does the full read and confirm.
+        Reactor-timer tick during the load feed: a cheap UID detect. A tag in range stops
+        the feed, so the spool parks with the tag held there for _stage_feed_ended to read.
 
         :param eventtime: The reactor event time for this tick.
-        :return float: The next wake time, or NEVER once done/torn down.
+        :return float: The next wake time, or NEVER once the feed is stopped or the tag done.
         """
         p = self._probe
-        if (p is None
-            or p.get("done")):
+        if p is None:
             return self.reactor.NEVER
         try:
-            uid = self._detect_uid(p["slot"])
+            uid = self._detect_uid(p["slot"], p["baseline"])
         except Exception as e:
-            self.logger.warning(f"ViViD RFID: detect error on slot {p['slot']}: {e}")
+            log_fault(self.logger, f"ViViD RFID: detect error on slot {p['slot']}: {e}")
             uid = None
+        if self._probe is not p:
+            # The staging ended while the reader answered
+            return self.reactor.NEVER
         if not uid:
             return eventtime + self.stage_poll_interval
-        if uid == p.get("baseline"):
-            # The parked sibling tag that could not be moved: keep polling.
-            return eventtime + self.stage_poll_interval
 
-        # Any sibling was cleared up front, so this is this lane's tag. Abort the
-        # feed so the spool parks with the tag in range, then read in place.
-        self._abort_feed(p["lane"])
-        p["aborts"] = p.get("aborts", 0) + 1
-        tag = self._read_confirmed(p["slot"], p.get("baseline"))
-        if tag:
-            p["done"] = True
-            p["read_ok"] = True
-            self._apply_staged(p, tag, gcmd="callback")
-            return self.reactor.NEVER
-        if p["aborts"] >= self.stage_max_aborts:
-            p["done"] = True
-            self.logger.info(
-                f"ViViD RFID: gave up reading {p['lane']} after {p['aborts']} attempts")
+        # Any sibling was cleared up front, so this is this lane's tag. A feed that can't
+        # be stopped is read on the move.
+        p["stopped"] = self._abort_feed(p["lane"])
+        if (p["stopped"]
+            or self._read_staged(p, gcmd="callback")):
             return self.reactor.NEVER
         return eventtime + self.stage_poll_interval
 
-    def _detect_uid(self, slot: int) -> Optional[str]:
+    def _stage_feed_ended(self, lane: "AFCLane", gcmd: AFCGcmd) -> bool:
+        """
+        Read the tag in place when the reader stopped the feed for it.
+
+        :param lane: The AFC lane whose feed ended.
+        :param gcmd: Command context the load feed runs through.
+        :return bool: True when the reader stopped the feed, so the lane has to feed on.
+        """
+        p = self._probe
+        if (p is None
+            or not p["stopped"]):
+            return False
+        p["stopped"] = False
+        if not self._read_staged(p, gcmd=gcmd):
+            self.reactor.update_timer(self._poll_timer,
+                                      self.reactor.monotonic() + self.stage_poll_interval)
+        return True
+
+    def _read_staged(self, p: dict, gcmd: AFCGcmd) -> bool:
+        """
+        Read the tag in range and apply it to its lane.
+
+        :param p: The active probe state.
+        :param gcmd: Command context the spool assignment is run through.
+        :return bool: True once the tag is read or given up on.
+        """
+        p["attempts"] += 1
+        tag = self._read_confirmed(p["slot"], p["baseline"])
+        if tag:
+            p["read_ok"] = True
+            self._apply_staged(p, tag, gcmd=gcmd)
+            return True
+        if p["attempts"] < self.stage_max_aborts:
+            return False
+        self.logger.info(
+            f"ViViD RFID: gave up reading {p['lane']} after {p['attempts']} attempts")
+        return True
+
+    def _detect_uid(self, slot: int, baseline: Sequence[str] = ()) -> Optional[str]:
         """
         Fast tag presence check: activate only (REQA/anticoll/select), with the
-        sibling excluder applied so a halted neighbour tag does not count.
+        neighbor's tags halted so the one behind them can answer.
 
         :param slot: The physical slot to detect on.
+        :param baseline: Parked UIDs, hex, to halt.
         :return Optional[str]: The detected UID hex, or None.
         """
         reader = self._slot_reader.get(slot)
         if reader is None:
             return None
         mc = MifareClassic(Mfrc522(reader.link))
-        uid, _sak = mc.activate(is_excluded=self._sibling_excluder(slot))
+        uid, _sak = mc.activate(is_excluded=self._excluder_with(slot, baseline))
         return uid.hex() if uid is not None else None
 
-    def _read_confirmed(self, slot: int, baseline: Optional[str] = None) -> Optional[dict]:
+    def _read_confirmed(self, slot: int, baseline: Sequence[str] = ()) -> Optional[dict]:
         """
         Read the parked tag stage_confirm_reads times and require a consistent
-        decoded UID. ``baseline`` (an unmovable parked sibling) is halted.
+        decoded UID. ``baseline`` (parked with an unmovable sibling) is halted.
 
         :param slot: The physical slot to read.
-        :param baseline: A parked-sibling UID hex to halt, or None.
+        :param baseline: Parked UIDs, hex, to halt.
         :return Optional[dict]: The confirmed tag dict, or None.
         """
         tag = None
@@ -596,7 +553,7 @@ class AFC_Vivid_rfid(AFCUnitRFID):
             try:
                 t = self.read_slot(slot, extra_excluded=baseline)
             except Exception as e:
-                self.logger.warning(f"ViViD RFID: stage read error on slot {slot}: {e}")
+                log_fault(self.logger, f"ViViD RFID: stage read error on slot {slot}: {e}")
                 return None
             if (not t
                 or not t.get("filament")):
@@ -607,15 +564,13 @@ class AFC_Vivid_rfid(AFCUnitRFID):
             tag = t
         return tag
 
-    def _abort_feed(self, lane_name: str) -> None:
+    def _abort_feed(self, lane_name: str) -> bool:
         """
-        Stop the in-progress load feed by faking the load-sensor trigger.
-
-        Force-completes the endstop's MCU trsync so the homing move halts; the
-        real sensor is untriggered, so the unit re-issues the feed. Best-effort:
-        without the trsync the feed just runs to the real sensor.
+        Stop the in-progress load feed by triggering its endstop's MCU trsync, as the load
+        sensor would.
 
         :param lane_name: The AFC lane whose load feed to abort.
+        :return bool: True when the feed was told to stop.
         """
         lane = None
         if (self.afc is not None
@@ -623,7 +578,7 @@ class AFC_Vivid_rfid(AFCUnitRFID):
             lane = self.afc.lanes.get(lane_name)
         endstop_name = getattr(lane, "load_endstop_name", None) if lane else None
         if not endstop_name:
-            return
+            return False
         try:
             qe = self.printer.lookup_object("query_endstops", None)
             mcu_endstop = None
@@ -632,35 +587,40 @@ class AFC_Vivid_rfid(AFCUnitRFID):
                     mcu_endstop = es
                     break
             if mcu_endstop is None:
-                return
+                return False
             dispatch = getattr(mcu_endstop, "_dispatch", None)
             trsyncs = getattr(dispatch, "_trsyncs", None) if dispatch else None
             if not trsyncs:
-                return
+                return False
             trsync = trsyncs[0]
             trsync._trsync_trigger_cmd.send([trsync._oid, trsync.REASON_HOST_REQUEST])
         except Exception as e:
             self.logger.debug(f"ViViD RFID: fake-trigger of {endstop_name} not "
-                              f"available ({e}), feeding to the real sensor instead")
+                              f"available ({e}), feeding to the real sensor instead",
+                              traceback=traceback.format_exc())
+            return False
+        return True
 
     def _apply_staged(self, p: dict, tag: dict, gcmd: AFCGcmd) -> None:
         """
-        Cache and apply a staged read to its lane.
+        Apply a staged read to its lane.
 
         :param p: The active probe state.
         :param tag: The confirmed tag dict to apply.
         :param gcmd: Command context the spool assignment is run through.
         """
-        self._last[p["slot"]] = tag
         lane_obj = None
         if (self.afc is not None
             and hasattr(self.afc, "lanes")):
             lane_obj = self.afc.lanes.get(p["lane"])
         try:
             if lane_obj is not None:
-                self.apply_to_lane(lane_obj, tag, gcmd=gcmd)
+                # A feed without an insert, such as one after a restart, brings no new spool.
+                keep = (not lane_obj.prep_active
+                        or self._next_spool_stays(lane_obj, self.afc.spool.next_spool_id))
+                self.apply_to_lane(lane_obj, tag, gcmd=gcmd, keep=keep)
         except Exception as e:
-            self.logger.warning(f"ViViD RFID: applying {p['lane']} read failed: {e}")
+            log_fault(self.logger, f"ViViD RFID: applying {p['lane']} read failed: {e}")
 
     def _retract_sibling(self, p: dict, gcmd: AFCGcmd) -> None:
         """
@@ -723,34 +683,6 @@ class AFC_Vivid_rfid(AFCUnitRFID):
             self.logger.info(f"ViViD RFID: sibling {sib_lane_name} stopped early at "
                              f"{moved:.0f}mm, its load switch was about to release")
 
-    def _homing_available(self, lane: Any) -> bool:
-        """
-        Whether AFC's own homing moves can be used on this lane.
-
-        :param lane: the AFC lane
-        :return bool: True when move_to, the endstop and AFC's homing
-                      setting are all present
-        """
-        return (callable(getattr(lane, "move_to", None))
-                and getattr(lane, "load_es", None) is not None
-                and bool(getattr(self.afc, "homing_enabled", False)))
-
-    def _seated(self, lane: Any) -> bool:
-        """
-        Whether filament still covers the lane's LOAD switch.
-
-        Prefers the raw reading where the lane exposes one: the debounced
-        value can lag a switch that has just released, and this is used to
-        decide whether it is safe to keep retracting.
-
-        :param lane: the AFC lane
-        :return bool: True while the load switch reads filament
-        """
-        raw = getattr(lane, "raw_load_state", None)
-        if raw is not None:
-            return bool(raw)
-        return bool(getattr(lane, "load_state", False))
-
     def _restore_sibling(self, p: Optional[dict], gcmd: AFCGcmd) -> None:
         """
         Put the sibling back on the load switch it started from.
@@ -806,22 +738,18 @@ class AFC_Vivid_rfid(AFCUnitRFID):
                                   f"load switch after the read; its filament may have come "
                                   f"out of the lane. Re-seat it and check the spool.")
         except Exception as e:
-            self.logger.error(f"ViViD RFID: FAILED to restore sibling by {dist:.0f}mm: {e}")
+            self.logger.error(f"ViViD RFID: FAILED to restore sibling by {dist:.0f}mm: {e}",
+                              traceback=traceback.format_exc())
 
     def _afc_is_printing(self) -> bool:
         """
-        Best-effort 'are we printing' guard: never move a sibling mid-print.
+        Whether a print is running: a sibling is never moved mid-print.
 
         :return bool: True if the printer reports it is printing.
         """
-        try:
-            ps = self.printer.lookup_object("print_stats", None)
-            if ps is not None:
-                st = ps.get_status(self.reactor.monotonic())
-                return st.get("state") == "printing"
-        except Exception:
-            pass
-        return False
+        print_stats = self.printer.lookup_object("print_stats", None)
+        return (print_stats is not None
+                and print_stats.get_status(self.reactor.monotonic()).get("state") == "printing")
 
     def _sister_blocked_hint(self, active_name: Optional[str], sib_name: Optional[str]) -> None:
         """
@@ -855,25 +783,23 @@ class AFC_Vivid_rfid(AFCUnitRFID):
             self.logger.info(f"ViViD RFID: no tag decoded on {p.get('lane')} during staging")
             if p.get("blocked_sib"):
                 self._sister_blocked_hint(p.get("lane"), p.get("blocked_sib"))
-        self._restore_sibling(p, gcmd=gcmd)
         self._cancel_poll(gcmd=gcmd)
 
     def _cancel_poll(self, gcmd: AFCGcmd) -> None:
         """
-        Tear down the poll timer + probe state, restoring a still-retracted
-        sibling first so it's never left short (defensive for aborted reads).
+        Tear down the poll timer + probe state, then put back a still-retracted sibling
+        so it's never left short.
 
         :param gcmd: Command context the sibling restore is run through.
         """
-        self._restore_sibling(self._probe, gcmd=gcmd)
         if self._poll_timer is not None:
-            try:
-                self.reactor.unregister_timer(self._poll_timer)
-            except Exception:
-                pass
+            self.reactor.unregister_timer(self._poll_timer)
             self._poll_timer = None
-        self._probe = None
+        p, self._probe = self._probe, None
+        self._restore_sibling(p, gcmd=gcmd)
 
+    cmd_VIVID_RFID_READ_help = ("Read the ViViD RFID tag for a lane (LANE=) or slot (SLOT=) and "
+                                "apply it to the lane / Spoolman")
     def cmd_VIVID_RFID_READ(self, gcmd: GCodeCommand) -> None:
         """
         Read a ViViD RFID tag for a lane or slot and apply it to the lane/Spoolman.
@@ -919,7 +845,7 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         """
         Echo a decoded tag to the console using the shared U1-style scan format
         (header + indented Name/Brand/Material/Color/temp lines), so every RFID
-        surface reads the same. Colour is hex only ("#hex + #hex" for dual).
+        surface reads the same. Color is hex only ("#hex + #hex" for dual).
 
         :param gcmd: The gcode command to respond on.
         :param si: The AFC slot_info dict.
@@ -942,7 +868,6 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         }
 
 
-
 def attach(unit: Any, config: "ConfigWrapper") -> AFC_Vivid_rfid:
     """
     Turn RFID on for a ViViD whose section says ``rfid: True``: its ``rfid_`` options build
@@ -954,11 +879,10 @@ def attach(unit: Any, config: "ConfigWrapper") -> AFC_Vivid_rfid:
     :return AFC_Vivid_rfid: the unit's coordinator
     """
     hub = hub_for(config.get_printer(), "AFC_Vivid_rfid", "ViViD")
-    coordinator = AFC_Vivid_rfid(unit_reader_config(config, "AFC_Vivid_rfid"), commands=hub)
-    coordinator.unit = unit
-    coordinator._own_readers = [
+    readers = [
         AFC_Vivid_rfid_reader(PrefixedConfig(config, f"rfid_reader{idx}_",
-                                     f"AFC_Vivid_rfid {unit.name}_reader{idx}"))
+                                             f"AFC_Vivid_rfid {unit.name}_reader{idx}"))
         for idx in reader_indexes(config)]
+    coordinator = AFC_Vivid_rfid(unit_reader_config(config, "AFC_Vivid_rfid"), unit, readers, hub)
     hub.add(coordinator, unit)
     return coordinator

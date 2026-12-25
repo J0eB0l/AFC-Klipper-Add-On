@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 from afc_lib.rfid.core import (
     build_filament_name,
-    get_auto_spoolman_create, apply_filament_defaults,
+    get_auto_spoolman_create, log_fault, put_tag_on_lane,
     sync_rfid_to_spoolman, make_tag_record,
 )
 from afc_lib.rfid.write import register_reader
@@ -121,13 +121,15 @@ class AFC_U1_RFID:
                                    config.get('scanner_lanes', '').split(',')
                                    if s.strip()}
         self._scanner_lane_names: set = set()
-        # OpenRFID full-colour webhook: filament_detect only carries the primary
-        # colour, so a webhook POST to /printer/afc/u1_rfid supplies the full
+        # OpenRFID full-color webhook: filament_detect only carries the primary
+        # color, so a webhook POST to /printer/afc/u1_rfid supplies the full
         # list. The first webhook on a channel makes it authoritative there;
         # filament_detect still handles tag removal.
         self._webhook_channels_seen: set = set()
+        # The tag each channel's webhook sent last, with every color.
+        self._webhook_info: Dict[int, dict] = {}
         # webhook_grace: seconds to defer a filament_detect read of a new tag so
-        # the full-colour webhook can land first. Default 0; only set it (~1.0)
+        # the full-color webhook can land first. Default 0; only set it (~1.0)
         # with the OpenRFID webhook exporter configured, or it just delays scans.
         self._webhook_grace = config.getfloat('webhook_grace', 0.0, minval=0.0)
         self._pending_defer: Dict[int, list] = {}
@@ -136,7 +138,7 @@ class AFC_U1_RFID:
             webhooks = self.printer.lookup_object('webhooks')
             webhooks.register_endpoint('afc/u1_rfid', self._handle_webhook_scan)
         except Exception as e:
-            self.logger.warning(f"AFC_U1_rfid: failed to register webhook endpoint: {e}")
+            log_fault(self.logger, f"AFC_U1_rfid: failed to register webhook endpoint: {e}")
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
 
     def _handle_ready(self) -> None:
@@ -417,6 +419,8 @@ class AFC_U1_RFID:
                     time.sleep(_WRITE_POLL_STEP)
                     continue
                 uid = result.get("uid")
+                # The daemon does not send a tag again whose UID it knows, new content or not.
+                self._webhook_info.pop(channel, None)
                 if result.get("ok"):
                     return uid, None
                 return uid, result.get("error", "the write failed")
@@ -472,7 +476,7 @@ class AFC_U1_RFID:
                                  "register_cb_2_update_filament_info")
                 return
             except Exception as e:
-                self.logger.warning(f"U1 RFID: failed to register info callback: {e}")
+                log_fault(self.logger, f"U1 RFID: failed to register info callback: {e}")
         cb_list = getattr(fd, '_notify_data_update_cb', None)
         if isinstance(cb_list, list):
             if self._on_filament_info_update not in cb_list:
@@ -499,13 +503,15 @@ class AFC_U1_RFID:
                 try:
                     self._check_channel(lane_name, channel, info=info, gcmd="callback")
                 except Exception as e:
-                    self.logger.warning(f"U1 RFID: _on_filament_info_update error ch{channel}: {e}")
+                    log_fault(self.logger,
+                              f"U1 RFID: _on_filament_info_update error ch{channel}: {e}")
             return
         for lane_name, channel in self._lane_channel_map.items():
             try:
                 self._check_channel(lane_name, channel, gcmd="callback")
             except Exception as e:
-                self.logger.warning(f"U1 RFID: _on_filament_info_update error {lane_name}: {e}")
+                log_fault(self.logger,
+                          f"U1 RFID: _on_filament_info_update error {lane_name}: {e}")
 
     def stop(self) -> None:
         """
@@ -532,7 +538,7 @@ class AFC_U1_RFID:
             self.afc.run_script(f"FILAMENT_DT_UPDATE CHANNEL={channel}", gcmd)
             return True
         except Exception as e:
-            self.logger.warning(f"U1 RFID: FILAMENT_DT_UPDATE failed ch{channel}: {e}")
+            log_fault(self.logger, f"U1 RFID: FILAMENT_DT_UPDATE failed ch{channel}: {e}")
         if hasattr(fd, 'update_filament_info'):
             try:
                 fd.update_filament_info(channel)
@@ -566,9 +572,9 @@ class AFC_U1_RFID:
 
         for ch in self._scanner_channels:
             if not self._trigger_channel_update(ch, "callback"):
-                self._consecutive_failures[ch] = \
-                    self._consecutive_failures.get(ch, 0) + 1
-                if self._consecutive_failures[ch] == _MAX_CONSECUTIVE_FAILURES:
+                failures = self._consecutive_failures.get(ch, 0) + 1
+                self._consecutive_failures[ch] = failures
+                if failures == _MAX_CONSECUTIVE_FAILURES:
                     self.logger.error(f"U1 RFID: ch{ch} failed {_MAX_CONSECUTIVE_FAILURES} "
                                       f"times consecutively, backing off")
                     self._backed_off = True
@@ -581,13 +587,13 @@ class AFC_U1_RFID:
             try:
                 self._check_channel(None, ch, gcmd="callback")
             except Exception as e:
-                self.logger.warning(f"U1 RFID: poll error on scanner ch{ch}: {e}")
+                log_fault(self.logger, f"U1 RFID: poll error on scanner ch{ch}: {e}")
 
         for lane_name, channel in self._lane_channel_map.items():
             try:
                 self._check_channel(lane_name, channel, gcmd="callback")
             except Exception as e:
-                self.logger.warning(f"U1 RFID: poll error on {lane_name} ch{channel}: {e}")
+                log_fault(self.logger, f"U1 RFID: poll error on {lane_name} ch{channel}: {e}")
 
         if self._backed_off:
             self._backoff_cycles += 1
@@ -614,7 +620,7 @@ class AFC_U1_RFID:
 
     def _send_lane_data(self, lane: Any) -> None:
         """
-        Push lane data to moonraker, guarded.
+        Push lane data to moonraker.
 
         AFCLane.send_lane_data() assumes moonraker is connected, which it may
         not be yet after klippy:ready, so skip the push until it is up; the data
@@ -622,21 +628,16 @@ class AFC_U1_RFID:
 
         :param lane: the AFC lane whose data to push to moonraker.
         """
-        if getattr(self.afc, 'moonraker', None) is None:
-            return
-        try:
+        if getattr(self.afc, 'moonraker', None) is not None:
             lane.send_lane_data()
-        except Exception as e:
-            self.logger.debug(f"U1 RFID: send_lane_data skipped for "
-                              f"{getattr(lane, 'name', '?')}: {e}")
 
     def _handle_webhook_scan(self, web_request: Any) -> None:
         """
         Receive a full tag read pushed by the OpenRFID daemon.
 
-        The daemon's GenericFilament carries the complete colour list, which
+        The daemon's GenericFilament carries the complete color list, which
         filament_detect drops. Re-pack it into the info schema _map_to_slot_info
-        expects (COLOR_NUMS = colour count, RGB_n = each ARGB colour) and run it
+        expects (COLOR_NUMS = color count, RGB_n = each ARGB color) and run it
         through the normal scan path as the authoritative source.
 
         Expected JSON body (see the [webhook_exporter] config block):
@@ -653,10 +654,7 @@ class AFC_U1_RFID:
         :param web_request: Klipper webhook request carrying the JSON body
             described above (read via its get_int/get accessors).
         """
-        try:
-            channel = web_request.get_int('channel')
-        except Exception:
-            return
+        channel = web_request.get_int('channel')
         if channel not in self._channel_to_lane:
             return
         colors = web_request.get('colors', [])
@@ -691,25 +689,38 @@ class AFC_U1_RFID:
         # _last_uid so the UID dedup still suppresses a duplicate of this tag.
         if channel not in self._webhook_channels_seen:
             self._webhook_channels_seen.add(channel)
+        self._webhook_info[channel] = info
         lane_name = self._channel_to_lane.get(channel)
         try:
             self._check_channel(lane_name, channel, info=info, source='webhook', gcmd="callback")
         except Exception as e:
-            self.logger.warning(f"U1 RFID: webhook scan error ch{channel}: {e}")
+            log_fault(self.logger, f"U1 RFID: webhook scan error ch{channel}: {e}")
+
+    @staticmethod
+    def _holds_filament(info: dict) -> bool:
+        """
+        Whether a read gave the tag's filament, not only its UID.
+
+        :param info: Raw RFID info dict from filament_detect or the webhook.
+        :return bool: True when the tag names a material.
+        """
+        main_type = info.get("MAIN_TYPE") or ""
+        return main_type.upper() not in ("", "NONE")
 
     def _check_channel(self, lane_name: Optional[str], channel: int, info: Optional[dict] = None,
                        source: str = 'poll', *, gcmd: AFCGcmd) -> None:
         """
         Check a single channel for new or changed RFID data.
 
-        For scanner lanes the spool is assigned directly to the lane
-        (bypassing the ``next_spool_id`` staging mechanism) so that Spoolman
-        flow K sync triggers immediately on scan.
+        A scanner's tag stages the spool for the next load, any other tag goes
+        on the lane.
 
         :param lane_name: AFC lane name mapped to this RFID channel.
         :param channel: U1 filament_detect channel index.
         :param info: Pre-fetched RFID info dict, or *None* to read live.
-        :param source: 'poll'/'push' (filament_detect) or 'webhook'.
+        :param source: 'poll' for filament_detect's data, 'poll-final' once
+            webhook_grace is over, 'webhook', or 'force' when a command asked
+            for the read, which a loaded lane takes too.
         :param gcmd: command context a spool assignment is run through.
         """
         if info is None:
@@ -718,9 +729,17 @@ class AFC_U1_RFID:
             info = self._get_channel_info(channel)
         scanner_only = channel in self._cfg_scanner_channels
         lane = None if scanner_only else self._lane_objects.get(lane_name)
-        is_scanner = scanner_only or (lane is not None and lane.name in self._scanner_lane_names)
+        is_scanner = (scanner_only
+                      or (lane is not None
+                          and lane.name in self._scanner_lane_names))
 
         if info is None:
+            return
+
+        # PREP restores the lanes' spools and finds out which lanes are loaded.
+        if (not is_scanner
+            and source == 'poll'
+            and not self.afc.prep_done):
             return
 
         card_uid = info.get("CARD_UID")
@@ -737,19 +756,19 @@ class AFC_U1_RFID:
                 # re-fire; a different uid still triggers.
             return
 
-        # Once a webhook has been seen on this channel, ignore the colour-lossy
+        # Once a webhook has been seen on this channel, ignore the color-lossy
         # filament_detect read (removal above still runs).
-        if (source != 'webhook'
+        if (source not in ('webhook', 'force')
             and channel in self._webhook_channels_seen):
             return
 
         if card_uid == self._last_uid.get(channel):
             return
 
-        # A webhook acts immediately; a filament_detect read needs N matching reads.
+        # A webhook or a commanded read acts immediately; any other read needs N matching reads.
         if (is_scanner
             and self._scanner_confirm_reads > 1
-            and source != 'webhook'):
+            and source not in ('webhook', 'force')):
             pending, count = self._pending_confirm.get(channel, (None, 0))
             count = count + 1 if card_uid == pending else 1
             self._pending_confirm[channel] = (card_uid, count)
@@ -765,6 +784,7 @@ class AFC_U1_RFID:
             return
 
         if (not is_scanner
+            and source != 'force'
             and getattr(lane, "status", "") in self._LOCKED_STATES):
             return
 
@@ -785,9 +805,7 @@ class AFC_U1_RFID:
 
         self.logger.debug(f"U1 RFID: ch{channel} raw tag info: {info}")
 
-        main_type = info.get("MAIN_TYPE", "")
-        if (not main_type
-            or main_type.upper() == "NONE"):
+        if not self._holds_filament(info):
             return
 
         slot_info = self._map_to_slot_info(info)
@@ -811,38 +829,41 @@ class AFC_U1_RFID:
             allow_create = (self._scanner_auto_create if scanner_only
                             else get_auto_spoolman_create(
                                 lane, self._lane_auto_create))
+            spool: Dict[str, Any] = {}
+
             # reactor=: the Spoolman round trips go off the reactor onto
-            # moonraker's writer thread. on_done=: the notification reads
-            # lane.spool_id, which is no longer set by the time this returns.
+            # moonraker's writer thread, and the notification follows them.
             def self_notify() -> None:
                 """
                 Notify the scan once the Spoolman sync has landed.
                 """
                 self._notify_scan(brand, material, color, slot_info,
-                                  lane_name=(lane_name or f"scanner-ch{channel}"), is_scanner=True)
+                                  lane_name=(lane_name or f"scanner-ch{channel}"), is_scanner=True,
+                                  spool_id=spool.get("id"))
             sync_rfid_to_spoolman(self.afc, lane, slot_info, self.logger, "U1 RFID",
                                   allow_create=allow_create, set_next=True, reactor=self.reactor,
-                                  on_done=self_notify, gcmd=gcmd)
+                                  on_done=self_notify, spool_out=spool,
+                                  create_option=("u1_scanner_auto_create" if scanner_only
+                                                 else "auto_spoolman_create"), gcmd=gcmd)
             return
 
         self.logger.info(f"U1 RFID: tag detected on {lane_name}: {tag_desc}")
-        if getattr(lane, "spool_id", None) not in (None, "", 0):
-            self.afc.spool.set_spoolID(lane, "", gcmd=gcmd)
-        apply_filament_defaults(lane, slot_info)
         allow_create = get_auto_spoolman_create(lane, self._lane_auto_create)
-        def _after_sync() -> None:
+        def _after_sync(matched: bool) -> None:
             """
             Notify and push lane data once the lane carries the spool (reactor).
-            """
-            self._notify_scan(brand, material, color, slot_info, lane_name=lane_name)
-            self._send_lane_data(lane)
 
-        sync_rfid_to_spoolman(self.afc, lane, slot_info, self.logger, "U1 RFID",
-                              allow_create=allow_create, reactor=self.reactor, on_done=_after_sync,
-                              gcmd=gcmd)
-        self.afc.save_vars()
-        if getattr(lane, 'tool_loaded', False):
-            self.printer.send_event("afc:tool_loaded", lane)
+            :param matched: the lane holds the tag's Spoolman spool
+            """
+            self._notify_scan(brand, material, color, slot_info, lane_name=lane_name,
+                              matched=matched)
+            self._send_lane_data(lane)
+            # Flow K goes by the spool, so the toolhead learns of the new one only now.
+            if getattr(lane, 'tool_loaded', False):
+                self.printer.send_event("afc:tool_loaded", lane)
+
+        put_tag_on_lane(self.afc, lane, slot_info, self.logger, "U1 RFID", self.reactor,
+                        _after_sync, allow_create=allow_create, gcmd=gcmd)
 
     def _grace_expired(self, lane_name: Optional[str], channel: int, card_uid: Any, *,
                        gcmd: AFCGcmd) -> None:
@@ -864,7 +885,7 @@ class AFC_U1_RFID:
         try:
             self._check_channel(lane_name, channel, source='poll-final', gcmd=gcmd)
         except Exception as e:
-            self.logger.warning(f"U1 RFID: deferred read error ch{channel}: {e}")
+            log_fault(self.logger, f"U1 RFID: deferred read error ch{channel}: {e}")
 
     def _clear_lane(self, lane: Any, lane_name: str, *, gcmd: AFCGcmd) -> None:
         """
@@ -874,13 +895,7 @@ class AFC_U1_RFID:
         :param lane_name: Name of the lane being cleared.
         :param gcmd: command context the spool clear is run through.
         """
-        lane.material = ""
-        lane.color = ""
-        if getattr(lane, "spool_id", None) not in (None, "", 0):
-            try:
-                self.afc.spool.set_spoolID(lane, "", gcmd=gcmd)
-            except Exception as e:
-                self.logger.warning(f"U1 RFID: failed to clear spool_id on {lane_name}: {e}")
+        self.afc.spool.set_spoolID(lane, "", gcmd=gcmd)
         self._send_lane_data(lane)
         self.afc.save_vars()
 
@@ -930,20 +945,22 @@ class AFC_U1_RFID:
 
     def _tag_color_count(self, info: dict) -> Optional[int]:
         """
-        Return the tag's declared colour count, or None if not present.
+        Return the tag's declared color count, or None if not present.
 
         The U1's filament_detect schema isn't fully known here, so match any
-        key that means "colour count" (contains COLOR/COLOUR and COUNT/NUM/NUMS)
+        key that means "color count" (contains COLOR/COLOUR and COUNT/NUM/NUMS)
         rather than hard-coding one name. The OpenRFID Bambu processor decodes
         this as "Color Count", so the forwarded info dict should expose it.
 
         :param info: raw RFID info dict from filament_detect / the webhook.
-        :return Optional[int]: the declared colour count (>= 1), or None.
+        :return Optional[int]: the declared color count (>= 1), or None.
         """
         for k, v in info.items():
             ku = str(k).upper()
-            if (("COLOR" in ku or "COLOUR" in ku)
-                and ("COUNT" in ku or "NUM" in ku)):
+            if (("COLOR" in ku
+                 or "COLOUR" in ku)
+                and ("COUNT" in ku
+                     or "NUM" in ku)):
                 try:
                     n = int(v)
                 except (ValueError, TypeError):
@@ -973,7 +990,7 @@ class AFC_U1_RFID:
                 continue
             ordered.append((raw_int, f"{raw_int & 0xFFFFFF:06x}"))
 
-        # Prefer the tag's own colour count; without it, drop the U1's unused-
+        # Prefer the tag's own color count; without it, drop the U1's unused-
         # slot white sentinel (0xFFFFFFFF) on secondary slots.
         color_count = self._tag_color_count(info)
         multi_color = []
@@ -992,13 +1009,14 @@ class AFC_U1_RFID:
                     multi_color.append(hx)
             _src = "no tag count field; white-sentinel heuristic"
         color_hex = multi_color[0] if multi_color else ""
-        self.logger.debug(f"U1 RFID: parsed {len(multi_color)} colour(s) {multi_color} "
+        self.logger.debug(f"U1 RFID: parsed {len(multi_color)} color(s) {multi_color} "
                           f"from RGB slots {[hx for _, hx in ordered]} ({_src})")
         ext_max = info.get("HOTEND_MAX_TEMP")
         ext_min = info.get("HOTEND_MIN_TEMP")
         bed_max = info.get("BED_TEMP")
         sku_raw = info.get("SKU", "")
-        sku = "" if (not sku_raw or sku_raw == 0) else str(sku_raw)
+        sku = "" if (not sku_raw
+                     or sku_raw == 0) else str(sku_raw)
         vendor = info.get("VENDOR", "")
         if vendor.upper() == "NONE":
             vendor = ""
@@ -1054,7 +1072,7 @@ class AFC_U1_RFID:
         (OpenRFID webhook); treats epoch/1970 as 'unset'.
 
         :param raw: the tag's raw manufacturing-date value (str/int/None).
-        :return Optional[str]: a normalised 'YYYY-MM-DD' string, or None.
+        :return Optional[str]: a normalized 'YYYY-MM-DD' string, or None.
         """
         if not raw:
             return None
@@ -1090,7 +1108,8 @@ class AFC_U1_RFID:
         return s or None
 
     def _notify_scan(self, brand: str, material: str, color: str, slot_info: dict,
-                     lane_name: str = "", is_scanner: bool = False) -> None:
+                     lane_name: str = "", is_scanner: bool = False, matched: bool = False,
+                     spool_id: Optional[int] = None) -> None:
         """
         Send a user-visible notification when RFID reads a spool.
 
@@ -1103,20 +1122,22 @@ class AFC_U1_RFID:
         :param slot_info: Full slot info dict from RFID tag.
         :param lane_name: Lane name; empty string if unknown.
         :param is_scanner: True when this is a scanner lane's read.
+        :param matched: True when the lane holds the tag's Spoolman spool, so
+            its values are shown.
+        :param spool_id: The Spoolman spool a scanner staged, or None.
         """
         try:
-            # Colour is shown as hex only.
+            # Color is shown as hex only.
             name = build_filament_name(brand, material, slot_info.get("sub_type", ""))
             ext = slot_info.get("extruder_temp")
             bed = slot_info.get("bed_temp")
             raw = self.logger.raw
-            lane = self._lane_objects.get(lane_name) if lane_name else None
-            spool_id = getattr(lane, "spool_id", None) if lane else None
+            lane = self._lane_objects.get(lane_name) if matched else None
 
             # Enrich from the lane, which set_spoolID has just populated from a
             # fresh Spoolman fetch (on_done guarantees it has landed).
-            if (spool_id is not None
-                and lane is not None):
+            if lane is not None:
+                spool_id = lane.spool_id
                 name = getattr(lane, "filament_name", "") or name
                 brand = getattr(lane, "spool_vendor", "") or brand
                 material = getattr(lane, "material", "") or material
@@ -1194,12 +1215,13 @@ class AFC_U1_RFID:
                     em.raise_exception_async(id=529, index=channel, code=99, message=msg,
                                              oneshot=1, level=1)
         except Exception as e:
-            self.logger.warning(f"U1 RFID: notification error: {e}")
+            log_fault(self.logger, f"U1 RFID: notification error: {e}")
 
     def force_read(self, lane_name: str,
                    gcmd: AFCGcmd) -> None:
         """
-        Force an RFID re-read for a specific lane.
+        Force an RFID re-read for a specific lane, and apply the tag even
+        when the lane is loaded.
 
         :param lane_name: Name of the lane to re-read.
         :param gcmd: command context the re-read runs through.
@@ -1211,15 +1233,41 @@ class AFC_U1_RFID:
         if not self._trigger_channel_update(channel, gcmd):
             self.logger.warning(f"U1 RFID: force_read failed to trigger update for {lane_name}")
             return
+        info = self._await_tag(channel)
+        if info is None:
+            self.logger.info(f"U1 RFID: no tag found on {lane_name}. Turn its spool a little and "
+                             f"scan again.")
+            return
+        uid = self._fmt_uid(info["CARD_UID"])
+        pushed = self._webhook_info.get(channel)
+        if (pushed is not None
+            and self._fmt_uid(pushed.get("CARD_UID")) == uid):
+            # The webhook's record of the same tag has every color.
+            info = pushed
+        if not self._holds_filament(info):
+            self.logger.info(f"U1 RFID: the tag on {lane_name}, UID {uid}, holds no filament "
+                             f"data, so the lane was left as it is.")
+            return
+        try:
+            self._check_channel(lane_name, channel, info=info, source='force', gcmd=gcmd)
+        except Exception as e:
+            log_fault(self.logger, f"U1 RFID: scan of {lane_name} failed: {e}")
+
+    def _await_tag(self, channel: int) -> Optional[dict]:
+        """
+        Wait for a triggered read to give a tag.
+
+        :param channel: U1 filament_detect channel index.
+        :return Optional[dict]: the tag's RFID info, or None when no tag answered.
+        """
         deadline = self.reactor.monotonic() + _FORCE_READ_TIMEOUT
         while self.reactor.monotonic() < deadline:
             info = self._get_channel_info(channel)
             if (info is not None
                 and info.get("CARD_UID")):
-                self._check_channel(lane_name, channel, info=info, gcmd=gcmd)
-                return
+                return info
             self.reactor.pause(self.reactor.monotonic() + _FORCE_READ_POLL_STEP)
-        self._check_channel(lane_name, channel, gcmd=gcmd)
+        return None
 
     def scan_command(self, lane: Any) -> Optional[Tuple[Callable[[AFCGcmd], None], bool]]:
         """

@@ -13,15 +13,34 @@ import re
 import socket
 import threading
 import time
+import traceback
 from contextlib import contextmanager
-from typing import (Any, Callable, Dict, Iterator, List, Optional, Tuple, Union, TYPE_CHECKING)
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union,
+                    TYPE_CHECKING)
 from urllib.request import Request
 from urllib.parse import urljoin, quote
 
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
-    from klippy import Printer
     from extras.AFC_lane import AFCLane
+
+
+def log_fault(logger: Any, message: str) -> None:
+    """
+    Log an error the caller goes on after: a warning, and the same line with its traceback in
+    AFC.log. Called in the except block.
+
+    :param logger: AFC's logger, or a _DeferredLog off the reactor
+    :param message: the line
+    """
+    logger.warning(message)
+    logger.debug(message, traceback=traceback.format_exc())
+
+
+class SpoolmanLookupError(Exception):
+    """
+    Spoolman did not answer a lookup, which says nothing about what it holds.
+    """
 
 
 class SpoolmanClient:
@@ -39,11 +58,10 @@ class SpoolmanClient:
         self._mr = moonraker
         self.host = moonraker.host
         self.logger = moonraker.logger
-        self._fields_ensured = False
-        self._filament_fields_ensured = False
-        self._flow_k_field_ensured = False
-        self._drying_fields_ensured = False
-        self._tray_uid_field_ensured = False
+        # Extra fields Spoolman is known to have, as (kind, key).
+        self._known_fields: Set[Tuple[str, str]] = set()
+        # Spools scanned for the next load, so only the newest scan sets it.
+        self.next_spool_scans = 0
         # Whether this Spoolman links tags natively (0.27+).
         self.native_tags: Optional[bool] = None
         # Whether this Spoolman can search its SpoolmanDB copy (0.26+).
@@ -85,8 +103,8 @@ class SpoolmanClient:
         """
         Spoolman API call via moonraker's proxy endpoint.
 
-        :param method: HTTP method (e.g.
-        :param path: Spoolman API path (e.g.
+        :param method: HTTP method, such as GET
+        :param path: Spoolman API path, such as /v1/spool
         :param body: Optional request body; a JSON string is decoded to an object so moonraker's
         proxy sets the JSON Content-Type
         :param print_error: Whether to log on a failed request
@@ -120,10 +138,7 @@ class SpoolmanClient:
         :return bool: True when Spoolman answered
         """
         self._version_asked_at = time.monotonic()
-        try:
-            info = self._spoolman_proxy("GET", "/v1/info", print_error=False)
-        except Exception:
-            return False
+        info = self._spoolman_proxy("GET", "/v1/info", print_error=False)
         if info is None:
             return False
         self._learn_native_from_info(info)
@@ -172,21 +187,34 @@ class SpoolmanClient:
                 self.reachable()
         return bool(self.native_tags)
 
+    def _lookup(self, path: str, what: str) -> list:
+        """
+        Ask Spoolman for a list, raising SpoolmanLookupError when it does not answer with one.
+
+        :param path: Spoolman API path of the list
+        :param what: what is asked for, to name in the error
+        :return list: the records, empty when none match
+        """
+        resp = self._spoolman_proxy("GET", path, print_error=False)
+        if not isinstance(resp, list):
+            error_str = f"Spoolman did not send its {what}"
+            raise SpoolmanLookupError(error_str)
+        return resp
+
     def search_spools(self, filament_id: Optional[int] = None) -> list:
         """
-        Search Spoolman spools, optionally filtered by filament id.
+        Search Spoolman spools, optionally filtered by filament id. Raises SpoolmanLookupError
+        when Spoolman does not answer.
 
         :param filament_id: Filament id to filter spools by; all spools if None
-        :return list: Matching spool dicts (empty list if none/error)
+        :return list: Matching spool dicts, empty when none match
         """
         parts = []
         if filament_id is not None:
             parts.append(f"filament.id={filament_id}")
         query = "&".join(parts)
         path = f"/v1/spool?{query}" if query else "/v1/spool"
-        resp = self._spoolman_proxy("GET", path, print_error=False)
-        if not isinstance(resp, list):
-            return []
+        resp = self._lookup(path, "spool list")
         self._learn_native_tags(resp[0] if resp else None)
         return resp
 
@@ -229,35 +257,33 @@ class SpoolmanClient:
 
     def spools_by_tag(self, uid: Any, archived: bool = False) -> list:
         """
-        Find the spools Spoolman has this tag linked to, by its indexed lookup.
+        Find the spools Spoolman has this tag linked to, by its indexed lookup. Raises
+        SpoolmanLookupError when Spoolman does not answer.
 
         :param uid: tag UID, any separators or case
         :param archived: also find an archived spool holding it (Spoolman hides those by default)
-        :return list: the spool dicts holding the tag (empty if none or error)
+        :return list: the spool dicts holding the tag, empty when none does
         """
         norm = _norm_uid(uid)
-        if not norm:
+        # A UID Spoolman does not take is linked to nothing.
+        if not _spoolman_uid_ok(norm):
             return []
         path = f"/v1/spool?tag={norm}" + ("&allow_archived=true" if archived else "")
-        resp = self._spoolman_proxy("GET", path, print_error=False)
-        if not isinstance(resp, list):
-            return []
-        return [s for s in resp if norm in _spool_tag_uids(s)]
+        return [s for s in self._lookup(path, "spool list") if norm in _spool_tag_uids(s)]
 
     def filaments_by_tag(self, uid: Any) -> list:
         """
-        Find the filaments Spoolman has this tag linked to.
+        Find the filaments Spoolman has this tag linked to. Raises SpoolmanLookupError when
+        Spoolman does not answer.
 
         :param uid: tag UID, any separators or case
-        :return list: the filament dicts holding the tag (empty if none or error)
+        :return list: the filament dicts holding the tag, empty when none does
         """
         norm = _norm_uid(uid)
-        if not norm:
+        if not _spoolman_uid_ok(norm):
             return []
-        resp = self._spoolman_proxy("GET", f"/v1/filament?tag={norm}", print_error=False)
-        if not isinstance(resp, list):
-            return []
-        return [f for f in resp if norm in _spool_tag_uids(f)]
+        return [f for f in self._lookup(f"/v1/filament?tag={norm}", "filament list")
+                if norm in _spool_tag_uids(f)]
 
     def tag_holder_record(self, uid: Any) -> Optional[Tuple[str, dict]]:
         """
@@ -275,19 +301,6 @@ class SpoolmanClient:
             return "filament", filaments[0]
         return None
 
-    def tag_holder(self, uid: Any) -> Optional[Tuple[str, Any]]:
-        """
-        Say which spool (archived ones included) or filament a tag is linked to, if any.
-
-        :param uid: tag UID, any separators or case
-        :return Optional[Tuple[str, Any]]: ("spool", id) or ("filament", id), None when the tag is
-        free
-        """
-        holder = self.tag_holder_record(uid)
-        if holder is None:
-            return None
-        return holder[0], holder[1].get("id")
-
     def link_spool_tag(self, spool_id: Any, uid: Any,
                        tag_format: Optional[str] = None) -> Optional[dict]:
         """
@@ -295,7 +308,7 @@ class SpoolmanClient:
 
         :param spool_id: Spoolman spool id
         :param uid: tag UID, any separators or case
-        :param tag_format: kind of tag, e.g.
+        :param tag_format: kind of tag, such as bambu
         :return Optional[dict]: the tag record, or None on failure
         """
         body: Dict[str, Any] = {"uid": _norm_uid(uid)}
@@ -335,7 +348,7 @@ class SpoolmanClient:
         :param spool_id: Spoolman spool id
         :param spool: that spool's record, to skip a tag it already carries
         :param uid: tag UID, any separators or case
-        :param tag_format: kind of tag, e.g.
+        :param tag_format: kind of tag, such as bambu
         :return bool: True when this call linked the tag
         """
         norm = _norm_uid(uid)
@@ -344,7 +357,11 @@ class SpoolmanClient:
             or norm in _spool_tag_uids(spool or {})
             or not self.has_native_tags()):
             return False
-        holder = self.tag_holder_record(norm)
+        try:
+            holder = self.tag_holder_record(norm)
+        except SpoolmanLookupError:
+            # Spoolman itself refuses a tag something else holds, so the link is safe to try.
+            holder = None
         if holder is not None:
             kind, record = holder
             hid = record.get("id")
@@ -377,10 +394,10 @@ class SpoolmanClient:
         """
         Tell Spoolman a reader read this tag, for its paired browsers.
 
-        :param reader_id: stable reader id, e.g.
+        :param reader_id: stable reader id, such as afc-voron-lane1
         :param uid: tag UID, any separators or case
         :param name: reader name the Spoolman UI shows
-        :param tag_format: kind of tag, e.g.
+        :param tag_format: kind of tag, such as bambu
         :param now: monotonic time, for tests
         :return Optional[dict]: Spoolman's answer, or None when not sent or failed
         """
@@ -415,14 +432,14 @@ class SpoolmanClient:
 
     def get_or_create_vendor(self, name: str) -> Optional[dict]:
         """
-        Return an existing Spoolman vendor by name, creating it if absent.
+        Return an existing Spoolman vendor by name, creating it if absent. Raises
+        SpoolmanLookupError when Spoolman does not answer the lookup.
 
         :param name: Vendor name to look up or create
         :return dict: The matched or newly created vendor dict
         """
-        resp = self._spoolman_proxy("GET", f"/v1/vendor?name={quote(str(name))}", print_error=False)
-        if (isinstance(resp, list)
-            and resp):
+        resp = self._lookup(f"/v1/vendor?name={quote(str(name))}", "vendor list")
+        if resp:
             for v in resp:
                 if v.get("name", "").strip().lower() == name.strip().lower():
                     return v
@@ -433,14 +450,15 @@ class SpoolmanClient:
                       color_hex: Optional[str] = None,
                       multi_color_hexes: Optional[Any] = None) -> Optional[dict]:
         """
-        Return an existing filament of this vendor, name, material and colour, so a new spool of a
-        product and colour Spoolman knows joins it instead of adding a copy.
+        Return an existing filament of this vendor, name, material and color, so a new spool of a
+        product and color Spoolman knows joins it instead of adding a copy. Raises
+        SpoolmanLookupError when Spoolman does not answer.
 
         :param vendor_id: Spoolman vendor id; None finds nothing
         :param name: filament name, matched without case
         :param material: material, matched without case when given
-        :param color_hex: single colour hex
-        :param multi_color_hexes: list/tuple or comma string of colour hexes
+        :param color_hex: single color hex
+        :param multi_color_hexes: list/tuple or comma string of color hexes
         :return Optional[dict]: the filament, or None when none matches
         """
         if (vendor_id is None
@@ -449,9 +467,7 @@ class SpoolmanClient:
         path = f"/v1/filament?vendor.id={vendor_id}&name={quote(name)}"
         if material:
             path += f"&material={quote(material)}"
-        resp = self._spoolman_proxy("GET", path, print_error=False)
-        if not isinstance(resp, list):
-            return None
+        resp = self._lookup(path, "filament list")
 
         def hexes(*values: Any) -> List[str]:
             """
@@ -480,7 +496,8 @@ class SpoolmanClient:
         want = hexes(multi_color_hexes) or hexes(color_hex)
         for f in resp:
             if (not same(f.get("name"), name)
-                or (material and not same(f.get("material"), material))):
+                or (material
+                    and not same(f.get("material"), material))):
                 continue
             have = hexes(f.get("multi_color_hexes")) or hexes(f.get("color_hex"))
             if (want
@@ -494,7 +511,7 @@ class SpoolmanClient:
                         settings_extruder_temp: Optional[float] = None,
                         settings_bed_temp: Optional[float] = None, weight: Optional[float] = None,
                         spool_weight: Optional[float] = None, article_number: Optional[str] = None,
-                        multi_color_hexes: Optional[Any] = None,
+                        multi_color_hexes: Optional[List[str]] = None,
                         multi_color_direction: Optional[str] = None) -> Optional[dict]:
         """
         Create a Spoolman filament from the given fields.
@@ -504,15 +521,14 @@ class SpoolmanClient:
         :param material: Material string
         :param density: Material density (g/cm^3)
         :param diameter: Filament diameter (mm)
-        :param color_hex: Single colour hex (leading '#' stripped)
+        :param color_hex: Single color hex (leading '#' stripped)
         :param settings_extruder_temp: Recommended extruder temperature
         :param settings_bed_temp: Recommended bed temperature
         :param weight: Net filament weight (g)
         :param spool_weight: Empty spool tare weight (g)
         :param article_number: Filament article number / SKU
-        :param multi_color_hexes: List/tuple or comma string of colour hexes for a multi-colour
-        spool
-        :param multi_color_direction: Multi-colour direction (default 'coaxial')
+        :param multi_color_hexes: The color hexes of a multi-color spool
+        :param multi_color_direction: Multi-color direction (default 'coaxial')
         :return dict: The created filament dict, or None on failure
         """
         data = {"name": name}
@@ -524,10 +540,7 @@ class SpoolmanClient:
         # Spoolman accepts only one of color_hex / multi_color_hexes.
         if multi_color_hexes:
             data.pop("color_hex", None)
-            data["multi_color_hexes"] = ",".join(
-                c.lstrip("#") for c in multi_color_hexes) \
-                if isinstance(multi_color_hexes, (list, tuple)) \
-                else multi_color_hexes
+            data["multi_color_hexes"] = ",".join(c.lstrip("#") for c in multi_color_hexes)
             data["multi_color_direction"] = multi_color_direction or "coaxial"
         if settings_extruder_temp is not None:
             data["settings_extruder_temp"] = settings_extruder_temp
@@ -568,59 +581,50 @@ class SpoolmanClient:
         return self._spoolman_proxy("POST", "/v1/spool", body=json.dumps(data))
 
     # Tag UIDs go in 'card_uids' as comma-separated uppercase hex.
-    SPOOL_EXTRA_CARD_UIDS = "card_uids"      # field_type: text
-    SPOOL_EXTRA_FLOW_K = "flow_k"            # field_type: float (name "Flow K")
+    SPOOL_EXTRA_CARD_UIDS = "card_uids"
+    SPOOL_EXTRA_FLOW_K = "flow_k"
     # A Bambu reel has a tag on each flange with different chip UIDs but one tray_uid, so binding on
     # it keeps one reel as one record.
-    SPOOL_EXTRA_TRAY_UID = "tray_uid"        # field_type: text
+    SPOOL_EXTRA_TRAY_UID = "tray_uid"
     FILAMENT_EXTRA_VARIANT = "variant"
-    FILAMENT_EXTRA_DRYING_TEMP = "drying_temp_c"   # field_type: integer
-    FILAMENT_EXTRA_DRYING_TIME = "drying_time_h"   # field_type: integer
+    FILAMENT_EXTRA_DRYING_TEMP = "drying_temp_c"
+    FILAMENT_EXTRA_DRYING_TIME = "drying_time_h"
 
-    def _ensure_spool_fields(self) -> None:
-        """
-        Create the RFID 'card_uids' spool extra field if it doesn't exist.
-        """
-        if self._fields_ensured:
-            return
-        existing = self._spoolman_proxy("GET", "/v1/field/spool", print_error=False)
-        keys = set()
-        if isinstance(existing, list):
-            keys = {f.get("key") for f in existing if isinstance(f, dict)}
-        if self.SPOOL_EXTRA_CARD_UIDS not in keys:
-            self._spoolman_proxy("POST", f"/v1/field/spool/{self.SPOOL_EXTRA_CARD_UIDS}",
-                                 body={"name": "Card UIDs", "field_type": "text"})
-        self._fields_ensured = True
+    #: Name and type AFC creates each of its extra fields with, by the kind of record it is on.
+    EXTRA_FIELDS = {
+        "spool": {SPOOL_EXTRA_CARD_UIDS: ("Card UIDs", "text"),
+                  SPOOL_EXTRA_FLOW_K: ("Flow K", "float"),
+                  SPOOL_EXTRA_TRAY_UID: ("Tray UID", "text")},
+        "filament": {FILAMENT_EXTRA_VARIANT: ("Variant", "text"),
+                     FILAMENT_EXTRA_DRYING_TEMP: ("Drying temp (C)", "integer"),
+                     FILAMENT_EXTRA_DRYING_TIME: ("Drying time (h)", "integer")},
+    }
 
-    def _ensure_flow_k_field(self) -> None:
+    def _ensure_fields(self, kind: str, *keys: str) -> None:
         """
-        Create the 'flow_k' spool extra field if it doesn't exist yet.
-        """
-        if self._flow_k_field_ensured:
-            return
-        existing = self._spoolman_proxy("GET", "/v1/field/spool", print_error=False)
-        keys = set()
-        if isinstance(existing, list):
-            keys = {f.get("key") for f in existing if isinstance(f, dict)}
-        if self.SPOOL_EXTRA_FLOW_K not in keys:
-            self._spoolman_proxy("POST", f"/v1/field/spool/{self.SPOOL_EXTRA_FLOW_K}",
-                                 body={"name": "Flow K", "field_type": "float"})
-        self._flow_k_field_ensured = True
+        Create the extra fields Spoolman does not have yet.
 
-    def _ensure_tray_uid_field(self) -> None:
+        A field counts as there once Spoolman listed it or took it, so a failed request is made
+        again before the next write.
+
+        :param kind: a key of EXTRA_FIELDS, "spool" or "filament"
+        :param keys: the fields the next write needs
         """
-        Create the 'tray_uid' spool extra field if it doesn't exist yet.
-        """
-        if self._tray_uid_field_ensured:
+        missing = [key for key in keys if (kind, key) not in self._known_fields]
+        if not missing:
             return
-        existing = self._spoolman_proxy("GET", "/v1/field/spool", print_error=False)
-        keys = set()
-        if isinstance(existing, list):
-            keys = {f.get("key") for f in existing if isinstance(f, dict)}
-        if self.SPOOL_EXTRA_TRAY_UID not in keys:
-            self._spoolman_proxy("POST", f"/v1/field/spool/{self.SPOOL_EXTRA_TRAY_UID}",
-                                 body={"name": "Tray UID", "field_type": "text"})
-        self._tray_uid_field_ensured = True
+        existing = self._spoolman_proxy("GET", f"/v1/field/{kind}", print_error=False)
+        # Without the list nothing says what exists, and a POST would overwrite a field's settings.
+        if not isinstance(existing, list):
+            return
+        listed = {f.get("key") for f in existing if isinstance(f, dict)}
+        for key in missing:
+            name, field_type = self.EXTRA_FIELDS[kind][key]
+            if (key in listed
+                or self._spoolman_proxy("POST", f"/v1/field/{kind}/{key}",
+                                        body={"name": name,
+                                              "field_type": field_type}) is not None):
+                self._known_fields.add((kind, key))
 
     def write_tray_uid(self, spool_id: int, tray_uid: Optional[str]) -> Optional[dict]:
         """
@@ -633,42 +637,9 @@ class SpoolmanClient:
         norm = _norm_tray_uid(tray_uid)
         if not norm:
             return None
-        self._ensure_tray_uid_field()
+        self._ensure_fields("spool", self.SPOOL_EXTRA_TRAY_UID)
         return self._patch_spool(spool_id,
                                  extra_updates={self.SPOOL_EXTRA_TRAY_UID: json.dumps(norm)})
-
-    def _ensure_filament_fields(self) -> None:
-        """
-        Create the AFC filament extra fields if they don't exist yet.
-        """
-        if self._filament_fields_ensured:
-            return
-        existing = self._spoolman_proxy("GET", "/v1/field/filament", print_error=False)
-        keys = set()
-        if isinstance(existing, list):
-            keys = {f.get("key") for f in existing if isinstance(f, dict)}
-        if self.FILAMENT_EXTRA_VARIANT not in keys:
-            self._spoolman_proxy("POST", f"/v1/field/filament/{self.FILAMENT_EXTRA_VARIANT}",
-                                 body={"name": "Variant", "field_type": "text"})
-        self._filament_fields_ensured = True
-
-    def _ensure_drying_fields(self) -> None:
-        """
-        Create the drying filament extra fields if they don't exist yet.
-        """
-        if self._drying_fields_ensured:
-            return
-        existing = self._spoolman_proxy("GET", "/v1/field/filament", print_error=False)
-        keys = set()
-        if isinstance(existing, list):
-            keys = {f.get("key") for f in existing if isinstance(f, dict)}
-        if self.FILAMENT_EXTRA_DRYING_TEMP not in keys:
-            self._spoolman_proxy("POST", f"/v1/field/filament/{self.FILAMENT_EXTRA_DRYING_TEMP}",
-                                 body={"name": "Drying temp (C)", "field_type": "integer"})
-        if self.FILAMENT_EXTRA_DRYING_TIME not in keys:
-            self._spoolman_proxy("POST", f"/v1/field/filament/{self.FILAMENT_EXTRA_DRYING_TIME}",
-                                 body={"name": "Drying time (h)", "field_type": "integer"})
-        self._drying_fields_ensured = True
 
     def write_filament_drying(self, filament_id: int, drying_temp: Optional[int],
                               drying_time_h: Optional[int],
@@ -685,7 +656,8 @@ class SpoolmanClient:
         if (not drying_temp
             and not drying_time_h):
             return None
-        self._ensure_drying_fields()
+        self._ensure_fields("filament", self.FILAMENT_EXTRA_DRYING_TEMP,
+                            self.FILAMENT_EXTRA_DRYING_TIME)
         extra = dict(current_extra or {})
         changed = False
         for key, value in ((self.FILAMENT_EXTRA_DRYING_TEMP, drying_temp),
@@ -703,7 +675,7 @@ class SpoolmanClient:
     def write_filament_variant(self, filament_id: int, variant: str,
                                current_extra: Optional[dict] = None) -> Optional[dict]:
         """
-        Store the filament sub-type/variant (e.g.
+        Store the filament sub-type/variant, such as Silk.
 
         :param filament_id: Spoolman filament id to update
         :param variant: Sub-type/variant string to store
@@ -712,7 +684,7 @@ class SpoolmanClient:
         """
         if not variant:
             return None
-        self._ensure_filament_fields()
+        self._ensure_fields("filament", self.FILAMENT_EXTRA_VARIANT)
         extra = dict(current_extra or {})
         new_val = json.dumps(str(variant))
         if extra.get(self.FILAMENT_EXTRA_VARIANT) == new_val:
@@ -728,14 +700,18 @@ class SpoolmanClient:
         :param spool_id: Spoolman spool id to update
         :param lot_nr: Lot number (manufacturing date) to set
         :param extra_updates: Dict of extra-field updates to merge in
-        :return Optional[dict]: PATCH result dict, or None when there's nothing to write
+        :return Optional[dict]: PATCH result dict, or None when there's nothing to write or the
+        spool can't be read
         """
         body = {}
         if lot_nr is not None:
             body["lot_nr"] = lot_nr
         if extra_updates:
             spool = self.get_spool(spool_id)
-            extra = dict((spool or {}).get("extra") or {})
+            # Spoolman replaces the whole extra dict, so without the spool's own nothing is sent.
+            if spool is None:
+                return None
+            extra = dict(spool.get("extra") or {})
             extra.update(extra_updates)
             body["extra"] = extra
         if not body:
@@ -784,17 +760,18 @@ class SpoolmanClient:
         :param lot_nr: Manufacturing date string to store as lot_nr
         :param uid: NFC tag UID to link to the spool
         :param tag_format: kind of tag for the native link, e.g. "bambu"
-        :return Optional[dict]: PATCH result dict, or None when there is nothing to write
+        :return Optional[dict]: PATCH result dict, or None when there is nothing to write or the
+        spool can't be read
         """
         extra = None
         norm = _norm_uid(uid)
         if norm:
-            spool = self.get_spool(spool_id) or {}
+            spool = self.get_spool(spool_id)
             if self.has_native_tags():
                 self.ensure_tag_linked(spool_id, spool, norm, tag_format)
-                extra = self._migrate_card_uids(spool_id, spool, done=norm)
-            else:
-                self._ensure_spool_fields()
+                extra = self._migrate_card_uids(spool_id, spool or {}, done=norm)
+            elif spool is not None:
+                self._ensure_fields("spool", self.SPOOL_EXTRA_CARD_UIDS)
                 uids = _spool_uids(spool)
                 uids.add(norm)
                 extra = {self.SPOOL_EXTRA_CARD_UIDS:
@@ -843,11 +820,13 @@ class SpoolmanClient:
         Read flow K from the 'flow_k' extra field.
 
         :param spool_id: Spoolman spool id to read
-        :return float: The stored flow K, or None if unset/unavailable
+        :return float: The stored flow K, or None when the spool has none
+        :raises SpoolmanLookupError: when Spoolman does not send the spool
         """
         spool = self.get_spool(spool_id)
         if not spool:
-            return None
+            error_str = f"Spoolman did not send spool {spool_id}"
+            raise SpoolmanLookupError(error_str)
         raw = (spool.get("extra") or {}).get(self.SPOOL_EXTRA_FLOW_K)
         if (raw is not None
             and raw != ""):
@@ -865,7 +844,7 @@ class SpoolmanClient:
         :param k: Flow K value to store (rounded to 6 decimals)
         :return Optional[dict]: PATCH result dict, or None when the spool can't be read
         """
-        self._ensure_flow_k_field()
+        self._ensure_fields("spool", self.SPOOL_EXTRA_FLOW_K)
         spool = self.get_spool(spool_id)
         if not spool:
             return None
@@ -937,6 +916,7 @@ MATERIAL_BED_TEMP = {
     'asacf':   90,
     'pc':     100,
     'pccf':   100,
+    'pctg':    70,
     'pa':     100,
     'nylon':  100,
     'pacf':   100,
@@ -944,6 +924,7 @@ MATERIAL_BED_TEMP = {
     'pa6':    100,
     'pa6cf':  100,
     'pa12':   100,
+    'ppa':    100,
     'pps':    100,
     'ppscf':  100,
     'hips':   100,
@@ -1102,28 +1083,10 @@ def _spool_tray_uid(spool: dict) -> str:
     return _norm_tray_uid(_decode_extra(spool.get("extra") or {}, _TRAY_UID_FIELD))
 
 
-def find_spool_by_tray_uid(client: SpoolmanClient, tray_uid: Any) -> Optional[dict]:
-    """
-    Find the Spoolman spool carrying this roll identity (Bambu tray UID).
-
-    :param client: SpoolmanClient used to list spools
-    :param tray_uid: Bambu tray UID to look for
-    :return dict: the matching spool dict, or None
-    """
-    target = _norm_tray_uid(tray_uid)
-    if not target:
-        return None
-    try:
-        spools = client.search_spools()
-    except Exception:
-        return None
-    hits = [s for s in spools if _spool_tray_uid(s) == target]
-    return hits[0] if len(hits) == 1 else None
-
-
 def match_spool_for_tag(client: SpoolmanClient, uid: Any, tray_uid: Any = "") -> tuple:
     """
-    Find the Spoolman spool a tag read belongs to: the roll, then the tag.
+    Find the Spoolman spool a tag read belongs to: the roll, then the tag. Raises
+    SpoolmanLookupError when Spoolman does not answer.
 
     :param client: SpoolmanClient used for the lookups
     :param uid: the 4-byte chip UID read from the tag
@@ -1137,18 +1100,14 @@ def match_spool_for_tag(client: SpoolmanClient, uid: Any, tray_uid: Any = "") ->
         and uid_n
         and _client_native_tags(client)):
         # Spoolman's indexed lookup.
-        try:
-            hits = client.spools_by_tag(uid_n)
-        except Exception:
-            hits = []
+        hits = client.spools_by_tag(uid_n)
         if hits:
             return hits[0], False, None
-    try:
-        spools = client.search_spools()
-    except Exception:
-        return None, False, None
-    by_tray = [s for s in spools if tray and _spool_tray_uid(s) == tray]
-    by_uid = [s for s in spools if uid_n and uid_n in _spool_uids(s)]
+    spools = client.search_spools()
+    by_tray = [s for s in spools if (tray
+                                     and _spool_tray_uid(s) == tray)]
+    by_uid = [s for s in spools if (uid_n
+                                    and uid_n in _spool_uids(s))]
     if len(by_tray) == 1:
         spool = by_tray[0]
         dupe = next((s.get("id") for s in by_uid
@@ -1158,7 +1117,8 @@ def match_spool_for_tag(client: SpoolmanClient, uid: Any, tray_uid: Any = "") ->
         # Two records carry one roll id.
         spool = by_uid[0] if by_uid else None
         dupe = next((s.get("id") for s in by_tray
-                     if spool is None or s.get("id") != spool.get("id")), None)
+                     if (spool is None
+                         or s.get("id") != spool.get("id"))), None)
         return spool, False, dupe
     if by_uid:
         return by_uid[0], False, None
@@ -1186,24 +1146,18 @@ def _client_native_tags(client: Any) -> bool:
 
 def filament_for_tag(client: Any, uid: Any) -> Tuple[Optional[dict], list]:
     """
-    Find the filament a tag is linked to in Spoolman, and that filament's spools.
+    Find the filament a tag is linked to in Spoolman, and that filament's spools. Raises
+    SpoolmanLookupError when Spoolman does not answer.
 
     :param client: SpoolmanClient used for the lookups
     :param uid: tag UID
     :return Tuple[Optional[dict], list]: (filament or None, its non-archived spools)
     """
-    try:
-        filaments = client.filaments_by_tag(uid)
-    except Exception:
-        return None, []
+    filaments = client.filaments_by_tag(uid)
     if not filaments:
         return None, []
     filament = filaments[0]
-    try:
-        spools = client.search_spools(filament_id=filament.get("id"))
-    except Exception:
-        spools = []
-    return filament, spools
+    return filament, client.search_spools(filament_id=filament.get("id"))
 
 
 #: Spool fields the kept record takes from the duplicate when it has none.
@@ -1255,7 +1209,7 @@ def merge_duplicate_spool(client: SpoolmanClient, keep: dict, dupe_id: Any,
     :param dupe_id: id of the other record holding this reel's chip UID
     :param tray_uid: the roll id read from the tag
     :param logger: logger-shaped sink
-    :param prefix: log prefix, e.g.
+    :param prefix: log prefix, such as the unit's name
     :return Optional[dict]: the kept record after the merge, None when nothing was merged
     """
     keep_id = keep.get("id")
@@ -1374,27 +1328,6 @@ def _cached_spoolman_client(afc: Any) -> Optional["SpoolmanClient"]:
     return _spoolman_client
 
 
-def find_spool_by_uid(client: SpoolmanClient, uid: Any) -> Optional[dict]:
-    """
-    Find the Spoolman spool that carries this NFC tag UID in its 'card_uids'.
-
-    :param client: SpoolmanClient used to list spools
-    :param uid: NFC tag UID to look for
-    :return dict: The matching spool dict, or None
-    """
-    target = _norm_uid(uid)
-    if not target:
-        return None
-    try:
-        spools = client.search_spools()
-    except Exception:
-        return None
-    for s in spools:
-        if target in _spool_uids(s):
-            return s
-    return None
-
-
 #: Spoolman's free-form tag 'format' for each chip family a reader reports.
 TAG_FORMATS = {"MifareClassic1k": "mifare_classic", "MifareUltralight": "ntag"}
 
@@ -1431,20 +1364,17 @@ def scan_reader(lane_name: str) -> Tuple[str, str]:
 def report_tag_scan(client: Any, lane_name: str, uid: Any,
                     tag_format: Optional[str] = None) -> None:
     """
-    Report a lane's tag read to Spoolman, never raising.
+    Report a lane's tag read to Spoolman.
 
     :param client: SpoolmanClient, or None when there is none
     :param lane_name: AFC lane the tag was read on
     :param uid: tag UID
-    :param tag_format: kind of tag, e.g.
+    :param tag_format: kind of tag, such as bambu
     """
     if client is None:
         return
     reader_id, name = scan_reader(lane_name)
-    try:
-        client.report_scan(reader_id, uid, name, tag_format)
-    except Exception:
-        pass
+    client.report_scan(reader_id, uid, name, tag_format)
 
 
 def density_for_material(material: str) -> float:
@@ -1480,7 +1410,8 @@ def build_filament_name(brand: str, material: str, sub_type: str) -> str:
     if brand:
         parts.append(brand)
     if (material
-        and not (sub_type and material.lower() in sub_type.lower())):
+        and not (sub_type
+                 and material.lower() in sub_type.lower())):
         parts.append(material)
     if sub_type:
         parts.append(sub_type)
@@ -1527,7 +1458,8 @@ def _bambu_tag(slot_info: dict) -> bool:
     :return bool: True for a Bambu tag
     """
     brand = str(slot_info.get("brand") or "").lower()
-    return not brand or "bambu" in brand
+    return (not brand
+            or "bambu" in brand)
 
 
 def bambu_variant_id(slot_info: Optional[dict]) -> str:
@@ -1590,7 +1522,8 @@ def bambu_multi_color(slot_info: Optional[dict]) -> Optional[Tuple[str, Tuple[st
         return None
     prefix = material_id[2:] + "-"
     hits = [entry for key, entry in BAMBU_MULTI_COLORS.items()
-            if key.startswith(prefix) and entry[1][0] == first]
+            if (key.startswith(prefix)
+                and entry[1][0] == first)]
     if len(hits) == 1:
         return hits[0]
     directions = {direction for direction, _colors in hits}
@@ -1755,7 +1688,7 @@ def format_tag_summary(slot_info: dict, header: str) -> str:
     Build the console read-out for a decoded tag (shared U1 scan format).
 
     :param slot_info: The decoded (optionally Spoolman-enriched) slot_info dict
-    :param header: The first, un-indented line (e.g.
+    :param header: The first, un-indented line, such as the reader and lane
     :return str: The formatted multi-line summary
     """
     brand = slot_info.get("brand", "") or ""
@@ -1792,7 +1725,7 @@ def format_tag_summary(slot_info: dict, header: str) -> str:
     if ext:
         if (ext_min
             and ext_max):
-            lines.append(f"  Nozzle temp: {ext}°C ({ext_min}–{ext_max})")
+            lines.append(f"  Nozzle temp: {ext}°C ({ext_min}-{ext_max})")
         else:
             lines.append(f"  Nozzle temp: {ext}°C")
     if bed:
@@ -1837,7 +1770,7 @@ def prompt_hold_spool(respond: Callable[[str], None], where: str) -> None:
     Pop a Mainsail/Fluidd dialog asking the user to hold a detected spool at the reader until the
     read completes.
 
-    :param respond: Emits a raw gcode line (e.g.
+    :param respond: Emits a raw gcode line, such as gcode.respond_raw
     :param where: Where the tag was detected (lane/slot label)
     """
     respond("// action:prompt_begin RFID Scan")
@@ -1850,49 +1783,35 @@ def dismiss_prompt(respond: Callable[[str], None]) -> None:
     """
     Close any open Mainsail/Fluidd action:prompt dialog.
 
-    :param respond: Emits a raw gcode line (e.g.
+    :param respond: Emits a raw gcode line, such as gcode.respond_raw
     """
     respond("// action:prompt_end")
 
 
-def enrich_from_spool(client: "SpoolmanClient", spool_id: Any, slot_info: dict) -> dict:
-    """
-    Overlay a matched Spoolman spool's stored record onto a tag's slot_info.
+#: What a read-out takes from the lane once it holds the tag's spool: slot_info key, lane attribute.
+_LANE_SPOOL_FIELDS = (("display_name", "filament_name"), ("brand", "spool_vendor"),
+                      ("material", "material"), ("extruder_temp", "extruder_temp"),
+                      ("bed_temp", "bed_temp"), ("diameter", "filament_diameter"),
+                      ("remaining_weight", "weight"), ("spool_id", "spool_id"))
 
-    :param client: A SpoolmanClient (or None to skip enrichment)
-    :param spool_id: The matched Spoolman spool id (None/0 skips enrichment)
-    :param slot_info: The tag's decoded slot_info
-    :return dict: slot_info overlaid with display_name / spool_id / remaining
+
+def overlay_lane_spool(lane: AFCLane, slot_info: dict) -> dict:
     """
-    d = dict(slot_info)
-    if (not spool_id
-        or client is None):
-        return d
-    try:
-        sp = client.get_spool(spool_id)
-    except Exception:
-        sp = None
-    if not isinstance(sp, dict):
-        return d
-    fil = sp.get("filament") or {}
-    vendor = (fil.get("vendor") or {}).get("name")
-    if fil.get("name"):
-        d["display_name"] = fil["name"]
-    if vendor:
-        d["brand"] = vendor
-    if fil.get("material"):
-        d["material"] = fil["material"]
-    if fil.get("settings_extruder_temp"):
-        d["extruder_temp"] = fil["settings_extruder_temp"]
-    if fil.get("settings_bed_temp"):
-        d["bed_temp"] = fil["settings_bed_temp"]
-    if fil.get("diameter"):
-        d["diameter"] = fil["diameter"]
-    rem = sp.get("remaining_weight")
-    if rem is not None:
-        d["remaining_weight"] = rem
-    d["spool_id"] = spool_id
-    return d
+    Overlay the spool a lane holds onto a tag's slot_info, for a read-out.
+
+    :param lane: The lane, holding the tag's Spoolman spool
+    :param slot_info: The tag's decoded slot_info
+    :return dict: slot_info with every value the lane has
+    """
+    info = dict(slot_info)
+    for key, attribute in _LANE_SPOOL_FIELDS:
+        value = getattr(lane, attribute, None)
+        if value not in (None, ""):
+            info[key] = value
+    colors = lane.multi_color or [lane.color]
+    if colors[0]:
+        info["multi_color"] = colors
+    return info
 
 
 def rgb_array_to_hex(color_array: Any) -> str:
@@ -1916,11 +1835,11 @@ def log_new_filament(logger: Any, prefix: str, filament: dict, brand: str, mater
     Log a detailed breakdown when a new filament is created in Spoolman.
 
     :param logger: Logger for the info message
-    :param prefix: Log prefix (e.g.
+    :param prefix: Log prefix, such as the unit's name
     :param filament: The created Spoolman filament dict
     :param brand: Vendor/brand name
     :param material: Material string
-    :param color_hex: Single colour hex (no '#')
+    :param color_hex: Single color hex (no '#')
     :param diameter: Filament diameter (mm)
     :param ext_temp: Nozzle temperature
     :param bed_temp: Bed temperature
@@ -1950,7 +1869,7 @@ def log_new_spool(logger: Any, prefix: str, spool: dict, weight: Any,
     Log a detailed breakdown when a new spool is created in Spoolman.
 
     :param logger: Logger for the info message
-    :param prefix: Log prefix (e.g.
+    :param prefix: Log prefix, such as the unit's name
     :param spool: The created Spoolman spool dict
     :param weight: Net filament weight (g)
     :param spool_weight: Empty spool tare weight (g), if known
@@ -1983,32 +1902,11 @@ def get_auto_spoolman_create(lane: Any, unit_default: bool = False) -> bool:
     return unit_default
 
 
-def resolve_rfid_keys(printer: Printer, bambu_master_key: Optional[bytes] = None,
-                      creality_key: Optional[bytes] = None,
-                      creality_encryption_key: Optional[bytes] = None) -> Tuple:
-    """
-    Fill any decode key a reader did not set from the shared ``[AFC_RFID]``.
-
-    :param printer: the Klipper printer object (for looking up AFC_RFID)
-    :param bambu_master_key: reader's own Bambu key (bytes) or None
-    :param creality_key: reader's own Creality key (bytes) or None
-    :param creality_encryption_key: reader's own Creality enc key (bytes) or None
-    :return tuple: (bambu, creality, creality_enc) as bytes/None after fallback
-    """
-    shared = printer.lookup_object("AFC_RFID", None)
-    if shared is None:
-        return bambu_master_key, creality_key, creality_encryption_key
-    return (bambu_master_key or getattr(shared, "bambu_master_key", None),
-            creality_key or getattr(shared, "creality_key", None),
-            creality_encryption_key
-            or getattr(shared, "creality_encryption_key", None))
-
-
 # Bambu tags read 0 for bed temp.
 _DEFAULT_BED_TEMPS = {
     "pla": 60, "petg": 75, "pet": 70, "abs": 95, "asa": 95,
     "tpu": 40, "pc": 100, "pa": 80, "nylon": 80, "pva": 50,
-    "hips": 95, "pp": 35,
+    "hips": 95, "pp": 35, "pps": 100, "ppa": 100, "pctg": 70,
 }
 
 
@@ -2069,13 +1967,13 @@ def apply_filament_defaults(lane: AFCLane, slot_info: dict,
         and color_hex):
         lane.color = color_hex if color_hex.startswith("#") else f"#{color_hex}"
     if (not has_extruder_temp
-        and rfid_extruder_temp is not None):
+        and rfid_extruder_temp):
         try:
             lane.extruder_temp = float(rfid_extruder_temp)
         except (TypeError, ValueError):
             pass
     if (not has_bed_temp
-        and rfid_bed_temp is not None):
+        and rfid_bed_temp):
         try:
             lane.bed_temp = float(rfid_bed_temp)
         except (TypeError, ValueError):
@@ -2090,13 +1988,13 @@ def apply_filament_defaults(lane: AFCLane, slot_info: dict,
     if rfid_sub_type:
         lane.sub_type = rfid_sub_type
 
-    # Vendor and secondary colours only when unset.
+    # Vendor and secondary colors only when unset.
     rfid_brand = slot_info.get("brand", "") if slot_info else ""
     if (rfid_brand
         and not getattr(lane, "spool_vendor", "")):
         lane.spool_vendor = rfid_brand
-    multi = [c.lstrip("#") for c in (slot_info.get("multi_color") or []) if c] \
-        if slot_info else []
+    colors = (slot_info.get("multi_color") or []) if slot_info else []
+    multi = [c.lstrip("#") for c in colors if c]
     if (len(multi) > 1
         and not getattr(lane, "multi_color", None)):
         lane.multi_color = multi
@@ -2167,9 +2065,9 @@ def _missing_filament_fields(filament: dict, slot_info: dict) -> dict:
         and not (filament.get("article_number") or "").strip()):
         updates["article_number"] = sku
 
-    # Only when the filament has no colour: Spoolman accepts one kind, never both.
-    has_color = (filament.get("color_hex") or "").strip() or \
-        (filament.get("multi_color_hexes") or "").strip()
+    # Only when the filament has no color: Spoolman accepts one kind, never both.
+    has_color = ((filament.get("color_hex") or "").strip()
+                 or (filament.get("multi_color_hexes") or "").strip())
     colors = [c.lstrip("#").lower()
               for c in (slot_info.get("multi_color") or []) if c]
     if (colors
@@ -2235,23 +2133,93 @@ class _DeferredLog:
         """
         Emit everything recorded, on the reactor.
 
-        :param logger: the real AFC logger (or a stdlib one)
+        :param logger: AFC's logger
         """
-        for level, msg, kw in self.entries:
-            fn = getattr(logger, level, None) or logger.info
-            try:
-                fn(msg, **kw)
-            except TypeError:
-                try:
-                    fn(msg)
-                except Exception:
-                    pass
-            except Exception:
-                pass
+        for level, message, options in self.entries:
+            getattr(logger, level)(message, **options)
         self.entries = []
 
 
-def _spoolman_prepare(afc: Any, lane: Any, slot_info: dict, set_next: bool) -> Optional[dict]:
+def replace_lane_filament(afc: Any, lane: AFCLane, slot_info: dict) -> None:
+    """
+    Give a lane the filament a decoded tag names, with nothing left of the spool it showed before.
+
+    :param afc: AFC main object
+    :param lane: the lane the tag was read on
+    :param slot_info: decoded tag values
+    """
+    # Without a Spoolman spool the weight is AFC's own count of what is left, which no tag knows.
+    weight = 0 if lane.spool_id else lane.weight
+    afc.spool.clear_values(lane)
+    lane.sub_type = ""
+    lane.weight = weight
+    apply_filament_defaults(
+        lane, slot_info, afc_defaults={"default_material_type": afc.default_material_type})
+    lane.send_lane_data()
+    afc.spool.set_snapmaker_filament_params(lane)
+    afc.save_vars()
+
+
+def put_tag_on_lane(afc: Any, lane: AFCLane, slot_info: dict, logger: Any, prefix: str,
+                    reactor: Any, on_done: Callable[[bool], None], decoded: bool = True,
+                    allow_create: bool = False, *, gcmd: AFCGcmd) -> None:
+    """
+    Put a tag read on a lane on that lane: the tag's own values now, the spool Spoolman has for it
+    once Spoolman answered.
+
+    A decoded tag replaces all the lane showed. A tag that gave only its UID changes nothing until
+    Spoolman names its spool.
+
+    :param afc: AFC main object
+    :param lane: the lane the tag was read on
+    :param slot_info: decoded tag values
+    :param logger: the AFC logger
+    :param prefix: log prefix, e.g. "BT RFID"
+    :param reactor: Klipper reactor
+    :param on_done: called on the reactor once the lane is settled, with whether it now holds the
+    tag's spool
+    :param decoded: whether the tag gave its filament
+    :param allow_create: create a spool in Spoolman for a tag it does not know
+    :param gcmd: command context the read runs through
+    """
+    old_id = lane.spool_id
+    if decoded:
+        replace_lane_filament(afc, lane, slot_info)
+
+        def _show_color(eventtime: float) -> None:
+            """
+            Show the new color on the lane's LED, apart from the read since an LED effect runs a
+            macro that can wait for another command.
+
+            :param eventtime: reactor time
+            """
+            if (lane.load_state
+                and lane.unit in afc.units):
+                lane.unit_obj.lane_loaded(lane, force=True, gcmd="callback")
+
+        reactor.register_callback(_show_color)
+    spool: Dict[str, Any] = {}
+
+    def _settled() -> None:
+        """
+        Say when the lane lost its spool, and tell Spoolman what the toolhead now uses.
+        """
+        if (old_id
+            and not lane.spool_id):
+            logger.info(f"{prefix}: the tag on {lane.name} replaced spool #{old_id}. "
+                        f"SET_SPOOL_ID LANE={lane.name} SPOOL_ID={old_id} puts it back.")
+        if lane.name == afc.current:
+            afc.spool.set_active_spool(lane.spool_id)
+        on_done(bool(spool)
+                and lane.spool_id == spool.get("id"))
+
+    sync_rfid_to_spoolman(afc, lane, slot_info, logger, prefix, allow_create=allow_create,
+                          reactor=reactor, on_done=_settled, replace=True, spool_out=spool,
+                          gcmd=gcmd)
+
+
+def _spoolman_prepare(afc: Any, lane: Any, slot_info: dict, set_next: bool,
+                      replace: bool = False) -> Optional[dict]:
     """
     Do everything that reads or writes printer state, on the reactor.
 
@@ -2259,12 +2227,14 @@ def _spoolman_prepare(afc: Any, lane: Any, slot_info: dict, set_next: bool) -> O
     :param lane: the lane being assigned
     :param slot_info: decoded tag values
     :param set_next: stage as next spool rather than assigning the lane
+    :param replace: go on for a lane that has a spool already
     :return dict: values for _spoolman_resolve, or None to stop here
     """
     if (afc.spoolman is None
         or afc.moonraker is None):
         return None
     if (not set_next
+        and not replace
         and getattr(lane, "spool_id", None) not in (None, "", 0)):
         return None
 
@@ -2302,7 +2272,8 @@ def _spoolman_prepare(afc: Any, lane: Any, slot_info: dict, set_next: bool) -> O
 
 
 def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix: str,
-                      allow_create: bool) -> Optional[dict]:
+                      allow_create: bool,
+                      create_option: str = "auto_spoolman_create") -> Optional[dict]:
     """
     Do every blocking Spoolman round trip.
 
@@ -2310,9 +2281,10 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
     :param prep: the dict from _spoolman_prepare
     :param slot_info: decoded tag values (read only here)
     :param logger: real logger inline, _DeferredLog off-reactor
-    :param prefix: log prefix, e.g.
+    :param prefix: log prefix, such as the unit's name
     :param allow_create: create an unseen UID's filament + spool
-    :return dict: {"spool_id": id, "desc": text}, or None if nothing to apply
+    :param create_option: the [AFC_RFID] option that turns allow_create on
+    :return dict: {"spool_id": id, "desc": text, "spool": record}, or None if nothing to apply
     """
     brand = prep["brand"]
     material = prep["material"]
@@ -2377,9 +2349,9 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                                        f"{scanned_tray}, left alone; one of them is on "
                                        f"the wrong spool")
                 except Exception as e:
-                    logger.warning(f"{prefix}: recording the roll id on spool "
-                                   f"#{spool.get('id')} failed ({e}); the tag on the "
-                                   f"other side of this spool will not match it yet")
+                    log_fault(logger, f"{prefix}: recording the roll id on spool "
+                                      f"#{spool.get('id')} failed ({e}); the tag on the "
+                                      f"other side of this spool will not match it yet")
 
         if (spool is not None
             and filament is not None
@@ -2394,7 +2366,8 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                     if isinstance(updated, dict):
                         filament = updated
             except Exception as e:
-                logger.debug(f"{prefix}: filament backfill skipped: {e}")
+                logger.debug(f"{prefix}: filament backfill skipped: {e}",
+                             traceback=traceback.format_exc())
 
         tag_filament = None
         if (spool is None
@@ -2411,21 +2384,24 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
 
         if spool is None:
             # Unmatched: create only when permitted and the tag has a UID to re-match on.
-            if not (allow_create and scanned_uid):
+            if not (allow_create
+                    and scanned_uid):
                 ident = f"UID {scanned_uid}" if scanned_uid else "this tag (no UID)"
                 logger.info(
                     f"{prefix}: no Spoolman spool matches {ident} and "
                     f"auto-create is {'ON' if allow_create else 'OFF'}"
                     + ("" if allow_create else
-                       " (set 'auto_spoolman_create: True' to create one)"))
+                       f" (set {create_option}: True in [AFC_RFID] to create one)"))
                 return
-            has_color = bool(color_hex) or (is_multi and bool(scanned_colors))
+            has_color = (bool(color_hex)
+                         or (is_multi
+                             and bool(scanned_colors)))
             if (tag_filament is None
                 and (not material
                      or not has_color)):
                 missing = ", ".join(
                     m for m, ok in (("material", bool(material)),
-                                    ("colour", has_color)) if not ok)
+                                    ("color", has_color)) if not ok)
                 logger.info(f"{prefix}: incomplete tag decode (missing {missing}), "
                             f"applied to the lane, not creating a Spoolman entry")
                 return
@@ -2491,14 +2467,19 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                     if isinstance(updated, dict):
                         filament = updated
             except Exception as e:
-                logger.debug(f"{prefix}: filament backfill skipped: {e}")
+                logger.debug(f"{prefix}: filament backfill skipped: {e}",
+                             traceback=traceback.format_exc())
 
             if sub_type:
                 try:
-                    moonraker.write_filament_variant(filament_id, sub_type,
-                                                     current_extra=(filament or {}).get("extra"))
+                    updated = moonraker.write_filament_variant(
+                        filament_id, sub_type, current_extra=(filament or {}).get("extra"))
+                    # The drying write sends the whole extra dict, so it has to hold the variant.
+                    if isinstance(updated, dict):
+                        filament = updated
                 except Exception as e:
-                    logger.debug(f"{prefix}: filament variant write skipped: {e}")
+                    logger.debug(f"{prefix}: filament variant write skipped: {e}",
+                                 traceback=traceback.format_exc())
 
             drying_temp = slot_info.get("drying_temp")
             drying_time = slot_info.get("drying_time_h")
@@ -2508,7 +2489,8 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                     moonraker.write_filament_drying(filament_id, drying_temp, drying_time,
                                                     current_extra=(filament or {}).get("extra"))
                 except Exception as e:
-                    logger.debug(f"{prefix}: filament drying write skipped: {e}")
+                    logger.debug(f"{prefix}: filament drying write skipped: {e}",
+                                 traceback=traceback.format_exc())
 
             # The tag's net weight seeds initial/remaining on creation only.
             spool = moonraker.create_spool(
@@ -2538,8 +2520,8 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                 and not tray_settled):
                 moonraker.write_tray_uid(spool_id, scanned_tray)
         except Exception as e:
-            logger.warning(f"{prefix}: stamping UID/lot on new spool #{spool_id} failed "
-                           f"({e}), next scan of this tag may not re-match it")
+            log_fault(logger, f"{prefix}: stamping UID/lot on new spool #{spool_id} failed "
+                              f"({e}), next scan of this tag may not re-match it")
 
         fil_name = (filament or {}).get("name", "")
         fil_color = ((filament or {}).get("color_hex") or "").strip().lstrip("#")
@@ -2548,15 +2530,20 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
         color_str = f", #{fil_color}" if fil_color else ""
         desc = f"'{fil_name}'{color_str}{remaining_str}"
 
-        return {"spool_id": spool_id, "desc": desc}
+        return {"spool_id": spool_id, "desc": desc, "spool": dict(spool, filament=filament or {})}
 
+    except SpoolmanLookupError as e:
+        # Taken for "no such spool", this would create a second record of a known reel.
+        logger.warning(f"{prefix}: {e}, so the tag was not matched and no spool was created. "
+                       f"Read the tag again once Spoolman answers.")
+        return None
     except Exception as e:
-        logger.error(f"{prefix} Spoolman sync failed: {e}")
+        logger.error(f"{prefix} Spoolman sync failed: {e}", traceback=traceback.format_exc())
         return None
 
 
 def _spoolman_apply(afc: Any, lane: Any, logger: Any, prefix: str, resolved: Optional[dict],
-                    set_next: bool, done: Any = None, *, gcmd: AFCGcmd) -> None:
+                    set_next: bool, done: Callable[[], None], gcmd: AFCGcmd) -> None:
     """
     Put the answer on the lane.
 
@@ -2569,59 +2556,28 @@ def _spoolman_apply(afc: Any, lane: Any, logger: Any, prefix: str, resolved: Opt
     :param done: called once, after the lane is populated where possible
     :param gcmd: command context the assignment is run through
     """
-    def _done() -> None:
-        """
-        Run the caller's done callback, swallowing errors.
-        """
-        if done is not None:
-            try:
-                done()
-            except Exception:
-                pass
-
     if not resolved:
-        _done()
+        done()
         return
     spool_id = resolved["spool_id"]
     desc = resolved["desc"]
-    try:
-        if set_next:
-            afc.spool.next_spool_id = spool_id
-            logger.info(f"{prefix}: spool #{spool_id} ({desc}) staged as next_spool_id")
-            _done()
-            return
+    if set_next:
+        afc.spool.next_spool_id = spool_id
+        logger.info(f"{prefix}: spool #{spool_id} ({desc}) staged as next_spool_id")
+        done()
+        return
 
-        def _applied() -> None:
-            """
-            Push lane data and log the assignment once applied.
-            """
-            lane.send_lane_data()
+    def _applied() -> None:
+        """
+        Push lane data and log the assignment once applied.
+        """
+        lane.send_lane_data()
+        # AFC refuses a spool with nothing left on it and says so itself.
+        if lane.spool_id == spool_id:
             logger.info(f"{prefix}: spool #{spool_id} ({desc}) assigned to {lane.name}")
-            _done()
+        done()
 
-        if _set_spoolid_takes_on_done(afc):
-            afc.spool.set_spoolID(lane, spool_id, on_done=_applied, gcmd=gcmd)
-        else:
-            afc.spool.set_spoolID(lane, spool_id, gcmd=gcmd)
-            _applied()
-    except Exception as e:
-        lane_name = getattr(lane, 'name', '?')
-        logger.error(f"{prefix} Spoolman apply failed for {lane_name}: {e}")
-        _done()
-
-
-def _set_spoolid_takes_on_done(afc: Any) -> bool:
-    """
-    Whether this AFC's set_spoolID has the on_done completion callback.
-
-    :param afc: AFC main object
-    :return bool: True when on_done can be passed
-    """
-    try:
-        import inspect
-        return "on_done" in inspect.signature(afc.spool.set_spoolID).parameters
-    except Exception:
-        return False
+    afc.spool.set_spoolID(lane, spool_id, on_done=_applied, gcmd=gcmd)
 
 
 def _report_lane_scan(afc: Any, lane: Any, slot_info: dict) -> None:
@@ -2638,7 +2594,9 @@ def _report_lane_scan(afc: Any, lane: Any, slot_info: dict) -> None:
 
 def sync_rfid_to_spoolman(afc: Any, lane: Any, slot_info: dict, logger: Any, prefix: str,
                           allow_create: bool = False, set_next: bool = False, reactor: Any = None,
-                          on_done: Any = None, *, gcmd: AFCGcmd) -> None:
+                          on_done: Any = None, replace: bool = False,
+                          spool_out: Optional[dict] = None,
+                          create_option: str = "auto_spoolman_create", *, gcmd: AFCGcmd) -> None:
     """
     Sync an RFID tag to Spoolman, keyed on the tag UID.
 
@@ -2646,35 +2604,84 @@ def sync_rfid_to_spoolman(afc: Any, lane: Any, slot_info: dict, logger: Any, pre
     :param lane: Lane to assign the spool to
     :param slot_info: Dict with uid, brand, material, color_hex, diameter, etc
     :param logger: Logger for info/error messages
-    :param prefix: Log prefix (e.g.
+    :param prefix: Log prefix, such as the unit's name
     :param allow_create: If True, create a new filament/spool for an unseen UID
-    :param set_next: If True, stage as next_spool_id instead of assigning to lane
+    :param set_next: If True, stage as next_spool_id instead of assigning to lane, unless another
+    spool was set for the next load before Spoolman answered
     :param reactor: Klipper reactor
     :param on_done: Called on the reactor once the lane has been assigned, on every path including
     early exits
+    :param replace: Give the lane the tag's spool even when it has one, unless the lane was
+    emptied, read again or given another spool before Spoolman answered
+    :param spool_out: Filled with the Spoolman record of the tag's spool before on_done runs, left
+    as it is when the tag gave none
+    :param create_option: the [AFC_RFID] option that turns allow_create on, named in the log
     :param gcmd: command context an assignment made right here is run through
     """
     def _finish() -> None:
         """
-        Run the caller's on_done callback, swallowing errors.
+        Run the caller's on_done callback; an error in it is logged.
         """
         if on_done is not None:
             try:
                 on_done()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.error(f"{prefix}: finishing the tag read failed: {e}",
+                             traceback=traceback.format_exc())
 
-    prep = _spoolman_prepare(afc, lane, slot_info, set_next)
+    def _lane_mark() -> Tuple[Any, int]:
+        """
+        Mark the lane's state, to see later whether it is still the one the tag was read for.
+
+        :return tuple: changes whenever the lane is emptied, read again or given another spool
+        """
+        return lane.spool_id, afc.spool._lane_resets.get(lane.name, 0)
+
+    prep = _spoolman_prepare(afc, lane, slot_info, set_next, replace)
     if prep is None:
         _finish()
         return
+    client = _cached_spoolman_client(afc)
+    mark = _lane_mark() if replace else None
+    scan = 0
+    if set_next:
+        # A scan that matches nothing must not leave the spool of an earlier one staged.
+        afc.spool.next_spool_id = None
+        scan = client.next_spool_scans = client.next_spool_scans + 1
+
+    def _land(resolved: Optional[dict], gcmd: AFCGcmd) -> None:
+        """
+        Put Spoolman's answer on the lane, on the reactor.
+
+        :param resolved: the dict from _spoolman_resolve, or None
+        :param gcmd: command context the assignment is run through
+        """
+        if (resolved
+            and replace
+            and _lane_mark() != mark
+            and lane.spool_id != resolved["spool_id"]):
+            logger.info(f"{prefix}: {lane.name} changed while Spoolman was asked, so spool "
+                        f"#{resolved['spool_id']} was not put on it")
+            resolved = None
+        if (resolved
+            and set_next
+            and (client.next_spool_scans != scan
+                 or afc.spool.next_spool_id is not None)):
+            logger.info(f"{prefix}: another spool was scanned or set for the next load while "
+                        f"Spoolman was asked, so spool #{resolved['spool_id']} was not staged")
+            resolved = None
+        if (resolved
+            and spool_out is not None):
+            spool_out.update(resolved["spool"])
+        _spoolman_apply(afc, lane, logger, prefix, resolved, set_next, _finish, gcmd)
 
     queue = getattr(getattr(afc, "moonraker", None), "_write_queue", None)
     if (reactor is None
         or queue is None):
-        resolved = _spoolman_resolve(afc, prep, slot_info, logger, prefix, allow_create)
+        resolved = _spoolman_resolve(afc, prep, slot_info, logger, prefix, allow_create,
+                                     create_option)
         _report_lane_scan(afc, lane, slot_info)
-        _spoolman_apply(afc, lane, logger, prefix, resolved, set_next, done=_finish, gcmd=gcmd)
+        _land(resolved, gcmd)
         return
 
     deferred = _DeferredLog()
@@ -2685,12 +2692,14 @@ def sync_rfid_to_spoolman(afc: Any, lane: Any, slot_info: dict, logger: Any, pre
         """
         try:
             # The client logs a failed request itself.
-            with _cached_spoolman_client(afc).logging_to(deferred):
-                resolved = _spoolman_resolve(afc, prep, slot_info, deferred, prefix, allow_create)
+            with client.logging_to(deferred):
+                resolved = _spoolman_resolve(afc, prep, slot_info, deferred, prefix, allow_create,
+                                             create_option)
             _report_lane_scan(afc, lane, slot_info)
         except Exception as e:                       # never kill that thread
             resolved = None
-            deferred.error(f"{prefix} Spoolman sync failed: {e}")
+            deferred.error(f"{prefix} Spoolman sync failed: {e}",
+                           traceback=traceback.format_exc())
 
         def _back(_eventtime: float) -> None:
             """
@@ -2699,8 +2708,7 @@ def sync_rfid_to_spoolman(afc: Any, lane: Any, slot_info: dict, logger: Any, pre
             :param _eventtime: reactor event time
             """
             deferred.replay(logger)
-            _spoolman_apply(afc, lane, logger, prefix, resolved, set_next, done=_finish,
-                            gcmd="callback")
+            _land(resolved, "callback")
 
         reactor.register_async_callback(_back)
 
@@ -2722,6 +2730,50 @@ class AFCUnitRFID:
         """
         return None
 
+    def _foreign(self, lane_name: Optional[str]) -> bool:
+        """
+        Whether a lane is another unit's, since every coordinator of a type hears its events.
+
+        :param lane_name: the lane an event names
+        :return bool: True when the lane is another unit's
+        """
+        return lane_name not in self.unit.lanes
+
+    def _map(self, tag: dict) -> dict:
+        """
+        Map a read_tag() result to AFC's shared slot_info shape.
+
+        :param tag: raw tag dict from read_tag
+        :return dict: AFC slot_info
+        """
+        return map_tag_to_slot_info(tag)
+
+    def _homing_available(self, lane: Any) -> bool:
+        """
+        Whether AFC's own homing moves can be used on this lane.
+
+        :param lane: the AFC lane
+        :return bool: True when move_to, the endstop and AFC's homing setting are all present
+        """
+        return (callable(getattr(lane, "move_to", None))
+                and getattr(lane, "load_es", None) is not None
+                and bool(getattr(self.afc, "homing_enabled", False)))
+
+    def _seated(self, lane: Any) -> bool:
+        """
+        Whether filament still covers the lane's load switch.
+
+        Prefers the raw reading: the debounced one can lag a switch that has just released, and
+        this decides whether it is safe to keep retracting.
+
+        :param lane: the AFC lane
+        :return bool: True while the load switch reads filament
+        """
+        raw = getattr(lane, "raw_load_state", None)
+        if raw is not None:
+            return bool(raw)
+        return bool(getattr(lane, "load_state", False))
+
     def _resolve_auto_create(self, lane: Any) -> bool:
         """
         Resolve whether Spoolman auto-create is allowed for this lane: the lane/unit/extruder
@@ -2730,13 +2782,7 @@ class AFCUnitRFID:
         :param lane: AFC lane to resolve the auto-create setting for
         :return bool: True if Spoolman auto-create is allowed for the lane
         """
-        allow = self.auto_create
-        if get_auto_spoolman_create is not None:
-            try:
-                allow = get_auto_spoolman_create(lane, self.auto_create)
-            except Exception:
-                pass
-        return allow
+        return get_auto_spoolman_create(lane, self.auto_create)
 
     def record_tag_read(self, key: Any, slot_info: Optional[dict] = None, decoded: bool = True,
                         uid: str = "", tag_type: str = "") -> dict:
@@ -2783,55 +2829,58 @@ class AFCUnitRFID:
             hint += f", {rec['tag_type']}"
         return hint + ", no decoder/key matched)"
 
-    def apply_to_lane(self, lane: Any, tag: dict, gcmd: AFCGcmd) -> dict:
+    def _next_spool_stays(self, lane: AFCLane, spool_id: Optional[int]) -> bool:
         """
-        Map a raw read to slot_info, apply filament defaults to the lane, and sync to Spoolman
-        (shared AFC_RFID path).
+        Whether a load has its spool already, set by SET_NEXT_SPOOL_ID or a spool scanner, so the
+        tag read while loading must not put another one on the lane.
+
+        :param lane: the lane being loaded
+        :param spool_id: the spool set for this load, None when none is
+        :return bool: True when the lane keeps that spool
+        """
+        if (spool_id is None
+            or self.afc.spoolman is None):
+            return False
+        self.logger.info(f"{self.log_prefix}: {lane.name} keeps spool #{spool_id}, which was set "
+                         f"for this load")
+        return True
+
+    def apply_to_lane(self, lane: AFCLane, tag: dict, gcmd: AFCGcmd, keep: bool = False) -> dict:
+        """
+        Put a read tag on its lane (shared AFC_RFID path). The spool Spoolman has for the tag and
+        the console read-out follow once Spoolman answered.
 
         :param lane: AFC lane the tag was read for
         :param tag: Raw hardware tag read to decode into slot_info
-        :param gcmd: command context the spool assignment is run through
+        :param gcmd: command context the read runs through
+        :param keep: the lane keeps the spool it has, and the tag only fills in what that lacks
         :return dict: The decoded slot_info dict
         """
         slot_info = self._map(tag)
-        apply_filament_defaults(lane, slot_info)
-        allow_create = self._resolve_auto_create(lane)
-        if (self.afc is not None
-            and getattr(self.afc, "spoolman", None)):
-            try:
-                sync_rfid_to_spoolman(self.afc, lane, slot_info, self.logger, self.log_prefix,
-                                      allow_create=allow_create, gcmd=gcmd)
-            except Exception as e:
-                self.logger.warning(f"{self.log_prefix} Spoolman sync failed: {e}")
-        # Console read-out AFTER the sync so it shows the enriched, matched Spoolman record
-        # (name/temps/remaining) when available.
-        self._console_read_out(lane, slot_info)
-        # Record AFTER the console path so the status record carries any Spoolman enrichment
-        # (display_name/spool_id) added along the way.
-        self.record_tag_read(getattr(lane, "name", "?"), slot_info)
+        decoded = bool(tag.get("filament"))
+        self.record_tag_read(lane.name, slot_info, decoded=decoded)
+        if keep:
+            apply_filament_defaults(lane, slot_info)
+            self._console_read_out(lane, slot_info)
+            return slot_info
+        put_tag_on_lane(self.afc, lane, slot_info, self.logger, self.log_prefix, self.reactor,
+                        lambda matched: self._console_read_out(lane, slot_info, matched),
+                        decoded=decoded, allow_create=self._resolve_auto_create(lane), gcmd=gcmd)
         return slot_info
 
-    def _console_read_out(self, lane: Any, slot_info: dict) -> None:
+    def _console_read_out(self, lane: AFCLane, slot_info: dict, matched: bool = False) -> None:
         """
-        Print the decoded (Spoolman-enriched, if matched) tag to the console.
+        Print the decoded tag to the console.
 
-        :param lane: AFC lane the tag was read for (source of spool_id/name)
+        :param lane: AFC lane the tag was read for
         :param slot_info: The tag's decoded slot_info
+        :param matched: the lane holds the tag's Spoolman spool, so its values are printed
         """
-        gcode = getattr(self, "gcode", None)
-        if gcode is None:
-            return
         try:
-            info = slot_info
-            spool_id = getattr(lane, "spool_id", None)
-            mr = getattr(self.afc, "moonraker", None) if self.afc else None
-            if (spool_id
-                and mr is not None):
-                info = enrich_from_spool(_cached_spoolman_client(self.afc), spool_id, slot_info)
-            lane_name = getattr(lane, "name", "") or ""
-            where = f" on {lane_name}" if lane_name else ""
-            summary = format_tag_summary(info, f"{self.log_prefix}: read spool{where}")
+            info = overlay_lane_spool(lane, slot_info) if matched else slot_info
+            summary = format_tag_summary(info, f"{self.log_prefix}: read spool on {lane.name}")
             if "\n" in summary:
-                gcode.respond_info(summary)
+                self.gcode.respond_info(summary)
         except Exception as e:
-            self.logger.debug(f"{self.log_prefix} console read-out skipped: {e}")
+            self.logger.debug(f"{self.log_prefix} console read-out skipped: {e}",
+                              traceback=traceback.format_exc())

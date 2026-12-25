@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from klippy import Printer
 
-_fallback_logger = logging.getLogger("temperature_bambu")
+_logger = logging.getLogger("temperature_bambu")
 
 
 class TemperatureBambu:
@@ -55,14 +55,13 @@ class TemperatureBambu:
         self.simulate_aht = config.getboolean("simulate_supported_sensor_mainsail", True)
         if self.simulate_aht:
             self.printer.add_object("aht10 " + self.name, self)
-            # Also register under the configured sensor_type, since Fluidd looks up e.g.
+            # Also register under the configured sensor_type, since Fluidd looks it up by that. A
+            # real sensor of that type keeps its name.
             stype = config.get("sensor_type", "").strip()
             if (stype
-                and stype.lower() != "aht10"):
-                try:
-                    self.printer.add_object(stype + " " + self.name, self)
-                except Exception:
-                    pass      # already taken by a real sensor of that type
+                and stype.lower() != "aht10"
+                and self.printer.lookup_object(f"{stype} {self.name}", None) is None):
+                self.printer.add_object(f"{stype} {self.name}", self)
         else:
             self.printer.add_object("temperature_bambu " + self.name, self)
 
@@ -117,8 +116,8 @@ class TemperatureBambu:
         if (unit is None
             and not self._warned):
             self._warned = True
-            _fallback_logger.warning(f"temperature_bambu {self.name}: no AFC_BambuAMS unit "
-                                     f"'{self.unit_name}'")
+            _logger.warning(f"temperature_bambu {self.name}: no AFC_BambuAMS unit "
+                            f"'{self.unit_name}'")
         return unit
 
     def _sample(self, eventtime: float) -> float:
@@ -128,30 +127,25 @@ class TemperatureBambu:
         :param eventtime: Reactor event time of this firing
         :return float: Next reactor time to fire
         """
-        try:
-            if self._unit is None:
-                self._unit = self._resolve_unit()
-            if self._unit is not None:
-                if not self._temp_pinned:
-                    # Re-read each sample, since AFC_BridgeBox can add the dryer live.
-                    self._temp_capable = bool(getattr(self._unit, "has_heater", True))
-                # Re-read each sample, since a unit can turn out to be a BMCU later.
-                self._humidity_capable = bool(getattr(self._unit, "has_humidity", True))
-                st = self._unit.get_status(eventtime) or {}
-                h = st.get("humidity")
-                if h is not None:
-                    self.humidity = float(h)
-                t = st.get("temperature")
-                if t is not None:
-                    self.temp = float(t)
-                    self._has_temp = True
-                    if (self.temp < self.min_temp
-                        or self.temp > self.max_temp):
-                        self.printer.invoke_shutdown(
-                            f"temperature_bambu {self.name}: {self.temp:.1f} outside range "
-                            f"{self.min_temp:.1f}:{self.max_temp:.1f}")
-        except Exception as e:
-            _fallback_logger.debug(f"temperature_bambu {self.name}: sample failed: {e}")
+        if self._unit is None:
+            self._unit = self._resolve_unit()
+        if self._unit is not None:
+            if not self._temp_pinned:
+                # Re-read each sample, since AFC_BridgeBox can add the dryer live.
+                self._temp_capable = self._unit.has_heater
+            # Re-read each sample, since a unit can turn out to be a BMCU later.
+            self._humidity_capable = self._unit.has_humidity
+            status = self._unit.get_status(eventtime)
+            if status["humidity"] is not None:
+                self.humidity = float(status["humidity"])
+            if status["temperature"] is not None:
+                self.temp = float(status["temperature"])
+                self._has_temp = True
+                if (self.temp < self.min_temp
+                    or self.temp > self.max_temp):
+                    self.printer.invoke_shutdown(
+                        f"temperature_bambu {self.name}: {self.temp:.1f} outside range "
+                        f"{self.min_temp:.1f}:{self.max_temp:.1f}")
 
         measured_time = self.reactor.monotonic()
         if self._callback is not None:
