@@ -74,6 +74,8 @@ CALIBRATE_UNLOAD_TAKEUP = 40.0
 CALIBRATE_PRESS = 35.0
 # A move run until a check says so reads that check this often (s).
 RUN_UNTIL_POLL = 0.1
+# After a move the encoder is read until it stands still, this often at the most.
+SETTLE_READS = 10
 # A feed that looks for a lane's filament at a sensor runs this far (mm) past
 # the lane's own way to its toolhead before it is given up.
 FEED_TO_PAST = 500.0
@@ -1939,48 +1941,100 @@ class afcACE2(afcACE):
             return 1.0
         return ratio
 
+    def _settled_counts(self, slot: int) -> Optional[Dict[str, Any]]:
+        """
+        Read a slot's counts until its encoder stands still: the filament
+        springs back a little after a stop.
+
+        :param slot: 0-based ACE slot index.
+        :return Optional[dict]: read_slot's values, None when the unit gives none
+        """
+        from extras.AFC_ACE2_buffer import read_slot
+        reactor = self.afc.reactor
+        sample = read_slot(self, slot)
+        for _ in range(SETTLE_READS):
+            reactor.pause(reactor.monotonic() + RUN_UNTIL_POLL)
+            last, sample = sample, read_slot(self, slot)
+            if (last is not None
+                and sample is not None
+                and last["decoder"] == sample["decoder"]):
+                break
+        return sample
+
     def _run_until(self, slot: int, distance: float, speed: float,
-                   stop: Callable[[], bool]) -> Optional[float]:
+                   stop: Callable[[], bool] = lambda: False) -> Tuple[Optional[float], str]:
         """
         Run one feed or unwind and stop it once a check says so. The unit's
-        own count of the move is how far the lane went.
+        encoder, not its motor, says how far the filament went.
 
         :param slot: 0-based ACE slot index.
         :param distance: Signed distance in mm; positive feeds, negative unwinds.
         :param speed: Speed of the move in mm/s.
         :param stop: Called while the move runs, True to stop it.
-        :return Optional[float]: mm the unit counted for the move, or None when
-            the move was refused or the unit could not say.
+        :return tuple: (mm the filament went, negative when it was unwound and
+            None when the unit could not say, '' or why the move did not run
+            as asked)
         """
+        from extras.AFC_ACE2_buffer import read_slot
         reactor = self.afc.reactor
         length = abs(distance)
+        self._wait_for_ace_ready()
+        sample = read_slot(self, slot)
+        if sample is None:
+            return 0.0, "the unit's encoder could not be read"
+        # The unit counts each move from zero, so another count is this move's.
+        before = sample["length"]
+        reason = ""
+        started = stopped = ran_out = False
         try:
-            self._wait_for_ace_ready()
             if distance > 0:
                 self._ace.feed_filament(slot, length, speed)
             else:
                 self._ace.unwind_filament(slot, length, speed)
         except Exception as e:
-            self.logger.error(f"ACE {self.name}: move on slot {slot} failed: {e}")
-            return None
+            reason = str(e)
         last_moving = reactor.monotonic()
         deadline = last_moving + 1.5 * length / min(max(speed, 1.0), FEED_SPEED_CEILING) + 15.0
-        # A move that ran out, or never started, shows no motion for the
-        # unit's departure timeout.
-        while not stop():
+        while not reason:
+            if stop():
+                stopped = True
+                break
             now = reactor.monotonic()
             try:
                 moving = self._slot_is_moving(self._ace.get_status(timeout=2.0), slot)
+                started = started or moving
             except Exception:
                 moving = True
             if moving:
                 last_moving = now
+            else:
+                sample = read_slot(self, slot)
+                if (sample is not None
+                    and sample["length"] != before
+                    and sample["length"] >= max(1.0, 0.9 * length - 5.0)):
+                    ran_out = True
+                    break
+            # A move that never started, or that the unit gave up, shows no
+            # motion for the unit's departure timeout.
             if (now > deadline
                 or now - last_moving >= self.feed_departure_timeout):
                 break
             reactor.pause(now + RUN_UNTIL_POLL)
-        self._stop_feed_at_sensor(slot)
-        return self._last_feed_length(slot)
+        # Also for a refused move: its answer can get lost while the unit runs it.
+        if not ran_out:
+            self._stop_feed_at_sensor(slot)
+        sample = self._settled_counts(slot)
+        if sample is None:
+            return None, reason or "the unit's encoder could not be read"
+        if (not started
+            and sample["length"] == before):
+            return 0.0, reason or ("" if stopped else "the unit did not run it")
+        moved = float(sample["decoder"])
+        motor = sample["length"] if distance > 0 else -sample["length"]
+        if (not reason
+            and abs(moved - motor) > max(10.0, sample["length"] / 2.0)):
+            reason = "the filament did not follow"
+        return moved, reason
 
     def feed_to(self, lane: AFCLane, seen: Callable[[], bool], gcmd: AFCGcmd) -> bool:
         """
@@ -2033,15 +2087,12 @@ class afcACE2(afcACE):
         :param lane: the lane that is fed, which has a toolhead sensor
         :param max_distance: the longest feed to try, in mm
         :param seen: called while the lane feeds, True once its filament was seen
-        :return tuple: (mm the encoder counted, '' or why nothing is unwound)
+        :return tuple: (mm the encoder counted, '' or why the feed did not run
+            as asked)
         """
-        from extras.AFC_ACE2_buffer import read_slot
-        moved = self._run_until(slot, max_distance, self.feed_speed,
-                                lambda: self._fed_far_enough(lane, seen))
-        if moved is None:
-            return 0.0, "the unit did not report its feed, so nothing is unwound"
-        sample = read_slot(self, slot)
-        return (float(sample["decoder"]) if sample is not None else moved), ""
+        fed, reason = self._run_until(slot, max_distance, self.feed_speed,
+                                      lambda: self._fed_far_enough(lane, seen))
+        return fed or 0.0, reason
 
     @staticmethod
     def _fed_far_enough(lane: AFCLane, seen: Callable[[], bool]) -> bool:
