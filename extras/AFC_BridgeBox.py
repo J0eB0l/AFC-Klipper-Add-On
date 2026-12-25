@@ -13,21 +13,29 @@ from __future__ import annotations
 
 import configparser
 import copy
+import glob
+import io
 import json
 import math
 import os
+import re
 import secrets
+import shutil
 import socket
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
+import traceback
+import types
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
     from extras.AFC_utils import AFCGcmd
 
 from extras.AFC_BambuAMS import (DRY_TEMP_HARD_MAX, _AMS_MODELS, _BUFFER_CHIP_NAME, _HT_MODELS)
-from extras.AFC_BambuAMS_bridge import routine_info
+from extras import AFC_BambuAMS as bambu_ams
+from extras import AFC_BambuAMS_bridge as _bridge_mod
 from extras.AFC_BambuAMS_firmware import is_bmcu_uid
+from extras.AFC_BambuAMS_bridge import FaultGuard, routine_info
 from extras.AFC_utils import get_led_color
 
 #: Every option the chain master consumes.
@@ -37,7 +45,7 @@ _MASTER_OPTIONS = frozenset({
     "pool_ht",
     "ams_names", "ht_names", "auto_drop", "release_grace", "release_settle",
     "enroll_grace", "claim_grace", "flap_claim_grace", "flap_window",
-    "afc_bowden_length", "td1_bowden_length", "dry_max_temp", "auto_vars_file",
+    "afc_bowden_length", "td1_bowden_length", "dry_max_temp",
     "state_file", "roster", "hotplug_poll", "connection", "wifi_ssid",
     "led_bridge_ready", "led_bridge_tool_loaded",
     "wifi_password",
@@ -51,9 +59,8 @@ _STRUCTURAL_KEYS = frozenset(
 #: Measured bowden lengths, saved per unit UID so they follow the physical unit.
 _LEARNED_KEYS = ("afc_bowden_length", "afc_unload_bowden_length")
 
-# `boxed` is a 0x0700 unit of unconfirmed generation.
-
-#: Lane count per roster model tag: an HT has one bay, every boxed unit four.
+#: Lane count per roster model tag: an HT has one bay, every boxed unit four. The tag `boxed` is
+#: a 0x0700 unit whose generation is not confirmed yet.
 _SLOTS_BY_MODEL = {m: (1 if m in _HT_MODELS else 4) for m in _AMS_MODELS}
 
 #: A Bambu bus addresses at most 4 boxed units.
@@ -65,7 +72,7 @@ def _norm_model(name: Optional[str]) -> str:
     A model tag as written, trimmed and lower-cased.
 
     :param name: a model tag, possibly None
-    :return str: the normalised tag (unknown names are left as they are)
+    :return str: the normalized tag (unknown names are left as they are)
     """
     return (name or "").strip().lower()
 
@@ -75,9 +82,26 @@ def _norm_uid(uid: Optional[str]) -> str:
     A unit uid trimmed and upper-cased.
 
     :param uid: a unit uid, possibly None
-    :return str: the normalised uid, "" for None
+    :return str: the normalized uid, "" for None
     """
     return (uid or "").strip().upper()
+
+
+def _replace_file(path: str, text: str) -> None:
+    """
+    Write a file whole or not at all, so a full disk or a power loss leaves the old one.
+
+    :param path: the file; a link stays one
+    :param text: its new text
+    """
+    path = os.path.realpath(path)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+        fh.write(text)
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
+    # No fsync, which holds the reactor for as long as the disk takes.
+    os.replace(tmp, path)
 
 
 def _pool_laneno(pu: Dict[str, Any]) -> int:
@@ -102,12 +126,14 @@ def _learned_length(value: Any) -> Optional[float]:
         mm = float(str(value).strip())
     except ValueError:
         return None
-    return mm if math.isfinite(mm) and mm > 0 else None
+    return mm if (math.isfinite(mm)
+                  and mm > 0) else None
+
 
 #: `boxed` gets no heater until its generation is confirmed.
 _HEATED_MODELS = {m for m, spec in _AMS_MODELS.items() if spec[0]}
 
-_DRY_CEILING = {m: _AMS_MODELS[m][3] for m in _HEATED_MODELS}
+_DRY_CEILING = {m: _AMS_MODELS[m][2] for m in _HEATED_MODELS}
 
 
 def _dry_ceiling(chain_max: int, model: str) -> int:
@@ -120,8 +146,6 @@ def _dry_ceiling(chain_max: int, model: str) -> int:
     """
     own = _DRY_CEILING[model]
     return min(chain_max, own) if chain_max else own
-
-_HT_MODELS_BB = set(_HT_MODELS)
 
 
 # Pool lanes are [AFC_lane]s with `unassigned: True`, kept out of every registry at connect.
@@ -142,23 +166,19 @@ def activate_from_pool(lane: Any) -> None:
     lane.afc.lanes[lane.name] = lane
     if (lane.hub_obj is not None
         and not lane.is_direct_hub()):
-        try: lane.hub_obj.lanes[lane.name] = lane
-        except Exception: pass
+        lane.hub_obj.lanes[lane.name] = lane
     if lane.extruder_obj is not None:
         lane.extruder_obj.lanes[lane.name] = lane
-        try: lane.extruder_obj.check_lanes()
-        except Exception: pass
+        lane.extruder_obj.check_lanes()
     if lane.buffer_obj is not None:
-        try: lane.buffer_obj.lanes[lane.name] = lane
-        except Exception: pass
+        lane.buffer_obj.lanes[lane.name] = lane
         # get_status publishes the name.
         if lane.buffer_name is None:
             lane.buffer_name = lane.buffer_obj.name
     # CHANGE_TOOL unloads first only for a PREP-marked target, and PREP skipped this lane while it
     # was pooled, so mark it here once PREP has run.
-    if getattr(getattr(lane, "afc", None), "prep_done", False):
-        try: lane.set_afc_prep_done()
-        except Exception: pass
+    if lane.afc.prep_done:
+        lane.set_afc_prep_done()
 
 
 def _tcmd_handlers(afc: Any) -> Dict[str, Any]:
@@ -222,7 +242,8 @@ def _tcmd_free(afc: Any, lname: str, cmd: str, take_macros: bool = True) -> bool
     if (handler is None
         or _tcmd_is_ours(afc, handler)):
         return True
-    return take_macros and bool(getattr(afc, "force_assign_map", False))
+    return (take_macros
+            and bool(getattr(afc, "force_assign_map", False)))
 
 
 def _parse_map(value: Any) -> List[str]:
@@ -332,7 +353,8 @@ def _plan_lane_map(afc: Any, lname: str, rec: Dict[str, Any], warn: Callable[[st
     """
     saved = _parse_map(rec.get("map")) if rec else []
     if not saved:
-        return (["NONE"], "") if rec and rec.get("map") else ([], "")
+        return (["NONE"], "") if (rec
+                                  and rec.get("map")) else ([], "")
     kept: List[str] = []
     for cmd in saved:
         if _tcmd_free(afc, lname, cmd, take_macros):
@@ -372,14 +394,12 @@ def deactivate_to_pool(lane: Any) -> None:
 
     :param lane: the pool lane being released
     """
-    for reg in (getattr(lane.unit_obj, "lanes", None), lane.afc.lanes,
-                getattr(lane.hub_obj, "lanes", None), getattr(lane.extruder_obj, "lanes", None),
-                getattr(lane.buffer_obj, "lanes", None)):
-        try:
-            if isinstance(reg, dict):
-                reg.pop(lane.name, None)
-        except Exception:
-            pass
+    owners = [lane.unit_obj, lane.afc, lane.extruder_obj, lane.buffer_obj]
+    if not lane.is_direct_hub():
+        owners.append(lane.hub_obj)
+    for owner in owners:
+        if owner is not None:
+            owner.lanes.pop(lane.name, None)
     lane.map = []
     lane._map = []
     lane.current_map = ""
@@ -387,23 +407,16 @@ def deactivate_to_pool(lane: Any) -> None:
     lane._material = None
     lane.color = ""
     lane.weight = 0.
-    for attr, blank in (("multi_color", []), ("sub_type", ""), ("spool_vendor", ""),
-                        ("filament_name", ""), ("filament_id", ""), ("extruder_temp", None),
-                        ("bed_temp", None), ("runout_lane", None), ("td1_data", {}),
-                        ("need_purge", False), ("color_mode", "")):
-        try:
-            setattr(lane, attr, blank)
-        except Exception:
-            pass
+    lane.multi_color = []
+    lane.color_mode = lane.sub_type = lane.spool_vendor = ""
+    lane.filament_name = lane.filament_id = ""
+    lane.extruder_temp = lane.bed_temp = lane.runout_lane = None
+    lane.td1_data = {}
+    lane.need_purge = False
     # The tare, density and diameter go back to what the lane's config gives it.
-    cfg = getattr(lane, "_config", None)
-    for key, dflt in (("empty_spool_weight", 190.), ("filament_density", 1.24),
-                      ("filament_diameter", 1.75)):
-        try:
-            if cfg is not None:
-                setattr(lane, key, cfg.getfloat(key, dflt))
-        except Exception:
-            pass
+    lane.empty_spool_weight = lane._config.getfloat("empty_spool_weight", 190.)
+    lane.filament_density = lane._config.getfloat("filament_density", 1.24)
+    lane.filament_diameter = lane._config.getfloat("filament_diameter", 1.75)
     # _load_state: the public name is a read-only property.
     lane._load_state = False
     lane.unassigned = True
@@ -417,12 +430,9 @@ def lane_in_toolhead(lane: Any, afc: Any = None) -> bool:
     :param afc: the AFC object; defaults to the lane's
     :return bool: True if the lane or any extruder says it is in a toolhead
     """
-    if getattr(lane, "tool_loaded", False):
-        return True
-    afc = afc if afc is not None else getattr(lane, "afc", None)
-    tools = getattr(afc, "tools", None) or {}
-    return any(getattr(e, "lane_loaded", None) == lane.name
-               for e in tools.values())
+    afc = afc if afc is not None else lane.afc
+    return (lane.tool_loaded
+            or any(ext.lane_loaded == lane.name for ext in afc.tools.values()))
 
 
 def unset_tool_loaded(lane: Any, gcmd: AFCGcmd,
@@ -435,29 +445,26 @@ def unset_tool_loaded(lane: Any, gcmd: AFCGcmd,
     :param afc: the AFC object; defaults to the lane's
     :return bool: True if there was a record to clear
     """
-    afc = afc if afc is not None else getattr(lane, "afc", None)
+    afc = afc if afc is not None else lane.afc
     if not lane_in_toolhead(lane, afc):
         return False
     try:
-        current = afc.function.get_current_lane() == lane.name
-    except Exception:
-        current = False
-    try:
-        if current:
+        if afc.function.get_current_lane() == lane.name:
             afc.function.unset_lane_loaded(gcmd)
         else:
             lane.unsync_to_extruder(gcmd=gcmd)
-            ext = lane.extruder_obj
             # set_tool_unloaded() empties the lane's own extruder outright.
-            if (ext is not None
-                and getattr(ext, "lane_loaded", None) in (None, lane.name)):
+            if (lane.extruder_obj is not None
+                and lane.extruder_obj.lane_loaded in (None, lane.name)):
                 lane.set_tool_unloaded(gcmd=gcmd)
-    except Exception:
-        pass
+    except Exception as e:
+        # The record goes all the same: the lane is on its way out.
+        afc.logger.warning(f"{lane.name} was not taken off its extruder cleanly: {e}")
+        afc.logger.debug(f"{lane.name}: {e}", traceback=traceback.format_exc())
     lane.tool_loaded = False
     lane.loaded_to_hub = False
-    for ext in (getattr(afc, "tools", None) or {}).values():
-        if getattr(ext, "lane_loaded", None) == lane.name:
+    for ext in afc.tools.values():
+        if ext.lane_loaded == lane.name:
             ext.lane_loaded = None
     return True
 
@@ -501,25 +508,6 @@ class _ChildCommand:
         """
         return self.get(name, default, parser=int, **kw)
 
-    def get_float(self, name: str, default: Any = None, **kw: Any) -> Any:
-        """
-        Read a parameter as a float, as gcmd.get_float does.
-
-        :param name: parameter name
-        :param default: returned when the parameter is not given
-        :param kw: gcmd.get_float's range options, passed on and ignored
-        :return object: the value as a float, or ``default``
-        """
-        return self.get(name, default, parser=float, **kw)
-
-    def get_command_parameters(self) -> Dict[str, str]:
-        """
-        The parameters this command was given.
-
-        :return dict: the parameters given here
-        """
-        return dict(self._params)
-
     def __getattr__(self, attr: str) -> Any:
         """
         Fall back to the running command for anything else.
@@ -540,7 +528,22 @@ class _SweptSection:
 _AUTO_LOCK = threading.Lock()
 
 
-class afcBridgeBox:
+class _PopupState:
+    """
+    What the chains share about the one popup the web UIs show.
+    """
+
+    def __init__(self) -> None:
+        """
+        Start with no popup shown.
+        """
+        # Counts the popups, so a timer closes only its own.
+        self.shown = 0
+        # When the one on screen has had its turn.
+        self.active_until = 0.0
+
+
+class afcBridgeBox(FaultGuard):
     """
     The chain master: parses the roster and fabricates unit sections.
     """
@@ -552,19 +555,34 @@ class afcBridgeBox:
         :param config: the [AFC_BridgeBox <name>] section
         """
         self.printer = config.get_printer()
+        self.afc = self.printer.load_object(config, "AFC")
+        self.logger = self.afc.logger
         self.name = config.get_name().split()[-1]
         self.serial_port = config.get("serial_port")
         # The key belongs to the link, so every unit on one bridge shares it.
         self._tcp_key_raw = config.get("tcp_key", None)
-        from extras.AFC_BambuAMS_bridge import split_tcp_key
-        self.tcp_key, self._tcp_key_store = split_tcp_key(self._tcp_key_raw)
+        self.tcp_key, self._tcp_key_store = _bridge_mod.split_tcp_key(self._tcp_key_raw)
         self.extruder = config.get("extruder")
-        # Persisted state lives in a #~# block in the file that holds this section, unless
-        # state_file names another.
-        sf = config.get("state_file", None)
-        self.state_file = (os.path.expanduser(sf) if sf
-                           else (self._locate_own_file()
-                                 or os.path.expanduser(self._DEFAULT_STATE)))
+        # For _scout_ready to say: (warn, text) of learned values (see _note_learned), and what
+        # building the bays had to tell.
+        self._learned_notes: List[Tuple[bool, str]] = []
+        self._name_notes: List[str] = []
+        self._layout_notes: List[str] = []
+        # Whether the console was told that the state cannot be saved.
+        self._unsaved_told = False
+        # What this start computed, for _fold_and_sweep to save, and whether lane_base was saved.
+        self._resolved_prefix: Optional[str] = None
+        self._resolved_base: Optional[int] = None
+        self._base_stored = False
+        self._given_cache: Optional[Tuple[Any, ...]] = None
+        # Persisted state lives in a #~# block at the end of this file.
+        self.state_file = self._state_path(self.name, config.get("state_file", None))
+        try:
+            self._load_state(self.state_file)
+        except (OSError, configparser.Error) as e:
+            error_str = (f"[{config.get_name()}] the #~# lines of {self.state_file} cannot be "
+                         f"read. Correct them, or delete them to start over, and RESTART: {e}")
+            raise config.error(error_str)
         # auto takes the board this chain saved, else the first free one on USB (see _find_board).
         self._auto = str(self.serial_port).strip().lower() == "auto"
         self._auto_board: Optional[str] = None
@@ -586,8 +604,20 @@ class afcBridgeBox:
         self.removal_grace = config.getfloat("removal_grace", 120.0, minval=0.0)
         # uid -> when its absence began (see _track_absence).
         self._missing_since: Dict[str, float] = {}
-        # UIDs forgotten while online.
-        self._forget_suppressed: set = set()
+        # uid -> when: the first online read before it is recorded, the start of its present online
+        # run, that run for a claimed unit, its last settled online read, and its release.
+        self._enroll_since: Dict[str, float] = {}
+        self._online_since: Dict[str, float] = {}
+        self._online_run: Dict[str, float] = {}
+        self._last_online: Dict[str, float] = {}
+        self._released_at: Dict[str, float] = {}
+        # uid -> [first, last] offline read of a claimed unit.
+        self._away: Dict[str, List[float]] = {}
+        # UIDs kept claimed past release_grace, a lane of theirs being in a toolhead.
+        self._drop_held: Set[str] = set()
+        # UIDs forgotten while online, and those the bridge is still to be told of.
+        self._forget_suppressed: Set[str] = set()
+        self._forget_owed: Set[str] = set()
         self._no_bay_told: Set[str] = set()
         # uid -> when the console was warned it has no bay (see _warn_no_bay).
         self._no_bay_warned: Dict[str, List[float]] = {}
@@ -597,14 +627,36 @@ class afcBridgeBox:
         # {bay: {"uid", "lanes": {lane: record}}} for the unit last claimed onto each pool bay (see
         # _capture_boot_records).
         self._held: Dict[str, Dict[str, Any]] = {}
-        self._bay_owner: Optional[Dict[str, str]] = None
+        # Bay -> uid of the unit last claimed onto it.
+        self._bay_owner = self._load_bay_owner()
         self._bay_owner_pending = False
         self._pins_at_boot: Dict[str, str] = {}
+        self._pin_warned: Set[Tuple[str, str, str]] = set()
+        # Lane -> the record or map each lane of a claim in progress is about to get.
+        self._claim_plans: Dict[str, Any] = {}
+        # The unit whose binding table is saved after the print (see hold_id_save).
+        self._ids_held: Optional[Any] = None
+        self._pack_checked = False
+        self._feed_auto_pending: Set[Tuple[Any, Any]] = set()
+        # (kind, uid, ...) of each popup still to show.
+        self._popup_queue: List[Tuple[Any, ...]] = []
+        # `<model>:<uid>` of each new unit the console has not heard of yet.
+        self._announce_pending: List[str] = []
         self._ready_at: Optional[float] = None
         self._prep_wait = self._PREP_WAIT
+        self._prep_wait_said = False
+        self._prep_wait_warned = False
+        # For the status: the recorded roster, None before the first watch tick, and the watch's
+        # state.
+        self._recorded_raw: Optional[str] = None
+        self._watch_state = "not-started"
+        # Step -> the last fault logged for it (see _guarded).
+        self._faults: Dict[str, str] = {}
         # Chip names are printer-wide, so only the first chain defaults to bambu_buffer.
         chip_set = config.get("buffer_chip_name", None)
         earlier = self._earlier_chains()
+        # The web UIs show one popup, so every chain counts by the first chain's.
+        self._popups = earlier[0]._popups if earlier else _PopupState()
         self.buffer_chip_name = chip_set or (
             f"{_BUFFER_CHIP_NAME}_{self.name}" if earlier
             else _BUFFER_CHIP_NAME)
@@ -620,7 +672,7 @@ class afcBridgeBox:
             if (not adopted
                 and not chip_set
                 and earlier
-                and not any(getattr(m, "_fabricated_names", None) for m in earlier)):
+                and not any(m._fabricated_names for m in earlier)):
                 adopted = self._find_chip_buffer(config, _BUFFER_CHIP_NAME)
                 if adopted:
                     self.buffer_chip_name = _BUFFER_CHIP_NAME
@@ -638,12 +690,8 @@ class afcBridgeBox:
         self.pool_ams = min(self._pool_ams_asked, _MAX_AMS_BAYS)
         self.pool_ht = config.getint("pool_ht", 8, minval=0)
         # Optional unit names by family and enrollment order (see _given_names).
-        self.ams_names = [n.strip() for n in
-                          (config.get("ams_names", "") or "").split(",")
-                          if n.strip()]
-        self.ht_names = [n.strip() for n in
-                         (config.get("ht_names", "") or "").split(",")
-                         if n.strip()]
+        self.ams_names = self._read_names(config, "ams_names")
+        self.ht_names = self._read_names(config, "ht_names")
         # Release a claimed unit whose online flag stays false for release_grace.
         self.auto_drop = config.getboolean("auto_drop", False)
         # A brief online read does not reset the clock.
@@ -668,22 +716,37 @@ class afcBridgeBox:
             f"so it is ignored and each heated unit dries up to its model's "
             f"own ceiling. Remove it or set a positive value to silence this."
             if raw_dry < 0 else "")
-        self.auto_vars_file = os.path.expanduser(config.get(
-            "auto_vars_file", "~/printer_data/config/AFC/AFC_auto_vars.cfg"))
-        # No roster option and no roster file means scout mode.
+        # Where AFC saves a value it learned for a section no config file holds.
+        self.auto_vars_file = os.path.join(os.path.dirname(self.afc.VarFile), "AFC_auto_vars.cfg")
+        # No roster option and no recorded roster means scout mode.
         self._register_commands()
-        self._migrate_legacy_state()
         # Any master option not consumed is a chain-wide unit default (master < model < unit).
-        self._chain_defaults: Dict[str, str] = {}
-        try:
-            for opt in config.get_prefix_options(""):
-                if (opt in _MASTER_OPTIONS
-                    or opt in _STRUCTURAL_KEYS):
-                    continue
-                self._chain_defaults[opt] = config.get(opt)
-        except Exception:
-            pass
-        # self.logger is only assigned at connect.
+        self._chain_defaults: Dict[str, str] = {
+            opt: config.get(opt) for opt in config.get_prefix_options("")
+            if (opt not in _MASTER_OPTIONS
+                and opt not in _STRUCTURAL_KEYS)}
+        self.units: List[Dict[str, Any]] = []
+        self._pool_units: List[Dict[str, Any]] = []
+        self._lane_map: Dict[str, Tuple[int, int]] = {}
+        self._name_map: Dict[str, str] = {}
+        self._lanes_at_boot: Dict[str, Tuple[int, int]] = {}
+        self._maps_dirty = False
+        self._declared_lanes: Set[int] = set()
+        self._later_lanes: Dict[int, str] = {}
+        # The AMS bays the lanes make room for, the HT lanes coming after them.
+        self._ams_band: Optional[int] = None
+        # uid -> the bay it had, of each recorded AMS this start has no bay for.
+        self._unbayed: Dict[str, Optional[str]] = {}
+        # Lane -> the unit it belonged to, for the lanes this start gave to another unit.
+        self._lane_moves: Dict[str, Dict[str, Any]] = {}
+        self._moved_told: Set[str] = set()
+        # The sections this chain built, and those it may have built at an earlier start.
+        self._fabricated_names: Set[str] = set()
+        self._leftover_names: Set[str] = set()
+        # Section -> its options in [AFC_BridgeBox <unit or model>] sections, and the ones that
+        # name nothing.
+        self._overrides: Dict[str, Dict[str, Any]] = {}
+        self._unmatched_overrides: List[str] = []
         roster_raw = (config.get("roster", None) or "").strip()
         self._roster_source = "option"
         if not roster_raw:
@@ -691,34 +754,27 @@ class afcBridgeBox:
             self._roster_source = "file"
         if not roster_raw:
             self._roster_source = "scout"
-            if not (self.pool_ams or self.pool_ht):
-                self.units: List[Dict[str, Any]] = []
+            if not self._pooled:
                 # An [AFC_buffer] on bambu_buffer:fps needs the pin chip, so register it on a shim
                 # that reads "no data".
-                try:
-                    self._register_scout_chip(config)
-                except Exception:
-                    pass
+                self._register_scout_chip(config)
                 # The last chain in the config sweeps auto_vars (see _sweep_orphans).
-                self._fabricated_names: Set[str] = set()
-                try:
-                    autov = self._read_ini(self.auto_vars_file)
-                    if (autov is not None
-                        and self._sweep_orphans(config, autov)):
-                        self._write_auto_vars(autov)
-                except Exception:
-                    pass
+                autov = self._read_ini(self.auto_vars_file)
+                if (autov is not None
+                    and self._sweep_orphans(config, autov)):
+                    self._write_auto_vars(autov)
                 self.printer.register_event_handler("klippy:ready", self._scout_ready)
+                # With no unit to stop it, the scout's bridge would outlive a RESTART.
+                self.printer.register_event_handler("klippy:disconnect", self._stop_bridge)
                 return
 
         if not self.lane_base:
             self.lane_base = self._resolve_lane_base(config)
         # Kept after removal so survivors never renumber and a returning unit gets its lanes back.
-        self._lane_map: Dict[str, Tuple[int, int]] = self._load_lane_map()
-        self._name_map: Dict[str, str] = self._load_name_map()
+        self._lane_map = self._load_lane_map()
+        self._name_map = self._load_name_map()
         self._pins_at_boot = dict(self._name_map)
         self._lanes_at_boot = dict(self._lane_map)
-        self._maps_dirty = False
 
         if self._roster_source == "scout":
             roster: List[Dict[str, Any]] = []
@@ -731,9 +787,7 @@ class afcBridgeBox:
                 error_str = f"[AFC_BridgeBox {self.name}] {where}: {e}"
                 raise config.error(error_str)
 
-        self.units: List[Dict[str, Any]] = roster
-        self._learned_notes: List[Tuple[bool, str]] = []
-        names_before = dict(self._name_map)
+        self.units = roster
         self._declared_lanes = self._declared_lane_numbers(config)
         self._later_lanes = self._later_chain_lanes(config)
         names_at, lanes_at = dict(self._name_map), dict(self._lane_map)
@@ -756,7 +810,6 @@ class afcBridgeBox:
             error_str = f"[AFC_BridgeBox {self.name}] {e}"
             raise config.error(error_str)
         self._flush_maps()
-        self._migrate_name_learned(names_before)
         sections = self._fold_and_sweep(config, sections)
 
         # A bay name clashing with another AFC unit is refused before a duplicate-lane crash.
@@ -791,6 +844,42 @@ class afcBridgeBox:
         # After the fabrication loop, so the first unit owns the bridge.
         self.printer.register_event_handler("klippy:ready", self._scout_ready)
         self.printer.register_event_handler("afc:save_vars", self._handle_save_vars)
+
+    @property
+    def _pooled(self) -> bool:
+        """
+        Whether this chain has bays for units that are plugged in while Klipper runs.
+
+        :return bool: True with pool_ams or pool_ht
+        """
+        return self.pool_ams + self.pool_ht > 0
+
+    @staticmethod
+    def _check_name(config: Any, option: str, name: str) -> str:
+        """
+        Refuse a name AFC cannot use for a unit.
+
+        :param config: the master's section
+        :param option: the option it is from
+        :param name: the name
+        :return str: the name
+        """
+        if re.search(r"[\s:]", name):
+            error_str = (f"[{config.get_name()}] {option}: {name!r} cannot name an AFC unit, "
+                         f"take the spaces and colons out")
+            raise config.error(error_str)
+        return name
+
+    def _read_names(self, config: Any, option: str) -> List[str]:
+        """
+        Read ams_names or ht_names.
+
+        :param config: the master's section
+        :param option: the option's name
+        :return list: its entries, in order
+        """
+        entries = (entry.strip() for entry in (config.get(option, None) or "").split(","))
+        return [self._check_name(config, option, entry) for entry in entries if entry]
 
     @staticmethod
     def _parse_roster(raw: str) -> List[Dict[str, Any]]:
@@ -832,22 +921,22 @@ class afcBridgeBox:
         :return list: (section name, {key: value}) pairs
         """
         sections: List[Tuple[str, Dict[str, Any]]] = []
-        self._pool_units: List[Dict[str, Any]] = []
+        self._pool_units = []
         # Fixed-band layout.
         bays: List[Dict[str, Any]] = []
         for u in roster:
             slots = _SLOTS_BY_MODEL[u["model"]]
-            fam = "ht" if u["model"] in _HT_MODELS_BB else "ams"
+            fam = "ht" if u["model"] in _HT_MODELS else "ams"
             bays.append({"family": fam, "slots": slots, "uid": u["uid"], "model": u["model"],
                          "spare": False})
         have_ams = sum(1 for b in bays if b["family"] == "ams")
         have_ht = sum(1 for b in bays if b["family"] == "ht")
-        self._layout_notes: List[str] = []
+        self._layout_notes = []
         # Pass 1b: rostered uids keep valid saved names in roster order, the rest draw a free name,
         # spares last.
         rostered = {b["uid"] for b in bays}
         tombs = {nm for u, nm in self._name_map.items() if u not in rostered}
-        pooled = bool(self.pool_ams or self.pool_ht)
+        pooled = self._pooled
         used: Dict[str, Optional[str]] = {}
         for b in bays:
             nm = self._name_map.get(b["uid"])
@@ -894,7 +983,8 @@ class afcBridgeBox:
                 or not 0 <= r < _MAX_AMS_BAYS):
                 return None
             nm = self._name_for_index("ams", r)
-            return None if nm in used or nm in skip else (nm, r)
+            return None if (nm in used
+                            or nm in skip) else (nm, r)
 
         # The band the last start to reach ready built (see _scout_ready).
         try:
@@ -928,9 +1018,11 @@ class afcBridgeBox:
         # sit past.
         reach = max([min(have_ams, _MAX_AMS_BAYS)]
                     + [b["rank"] + 1 for b in bays
-                       if b["family"] == "ams" and "name" in b]
+                       if (b["family"] == "ams"
+                           and "name" in b)]
                     + [_ht_band(b) for b in bays
-                       if b["family"] == "ht" and "name" in b])
+                       if (b["family"] == "ht"
+                           and "name" in b)])
         # A unit with recorded lanes draws before a uid first seen.
         for b in sorted((x for x in bays if "name" not in x),
                         key=lambda x: x["uid"] not in self._lane_map):
@@ -940,7 +1032,9 @@ class afcBridgeBox:
                 got = _draw_name(b["family"], skip)
                 if (not pooled
                     and b["family"] == "ams"
-                    and (got is None or (have_ht and got[1] >= reach))):
+                    and (got is None
+                         or (have_ht
+                             and got[1] >= reach))):
                     got = _draw_name(b["family"], set())
             saved = self._name_map.get(b["uid"])
             if saved:
@@ -983,13 +1077,13 @@ class afcBridgeBox:
                                    and _ht_band(b) > need]
         band = max([need] + [_ht_band(b) for b in held])
         if held:
-            taken = getattr(self, "_declared_lanes", None) or set()
-            later = {n: c for n, c in
-                     (getattr(self, "_later_lanes", None) or {}).items()
+            taken = self._declared_lanes
+            later = {n: c for n, c in self._later_lanes.items()
                      if n not in taken}
             clash = sorted(n for n in (self.lane_base + band * 4 + b["rank"]
                                        for b in bays if b["family"] == "ht")
-                           if n in taken or n in later)
+                           if (n in taken
+                               or n in later))
             self._layout_notes.append(self._band_note(held, band, need, clash, later))
             if clash:
                 band = need
@@ -1017,7 +1111,8 @@ class afcBridgeBox:
         # The ready note tells a waiting AMS once.
         holders = [(x["name"], x["uid"])
                    for x in sorted(bays, key=lambda x: x["lane"])
-                   if x["family"] == "ams" and not x["spare"]]
+                   if (x["family"] == "ams"
+                       and not x["spare"])]
         for b in waiting:
             self._layout_notes.append(
                 f"{self.name}: AMS {b['uid']} is recorded but "
@@ -1066,16 +1161,11 @@ class afcBridgeBox:
                 "afc_unload_bowden_length": self.afc_bowden_length,
                 "td1_bowden_length": self.td1_bowden_length,
             }))
-            # A spare gets no temperature card, so it shows nothing until claimed. A BMCU has no
-            # sensor and gets none.
+            # A spare gets its temperature card when an AMS is claimed onto it. A BMCU has no sensor
+            # and gets none.
             if (not b["spare"]
                 and not is_bmcu_uid(b["uid"])):
-                sections.append((f"temperature_sensor {name}", {
-                    "sensor_type": "aht2x",
-                    "bambu_unit": name,
-                    "min_temp": 0,
-                    "max_temp": 90,
-                }))
+                sections.append((f"temperature_sensor {name}", self._sensor_keys(name)))
             self._pool_units.append({
                 "name": name,
                 "lanes": [f"lane{lane_no + slot}" for slot in range(slots)],
@@ -1106,51 +1196,39 @@ class afcBridgeBox:
         :param chip: another chip name to look for instead
         :return str: the buffer's name as written, or None
         """
-        try:
-            import re as _re
-            fc = getattr(config, "fileconfig", None)
-            for sec in (fc.sections() if fc else []):
-                m = _re.match(r"(?i)afc_buffer\s+(\S+)$", sec)
-                if not m:
-                    continue
-                pin = dict(fc.items(sec)).get("adc_pin", "")
-                if pin.strip().lower().startswith((chip or self.buffer_chip_name).lower() + ":"):
-                    return m.group(1)
-        except Exception:
-            pass
+        chip = (chip or self.buffer_chip_name).lower()
+        for sec in config.fileconfig.sections():
+            m = re.match(r"(?i)afc_buffer\s+(\S+)$", sec)
+            pin = config.fileconfig.get(sec, "adc_pin", fallback="") if m else ""
+            if pin.strip().lower().startswith(f"{chip}:"):
+                return m.group(1)
         return None
 
-    def _override_sections(self, config: Any) -> Dict[str, Dict[str, str]]:
+    def _override_sections(self, config: Any) -> Tuple[Dict[str, Dict[str, str]],
+                                                       Dict[str, List[str]]]:
         """
         Operator overrides from serial_port-less [AFC_BridgeBox ...] sections.
 
         :param config: this section's wrapper (for the merged fileconfig)
-        :return dict: fabricated section name (or "model:<tag>") -> {k: v}
+        :return tuple: (fabricated section name, or "model:<tag>", -> {k: v}, the same name -> the
+        sections it was written in)
         """
         out: Dict[str, Dict[str, str]] = {}
         written: Dict[str, List[str]] = {}
-        self._override_written = written
-        try:
-            import re as _re
-            fc = getattr(config, "fileconfig", None)
-            for sec in (fc.sections() if fc else []):
-                m = _re.match(r"(?i)afc_bridgebox\s+(.+)$", sec)
-                if not m:
-                    continue
-                kv = dict(fc.items(sec))
-                if kv.get("serial_port"):
-                    continue
-                target = m.group(1).strip()
-                canon = _norm_model(target)
-                if canon in _SLOTS_BY_MODEL:
-                    target = "model:" + canon
-                elif " " not in target:
-                    target = f"AFC_BambuAMS {target}"
-                out.setdefault(target, {}).update(kv)
-                written.setdefault(target, []).append(sec)
-        except Exception:
-            pass
-        return out
+        for sec in config.fileconfig.sections():
+            m = re.match(r"(?i)afc_bridgebox\s+(.+)$", sec)
+            if (m is None
+                or config.fileconfig.get(sec, "serial_port", fallback="")):
+                continue
+            target = m.group(1).strip()
+            canon = _norm_model(target)
+            if canon in _SLOTS_BY_MODEL:
+                target = "model:" + canon
+            elif " " not in target:
+                target = f"{self._UNIT_SECTION} {target}"
+            out.setdefault(target, {}).update(config.fileconfig.items(sec))
+            written.setdefault(target, []).append(sec)
+        return out, written
 
     def _resolve_unit_prefix(self, config: Any) -> str:
         """
@@ -1161,12 +1239,12 @@ class afcBridgeBox:
         """
         prefix = config.get("unit_prefix", None)
         if prefix:
-            return prefix
+            return self._check_name(config, "unit_prefix", prefix)
         stored = self._state_get(self._BASE_SECTION + " " + self.name, "unit_prefix")
         if stored:
             return stored
-        taken = (any(getattr(m, "unit_prefix", None) == "Bambu_AMS"
-                     and getattr(m, "_fabricated_names", None)
+        taken = (any((m.unit_prefix == "Bambu_AMS"
+                      and m._fabricated_names)
                      for m in self._earlier_chains())
                  or any((opts.get("unit_prefix")
                          or saved.get("unit_prefix")) == "Bambu_AMS"
@@ -1183,53 +1261,24 @@ class afcBridgeBox:
         :param config: this section's wrapper
         :return int: the base to allocate fabricated lanes from
         """
-        stored = self._state_get(self._BASE_SECTION + " " + self.name, "lane_base")
-        if stored:
-            try:
-                base = int(stored)
-            except Exception:
-                base = -1
-            if base >= 0:
-                self._base_stored = True
-                return base
-        base = 0
-        try:
-            nums = self._declared_lane_numbers(config)
-            if nums:
-                base = max(nums) + 1
-        except Exception:
-            pass
-        self._resolved_base = base
-        return base
+        stored = self._state_get(self._BASE_SECTION + " " + self.name, "lane_base") or ""
+        if stored.isdecimal():
+            self._base_stored = True
+            return int(stored)
+        self._resolved_base = max(self._declared_lane_numbers(config), default=-1) + 1
+        return self._resolved_base
 
-    def _var_unit_path(self, config: Any) -> str:
-        """
-        Where AFC keeps its lane records: its VarFile plus ``.unit``.
-
-        :param config: this section's wrapper (for the merged fileconfig)
-        :return str: the path
-        """
-        afc = self.printer.lookup_object("AFC", None)
-        path = getattr(afc, "VarFile", None)
-        fc = getattr(config, "fileconfig", None)
-        if (not path
-            and fc is not None
-            and fc.has_option("AFC", "VarFile")):
-            path = fc.get("AFC", "VarFile")
-        return os.path.expanduser(path or "../printer_data/config/AFC/AFC.var") + ".unit"
-
-    def _read_var_unit(self, config: Any) -> Dict[str, Any]:
+    def _read_var_unit(self) -> Dict[str, Any]:
         """
         AFC.var.unit as last saved.
 
-        :param config: this section's wrapper
         :return dict: unit name -> lane name -> record, plus "system"; {} when the file is missing
         or unreadable
         """
         try:
-            with open(self._var_unit_path(config)) as fh:
+            with open(f"{self.afc.VarFile}.unit") as fh:
                 data = json.load(fh)
-        except Exception:
+        except (OSError, ValueError):
             return {}
         return data if isinstance(data, dict) else {}
 
@@ -1241,7 +1290,7 @@ class afcBridgeBox:
         :param config: this section's wrapper (for the merged fileconfig)
         :return int: the lanes to move up by, 0 for none
         """
-        if not getattr(self, "_base_stored", False):
+        if not self._base_stored:
             return 0
         mine = {n for pu in self._pool_units
                 for n in map(_lane_number, pu["lanes"]) if n is not None}
@@ -1269,8 +1318,8 @@ class afcBridgeBox:
             return
         ren = {f"lane{n}": f"lane{n + step}" for n in nums}
         bays = (set(was) | set(self._name_map.values())
-                | set(self._load_bay_owner()[0]))
-        data = self._read_var_unit(config)
+                | set(self._bay_owner))
+        data = self._read_var_unit()
         if data:
             for unit, recs in data.items():
                 if (not isinstance(recs, dict)
@@ -1293,16 +1342,15 @@ class afcBridgeBox:
                     if (isinstance(ext, dict)
                         and ext.get("lane_loaded") in ren):
                         ext["lane_loaded"] = ren[ext["lane_loaded"]]
-            path = self._var_unit_path(config)
+            path = f"{self.afc.VarFile}.unit"
             try:
-                with open(path + ".tmp", "w") as fh:
-                    fh.write(json.dumps(data, indent=4))
-                os.replace(path + ".tmp", path)
-            except Exception:
-                pass
+                _replace_file(path, json.dumps(data, indent=4))
+            except OSError as e:
+                self._note_learned(f"{path} cannot be written, so the lanes that moved lose "
+                                   f"what was saved for them: {e}", warn=True)
         cp = self._read_state()
         autov = self._read_ini(self.auto_vars_file)
-        fc = getattr(config, "fileconfig", None)
+        fc = config.fileconfig
         parsed: Dict[str, Dict[str, str]] = {}
         moving: Dict[str, Dict[str, str]] = {}
         for n in sorted(nums):
@@ -1311,8 +1359,7 @@ class afcBridgeBox:
             cp.remove_section(old)
             if (autov is not None
                 and autov.has_section(old)
-                and not (fc is not None
-                         and fc.has_section(old)
+                and not (fc.has_section(old)
                          and not self._learned_only(fc, autov, old))):
                 parsed[old] = dict(autov.items(old))
                 items.update(parsed[old])     # auto_vars newest, wins last
@@ -1334,8 +1381,9 @@ class afcBridgeBox:
         cp.set(chain, "lane_base", str(self.lane_base))
         for k, v in self._ser_maps(self._lane_map, self._name_map).items():
             cp.set(chain, k, v)
-        self._write_state(cp)
-        if parsed:
+        if (self._write_state(cp)
+            and autov is not None
+            and parsed):
             self._write_auto_vars(autov)
         built = {f"AFC_lane {ln}" for pu in self._pool_units
                  for ln in pu["lanes"]}
@@ -1353,20 +1401,15 @@ class afcBridgeBox:
         """
         The laneN numbers of every lane object the printer already holds.
 
-        :return list: lane numbers, empty when the printer cannot be asked
+        :return list: lane numbers
         """
-        import re as _re
         nums: List[int] = []
-        try:
-            for family in ("AFC_lane", "AFC_stepper"):
-                for name, obj in self.printer.lookup_objects(family):
-                    if isinstance(obj, _SweptSection):
-                        continue
-                    m = _re.match(r"(?i)\S+\s+lane(\d+)$", name)
-                    if m:
-                        nums.append(int(m.group(1)))
-        except Exception:
-            pass
+        for family in ("AFC_lane", "AFC_stepper"):
+            for name, obj in self.printer.lookup_objects(family):
+                m = re.match(r"(?i)\S+\s+lane(\d+)$", name)
+                if (m
+                    and not isinstance(obj, _SweptSection)):
+                    nums.append(int(m.group(1)))
         return nums
 
     def _declared_lane_numbers(self, config: Any) -> Set[int]:
@@ -1378,20 +1421,13 @@ class afcBridgeBox:
         :param config: this section's wrapper (for the merged fileconfig)
         :return set: lane numbers
         """
-        import re as _re
         nums = set(self._loaded_lane_numbers())
-        fc = getattr(config, "fileconfig", None)
-        if fc is None:
-            return nums
         autov = self._read_ini(self.auto_vars_file)
-        try:
-            for sec in fc.sections():
-                m = _re.match(r"(?i)afc_(?:lane|stepper)\s+lane(\d+)$", sec)
-                if (m
-                    and not self._learned_only(fc, autov, sec)):
-                    nums.add(int(m.group(1)))
-        except Exception:
-            pass
+        for sec in config.fileconfig.sections():
+            m = re.match(r"(?i)afc_(?:lane|stepper)\s+lane(\d+)$", sec)
+            if (m
+                and not self._learned_only(config.fileconfig, autov, sec)):
+                nums.add(int(m.group(1)))
         return nums
 
     @staticmethod
@@ -1407,41 +1443,30 @@ class afcBridgeBox:
         """
         return bool(autov is not None
                     and autov.has_section(sec)
-                    and not set(dict(fc.items(sec)))
-                    - set(dict(autov.items(sec))))
+                    and not set(fc.options(sec)) - set(autov.options(sec)))
 
     def _earlier_chains(self) -> List["afcBridgeBox"]:
         """
-        The chain masters loaded before this one.
+        The chain masters the printer has. While this one loads that is the ones before it.
 
-        :return list: earlier masters, empty when the printer cannot be asked
+        :return list: the masters, in config order
         """
-        try:
-            return [obj for _name, obj
-                    in self.printer.lookup_objects(self._BASE_SECTION)
-                    if isinstance(obj, afcBridgeBox)]
-        except Exception:
-            return []
+        return [obj for _name, obj in self.printer.lookup_objects(self._BASE_SECTION)
+                if isinstance(obj, afcBridgeBox)]
 
     def _later_chains(self, config: Any) -> List[str]:
         """
         The chain masters the config declares below this one.
 
         :param config: this section's wrapper (its fileconfig sees the merged user config)
-        :return list: their chain names, empty when the config cannot say
+        :return list: their chain names
         """
-        fc = getattr(config, "fileconfig", None)
-        if fc is None:
-            return []
+        fc = config.fileconfig
         loaded = {self.name} | {m.name for m in self._earlier_chains()}
-        prefix = self._BASE_SECTION + " "
-        try:
-            return [sec.split()[-1] for sec in fc.sections()
-                    if sec.startswith(prefix)
-                       and sec.split()[-1] not in loaded
-                       and dict(fc.items(sec)).get("serial_port")]
-        except Exception:
-            return []
+        return [sec.split()[-1] for sec in fc.sections()
+                if sec.startswith(self._BASE_SECTION + " ")
+                   and sec.split()[-1] not in loaded
+                   and fc.get(sec, "serial_port", fallback="")]
 
     def _collision_error(self, section: str) -> str:
         """
@@ -1452,16 +1477,15 @@ class afcBridgeBox:
         """
         head = f"[AFC_BridgeBox {self.name}] would fabricate [{section}]"
         other = next((m.name for m in self._earlier_chains()
-                      if section in (getattr(m, "_fabricated_names", None)
-                                     or ())), None)
+                      if section in m._fabricated_names), None)
         if other is None:
             return head + " but it already exists in the config -- remove one"
         head += f", but [AFC_BridgeBox {other}] above it in the config already builds it"
         kind = section.split(" ", 1)[0]
         if kind == "AFC_lane":
-            if getattr(self, "_lane_base_set", False):
+            if self._lane_base_set:
                 where = "set by lane_base: in this section"
-            elif hasattr(self, "_resolved_base"):
+            elif self._resolved_base is not None:
                 where = "computed past the lanes loaded before this chain"
             else:
                 where = (f"saved in the #~# block of {self.state_file}, "
@@ -1500,13 +1524,14 @@ class afcBridgeBox:
                            _MAX_AMS_BAYS)
                 lanes = set(range(base, base + band * 4
                                   + max(int(opts.get("pool_ht", 8)), n_ht)))
-            except Exception:
+            except ValueError:
+                # That chain refuses its own section when it loads.
                 continue
             for entry in (saved.get("lane_map") or "").split(","):
                 try:
                     _uid, start, count = entry.split(":")
                     first, span = int(start), int(count)
-                except Exception:
+                except ValueError:
                     continue
                 if (span in _SLOTS_BY_MODEL.values()
                     and first >= 0):
@@ -1522,26 +1547,14 @@ class afcBridgeBox:
         (see _later_chains).
 
         :param config: this section's wrapper
-        :return list: (chain name, its section's options, its saved state section), in config order;
-        a chain whose section cannot be read is left out
+        :return list: (chain name, its section's options, its saved state section), in config order
         """
-        fc = getattr(config, "fileconfig", None)
-        if fc is None:
-            return []
         out: List[Tuple[str, Dict[str, str], Dict[str, str]]] = []
         for name in self._later_chains(config):
             sec = self._BASE_SECTION + " " + name
-            try:
-                opts = dict(fc.items(sec))
-                path = opts.get("state_file")
-                path = (os.path.expanduser(path) if path
-                        else self._locate_own_file(name)
-                        or os.path.expanduser(self._DEFAULT_STATE))
-                cp = self._read_state(path)
-                saved = dict(cp.items(sec)) if cp.has_section(sec) else {}
-            except Exception:
-                continue
-            out.append((name, opts, saved))
+            opts = dict(config.fileconfig.items(sec))
+            cp = self._read_state(self._state_path(name, opts.get("state_file")))
+            out.append((name, opts, dict(cp.items(sec)) if cp.has_section(sec) else {}))
         return out
 
     def _foreign_unit_names(self, config: Any) -> set:
@@ -1552,22 +1565,10 @@ class afcBridgeBox:
         :param config: this section's wrapper (its fileconfig sees the merged user config)
         :return set: foreign unit names
         """
-        import re as _re
-        fc = getattr(config, "fileconfig", None)
-        names: set = set()
-        if fc is None:
-            return names
-        for sec in fc.sections():
-            if not _re.match(r"(?i)afc_(?:lane|stepper)\s+\S+$", sec):
-                continue
-            try:
-                unit = dict(fc.items(sec)).get("unit", "") or ""
-            except Exception:
-                unit = ""
-            unit = unit.split(":")[0].strip()
-            if unit:
-                names.add(unit)
-        return names
+        fc = config.fileconfig
+        names = {fc.get(sec, "unit", fallback="").split(":")[0].strip() for sec in fc.sections()
+                 if re.match(r"(?i)afc_(?:lane|stepper)\s+\S+$", sec)}
+        return names - {""}
 
     def _load_lane_map(self) -> Dict[str, Tuple[int, int]]:
         """
@@ -1582,7 +1583,7 @@ class afcBridgeBox:
             try:
                 uid, start, span = entry.split(":")
                 first, count = int(start), int(span)
-            except Exception:
+            except ValueError:
                 continue
             if (count not in spans
                 or first < 0):
@@ -1607,33 +1608,22 @@ class afcBridgeBox:
                 out[_norm_uid(uid)] = name.strip()
         return out
 
-    def _load_bay_owner(self) -> Tuple[Dict[str, str], bool]:
+    def _load_bay_owner(self) -> Dict[str, str]:
         """
         The persisted bay -> uid map of which unit each pool bay was last claimed onto, serialized
         as `bay_owner: UID:Bay, ...`.
 
-        :return tuple: (bay -> uid, whether the key exists at all)
+        :return dict: bay -> uid
         """
-        raw = self._state_get(self._BASE_SECTION + " " + self.name, "bay_owner")
+        raw = self._state_get(self._BASE_SECTION + " " + self.name, "bay_owner") or ""
         out: Dict[str, str] = {}
-        for entry in [e.strip() for e in (raw or "").split(",") if e.strip()]:
+        for entry in [e.strip() for e in raw.split(",") if e.strip()]:
             uid, sep, bay = entry.partition(":")
             if (sep
                 and uid.strip()
                 and bay.strip()):
                 out[bay.strip()] = _norm_uid(uid)
-        return out, raw is not None
-
-    def _owners(self) -> Dict[str, str]:
-        """
-        The bay owner map, read from the state the first time it is asked for.
-
-        :return dict: bay -> uid of the unit last claimed onto it
-        """
-        owners = getattr(self, "_bay_owner", None)
-        if owners is None:
-            owners = self._bay_owner = self._load_bay_owner()[0]
-        return owners
+        return out
 
     def _ser_bay_owner(self, owners: Dict[str, str]) -> str:
         """
@@ -1642,8 +1632,7 @@ class afcBridgeBox:
         :param owners: bay -> uid
         :return str: the state-block value, entries in lane order
         """
-        first = {pu["name"]: _pool_laneno(pu)
-                 for pu in getattr(self, "_pool_units", None) or []}
+        first = {pu["name"]: _pool_laneno(pu) for pu in self._pool_units}
         return ", ".join(f"{owners[bay]}:{bay}" for bay in sorted(
             owners, key=lambda b: (first.get(b, 1 << 30), b)))
 
@@ -1654,57 +1643,25 @@ class afcBridgeBox:
         :param bay: the pool bay's name
         :param uid: the claimed unit's uid
         """
-        new = {b: u for b, u in self._owners().items() if u != uid}
-        new[bay] = uid
-        self._bay_owner = new
-        self._held = {b: e for b, e in (getattr(self, "_held", None)
-                                        or {}).items()
-                      if b == bay or _norm_uid(e.get("uid")) != uid}
+        self._bay_owner = {b: u for b, u in self._bay_owner.items() if u != uid}
+        self._bay_owner[bay] = uid
+        self._held = {b: e for b, e in self._held.items()
+                      if (b == bay
+                          or _norm_uid(e.get("uid")) != uid)}
         self._persist_bay_owner()
 
     def _persist_bay_owner(self) -> None:
         """
-        Write bay_owner to the state block when it differs from what is there.
+        Write bay_owner to the state block when it differs from what is there. The chain watch
+        tries again what could not be written yet.
         """
-        afc = self.printer.lookup_object("AFC", None)
-        if (afc is not None
-            and not getattr(afc, "prep_done", True)):
+        if not self.afc.prep_done:
             self._bay_owner_pending = True
             return
-        self._bay_owner_pending = False
-        owners = self._owners()
-        if self._load_bay_owner()[0] == owners:
-            return
-        self._state_set({self._BASE_SECTION + " " + self.name:
-                         {"bay_owner": self._ser_bay_owner(owners)}})
-
-    def _keep_guessed_owners(self) -> None:
-        """
-        Write bay_owner before a pin changes or a unit is forgotten, while the state block has no
-        bay_owner key yet.
-        """
-        try:
-            if self._load_bay_owner()[1]:
-                return
-            self._state_set({self._BASE_SECTION + " " + self.name:
-                             {"bay_owner": self._ser_bay_owner(
-                                 self._file_owners())}})
-        except Exception:
-            pass
-
-    def _file_owners(self) -> Dict[str, str]:
-        """
-        The owner of each bay whose lane records AFC.var.unit holds.
-
-        :return dict: bay -> uid
-        """
-        afc = self.printer.lookup_object("AFC", None)
-        if (afc is None
-            or getattr(afc, "prep_done", True)):
-            return dict(self._owners())
-        return {bay: _norm_uid(entry.get("uid")) for bay, entry in
-                (getattr(self, "_held", None) or {}).items()
-                if entry.get("uid")}
+        saved = (self._load_bay_owner() == self._bay_owner
+                 or self._state_set({self._BASE_SECTION + " " + self.name:
+                                     {"bay_owner": self._ser_bay_owner(self._bay_owner)}}))
+        self._bay_owner_pending = not saved
 
     def _given_names(self) -> Tuple[List[str], List[str], Dict[Tuple[str, int], str],
                                     Dict[Tuple[str, str], Tuple[int, str]]]:
@@ -1717,7 +1674,7 @@ class afcBridgeBox:
         gave way)
         """
         key = (self.unit_prefix, tuple(self.ams_names), tuple(self.ht_names))
-        cached = getattr(self, "_given_cache", None)
+        cached = self._given_cache
         if (cached is not None
             and cached[0] == key):
             return (list(cached[1]), list(cached[2]), dict(cached[3]), dict(cached[4]))
@@ -1852,7 +1809,8 @@ class afcBridgeBox:
         :param keep: uids that keep their entries
         :return list: the uids dropped
         """
-        gone = [u for u, n in name_map.items() if n == name and u not in keep]
+        gone = [u for u, n in name_map.items() if (n == name
+                                                   and u not in keep)]
         for u in gone:
             name_map.pop(u, None)
             lane_map.pop(u, None)
@@ -1896,7 +1854,8 @@ class afcBridgeBox:
         """
         i = self._name_index(family, name)
         if (i is None
-            or (family == "ams" and i >= _MAX_AMS_BAYS)):
+            or (family == "ams"
+                and i >= _MAX_AMS_BAYS)):
             return None
         return i
 
@@ -1925,7 +1884,8 @@ class afcBridgeBox:
         fam = "HT" if b["family"] == "ht" else "AMS"
         had: Optional[Tuple[int, int]] = b.get("had")
         now = self._lanes_text(b["lane"], b["slots"])
-        moved = had is not None and tuple(had) != (b["lane"], b["slots"])
+        moved = (had is not None
+                 and tuple(had) != (b["lane"], b["slots"]))
         if "was" not in b:
             if (had is None
                 or not moved):
@@ -1961,7 +1921,7 @@ class afcBridgeBox:
             lanes = f"its lanes are now {now}"
         return (f"{self.name}: {fam} {b['uid']} was recorded "
                 f"as {saved}, {why}. It is now {b['name']}, and {lanes}. "
-                f"Lane records saved under {saved} (spool, material, colour, "
+                f"Lane records saved under {saved} (spool, material, color, "
                 f"T# map) do not carry over to {b['name']}; a tagged spool is "
                 f"read again from its tag. Its learned bowden lengths stay with the unit.")
 
@@ -2010,8 +1970,7 @@ class afcBridgeBox:
             text = (f"{self.name}: {hts} keep{'s' if one else ''} "
                     f"{its} lanes, so the AMS band stays {band} bays although "
                     f"pool_ams and the recorded AMS need only {need}.")
-        if (self.pool_ams
-            or self.pool_ht):
+        if self._pooled:
             text += f" Set pool_ams: {band} to silence this."
         uid = f"UID={held[0]['uid']}" if one else "UID=<uid> for each"
         return (text + f" AFC_BRIDGEBOX_FORGET CHAIN={self.name} {uid} lets "
@@ -2085,21 +2044,21 @@ class afcBridgeBox:
             if offline:
                 text += f" Offline: {', '.join(_unit(*h) for h in offline)}."
             text += " If this AMS replaces one of them, "
-        pooled = bool(self.pool_ams or self.pool_ht)
         if self._unlisted(uid):
             its = "its" if one == "it" else "that unit's"
             return (text + f"replace {its} entry in roster: with "
                     f"{self._roster_entry(uid)}, run {forget}, and RESTART.")
         text += (f"{forget} frees that bay "
-                 + ("and this AMS claims it live" if pooled
+                 + ("and this AMS claims it live" if self._pooled
                     else "for it at the next RESTART"))
         if self._roster_source == "option":
             text += f"; remove {one} from roster: too"
         text += "."
         text += self._replace_text(uid, [
             pu for pu in (self._bay_of_uid(h[1]) for h in offline)
-            if pu is not None and pu.get("family") == "ams"])
-        if (not pooled
+            if (pu is not None
+                and pu.get("family") == "ams")])
+        if (not self._pooled
             and self.removal_grace
             and self._roster_source != "option"):
             text += (f" An AMS offline on a live chain for "
@@ -2158,7 +2117,7 @@ class afcBridgeBox:
         """
         Persist the lane and name maps when fabrication just grew them.
         """
-        if not getattr(self, "_maps_dirty", False):
+        if not self._maps_dirty:
             return
         self._state_set({self._BASE_SECTION + " " + self.name:
                          self._ser_maps(self._lane_map, self._name_map)})
@@ -2166,79 +2125,48 @@ class afcBridgeBox:
 
     def _register_mux(self, name: str, handler: Any, desc: str) -> None:
         """
-        Register one CHAIN-muxed command.
+        Register one CHAIN-muxed command. The first chain takes it without CHAIN too.
 
         :param name: the command name
         :param handler: its handler
         :param desc: its help text
         """
-        gcode = self.printer.lookup_object("gcode", None)
-        if gcode is None:
-            return
+        gcode = self.afc.gcode
         gcode.register_mux_command(name, "CHAIN", self.name, handler, desc=desc)
-        try:
+        if not self._earlier_chains():
             gcode.register_mux_command(name, "CHAIN", None, handler, desc=desc)
-        except Exception:
-            pass
 
     def _register_commands(self) -> None:
         """
-        Register the master's operator commands (CHAIN-muxed).
+        Register the operator commands: one of each per chain, STATUS and PACK for all chains.
         """
         self._register_mux("AFC_BRIDGEBOX_FORGET", self.cmd_AFC_BRIDGEBOX_FORGET,
-                           "Release a departed unit's lane numbers and unit name for reuse "
-                           "and erase its learned values and saved lane records: "
-                           "AFC_BRIDGEBOX_FORGET [CHAIN=<chain>] "
-                           "UID=<uid> (or NAME=<unit name>) [FORCE=1]. With no argument, "
-                           "pops a picker of every recorded unit with a Forget button each.")
+                           self.cmd_AFC_BRIDGEBOX_FORGET_help)
         self._register_mux("AFC_BRIDGEBOX_ASSIGN", self.cmd_AFC_BRIDGEBOX_ASSIGN,
-                           "Pin a detected unit's UID onto a named pool bay, live: "
-                           "AFC_BRIDGEBOX_ASSIGN [CHAIN=<chain>] UID=<uid> NAME=<bay name> "
-                           "[FORCE=1] (or UID=<uid> alone to pop the bay picker). Refuses an "
-                           "occupied bay or one saved for another unit -- UNASSIGN it first "
-                           "-- with roster: set, a uid it does not list, and moving a unit "
-                           "off a bay with a lane AFC records as loaded to the toolhead "
-                           "(FORCE=1 clears that record).")
+                           self.cmd_AFC_BRIDGEBOX_ASSIGN_help)
         self._register_mux("AFC_BRIDGEBOX_UNASSIGN", self.cmd_AFC_BRIDGEBOX_UNASSIGN,
-                           "Unlink a UID from its pool bay (keeps learned values), live: "
-                           "AFC_BRIDGEBOX_UNASSIGN [CHAIN=<chain>] UID=<uid> "
-                           "(or NAME=<bay name>) [FORCE=1]")
+                           self.cmd_AFC_BRIDGEBOX_UNASSIGN_help)
         self._register_mux("AFC_BRIDGEBOX_BAYS", self.cmd_AFC_BRIDGEBOX_BAYS,
-                           "Pop the bay manager: every pool bay, its occupant, an Unassign "
-                           "button for each occupied bay, and a Replace button for a unit "
-                           "waiting for a bay -- AFC_BRIDGEBOX_BAYS [CHAIN=<chain>]")
-        self._register_mux("AFC_BRIDGEBOX_RESET_WIFI", self.cmd_AFC_BRIDGEBOX_RESET_WIFI,
-                           "Wipe the BridgeBox's WiFi network and link key, for a move to "
-                           "another printer or network; it restarts with its setup hotspot: "
-                           "AFC_BRIDGEBOX_RESET_WIFI [CHAIN=<chain>]")
-        self._register_mux("AFC_BRIDGEBOX_FORGET_BOARD", self.cmd_AFC_BRIDGEBOX_FORGET_BOARD,
-                           "Forget the BridgeBox a chain on serial_port: auto saved, for a "
-                           "replacement board; the next start takes the next free one: "
-                           "AFC_BRIDGEBOX_FORGET_BOARD [CHAIN=<chain>]")
-        gcode = self.printer.lookup_object("gcode", None)
-        if gcode is not None:
-            try:
-                gcode.register_command(
-                    "AFC_BRIDGEBOX_STATUS", self.cmd_AFC_BRIDGEBOX_STATUS,
-                    desc="Show every BridgeBox chain in one list: its board, "
-                         "link, extruder, and each unit with its lanes, T#s "
-                         "and spools: AFC_BRIDGEBOX_STATUS")
-                gcode.register_command(
-                    "AFC_BRIDGEBOX_PACK", self.cmd_AFC_BRIDGEBOX_PACK,
-                    desc="Pack the T#s of every BridgeBox lane down into the lowest free "
-                         "ones, in lane order, with no restart: AFC_BRIDGEBOX_PACK")
-            except Exception:
-                pass
-        self._register_mux("AFC_BRIDGEBOX_SWITCH", self.cmd_AFC_BRIDGEBOX_SWITCH,
-                           "Set or show the filament switch on a chain's bus: "
-                           "AFC_BRIDGEBOX_SWITCH [CHAIN=<chain>] [ROUTE=<0-3>]. ROUTE=0 "
-                           "releases it, 1 and 2 move one actuator each, 3 moves both.")
+                           self.cmd_AFC_BRIDGEBOX_BAYS_help)
         self._register_mux("AFC_BRIDGEBOX_REPLACE", self.cmd_AFC_BRIDGEBOX_REPLACE,
-                           "Forget an offline unit and put a new unit on its bay, live: "
-                           "AFC_BRIDGEBOX_REPLACE [CHAIN=<chain>] UID=<new uid> "
-                           "OLD=<old uid or bay name> [FORCE=1]. Without OLD, pops a picker "
-                           "of the bays held for offline units.")
+                           self.cmd_AFC_BRIDGEBOX_REPLACE_help)
+        self._register_mux("AFC_BRIDGEBOX_RESET_WIFI", self.cmd_AFC_BRIDGEBOX_RESET_WIFI,
+                           self.cmd_AFC_BRIDGEBOX_RESET_WIFI_help)
+        self._register_mux("AFC_BRIDGEBOX_FORGET_BOARD", self.cmd_AFC_BRIDGEBOX_FORGET_BOARD,
+                           self.cmd_AFC_BRIDGEBOX_FORGET_BOARD_help)
+        self._register_mux("AFC_BRIDGEBOX_SWITCH", self.cmd_AFC_BRIDGEBOX_SWITCH,
+                           self.cmd_AFC_BRIDGEBOX_SWITCH_help)
+        if self._earlier_chains():
+            return
+        gcode = self.afc.gcode
+        gcode.register_command("AFC_BRIDGEBOX_STATUS", self.cmd_AFC_BRIDGEBOX_STATUS,
+                               desc=self.cmd_AFC_BRIDGEBOX_STATUS_help)
+        gcode.register_command("AFC_BRIDGEBOX_PACK", self.cmd_AFC_BRIDGEBOX_PACK,
+                               desc=self.cmd_AFC_BRIDGEBOX_PACK_help)
 
+    cmd_AFC_BRIDGEBOX_STATUS_help = ("Show every BridgeBox chain in one list: its board, link, "
+                                     "extruder, and each unit with its lanes, T#s and spools: "
+                                     "AFC_BRIDGEBOX_STATUS")
     def cmd_AFC_BRIDGEBOX_STATUS(self, gcmd: Any) -> None:
         """
         List every BridgeBox chain on the printer, in config order.
@@ -2269,13 +2197,14 @@ class afcBridgeBox:
         free bays
         """
         bridge = self._chain_bridge()
-        info = (getattr(bridge, "_info", None) or {}) if bridge else {}
-        board = " ".join(f"{k} {info[k]}" for k in ("chip", "fw")
-                         if info.get(k)) or "board"
-        port = str(self.serial_port or "")
-        wifi = getattr(bridge, "wifi", None) if bridge else None
+        chip = bridge.chip() if bridge is not None else None
+        fw = bridge.chain_diag()[1] if bridge is not None else ""
+        board = " ".join(f"{label} {text}" for label, text in (("chip", chip), ("fw", fw))
+                         if text) or "board"
+        port = self._auto_board or self.serial_port
+        wifi = bridge.wifi if bridge is not None else None
         if (wifi is not None
-            and getattr(wifi, "on_wifi", False)):
+            and wifi.on_wifi):
             link = f"WiFi {wifi.addr}"
         elif port.lower().startswith("tcp://"):
             link = f"WiFi {port}"
@@ -2283,32 +2212,26 @@ class afcBridgeBox:
             link = "USB, no board found yet"
         else:
             link = f"USB {os.path.basename(port)}"
-        connected = (bridge is not None
-                     and bridge.is_connected())
-        state = "connected" if connected else "not connected"
-        lines = [f"{self.name}: {self.extruder or 'no extruder'}, {board}, {link}, {state}"]
+        state = "connected" if self._live_bridge() is not None else "not connected"
+        lines = [f"{self.name}: {self.extruder}, {board}, {link}, {state}"]
         free = {"AMS": 0, "HT": 0}
-        for pu in sorted(getattr(self, "_pool_units", None) or [], key=_pool_laneno):
+        for pu in sorted(self._pool_units, key=_pool_laneno):
             fam = "HT" if pu.get("family") == "ht" else "AMS"
             uid = _norm_uid(pu.get("uid"))
             if not uid:
                 free[fam] += 1
                 continue
             lanes = []
-            for lname in pu.get("lanes") or []:
-                lane = self.printer.lookup_object(f"AFC_lane {lname}", None)
-                maps = ",".join(m for m in (getattr(lane, "map", None) or [])
-                                if m != "NONE") or "no T#"
-                spool = getattr(lane, "spool_id", None)
-                lanes.append(f"{lname} {maps}"
-                             + (f" spool {spool}" if spool else ""))
-            where = "online" if pu.get("bound") else "offline"
-            lines.append(f"  {pu['name']} [{fam}] {uid} {where}: "
-                         + ("; ".join(lanes) or "no lanes"))
+            for lane in self._bay_lanes(pu):
+                maps = ",".join(m for m in lane.map if m != "NONE") or "no T#"
+                lanes.append(f"{lane.name} {maps}"
+                             + (f" spool {lane.spool_id}" if lane.spool_id else ""))
+            where = "online" if self._uid_online_now(uid) else "offline"
+            lines.append(f"  {pu['name']} [{fam}] {uid} {where}: {'; '.join(lanes)}")
         counts = [f"{n} {fam}" for fam, n in free.items() if n]
         if counts:
             lines.append(f"  free bays: {', '.join(counts)}")
-        elif not getattr(self, "_pool_units", None):
+        elif not self._pool_units:
             lines.append("  no pool bays (pool_ams / pool_ht)")
         return lines
 
@@ -2332,6 +2255,9 @@ class afcBridgeBox:
                 "inlets": [bool(flag & 4), bool(flag & 8)],
                 "values": list(fs.get("val") or [])}
 
+    cmd_AFC_BRIDGEBOX_SWITCH_help = ("Set or show the filament switch on a chain's bus: "
+                                     "AFC_BRIDGEBOX_SWITCH [CHAIN=<chain>] [ROUTE=<0-3>]. ROUTE=0 "
+                                     "releases it, 1 and 2 move one actuator each, 3 moves both.")
     def cmd_AFC_BRIDGEBOX_SWITCH(self, gcmd: Any) -> None:
         """
         Set or show the filament switch on this chain's bus.
@@ -2350,9 +2276,8 @@ class afcBridgeBox:
         AFC_BRIDGEBOX_SWITCH CHAIN=chain1 ROUTE=3
         ```
         """
-        bridge = self._chain_bridge()
-        if (bridge is None
-            or not bridge.is_connected()):
+        bridge = self._live_bridge()
+        if bridge is None:
             error_str = f"AFC_BRIDGEBOX_SWITCH: no link to the BridgeBox of {self.name}"
             raise gcmd.error(error_str)
         route = gcmd.get_int("ROUTE", None, minval=0, maxval=3)
@@ -2375,6 +2300,9 @@ class afcBridgeBox:
                           f"{self._SWITCH_AT[st['position']]}, {inlets} "
                           f"(readings {', '.join(str(v) for v in st['values'])})")
 
+    cmd_AFC_BRIDGEBOX_RESET_WIFI_help = ("Wipe the BridgeBox's WiFi network and link key, for a "
+                                         "move to another printer or network; it restarts with its "
+                                         "setup hotspot: AFC_BRIDGEBOX_RESET_WIFI [CHAIN=<chain>]")
     def cmd_AFC_BRIDGEBOX_RESET_WIFI(self, gcmd: Any) -> None:
         """
         Wipe the BridgeBox's WiFi network and link key, and forget the address and key this chain
@@ -2397,15 +2325,13 @@ class afcBridgeBox:
             error_str = (f"AFC_BRIDGEBOX_RESET_WIFI: not during a print, the "
                          f"BridgeBox of {self.name} restarts")
             raise gcmd.error(error_str)
-        bridge = self._chain_bridge()
-        if (bridge is None
-            or not bridge.is_connected()):
+        bridge = self._live_bridge()
+        if bridge is None:
             error_str = (f"AFC_BRIDGEBOX_RESET_WIFI: no link to the BridgeBox "
                          f"of {self.name}. Plug it into this printer's USB and run it again.")
             raise gcmd.error(error_str)
         bridge.send({"cmd": "wifi", "clear": 1})
         bridge.send({"cmd": "reset"})
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
         sec = f"{self._BASE_SECTION} {self.name}"
         updates: Dict[str, Dict[str, str]] = {sec: {}}
         if self._state_get(sec, "wifi_addr"):
@@ -2430,6 +2356,10 @@ class afcBridgeBox:
             f"are wiped and it is restarting with its bb-bridge setup "
             f"hotspot. Set up its WiFi again from a phone." + then)
 
+    cmd_AFC_BRIDGEBOX_FORGET_BOARD_help = ("Forget the BridgeBox a chain on serial_port: auto "
+                                           "saved, for a replacement board; the next start takes "
+                                           "the next free one: AFC_BRIDGEBOX_FORGET_BOARD "
+                                           "[CHAIN=<chain>]")
     def cmd_AFC_BRIDGEBOX_FORGET_BOARD(self, gcmd: Any) -> None:
         """
         Forget the BridgeBox that a chain on serial_port: auto saved, and its WiFi address, for a
@@ -2457,6 +2387,11 @@ class afcBridgeBox:
         gcmd.respond_info(f"{self.name}: forgot its BridgeBox. RESTART, and "
                           f"the chain takes the next free BridgeBox it finds on USB.")
 
+    cmd_AFC_BRIDGEBOX_FORGET_help = ("Release a departed unit's lane numbers and unit name for "
+                                     "reuse and erase its learned values and saved lane records: "
+                                     "AFC_BRIDGEBOX_FORGET [CHAIN=<chain>] UID=<uid> (or "
+                                     "NAME=<unit name>) [FORCE=1]. With no argument, pops a picker "
+                                     "of every recorded unit with a Forget button each.")
     def cmd_AFC_BRIDGEBOX_FORGET(self, gcmd: Any) -> None:
         """
         Release a departed unit's lane numbers and unit name for reuse, and erase its learned values
@@ -2497,8 +2432,7 @@ class afcBridgeBox:
             lines, buttons = [], []
             for u in known:
                 nm = name_map.get(u) or "(unnamed)"
-                live = "  -- LIVE (drops now)" if self._uid_online_now(u) \
-                    else ""
+                live = "  -- LIVE (drops now)" if self._uid_online_now(u) else ""
                 lines.append(f"{nm}  [{u[:8]}…]{live}")
                 if len(buttons) < self._MAX_BAY_BUTTONS:
                     buttons.append((f"Forget {nm}",
@@ -2519,9 +2453,6 @@ class afcBridgeBox:
                              f"(known: {', '.join(sorted(name_map.values())) or 'none'})")
                 raise gcmd.error(error_str)
             uid = hits[0]
-        if not uid:
-            error_str = "AFC_BRIDGEBOX_FORGET: give UID=<unit_uid> or NAME=<unit name>"
-            raise gcmd.error(error_str)
         cp = self._read_state()
         roster_raw = (dict(cp.items(sec)).get("roster") or ""
                       if cp.has_section(sec) else "")
@@ -2537,15 +2468,13 @@ class afcBridgeBox:
             and not in_roster
             and not cp.has_section(record)
             and self._bay_of_uid(uid) is None
-            and uid not in self._owners().values()
-            and not any(_norm_uid(e.get("uid")) == uid for e in
-                        (getattr(self, "_held", None) or {}).values())):
+            and uid not in self._bay_owner.values()
+            and not any(_norm_uid(e.get("uid")) == uid for e in self._held.values())):
             error_str = f"AFC_BRIDGEBOX_FORGET: nothing recorded for uid {uid}"
             raise gcmd.error(error_str)
         # Refuse here, before anything is erased, if a lane of the unit's bay is still in a
         # toolhead, claimed or not.
-        pu = next((p for p in getattr(self, "_pool_units", [])
-                   if _norm_uid(p.get("uid")) == uid), None)
+        pu = next((p for p in self._pool_units if _norm_uid(p.get("uid")) == uid), None)
         unclaimed: List[str] = []
         if (pu is not None
             and pu.get("bound")):
@@ -2553,16 +2482,8 @@ class afcBridgeBox:
         elif pu is not None:
             unclaimed = self._refuse_unclaimed_release(gcmd, "AFC_BRIDGEBOX_FORGET", pu,
                                                        f"forgets {uid}")
-        # Mid-print a live FORGET refuses without FORCE for a claimed unit.
+        self._refuse_in_print(gcmd, "AFC_BRIDGEBOX_FORGET", pu, "forget")
         online_now = self._uid_online_now(uid)
-        if (pu is not None
-            and pu.get("bound")
-            and self._is_printing()
-            and not gcmd.get_int("FORCE", 0)):
-            error_str = (f"AFC_BRIDGEBOX_FORGET: {uid} is on {pu['name']} and a print "
-                         f"is active -- dropping its lanes now would disrupt the "
-                         f"print. Finish the print, or FORCE=1 to forget it anyway")
-            raise gcmd.error(error_str)
         cleared = self._clear_bay_toolhead(pu) if unclaimed else []
         # Tell the bridge too, or a gone unit reads its own re-assert back and flaps online.
         self._bridge_forget(uid)
@@ -2576,15 +2497,9 @@ class afcBridgeBox:
                 if _norm_uid(e.partition(":")[2]) != uid))
         for k, v in self._ser_maps(lane_map, name_map).items():
             cp.set(sec, k, v)
-        # With no bay_owner key yet, the next start would guess the owners again, and could give
-        # this unit's bay and records to another (see _keep_guessed_owners).
-        owners, present = self._load_bay_owner()
-        if not present:
-            owners = self._file_owners()
-        if (uid in owners.values()
-            or not present):
-            cp.set(sec, "bay_owner", self._ser_bay_owner(
-                {b: u for b, u in owners.items() if u != uid}))
+        if uid in self._bay_owner.values():
+            self._bay_owner = {b: u for b, u in self._bay_owner.items() if u != uid}
+            cp.set(sec, "bay_owner", self._ser_bay_owner(self._bay_owner))
         if unit_name in name_map.values():
             unit_name = None
         if start_span:
@@ -2600,32 +2515,20 @@ class afcBridgeBox:
                        f"temperature_sensor {unit_name}"]
         doomed += [f"AFC_lane lane{n}" for n in lanes]
         by_name = f"{self._UNIT_SECTION} {unit_name}" if unit_name else None
-        erased = (cp.has_section(record)
-                  or bool(by_name and cp.has_section(by_name)))
+        erased = cp.has_section(record)
         for section in doomed:
-            if cp.has_section(section):
-                cp.remove_section(section)
+            cp.remove_section(section)
         self._write_state(cp)
         autov = self._read_ini(self.auto_vars_file)
-        if (autov is not None
-            and by_name):
-            erased = erased or autov.has_section(by_name)
-        if (autov is not None
-            and any(autov.has_section(s) for s in doomed)):
-            for section in doomed:
-                if autov.has_section(section):
-                    autov.remove_section(section)
-            try:
-                with open(self.auto_vars_file, "w") as fp:
-                    fp.write("# This file is autogenerated and updated when "
-                             "variables are not in your normal AFC config files\n\n")
-                    autov.write(fp)
-            except Exception:
-                pass
+        if autov is not None:
+            swept = [section for section in doomed if autov.remove_section(section)]
+            erased = (erased
+                      or by_name in swept)
+            if swept:
+                self._write_auto_vars(autov)
         # The in-memory maps sync so a unit appearing later cannot collide with the freed range.
-        if hasattr(self, "_lane_map"):
-            self._lane_map.pop(uid, None)
-            self._name_map.pop(uid, None)
+        self._lane_map.pop(uid, None)
+        self._name_map.pop(uid, None)
         self._drop_watch_state(uid)
         # With a pool the next unit of the family claims the slot live.
         freed_live = False
@@ -2633,22 +2536,13 @@ class afcBridgeBox:
             if pu.get("bound"):
                 self._release_pool_unit(pu["bound"], gcmd, "AFC_BRIDGEBOX_FORGET")
             pu["uid"] = None
-            freed_live = bool(self.pool_ams or self.pool_ht)
-        held = getattr(self, "_held", None) or {}
-        dropped = [e for e in held.values() if _norm_uid(e.get("uid")) == uid]
-        had_records = bool(dropped)
-        self._bay_owner = {b: u for b, u in self._owners().items()
-                           if u != uid}
-        self._held = {b: e for b, e in held.items()
-                      if _norm_uid(e.get("uid")) != uid}
+            freed_live = self._pooled
+        held = {b: e for b, e in self._held.items() if _norm_uid(e.get("uid")) != uid}
+        had_records = len(held) < len(self._held)
+        self._held = held
         # Saved now, so AFC.var.unit does not keep them until some later save.
         if had_records:
-            afc = self.printer.lookup_object("AFC", None)
-            try:
-                if afc is not None:
-                    afc.save_vars()
-            except Exception:
-                pass
+            self.afc.save_vars()
         if online_now:
             self._forget_suppressed.add(uid)
         gone = " and ".join(what for what, on in (
@@ -2672,7 +2566,8 @@ class afcBridgeBox:
                else " -- its bay is free now, but with no pool nothing claims "
                     "it: AFC_BRIDGEBOX_ASSIGN another unit onto it while that "
                     "unit is online, or RESTART." if pu is not None
-               else ". Applies at the next RESTART." if freed or in_roster
+               else ". Applies at the next RESTART." if (freed
+                                                         or in_roster)
                else ".")
             + (" It is still on the wire, so re-enroll is suppressed until you "
                "physically pull it -- a re-plug then enrolls it fresh."
@@ -2692,22 +2587,15 @@ class afcBridgeBox:
 
         :param uid: the forgotten uid
         """
-        self._missing_since.pop(uid, None)
-        for attr in ("_last_online", "_online_run"):
-            clock = getattr(self, attr, None)
-            if clock is not None:
-                clock.pop(uid, None)
+        for clock in (self._missing_since, self._last_online, self._online_run):
+            clock.pop(uid, None)
         self._no_bay.pop(uid, None)
         self._no_bay_told.discard(uid)
-        (getattr(self, "_unbayed", None) or {}).pop(uid, None)
+        self._unbayed.pop(uid, None)
         self._replace_offered.discard(uid)
-        q = getattr(self, "_popup_queue", None)
-        if q:
-            q[:] = [e for e in q if e[1] != uid]
-        pending = getattr(self, "_announce_pending", None)
-        if pending:
-            pending[:] = [e for e in pending
-                          if _norm_uid(e.partition(":")[2]) != uid]
+        self._popup_queue = [e for e in self._popup_queue if e[1] != uid]
+        self._announce_pending = [e for e in self._announce_pending
+                                  if _norm_uid(e.partition(":")[2]) != uid]
 
     def _model_for_uid(self, uid: str) -> Optional[str]:
         """
@@ -2749,9 +2637,9 @@ class afcBridgeBox:
 
         :return set: the roster: option's uids when it is set, else the recorded roster's
         """
-        if getattr(self, "_roster_source", None) == "option":
+        if self._roster_source == "option":
             return {_norm_uid(u.get("uid")) for u in self.units}
-        raw = self._state_get(f"{self._BASE_SECTION} {getattr(self, 'name', '')}", "roster") or ""
+        raw = self._state_get(f"{self._BASE_SECTION} {self.name}", "roster") or ""
         return {_norm_uid(e.partition(":")[2]) for e in raw.split(",")
                 if e.partition(":")[2].strip()}
 
@@ -2764,7 +2652,7 @@ class afcBridgeBox:
         """
         uid = _norm_uid(pu.get("uid"))
         return (bool(uid)
-                and getattr(self, "_name_map", {}).get(uid) == pu.get("name")
+                and self._name_map.get(uid) == pu.get("name")
                 and uid in self._recorded_uids())
 
     def _name_holder(self, name: str, uid: str, recorded: Optional[set] = None) -> Optional[str]:
@@ -2778,8 +2666,10 @@ class afcBridgeBox:
         """
         recorded = self._recorded_uids() if recorded is None else recorded
         uid = _norm_uid(uid)
-        return next((u for u, n in getattr(self, "_name_map", {}).items()
-                     if n == name and u != uid and u in recorded), None)
+        return next((u for u, n in self._name_map.items()
+                     if (n == name
+                         and u != uid
+                         and u in recorded)), None)
 
     def _roster_entry(self, uid: str) -> str:
         """
@@ -2792,9 +2682,10 @@ class afcBridgeBox:
         model = self._model_for_uid(uid)
         if not model:
             bay = self._bay_of_uid(uid)
-            name = getattr(self, "_name_map", {}).get(uid)
+            name = self._name_map.get(uid)
             ht = (bay.get("family") == "ht" if bay is not None
-                  else bool(name) and self._rank_of("ht", name) is not None)
+                  else (bool(name)
+                        and self._rank_of("ht", name) is not None))
             model = "ht" if ht else "boxed"
         return f"{model}:{uid}"
 
@@ -2809,7 +2700,6 @@ class afcBridgeBox:
         :param name: the bay name the uid now owns
         :param model: the uid's roster model tag, for a fresh roster entry
         """
-        self._keep_guessed_owners()
         sec = self._BASE_SECTION + " " + self.name
         lane_map = self._load_lane_map()
         name_map = self._load_name_map()
@@ -2833,8 +2723,7 @@ class afcBridgeBox:
         self._lane_map[uid] = (first_lane, span)
         self._name_map[uid] = name
         # A deliberate re-add lifts any live-forget suppression.
-        if hasattr(self, "_forget_suppressed"):
-            self._forget_suppressed.discard(uid)
+        self._forget_suppressed.discard(uid)
 
     def _drop_pin(self, uid: str) -> None:
         """
@@ -2843,7 +2732,6 @@ class afcBridgeBox:
 
         :param uid: the unit's uid
         """
-        self._keep_guessed_owners()
         sec = self._BASE_SECTION + " " + self.name
         lane_map = self._load_lane_map()
         name_map = self._load_name_map()
@@ -2857,12 +2745,21 @@ class afcBridgeBox:
         self._lane_map.pop(uid, None)
         self._name_map.pop(uid, None)
 
+    cmd_AFC_BRIDGEBOX_ASSIGN_help = ("Pin a detected unit's UID onto a named pool bay, live: "
+                                     "AFC_BRIDGEBOX_ASSIGN [CHAIN=<chain>] UID=<uid> NAME=<bay "
+                                     "name> [FORCE=1] (or UID=<uid> alone to pop the bay picker). "
+                                     "Refuses an occupied bay or one saved for another unit -- "
+                                     "UNASSIGN it first -- with roster: set, a uid it does not "
+                                     "list, and during a print, or with a lane AFC records as "
+                                     "loaded to the toolhead, moving a unit off its bay (FORCE=1 "
+                                     "moves it anyway).")
     def cmd_AFC_BRIDGEBOX_ASSIGN(self, gcmd: Any) -> None:
         """
         Pin a detected unit's UID onto a named pool bay, live.
 
         With UID alone, it pops the bay picker. It refuses an occupied bay or one saved for another
-        unit. FORCE=1 clears the toolhead record of a lane loaded from the bay the unit leaves.
+        unit. FORCE=1 moves a unit during a print, and clears the toolhead record of a lane loaded
+        from the bay it leaves.
 
         Usage
         -------
@@ -2881,10 +2778,10 @@ class afcBridgeBox:
             # No target named: pop the bay picker a fresh plug-in raises.
             if (self._bay_of_uid(uid) is None
                 and uid in self._no_bay):
-                family = "ht" if self._no_bay[uid] in _HT_MODELS_BB else "ams"
+                family = "ht" if self._no_bay[uid] in _HT_MODELS else "ams"
                 fam = family.upper()
                 built = any(pu.get("family") == family
-                            for pu in getattr(self, "_pool_units", []))
+                            for pu in self._pool_units)
                 error_str = (
                     f"AFC_BRIDGEBOX_ASSIGN: {uid} is on the chain, but "
                     + (f"every {fam} bay is taken" if built
@@ -2912,7 +2809,7 @@ class afcBridgeBox:
                          f"pinned -- add {self._roster_entry(uid)} to roster: first, "
                          f"RESTART, then assign it.")
             raise gcmd.error(error_str)
-        pools = getattr(self, "_pool_units", [])
+        pools = self._pool_units
         target = next((p for p in pools if p.get("name") == name), None)
         if target is None:
             bays = ", ".join(sorted(p["name"] for p in pools)) or "none"
@@ -2948,6 +2845,7 @@ class afcBridgeBox:
         elif cur is not None:
             unclaimed = self._refuse_unclaimed_release(gcmd, "AFC_BRIDGEBOX_ASSIGN", cur,
                                                        f"moves {uid}")
+        self._refuse_in_print(gcmd, "AFC_BRIDGEBOX_ASSIGN", cur, "move")
         cleared = self._clear_bay_toolhead(cur) if unclaimed else []
         if cur is not None:
             if cur.get("bound"):
@@ -2958,14 +2856,16 @@ class afcBridgeBox:
         span = len(target["lanes"])
         eff_model = model or ("ht" if target["family"] == "ht" else "boxed")
         self._persist_pin(uid, first_lane, span, name, eff_model)
-        claimed = False
-        online = not target.get("bound") and self._uid_online_now(uid)
-        if online:
-            if self._claim_pool_unit(uid, eff_model, gcmd) is not None:
-                claimed = True
-        # Online and unclaimed only because PREP has not run.
-        waits = online and not claimed and not self._prep_settled()
-        pooled = bool(self.pool_ams or self.pool_ht)
+        online = (not target.get("bound")
+                  and self._uid_online_now(uid))
+        claimed = (online
+                   and self._claim_pool_unit(uid, eff_model, gcmd) is not None)
+        waits = (online
+                 and not claimed
+                 and not self._prep_settled())
+        failed = (online
+                  and not claimed
+                  and not waits)
         gcmd.respond_info(
             f"{self.name}: assigned {uid} to bay {name!r} "
             f"({self._lanes_text(first_lane, span)})"
@@ -2974,22 +2874,29 @@ class afcBridgeBox:
             + (" -- claimed LIVE, no restart." if claimed
                else " -- already claimed there." if target.get("bound") == uid
                else " -- pinned; it claims this bay once PREP finishes."
-               if waits and pooled
+               if (waits
+                   and self._pooled)
                else " -- pinned; PREP has not finished, run this again once "
                     "it has." if waits
+               else " -- pinned, but the claim failed; "
+                    + ("the chain watch tries it again." if self._pooled
+                       else "run this again.") if failed
                else " -- pinned; it claims this bay when next online."
-               if pooled
+               if self._pooled
                else f" -- pinned; with no pool nothing claims it, so run this "
                     f"again once {uid} is online and PREP has finished, and "
                     f"after every restart."))
         self._close_prompt()
 
+    cmd_AFC_BRIDGEBOX_UNASSIGN_help = ("Unlink a UID from its pool bay (keeps learned values), "
+                                       "live: AFC_BRIDGEBOX_UNASSIGN [CHAIN=<chain>] UID=<uid> (or "
+                                       "NAME=<bay name>) [FORCE=1]")
     def cmd_AFC_BRIDGEBOX_UNASSIGN(self, gcmd: Any) -> None:
         """
         Unlink a UID from its pool bay, live. The unit's learned values are kept.
 
         Give UID or NAME to pick the bay. FORCE=1 unassigns a unit that is online now, dropping its
-        lanes, or one with a lane loaded to the toolhead.
+        lanes, one with a lane loaded to the toolhead, or one that is on a bay during a print.
 
         Usage
         -------
@@ -3003,7 +2910,7 @@ class afcBridgeBox:
         """
         uid = _norm_uid(gcmd.get("UID", ""))
         name = (gcmd.get("NAME", "") or "").strip()
-        pools = getattr(self, "_pool_units", [])
+        pools = self._pool_units
         if (not uid
             and name):
             pu = next((p for p in pools if p.get("name") == name), None)
@@ -3033,6 +2940,7 @@ class afcBridgeBox:
         elif pu is not None:
             unclaimed = self._refuse_unclaimed_release(gcmd, "AFC_BRIDGEBOX_UNASSIGN", pu,
                                                        f"unassigns {uid}")
+        self._refuse_in_print(gcmd, "AFC_BRIDGEBOX_UNASSIGN", pu, "unassign")
         if (not gcmd.get_int("FORCE", 0)
             and self._uid_online_now(uid)):
             error_str = (f"AFC_BRIDGEBOX_UNASSIGN: {uid} is ONLINE on the chain right "
@@ -3050,16 +2958,15 @@ class afcBridgeBox:
             pu["uid"] = None
         self._drop_pin(uid)
         self._missing_since.pop(uid, None)
-        pooled = bool(self.pool_ams or self.pool_ht)
         if (entry
-            and pooled):
+            and self._pooled):
             tail = (f"roster: is set and does not list it, so it takes a free "
                     f"bay of its family for this session only and is not "
                     f"saved there; add {entry} to roster: and RESTART to give it a bay of its own.")
         elif entry:
             tail = (f"roster: is set and does not list it, so it gets no bay "
                     f"at the next restart; add {entry} to roster: to give it one.")
-        elif pooled:
+        elif self._pooled:
             tail = (f"It takes a free bay of its family, its last one first, "
                     f"and is saved there once it has been online {self.enroll_grace:.0f}s.")
         else:
@@ -3073,6 +2980,9 @@ class afcBridgeBox:
             + " (learned values stay with the unit). " + tail)
         self._close_prompt()
 
+    cmd_AFC_BRIDGEBOX_BAYS_help = ("Pop the bay manager: every pool bay, its occupant, an Unassign "
+                                   "button for each occupied bay, and a Replace button for a unit "
+                                   "waiting for a bay -- AFC_BRIDGEBOX_BAYS [CHAIN=<chain>]")
     def cmd_AFC_BRIDGEBOX_BAYS(self, gcmd: Any) -> None:
         """
         Pop the bay manager, listing every pool bay with its occupant.
@@ -3090,12 +3000,12 @@ class afcBridgeBox:
         AFC_BRIDGEBOX_BAYS CHAIN=chain1
         ```
         """
-        pools = sorted(getattr(self, "_pool_units", []), key=_pool_laneno)
+        pools = sorted(self._pool_units, key=_pool_laneno)
         lines, buttons = [], []
         now = self._reactor_now()
         waiting = []
         for uid, model in sorted(self._no_bay.items()):
-            fam = "ht" if model in _HT_MODELS_BB else "ams"
+            fam = "ht" if model in _HT_MODELS else "ams"
             waiting.append(f"Waiting: {uid} [{fam.upper()}] -- no free bay")
             if (self._roster_source != "option"
                 and self._replace_candidates(fam, now)
@@ -3139,6 +3049,10 @@ class afcBridgeBox:
             f"{self.name}: bay manager --\n  "
             + "\n  ".join(lines))
 
+    cmd_AFC_BRIDGEBOX_REPLACE_help = ("Forget an offline unit and put a new unit on its bay, live: "
+                                      "AFC_BRIDGEBOX_REPLACE [CHAIN=<chain>] UID=<new uid> "
+                                      "OLD=<old uid or bay name> [FORCE=1]. Without OLD, pops a "
+                                      "picker of the bays held for offline units.")
     def cmd_AFC_BRIDGEBOX_REPLACE(self, gcmd: Any) -> None:
         """
         Forget an offline unit and put a unit that found no free bay onto its bay, live.
@@ -3160,8 +3074,7 @@ class afcBridgeBox:
         new = _norm_uid(gcmd.get("UID", ""))
         old_arg = (gcmd.get("OLD", "") or "").strip()
         force = gcmd.get_int("FORCE", 0)
-        pooled = bool(self.pool_ams or self.pool_ht)
-        pools = getattr(self, "_pool_units", None) or []
+        pools = self._pool_units
         if self._roster_source == "option":
             error_str = (
                 f"{cmd}: roster: is set, so it decides which units get a bay. "
@@ -3171,10 +3084,10 @@ class afcBridgeBox:
                 f"in roster:, run AFC_BRIDGEBOX_FORGET CHAIN={self.name} "
                 f"UID=<old uid>"
                 + (" (its bay frees now and the new unit claims it live)"
-                   if pooled else "")
+                   if self._pooled else "")
                 + ", then RESTART.")
             raise gcmd.error(error_str)
-        if (not pooled
+        if (not self._pooled
             or not pools):
             error_str = (f"{cmd}: chain {self.name} has no pool bays, so no unit is put "
                          f"on a bay live -- AFC_BRIDGEBOX_FORGET CHAIN={self.name} "
@@ -3234,19 +3147,13 @@ class afcBridgeBox:
                          f"AFC_BRIDGEBOX_UNASSIGN CHAIN={self.name} UID={holder} first")
             raise gcmd.error(error_str)
         # With the link down, or before the bridge's first status, every unit reads offline.
-        bridge = self._chain_bridge() or getattr(self, "_bridge", None)
-        link_up = getattr(bridge, "_serial", None) is not None
-        try:
-            status = bridge.latest_status() if link_up else None
-        except Exception:
-            status = None
-        if status is None:
-            error_str = (
-                f"{cmd}: cannot tell whether {old} is offline: "
-                + ("the bridge has not reported the chain yet -- run this "
-                   "again once it has" if link_up
-                   else "the bridge link is down -- run this again once it "
-                        "reconnects"))
+        bridge = self._live_bridge()
+        if (bridge is None
+            or bridge.latest_status() is None):
+            why = ("the BridgeBox is not connected -- run this again once it is"
+                   if bridge is None else
+                   "the BridgeBox has not reported the chain yet -- run this again once it has")
+            error_str = f"{cmd}: cannot tell whether {old} is offline: {why}"
             raise gcmd.error(error_str)
         if self._uid_online_now(old):
             error_str = (f"{cmd}: {old} on bay {bay!r} is online, and only a unit that "
@@ -3278,7 +3185,7 @@ class afcBridgeBox:
             since = self._missing_since.get(old)
             if since is None:
                 error_str = (f"{cmd}: no absence is counted for {old} -- it counts "
-                             f"only while the bridge link is up and a unit on the "
+                             f"only while the BridgeBox is connected and a unit on the "
                              f"chain is online. FORCE=1 replaces it anyway")
                 raise gcmd.error(error_str)
             if now - since < self.release_grace:
@@ -3287,7 +3194,8 @@ class afcBridgeBox:
                              f"FORCE=1 to replace it now")
                 raise gcmd.error(error_str)
         cleared = (self._clear_bay_toolhead(target)
-                   if loaded and not target.get("bound") else [])
+                   if (loaded
+                       and not target.get("bound")) else [])
         gcmd.respond_info(
             f"{self.name}: replacing {old} on {bay} with {new}"
             + (f"; cleared {', '.join(cleared)} from the toolhead"
@@ -3296,9 +3204,7 @@ class afcBridgeBox:
         self._no_bay.pop(new, None)
         self._no_bay_told.discard(new)
         self._replace_offered.discard(new)
-        q = getattr(self, "_popup_queue", None)
-        if q:
-            q[:] = [e for e in q if (e[0], e[1]) != ("replace", new)]
+        self._popup_queue = [e for e in self._popup_queue if (e[0], e[1]) != ("replace", new)]
         try:
             self.cmd_AFC_BRIDGEBOX_ASSIGN(_ChildCommand(gcmd, UID=new, NAME=bay, FORCE=force))
         except Exception as e:
@@ -3312,14 +3218,34 @@ class afcBridgeBox:
                          f"once it is on the chain.")
             raise gcmd.error(error_str)
 
-    def _chain_bridge(self) -> Any:
+    def _chain_bridge(self) -> Optional[_bridge_mod.BambuBridge]:
         """
         The bridge registered for our serial port, if any.
 
-        :return Any: the BambuBridge, or None when none is registered
+        :return Optional[BambuBridge]: the bridge, or None when none is registered
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
         return _bridge_mod._BRIDGES.get(self.serial_port)
+
+    def _live_bridge(self) -> Optional[_bridge_mod.BambuBridge]:
+        """
+        This chain's bridge while its link is up.
+
+        :return Optional[BambuBridge]: the bridge, or None with no link to it
+        """
+        bridge = self._chain_bridge()
+        return bridge if (bridge is not None
+                          and bridge.is_connected()) else None
+
+    @staticmethod
+    def _online_indices(bridge: _bridge_mod.BambuBridge) -> Set[int]:
+        """
+        The units the bridge's last status reads online.
+
+        :param bridge: the chain's bridge
+        :return Set[int]: their chain indices, empty before the first status
+        """
+        status = bridge.latest_status() or {}
+        return {unit.get("n") for unit in status.get("units") or [] if unit.get("online")}
 
     def _uid_online_now(self, uid: str) -> bool:
         """
@@ -3328,41 +3254,31 @@ class afcBridgeBox:
         :param uid: 24-hex unit uid
         :return bool: True when that unit is online
         """
-        try:
-            bridge = (self._chain_bridge()
-                      or getattr(self, "_bridge", None))
-            if (bridge is None
-                or getattr(bridge, "_serial", None) is None):
-                return False
-            latest = bridge.latest_status() or {}
-            online_idx = {u.get("n") for u in (latest.get("units") or [])
-                          if u.get("online")}
-            return any(i in online_idx
-                       and _norm_uid(u) == uid
-                       for i, u in enumerate(bridge.chain_uids()))
-        except Exception:
+        bridge = self._live_bridge()
+        if bridge is None:
             return False
+        online = self._online_indices(bridge)
+        return any((i in online
+                    and _norm_uid(u) == uid)
+                   for i, u in enumerate(bridge.chain_uids()))
 
     def _bridge_forget(self, uid: str) -> None:
         """
         Tell the bridge firmware to forget a uid: stop re-asserting it on the bus so a
         gone-but-still-enrolled unit stops reading its own re-assert back and flapping online.
-        A bridge whose uid table does not hold the uid has nothing to forget and is not asked.
+        A bridge whose uid table does not hold the uid has nothing to forget and is not asked, and
+        one with its link down is told once it is back.
 
         :param uid: 24-hex unit uid
         """
-        try:
-            bridge = (self._chain_bridge()
-                      or getattr(self, "_bridge", None))
-            if bridge is None:
-                return
-            known = {_norm_uid(u) for u in bridge.chain_uids() if u}
-            if (known
-                and _norm_uid(uid) not in known):
-                return
-            bridge.send({"cmd": "forget", "uid": (uid or "").strip().lower()})
-        except Exception:
-            pass
+        bridge = self._live_bridge()
+        if bridge is None:
+            self._forget_owed.add(uid)
+            return
+        known = {_norm_uid(u) for u in bridge.chain_uids() if u}
+        if (not known
+            or uid in known):
+            bridge.send({"cmd": "forget", "uid": uid.lower()})
 
     @staticmethod
     def _read_ini(path: str) -> Optional[configparser.RawConfigParser]:
@@ -3378,7 +3294,7 @@ class afcBridgeBox:
         try:
             with open(path) as fp:
                 cp.read_file(fp)
-        except Exception:
+        except (OSError, ValueError, configparser.Error):
             return None
         return cp
 
@@ -3395,7 +3311,7 @@ class afcBridgeBox:
         fabricated = {name for name, _keys in sections}
         store = self._read_state()
         autov = self._read_ini(self.auto_vars_file)
-        overrides = self._override_sections(config)
+        overrides, written = self._override_sections(config)
         # Kept so a model override can be applied once a claim reveals the model.
         self._overrides = overrides
 
@@ -3429,7 +3345,8 @@ class afcBridgeBox:
                                            f"the unit that learned them")
                 target = self._learned_section(uid) if uid else None
                 learned = {k: merged[k] for k in _LEARNED_KEYS
-                           if k in merged and keys.get(k) != merged[k]}
+                           if (k in merged
+                               and keys.get(k) != merged[k])}
                 if learned == record:
                     target = None
             else:
@@ -3443,8 +3360,7 @@ class afcBridgeBox:
                 learned = {k: v for k, v in merged.items()
                            if keys.get(k) != v}
             # Before operator overrides, which must never be persisted as learned.
-            ov: Dict[str, Any] = {}
-            ov.update(getattr(self, "_chain_defaults", None) or {})
+            ov: Dict[str, Any] = dict(self._chain_defaults)
             if keys.get("ams_model"):
                 mkey = "model:" + _norm_model(str(keys["ams_model"]))
                 ov.update(overrides.get(mkey) or {})
@@ -3462,7 +3378,7 @@ class afcBridgeBox:
         known |= {name for name, _keys in sections}
         self._unmatched_overrides = sorted(
             sec for target in set(overrides) - known
-            for sec in self._override_written[target])
+            for sec in written[target])
 
         self._fabricated_names = fabricated
         self._leftover_names = self._former_names(store) - fabricated
@@ -3473,17 +3389,19 @@ class afcBridgeBox:
                     autov.remove_section(name)
                     changed = True
         changed = self._sweep_orphans(config, autov) or changed
-        if getattr(self, "_resolved_base", None) is not None:
+        if self._resolved_base is not None:
             updates.setdefault(self._BASE_SECTION + " " + self.name, {})[
                 "lane_base"] = self._resolved_base
-        if getattr(self, "_resolved_prefix", None):
+        if self._resolved_prefix:
             updates.setdefault(self._BASE_SECTION + " " + self.name, {})[
                 "unit_prefix"] = self._resolved_prefix
+        # What was folded leaves auto_vars only once the state holds it.
+        saved = (not updates
+                 or self._state_set(updates))
         if (changed
+            and saved
             and autov is not None):
             self._write_auto_vars(autov)
-        if updates:
-            self._state_set(updates)
         return folded
 
     def _former_names(self, store: configparser.RawConfigParser) -> Set[str]:
@@ -3493,15 +3411,13 @@ class afcBridgeBox:
         :param store: this chain's state, as read
         :return set: section names
         """
-        units = getattr(self, "units", None) or []
-        n_ht = sum(1 for u in units if u.get("model") in _HT_MODELS)
-        ams = max(getattr(self, "_pool_ams_asked", 0), len(units) - n_ht)
+        n_ht = sum(1 for u in self.units if u.get("model") in _HT_MODELS)
+        ams = max(self._pool_ams_asked, len(self.units) - n_ht)
         hts = max(self.pool_ht, n_ht)
         nums = set(range(self.lane_base, self.lane_base + ams * 4 + hts))
-        for first, span in (getattr(self, "_lanes_at_boot", None)
-                            or {}).values():
+        for first, span in self._lanes_at_boot.values():
             nums |= set(range(first, first + span))
-        bays = set((getattr(self, "_pins_at_boot", None) or {}).values())
+        bays = set(self._pins_at_boot.values())
         bays |= {self._name_for_index("ams", r) for r in range(ams)}
         bays |= {self._name_for_index("ht", r) for r in range(hts)}
         kinds = ("AFC_hub", "temperature_sensor")
@@ -3525,33 +3441,30 @@ class afcBridgeBox:
         chains = self._earlier_chains() + [self]
         kept: Set[str] = set()
         for m in chains:
-            kept |= getattr(m, "_fabricated_names", None) or set()
-        fc = getattr(config, "fileconfig", None)
+            kept |= m._fabricated_names
+        fc = config.fileconfig
         changed = False
         for name in list(autov.sections()):
             if name in kept:
                 continue
-            owner = next((m for m in chains if name in
-                          (getattr(m, "_leftover_names", None) or ())), None)
+            owner = next((m for m in chains if name in m._leftover_names), None)
             if (owner is None
                 and not name.startswith(self._UNIT_SECTION + " ")):
                 continue
             keys = dict(autov.items(name))
-            try:
-                in_real_cfg = bool(
-                    fc is not None
-                    and fc.has_section(name)
-                    and set(dict(fc.items(name))) - set(keys))
-            except Exception:
-                in_real_cfg = True
-            if in_real_cfg:
+            # Someone's own section, with more in it than AFC filed under its name.
+            if (fc.has_section(name)
+                and set(fc.options(name)) - set(keys)):
+                continue
+            if owner is None:
+                autov.remove_section(name)
+                changed = True
+                continue
+            self._stand_in(config, name, keys)
+            if not owner._state_set({name: keys}):
                 continue
             autov.remove_section(name)
             changed = True
-            if owner is None:
-                continue
-            owner._state_set({name: keys})
-            self._stand_in(config, name, keys)
             owner._note_learned(f"auto_vars [{name}] moved to "
                                 f"{os.path.basename(owner.state_file)}: no chain builds that "
                                 f"section now")
@@ -3567,20 +3480,13 @@ class afcBridgeBox:
         :param hold: False when this start builds a section under the name, so only its options are
         read
         """
-        try:
-            if (hold
-                and self.printer.lookup_object(name, None) is not None):
+        if hold:
+            if self.printer.lookup_object(name, None) is not None:
                 return
-            if hold:
-                self.printer.add_object(name, _SweptSection())
-        except Exception:
-            return
-        try:
-            section = config.getsection(name)
-            for opt in keys:
-                section.get(opt, None)
-        except Exception:
-            pass
+            self.printer.add_object(name, _SweptSection())
+        section = config.getsection(name)
+        for opt in keys:
+            section.get(opt, None)
 
     def _write_auto_vars(self, autov: configparser.RawConfigParser) -> None:
         """
@@ -3588,13 +3494,13 @@ class afcBridgeBox:
 
         :param autov: auto_vars as edited
         """
+        text = io.StringIO()
+        text.write(self.afc.function.auto_save_top_comment)
+        autov.write(text)
         try:
-            with open(self.auto_vars_file, "w") as fp:
-                fp.write("# This file is autogenerated and updated when "
-                         "variables are not in your normal AFC config files\n\n")
-                autov.write(fp)
-        except Exception:
-            pass
+            _replace_file(self.auto_vars_file, text.getvalue())
+        except OSError as e:
+            self.logger.warning(f"{self.name}: {self.auto_vars_file} cannot be written: {e}")
 
     def _register_scout_chip(self, config: Any) -> None:
         """
@@ -3602,100 +3508,138 @@ class afcBridgeBox:
 
         :param config: this section's wrapper (unused beyond symmetry)
         """
-        import types as _types
-        from extras.AFC_BambuAMS import _register_bambu_buffer_chip
-        shim = _types.SimpleNamespace(printer=self.printer, buffer_chip_name=self.buffer_chip_name,
-                                      fps_buffer_value=lambda: None, scout_stub=True)
-        _register_bambu_buffer_chip(shim)
+        shim = types.SimpleNamespace(printer=self.printer, buffer_chip_name=self.buffer_chip_name,
+                                     fps_buffer_value=lambda: None, scout_stub=True)
+        bambu_ams._register_bambu_buffer_chip(shim)
 
     # Scouting: the chain names its own roster
 
-    def _locate_own_file(self, name: Optional[str] = None) -> Optional[str]:
+    def _config_sections(self, path: str, seen: Set[str]) -> Iterator[Tuple[str, str]]:
         """
-        The .cfg file declaring this [AFC_BridgeBox <name>] section.
+        The sections of a config file and of the files it includes, in the order Klipper reads them.
 
-        :param name: another chain's name, to find its file instead
-        :return str: absolute path, or None
+        :param path: the config file
+        :param seen: the files read so far, added to
+        :return Iterator: the file and the header of each section
         """
+        path = os.path.abspath(path)
+        if path in seen:
+            return
+        seen.add(path)
         try:
-            import glob as _glob
-            import re as _re
-            cfg = (getattr(self.printer, "start_args", {}) or {}).get("config_file")
-            if not cfg:
-                return None
-            root = os.path.dirname(os.path.abspath(cfg))
-            pat = _re.compile(
-                r"^[ \t]*\[[ \t]*AFC_BridgeBox[ \t]+"
-                + _re.escape(name or self.name) + r"[ \t]*\]",
-                _re.I | _re.M)
-            for path in sorted(_glob.glob(os.path.join(root, "**", "*.cfg"), recursive=True)):
-                try:
-                    with open(path) as fp:
-                        if pat.search(fp.read()):
-                            return path
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        return None
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            return
+        for line in lines:
+            match = configparser.RawConfigParser.SECTCRE.match(line.split("#", 1)[0])
+            header = match.group("header") if match else ""
+            if header.startswith("include "):
+                included = os.path.join(os.path.dirname(path), header[len("include "):].strip())
+                # Kalico lets ** stand for folders within folders.
+                for name in sorted(glob.glob(included, recursive=True)):
+                    yield from self._config_sections(name, seen)
+            elif header:
+                yield path, header
 
-    _DEFAULT_STATE = "~/printer_data/config/AFC/AFC_BridgeBox_1.cfg"
+    def _locate_own_file(self, name: str) -> Optional[str]:
+        """
+        The file with a chain's section, among those the main config file includes. The main file
+        itself is left out: Klipper keeps its own SAVE_CONFIG block at its end.
+
+        :param name: the chain's name
+        :return Optional[str]: the path, None when no included file has the section
+        """
+        main = os.path.abspath(self.printer.get_start_args().get("config_file") or "")
+        return next((path for path, header in self._config_sections(main, set())
+                     if path != main
+                        and header.split() == [self._BASE_SECTION, name]), None)
+
+    def _state_path(self, name: str, option: Optional[str]) -> str:
+        """
+        Where a chain keeps its state: the file its state_file names, else the included file with
+        its section, else AFC_BridgeBox_1.cfg beside AFC.var.
+
+        :param name: the chain's name
+        :param option: its state_file, None when it is not set
+        :return str: the path
+        """
+        if option:
+            return os.path.expanduser(option)
+        return (self._locate_own_file(name)
+                or os.path.join(os.path.dirname(self.afc.VarFile), "AFC_BridgeBox_1.cfg"))
+
     _STATE_MARK = "#~# --- AFC_BridgeBox managed state -- everything below is auto-written ---"
     _STATE_PREFIX = "#~# "
+
+    def _load_state(self, path: str) -> Tuple[str, configparser.RawConfigParser]:
+        """
+        Read a state file. Raises OSError when it cannot be read and configparser.Error when a line
+        of its managed block cannot be parsed.
+
+        :param path: the state file
+        :return tuple: every line that is not part of the block, and the block, parsed; both empty
+        when there is no such file
+        """
+        state = configparser.RawConfigParser(delimiters=(":", "="))
+        try:
+            with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+                lines = fh.read().splitlines()
+        except FileNotFoundError:
+            return "", state
+        own: List[str] = []
+        # A blank line for every other one, so an error names the line of the file.
+        block: List[str] = []
+        managed = False
+        for line in lines:
+            if line.startswith(self._STATE_MARK):
+                managed = True
+                block.append("")
+            elif (managed
+                  and line.startswith("#~#")):
+                block.append(line[3:].lstrip(" "))
+            else:
+                own.append(line)
+                block.append("")
+        state.read_string("\n".join(block), path)
+        return "\n".join(own).rstrip(), state
 
     def _read_state(self, path: Optional[str] = None) -> configparser.RawConfigParser:
         """
         The managed block of the state file, decommented and parsed.
 
         :param path: another chain's state file, to read it instead
-        :return RawConfigParser: parser over the state (empty when absent)
+        :return RawConfigParser: parser over the state, empty when it is absent or damaged
         """
-        cp = configparser.RawConfigParser(delimiters=(":", "="))
         try:
-            with open(path or self.state_file) as fp:
-                text = fp.read()
-        except Exception:
-            return cp
-        if self._STATE_MARK not in text:
-            return cp
-        block = text.split(self._STATE_MARK, 1)[1]
-        lines = [ln[len(self._STATE_PREFIX):] if
-                 ln.startswith(self._STATE_PREFIX) else ln.lstrip("#~ ")
-                 for ln in block.splitlines() if ln.startswith("#~#")]
-        try:
-            cp.read_string("\n".join(lines))
-        except Exception:
+            return self._load_state(path or self.state_file)[1]
+        except (OSError, configparser.Error):
             return configparser.RawConfigParser(delimiters=(":", "="))
-        return cp
 
-    def _write_state(self, cp: configparser.RawConfigParser) -> None:
+    def _write_state(self, cp: configparser.RawConfigParser) -> bool:
         """
-        Rewrite the managed block, preserving everything the operator wrote above the marker, their
-        [AFC_BridgeBox] section included.
+        Rewrite the managed block at the end of the state file, below everything else in the file,
+        the operator's own [AFC_BridgeBox] section included.
 
         :param cp: the state to serialize
+        :return bool: whether it is saved; the console is told once when it is not
         """
+        text = io.StringIO()
+        cp.write(text)
+        block = "".join(f"{self._STATE_PREFIX}{line}\n" for line in text.getvalue().splitlines())
         try:
-            head = ""
-            try:
-                with open(self.state_file) as fp:
-                    head = fp.read().split(self._STATE_MARK, 1)[0]
-            except Exception:
-                pass
-            if not head.strip():
-                head = ("# AFC_BridgeBox: put your [AFC_BridgeBox <name>] "
-                        "section here (serial_port + extruder is enough).\n"
-                        "# The block below is maintained by the module.\n\n")
-            import io
-            buf = io.StringIO()
-            cp.write(buf)
-            body = "".join(self._STATE_PREFIX + ln + "\n"
-                           for ln in buf.getvalue().splitlines())
-            with open(self.state_file, "w") as fp:
-                fp.write(head.rstrip("\n") + "\n\n"
-                         + self._STATE_MARK + "\n" + body)
-        except Exception:
-            pass
+            # Raises on a block damaged by hand since the start, which is its owner's to correct.
+            own, _saved = self._load_state(self.state_file)
+            own = own or "# What the BridgeBox chains save. Klipper keeps the lines below."
+            _replace_file(self.state_file, f"{own}\n\n{self._STATE_MARK}\n{block}")
+        except (OSError, configparser.Error) as e:
+            if not self._unsaved_told:
+                self._unsaved_told = True
+                self.logger.warning(f"{self.name}: what this chain learns is lost at a restart, "
+                                    f"it cannot be saved in {self.state_file}: {e}")
+            return False
+        self._unsaved_told = False
+        return True
 
     def _state_get(self, section: str, key: str) -> Optional[str]:
         """
@@ -3710,11 +3654,12 @@ class afcBridgeBox:
             return dict(cp.items(section)).get(key)
         return None
 
-    def _state_set(self, updates: Dict[str, Dict[str, Any]]) -> None:
+    def _state_set(self, updates: Dict[str, Dict[str, Any]]) -> bool:
         """
         Merge updates into the state block and write it back.
 
         :param updates: {section: {key: value}}
+        :return bool: whether they are saved
         """
         cp = self._read_state()
         for section, keys in updates.items():
@@ -3722,7 +3667,7 @@ class afcBridgeBox:
                 cp.add_section(section)
             for k, v in keys.items():
                 cp.set(section, k, str(v))
-        self._write_state(cp)
+        return self._write_state(cp)
 
     def _learned_section(self, uid: str) -> str:
         """
@@ -3749,20 +3694,18 @@ class afcBridgeBox:
         if not cp.has_section(sec):
             return {}
         return {k: v for k, v in cp.items(sec)
-                if k in _LEARNED_KEYS and _learned_length(v) is not None}
+                if (k in _LEARNED_KEYS
+                    and _learned_length(v) is not None)}
 
     def _note_learned(self, text: str, warn: bool = False) -> None:
         """
-        Keep a line about learned values for _scout_ready to log, since there is no logger while the
-        sections are built.
+        Keep a line about learned values for _scout_ready to log, since nothing reads the console
+        while the sections are built.
 
         :param text: the line, without the chain prefix
         :param warn: True to log it as a warning
         """
-        notes = getattr(self, "_learned_notes", None)
-        if notes is None:
-            notes = self._learned_notes = []
-        notes.append((warn, text))
+        self._learned_notes.append((warn, text))
 
     def persist_learned(self, unit_name: str, key: str, value: Any) -> bool:
         """
@@ -3780,16 +3723,14 @@ class afcBridgeBox:
             self.logger.warning(f"{self.name}: refusing to persist '{key}' for "
                                 f"{unit_name} -- only {', '.join(_LEARNED_KEYS)} are saved")
             return False
-        pu = next((p for p in getattr(self, "_pool_units", [])
+        pu = next((p for p in self._pool_units
                    if p.get("name") == unit_name), None)
         uid = _norm_uid(pu.get("bound")) if pu is not None else ""
-        try:
-            unit = self.printer.lookup_object(f"{self._UNIT_SECTION} {unit_name}", None)
-        except Exception:
-            unit = None
+        unit = self.printer.lookup_object(f"{self._UNIT_SECTION} {unit_name}", None)
         claimed = _norm_uid(getattr(unit, "unit_uid", None))
         if (not uid
-            or (claimed and claimed != uid)):
+            or (claimed
+                and claimed != uid)):
             self.logger.debug(
                 f"{self.name}: {key} for {unit_name} kept for "
                 f"this session only -- "
@@ -3797,18 +3738,9 @@ class afcBridgeBox:
                    if uid else "no unit is bound to the bay"))
             return False
         section = self._learned_section(uid)
-        try:
-            cur = self._read_state()
-            if (cur.has_section(section)
-                and cur.has_option(section, key)):
-                if str(cur.get(section, key)) == str(value):
-                    return False
-            self._state_set({section: {key: value}})
-            return True
-        except Exception as ex:
-            self.logger.warning(f"{self.name}: could not persist {key} for "
-                                f"{unit_name}: {ex}")
+        if self._state_get(section, key) == str(value):
             return False
+        return self._state_set({section: {key: value}})
 
     def save_pull_back(self, unit: Any, mm: float) -> None:
         """
@@ -3821,162 +3753,6 @@ class afcBridgeBox:
         uid = _norm_uid(unit.unit_uid)
         if uid:
             self._state_set({self._learned_section(uid): {"bmcu_pull_back": mm}})
-
-    def _unlisted_floaters(self, before: Dict[str, str]) -> Dict[str, List[str]]:
-        """
-        The units roster: leaves out that ran on its spare bays: each uid the recorded roster lists
-        that roster: does not, with no name recorded before this boot or drawn at it.
-
-        :param before: the name map as loaded, before this boot drew names
-        :return dict: family ("ams" / "ht") -> uids, in recorded order; {} unless the roster is the
-        roster: option
-        """
-        if getattr(self, "_roster_source", None) != "option":
-            return {}
-        raw = self._state_get(self._BASE_SECTION + " " + self.name, "roster") or ""
-        listed = {_norm_uid(u.get("uid"))
-                  for u in getattr(self, "units", None) or []}
-        named = set(before) | set(getattr(self, "_name_map", None) or {})
-        out: Dict[str, List[str]] = {}
-        for entry in raw.split(","):
-            model, _sep, uid = entry.strip().partition(":")
-            model, uid = model.strip().lower(), _norm_uid(uid)
-            if (not uid
-                or model not in _SLOTS_BY_MODEL
-                or uid in listed
-                or uid in named):
-                continue
-            fam = "ht" if model in _HT_MODELS_BB else "ams"
-            if uid not in out.setdefault(fam, []):
-                out[fam].append(uid)
-        return out
-
-    def _migrate_name_learned(self, before: Optional[Dict[str, str]] = None) -> None:
-        """
-        Move learned values stored under a bay name into the uid records.
-
-        :param before: the name map as loaded, before this boot drew names; the current map when not
-        given
-        """
-        cp = self._read_state()
-        pools = getattr(self, "_pool_units", [])
-        before = self._name_map if before is None else before
-        ours = ({pu["name"] for pu in pools} | set(self._name_map.values())
-                | set(before.values()))
-        prefix = self._UNIT_SECTION + " "
-        floaters = self._unlisted_floaters(before)
-        spares = {pu["name"]: pu["family"] for pu in pools
-                  if pu.get("spare")
-                     and not pu.get("uid")
-                     and pu["name"] not in before.values()
-                     and pu["name"] not in self._name_map.values()}
-        loose: Dict[str, int] = {}
-        for sec in cp.sections():
-            n = sec[len(prefix):] if sec.startswith(prefix) else None
-            if n in spares:
-                loose[spares[n]] = loose.get(spares[n], 0) + 1
-        changed = False
-        for sec in cp.sections():
-            n = sec[len(prefix):] if sec.startswith(prefix) else None
-            if n not in ours:
-                continue
-            owners = [u for u, v in before.items() if v == n]
-            drew = [u for u, v in self._name_map.items() if v == n]
-            if not owners:
-                owners = [u for u in drew if before.get(u) is None]
-            fam = spares.get(n)
-            if (not owners
-                and fam
-                and loose.get(fam) == 1
-                and len(floaters.get(fam, [])) == 1):
-                owners = list(floaters[fam])
-            if len(owners) > 1:
-                held = [u for u in owners if any(
-                    pu["name"] == n and _norm_uid(pu.get("uid")) == u
-                    for pu in pools)]
-                owners = held if len(held) == 1 else owners
-            if (len(owners) > 1
-                and any(self._name_map.get(u) == n for u in owners)):
-                self._note_learned(f"learned values stored under {n} left unread -- "
-                                   f"{', '.join(sorted(owners))} are all recorded with that "
-                                   f"name. Run AFC_BRIDGEBOX_FORGET CHAIN={self.name} "
-                                   f"UID=<uid> for each one that is gone, and the one left "
-                                   f"takes them at the next restart.", warn=True)
-                continue
-            keys = dict(cp.items(sec))
-            cp.remove_section(sec)
-            changed = True
-            if len(owners) > 1:
-                self._note_learned(f"learned values stored under {n} dropped -- "
-                                   f"{', '.join(sorted(owners))} were all recorded with that "
-                                   f"name and another unit took it over")
-                continue
-            if not owners:
-                self._note_learned(f"learned values stored under {n} dropped -- no unit is "
-                                   f"recorded with that name")
-                continue
-            owner = owners[0]
-            record = self._learned_section(owner)
-            if not cp.has_section(record):
-                cp.add_section(record)
-            found = [k for k in _LEARNED_KEYS if k in keys
-                                                 and _learned_length(keys[k]) is not None]
-            moved = [k for k in found if not (
-                cp.has_option(record, k)
-                and _learned_length(cp.get(record, k)) is not None)]
-            for k in moved:
-                cp.set(record, k, keys[k])
-            if not cp.items(record):
-                cp.remove_section(record)
-            other = sorted(set(keys) - set(found))
-            dropped = (f"{', '.join(other)} dropped -- only a bowden length "
-                       f"that is a positive number is kept" if other else "")
-            if not found:
-                if dropped:
-                    self._note_learned(f"values stored under {n}: {dropped}")
-                continue
-            wearer = next((u for u in drew if u != owner), None)
-            self._note_learned(
-                f"learned values stored under {n} now belong to its unit "
-                f"{owner}"
-                + (f" ({', '.join(moved)})" if moved
-                   else " (its own record holds them)")
-                + (f", which wore that name before {wearer} took it; "
-                   f"{wearer} measures its own" if wearer else "")
-                + (f"; {dropped}" if dropped else ""))
-        if changed:
-            self._write_state(cp)
-
-    def _migrate_legacy_state(self) -> None:
-        """
-        One-time absorb of the split .roster/.vars files this replaced.
-        """
-        base = os.path.dirname(self.auto_vars_file)
-        legacy_roster = os.path.join(base, f"AFC_BridgeBox_{self.name}.roster")
-        legacy_vars = os.path.join(base, f"AFC_BridgeBox_{self.name}.vars")
-        updates: Dict[str, Dict[str, Any]] = {}
-        try:
-            with open(legacy_roster) as fp:
-                roster = ", ".join(
-                    ln.strip() for ln in fp
-                    if ln.strip() and not ln.lstrip().startswith("#"))
-            if roster:
-                updates.setdefault(self._BASE_SECTION + " " + self.name, {})["roster"] = roster
-        except Exception:
-            pass
-        old = self._read_ini(legacy_vars)
-        if old is not None:
-            for sec in old.sections():
-                tgt = (self._BASE_SECTION + " " + self.name
-                       if sec == self._BASE_SECTION else sec)
-                updates.setdefault(tgt, {}).update(dict(old.items(sec)))
-        if updates:
-            self._state_set(updates)
-            for f in (legacy_roster, legacy_vars):
-                try:
-                    os.remove(f)
-                except Exception:
-                    pass
 
     @staticmethod
     def _chain_to_roster(uids: List[str], htmask: int) -> str:
@@ -3997,97 +3773,53 @@ class afcBridgeBox:
             entries.append(f"{'ht' if is_ht else 'boxed'}:{uid}")
         return ", ".join(entries)
 
-    @staticmethod
-    def _chain_snapshot(bridge: Any) -> Dict[str, Any]:
-        """
-        One chain reply, read once: the enrollment map and the counters that are judged against it
-        must come from the same reply.
-
-        :param bridge: the chain's bridge
-        :return dict: seq (None when the bridge cannot say), uids, htmask, a2mask, a2asks
-        """
-        snap = getattr(bridge, "chain_snapshot", None)
-        if callable(snap):
-            s = snap()
-            return {"seq": s.get("seq"), "uids": list(s.get("uids") or []),
-                    "htmask": int(s.get("htmask") or 0), "a2mask": int(s.get("a2mask") or 0),
-                    "a2asks": list(s.get("a2asks") or [])}
-        uids = bridge.chain_uids()
-        htmask = bridge.chain_diag()[0]
-        getter = getattr(bridge, "chain_dialect", None)
-        a2mask, a2asks = getter() if callable(getter) else (0, [])
-        return {"seq": None, "uids": list(uids), "htmask": int(htmask or 0),
-                "a2mask": int(a2mask or 0), "a2asks": list(a2asks or [])}
-
     def _scout_ready(self, eventtime: Optional[float] = None) -> None:
         """
         klippy:ready handler: start the chain watch.
 
         :param eventtime: reactor time (unused)
         """
-        afc = self.printer.lookup_object("AFC", None)
-        if afc is not None:
-            self.logger = afc.logger
-            afc.led_obj[self.name] = self.led
-        for miss in getattr(self, "_unmatched_overrides", None) or []:
+        self.afc.led_obj[self.name] = self.led
+        for miss in self._unmatched_overrides:
             self.logger.warning(f"{self.name}: [{miss}] overrides "
                                 f"nothing -- no unit and no model by that name, so its keys are "
                                 f"ignored. Models: {', '.join(sorted(_SLOTS_BY_MODEL))}.")
         # From config time, once.
-        if getattr(self, "_dry_note", ""):
+        if self._dry_note:
             self.logger.warning(self._dry_note)
             self._dry_note = ""
-        if getattr(self, "_pool_ams_asked", 0) > _MAX_AMS_BAYS:
-            ht = [pu for pu in getattr(self, "_pool_units", [])
-                  if pu.get("family") == "ht"]
-            self.logger.warning(
-                f"{self.name}: pool_ams is "
-                f"{self._pool_ams_asked}, but a Bambu bus addresses at most "
-                f"{_MAX_AMS_BAYS} AMS, so {_MAX_AMS_BAYS} AMS bays are built"
-                + (f" and the HT lanes start at "
-                   f"lane{self.lane_base + self._ams_band * 4}" if ht else "")
-                + f". Set pool_ams: {_MAX_AMS_BAYS} to silence this.")
-        for note in ((getattr(self, "_name_notes", None) or [])
-                     + (getattr(self, "_layout_notes", None) or [])):
+        band = self._ams_band
+        if self._pool_ams_asked > _MAX_AMS_BAYS:
+            built = f"{_MAX_AMS_BAYS} AMS bays are built"
+            if (band is not None
+                and any(pu.get("family") == "ht" for pu in self._pool_units)):
+                built += f" and the HT lanes start at lane{self.lane_base + band * 4}"
+            self.logger.warning(f"{self.name}: pool_ams is {self._pool_ams_asked}, but a Bambu "
+                                f"bus addresses at most {_MAX_AMS_BAYS} AMS, so {built}. Set "
+                                f"pool_ams: {_MAX_AMS_BAYS} to silence this.")
+        for note in self._name_notes + self._layout_notes:
             self.logger.warning(note)
         self._name_notes, self._layout_notes = [], []
         # The band this start built, which a recorded HT holds no wider than.
-        band = getattr(self, "_ams_band", None)
         if band is not None:
             sec = self._BASE_SECTION + " " + self.name
             if self._state_get(sec, "ams_band") != str(band):
                 self._state_set({sec: {"ams_band": band}})
-        for warn, note in getattr(self, "_learned_notes", None) or []:
+        for warn, note in self._learned_notes:
             (self.logger.warning if warn else self.logger.info)(
                 f"{self.name}: {note}")
         self._learned_notes = []
         # Before PREP's first save, which AFC would write with every unclaimed bay empty.
-        try:
-            self._capture_boot_records()
-        except Exception as e:
-            try:
-                self.logger.debug(f"{self.name}: no saved lane records held ({e})")
-            except Exception:
-                pass
-        try:
-            self._ready_at = self.printer.get_reactor().monotonic()
-        except Exception:
-            self._ready_at = None
+        self._guarded("reading the saved lane records", self._capture_boot_records)
+        self._ready_at = self.printer.get_reactor().monotonic()
         # PREP waits up to moonraker_timeout for Moonraker, then up to 30 s for Spoolman's remote
         # method, before it restores a lane.
-        try:
-            self._prep_wait = max(self._PREP_WAIT, float(afc.moonraker_connect_to) + 60.0)
-        except Exception:
-            self._prep_wait = self._PREP_WAIT
+        self._prep_wait = max(self._PREP_WAIT, float(self.afc.moonraker_connect_to) + 60.0)
         # Only pure scout mode may create a bridge.
         if self._roster_source == "scout":
-            try:
-                self._ensure_bridge()
-            except Exception as e:
-                self.logger.warning(f"{self.name}: could not open the bridge "
-                                    f"for scouting ({e}); will keep retrying.")
+            self._ensure_bridge()
         reactor = self.printer.get_reactor()
-        self._scout_timer = reactor.register_timer(self._scout_tick, reactor.monotonic() + 2.0)
+        reactor.register_timer(self._scout_tick, reactor.monotonic() + 2.0)
         if self._roster_source == "scout":
             self.logger.info(f"{self.name}: no roster configured and no "
                              f"recorded roster -- scouting the chain. Detected units are "
@@ -4096,60 +3828,23 @@ class afcBridgeBox:
 
     def _capture_boot_records(self) -> None:
         """
-        Hold the lane records the last session saved for each pool bay.
+        Hold the lane records the last session saved for each pool bay, for the unit last claimed
+        onto it.
         """
-        owners, present = self._load_bay_owner()
-        self._bay_owner = owners
-        self._bay_owner_pending = False
         self._held = {}
-        afc = self.printer.lookup_object("AFC", None)
-        pools = getattr(self, "_pool_units", None) or []
-        if (afc is None
-            or not pools):
-            return
-        try:
-            with open(f"{afc.VarFile}.unit") as fh:
-                units = json.load(fh)
-        except Exception:
-            units = {}
-        if not isinstance(units, dict):
-            units = {}
-        pins = getattr(self, "_pins_at_boot", None) or {}
-        loose: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
-        for pu in pools:
+        units = self._read_var_unit()
+        for pu in self._pool_units:
+            owner = self._bay_owner.get(pu["name"])
             saved = units.get(pu["name"])
-            if not isinstance(saved, dict):
+            if (not owner
+                or not isinstance(saved, dict)):
                 continue
             recs = {ln: dict(saved[ln]) for ln in pu["lanes"]
-                    if isinstance(saved.get(ln), dict) and saved[ln]}
-            if not recs:
-                recs = self._moved_bay_records(pu, saved)
-            if not recs:
-                continue
-            owner = owners.get(pu["name"])
-            if (owner is None
-                and not present):
-                drew = _norm_uid(pu.get("uid"))
-                taken = pu["name"] in pins.values()
-                if (drew
-                    and (pins.get(drew) == pu["name"] or (pins.get(drew) is None and not taken))):
-                    owner = drew
-                elif (not drew
-                      and pu.get("spare")
-                      and not taken):
-                    loose.setdefault(pu.get("family", ""), []).append((pu["name"], recs))
-            if owner:
+                    if (isinstance(saved.get(ln), dict)
+                        and saved[ln])}
+            recs = recs or self._moved_bay_records(pu, saved)
+            if recs:
                 self._held[pu["name"]] = {"uid": owner, "lanes": recs}
-        floaters = self._unlisted_floaters(pins) if loose else {}
-        for fam, bays in loose.items():
-            if (len(bays) == 1
-                and len(floaters.get(fam, [])) == 1):
-                self._held[bays[0][0]] = {"uid": floaters[fam][0], "lanes": bays[0][1]}
-        if (not present
-            and self._held):
-            self._bay_owner = {bay: _norm_uid(entry["uid"])
-                               for bay, entry in self._held.items()}
-            self._bay_owner_pending = True
         if self._held:
             self.logger.debug(f"{self.name}: holding the saved lane records "
                               f"of {', '.join(sorted(self._held))} for their units")
@@ -4189,10 +3884,7 @@ class afcBridgeBox:
 
         :param data: the snapshot AFC.save_vars is about to write
         """
-        try:
-            self._fill_held_bays(data)
-        except Exception:
-            pass
+        self._guarded("saving the lane records of an empty bay", self._fill_held_bays, data)
 
     def _fill_held_bays(self, data: Dict[str, Any]) -> None:
         """
@@ -4201,8 +3893,7 @@ class afcBridgeBox:
 
         :param data: the snapshot, unit name -> lane name -> record
         """
-        held = getattr(self, "_held", None) or {}
-        for pu in getattr(self, "_pool_units", None) or []:
+        for pu in self._pool_units:
             name = pu.get("name")
             if name not in data:
                 continue
@@ -4212,7 +3903,7 @@ class afcBridgeBox:
                 continue
             if pu.get("bound"):
                 continue
-            lanes = (held.get(name) or {}).get("lanes")
+            lanes = (self._held.get(name) or {}).get("lanes")
             if lanes:
                 data[name] = copy.deepcopy(lanes)
 
@@ -4223,7 +3914,7 @@ class afcBridgeBox:
 
         :param recs: lane name -> record as save_vars writes it, changed in place
         """
-        plans = getattr(self, "_claim_plans", None) or {}
+        plans = self._claim_plans
         for lname, rec in recs.items():
             if (lname not in plans
                 or not isinstance(rec, dict)):
@@ -4245,7 +3936,7 @@ class afcBridgeBox:
         :param bay: the pool bay's name
         :return dict: lane name -> record, copies; {} for any other unit
         """
-        entry = (getattr(self, "_held", None) or {}).get(bay) or {}
+        entry = self._held.get(bay) or {}
         if (not uid
             or _norm_uid(entry.get("uid")) != _norm_uid(uid)):
             return {}
@@ -4261,25 +3952,16 @@ class afcBridgeBox:
 
         :return bool: True when claims may go ahead
         """
-        afc = self.printer.lookup_object("AFC", None)
-        if (afc is None
-            or getattr(afc, "prep_done", True)):
+        if (self.afc.prep_done
+            or self._ready_at is None):
             return True
-        since = getattr(self, "_ready_at", None)
-        if since is None:
-            return True
-        try:
-            now = self.printer.get_reactor().monotonic()
-        except Exception:
-            return True
-        wait = getattr(self, "_prep_wait", self._PREP_WAIT)
-        if now - since >= wait:
-            if not getattr(self, "_prep_wait_warned", False):
+        if self.printer.get_reactor().monotonic() - self._ready_at >= self._prep_wait:
+            if not self._prep_wait_warned:
                 self._prep_wait_warned = True
-                self.logger.warning(f"{self.name}: PREP has not finished "
-                                    f"{wait:.0f}s after startup; claiming units anyway.")
+                self.logger.warning(f"{self.name}: PREP has not finished {self._prep_wait:.0f}s "
+                                    f"after startup; claiming units anyway.")
             return True
-        if not getattr(self, "_prep_wait_said", False):
+        if not self._prep_wait_said:
             self._prep_wait_said = True
             self.logger.debug(f"{self.name}: unit claims wait for PREP")
         return False
@@ -4288,10 +3970,8 @@ class afcBridgeBox:
         """
         Register this chain's WifiLink when its bridge keys itself.
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
         _bridge_mod._WIFI_LINKS.pop(str(self.serial_port), None)
-        is_tcp = str(self.serial_port or "").strip().lower() \
-            .startswith("tcp://")
+        is_tcp = str(self.serial_port or "").strip().lower().startswith("tcp://")
         if (is_tcp
             and self.tcp_key):
             return
@@ -4317,7 +3997,6 @@ class afcBridgeBox:
         :param config: the master's section
         :return BoardLed: the LED
         """
-        import extras.AFC_BambuAMS_bridge as _bridge_mod
         led = _bridge_mod.BoardLed(self._led_color(config, "led_bridge_ready"),
                                    self._led_color(config, "led_bridge_tool_loaded"), self.name)
         _bridge_mod._BOARD_LEDS[str(self.serial_port)] = led
@@ -4341,6 +4020,19 @@ class afcBridgeBox:
         white = color[3] if len(color) == 4 else 0.0
         return "".join(f"{round(min(1.0, part + white) * 255):02X}" for part in color[:3])
 
+    @staticmethod
+    def _addresses(host: str) -> Set[str]:
+        """
+        A host as written and the address its name stands for.
+
+        :param host: a host name or address
+        :return Set[str]: both, only the first when the name is not known
+        """
+        try:
+            return {host, socket.gethostbyname(host)}
+        except OSError:
+            return {host}
+
     def _key_over_usb(self, host: str, key: str) -> bool:
         """
         Give this chain's board a link key over USB. A chain on a tcp:// port never opens USB for
@@ -4351,12 +4043,7 @@ class afcBridgeBox:
         :param key: the link key
         :return bool: whether the board stored it
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
-        addresses = {host}
-        try:
-            addresses.add(socket.gethostbyname(host))
-        except OSError:
-            pass
+        addresses = self._addresses(host)
         with _AUTO_LOCK:
             ports, _hosts = self._ports_in_use()
             now = time.monotonic()
@@ -4403,7 +4090,6 @@ class afcBridgeBox:
         """
         Turn serial_port: auto into the board this chain saved.
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
         key = f"auto:{self.name}"
         _bridge_mod._AUTO_FINDERS.pop(key, None)
         saved = self._state_get(f"{self._BASE_SECTION} {self.name}", "usb_port")
@@ -4426,7 +4112,6 @@ class afcBridgeBox:
         if (self._auto_board is not None
             or not probe):
             return self._auto_board
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
         with _AUTO_LOCK:
             ports, hosts = self._ports_in_use()
             now = time.monotonic()
@@ -4436,8 +4121,10 @@ class afcBridgeBox:
                     or now < self._auto_probed.get(path, 0.0)):
                     continue
                 info = _bridge_mod.probe_bridge(path)
+                ip = info.get("ip") if info else None
                 if (info is None
-                    or info.get("ip") in hosts):
+                    or (ip
+                        and any(ip in self._addresses(host) for host in hosts))):
                     self._auto_probed[path] = now + self.AUTO_REPROBE_S
                     continue
                 self._claim_board(path)
@@ -4454,7 +4141,6 @@ class afcBridgeBox:
 
         :param path: the board's /dev/serial/by-id port
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
         self._auto_board = path
         link = _bridge_mod._WIFI_LINKS.get(str(self.serial_port))
         if link is not None:
@@ -4471,21 +4157,11 @@ class afcBridgeBox:
 
         :return tuple: the ports, as written and resolved, and the hosts
         """
-        from extras import AFC_BambuAMS_bridge as _bridge_mod
-        values: List[str] = []
-        try:
-            raw = self.printer.lookup_object("configfile").get_status(None)["config"]
-            values = [str(v) for opts in raw.values() for v in opts.values()]
-        except Exception:
-            pass
-        try:
-            for _name, obj in self.printer.lookup_objects(self._BASE_SECTION):
-                if (obj is not self
-                    and isinstance(obj, afcBridgeBox)):
-                    values += [str(p) for p in (obj.serial_port, obj._auto_board)
-                               if p]
-        except Exception:
-            pass
+        raw = self.printer.lookup_object("configfile").get_status(None)["config"]
+        values = [str(v) for opts in raw.values() for v in opts.values()]
+        for chain in self._all_chains():
+            if chain is not self:
+                values += [str(p) for p in (chain.serial_port, chain._auto_board) if p]
         ports = {v for v in values if v.startswith("/dev/")}
         ports |= {os.path.realpath(p) for p in ports}
         hosts: Set[str] = set()
@@ -4517,10 +4193,7 @@ class afcBridgeBox:
         """
         bridge = self._chain_bridge()
         if bridge is None:
-            from extras import AFC_BambuAMS_bridge as _bridge_mod
-            from extras.AFC_BambuAMS_bridge import BambuBridge, TcpPort
-            is_tcp = str(self.serial_port or "").strip().lower() \
-                .startswith("tcp://")
+            is_tcp = self.serial_port.strip().lower().startswith("tcp://")
 
             def _open() -> Any:
                 """
@@ -4530,23 +4203,30 @@ class afcBridgeBox:
                 :return Any: an open port, pyserial-shaped either way
                 """
                 if is_tcp:
-                    host, port = TcpPort.parse(self.serial_port)
-                    return TcpPort(host, port, timeout=0.1, write_timeout=0.5, key=self.tcp_key)
+                    host, port = _bridge_mod.TcpPort.parse(self.serial_port)
+                    return _bridge_mod.TcpPort(host, port, timeout=0.1, write_timeout=0.5,
+                                               key=self.tcp_key)
                 import serial
                 return serial.Serial(_bridge_mod.usb_port(self.serial_port), 115200, timeout=0.1,
                                      write_timeout=0.5)
 
-            bridge = BambuBridge(_open, self.printer.get_reactor(), self.logger)
+            bridge = _bridge_mod.BambuBridge(_open, self.printer.get_reactor(), self.logger)
             if self._tcp_key_store:
                 bridge.store_key = self.tcp_key
             _bridge_mod.attach_wifi(self.serial_port, bridge)
             _bridge_mod.attach_led(self.serial_port, bridge)
             _bridge_mod._BRIDGES[self.serial_port] = bridge
-            # A network bridge not up yet, or a board auto has not found, keeps retrying.
-            bridge.start(defer_open=is_tcp
-                         or self.serial_port in _bridge_mod._AUTO_FINDERS)
-        self._bridge = bridge
+            bridge.start(may_be_late=(is_tcp
+                                      or self.serial_port in _bridge_mod._AUTO_FINDERS))
         return bridge
+
+    def _stop_bridge(self) -> None:
+        """
+        Stop the bridge a scout with no bays opened, as Klipper disconnects.
+        """
+        bridge = _bridge_mod._BRIDGES.pop(self.serial_port, None)
+        if bridge is not None:
+            bridge.stop()
 
     def _scout_tick(self, eventtime: float) -> float:
         """
@@ -4555,51 +4235,26 @@ class afcBridgeBox:
         :param eventtime: reactor time
         :return float: next wake
         """
-        self._tick_count = getattr(self, "_tick_count", 0) + 1
-        if getattr(self, "_bay_owner_pending", False):
-            try:
-                self._persist_bay_owner()
-            except Exception:
-                pass
-        try:
-            self._pack_at_start()
-        except Exception:
-            pass
-        # A fault in this warning must not stop the claims and releases below.
-        try:
-            self._check_moved_loaded()
-        except Exception as ex:
-            msg = f"{type(ex).__name__}: {ex}"
-            if msg != getattr(self, "_moved_err_logged", None):
-                self._moved_err_logged = msg
-                try:
-                    self.logger.warning(f"{self.name}: loaded-lane check failed "
-                                        f"({msg}); the chain watch carries on.")
-                except Exception:
-                    pass
-        try:
-            self._quiet_u1_feeders()
-        except Exception:
-            pass
+        if self._bay_owner_pending:
+            self._guarded("saving the bay owners", self._persist_bay_owner)
+        self._guarded("packing the T#s", self._pack_at_start)
+        self._guarded("the loaded lane check", self._check_moved_loaded)
+        self._guarded("turning the U1's automatic loading off", self._quiet_u1_feeders)
         try:
             if self._roster_source == "scout":
-                bridge = getattr(self, "_bridge", None) or self._ensure_bridge()
+                bridge = self._ensure_bridge()
             else:
                 bridge = self._chain_bridge()
                 if bridge is None:
                     self._watch_state = "no-bridge"
                     return eventtime + 3.0
             # No chain poll while the bridge is silent (an AMS 1 capscan blocks it for 10-15 s).
-            _sf = getattr(bridge, "silent_for", None)
-            try:
-                _quiet = _sf() if callable(_sf) else None
-            except Exception:
-                _quiet = None
-            if (not isinstance(_quiet, (int, float))
-                or _quiet <= max(2.0, 1.5 * self.hotplug_poll)):
+            quiet = bridge.silent_for()
+            if (quiet is None
+                or quiet <= max(2.0, 1.5 * self.hotplug_poll)):
                 bridge.send({"cmd": "chain"})
-            # One read of the chain reply for the whole tick (see _chain_snapshot).
-            snap = self._chain_snapshot(bridge)
+            # One read for the whole tick: the counters are judged against the uids they came with.
+            snap = bridge.chain_snapshot()
             uids = snap["uids"]
             seen = self._chain_to_roster(uids, snap["htmask"])
             sec = self._BASE_SECTION + " " + self.name
@@ -4609,27 +4264,25 @@ class afcBridgeBox:
             known_uids = {_norm_uid(e.partition(":")[2])
                           for e in entries}
             # chain_uids is sticky: it keeps pulled units until the Pico reboots.
-            latest = bridge.latest_status() or {}
-            online_idx = {u.get("n") for u in (latest.get("units") or [])
-                          if u.get("online")}
+            online_idx = self._online_indices(bridge)
             online_uids = {_norm_uid(uids[i])
                            for i in online_idx
-                           if i < len(uids) and (uids[i] or "").strip()}
+                           if (i < len(uids)
+                               and (uids[i] or "").strip())}
             # A suppressed (forgotten but online) uid is absent until it is physically pulled.
-            suppressed = getattr(self, "_forget_suppressed", None)
-            if suppressed:
-                for u in [x for x in suppressed if x not in online_uids]:
-                    suppressed.discard(u)
-                online_uids = online_uids - suppressed
+            self._forget_suppressed &= online_uids
+            online_uids = online_uids - self._forget_suppressed
             # With the link down the bridge still hands back its last status, which says nothing
             # about who is there now, so nothing is enrolled, claimed or released on it.
-            link_up = getattr(bridge, "_serial", None) is not None
+            link_up = bridge.is_connected()
             if not link_up:
                 online_idx, online_uids = set(), set()
+            else:
+                owed, self._forget_owed = self._forget_owed, set()
+                for uid in owed:
+                    self._bridge_forget(uid)
             # A ghost that drops out between blips resets and never enrolls.
-            esince = getattr(self, "_enroll_since", None)
-            if esince is None:
-                esince = self._enroll_since = {}
+            esince = self._enroll_since
             cand: Dict[str, str] = {}
             for e in seen.split(", "):
                 u = _norm_uid(e.partition(":")[2])
@@ -4648,9 +4301,8 @@ class afcBridgeBox:
             if new:
                 entries = entries + new
                 self._state_set({sec: {"roster": ", ".join(entries)}})
-                pooled = bool(self.pool_ams or self.pool_ht)
                 if (self._roster_source == "scout"
-                    and not pooled):
+                    and not self._pooled):
                     self.logger.info(f"{self.name}: chain reports "
                                      f"[{', '.join(entries)}] -- written to "
                                      f"{os.path.basename(self.state_file)}. RESTART to "
@@ -4683,10 +4335,8 @@ class afcBridgeBox:
                     if listed:
                         self.logger.info(text)
                     self._tell_no_bay(no_bay)
-                elif pooled:
-                    self._announce_pending = (
-                        list(getattr(self, "_announce_pending", None) or [])
-                        + new)
+                elif self._pooled:
+                    self._announce_pending += new
                 else:
                     no_bay = self._new_ams_with_no_bay(new)
                     enroll = [e for e in new if e not in no_bay]
@@ -4696,8 +4346,7 @@ class afcBridgeBox:
                                          f"to enroll.")
                     self._tell_no_bay(no_bay)
             # Every present unbound unit gets its slot now: known units their own, new ones a spare.
-            if (self.pool_ams
-                or self.pool_ht):
+            if self._pooled:
                 model_by_uid: Dict[str, str] = {}
                 for e in seen.split(", "):
                     m, _sep, u = e.partition(":")
@@ -4711,11 +4360,10 @@ class afcBridgeBox:
                 if self._roster_source == "option":
                     for entry in self.units:
                         m = _norm_model(entry.get("model"))
-                        if not (m == "boxed"
-                                and model_by_uid.get(entry["uid"])
-                   in ("ams1", "ams2")):
+                        if (m != "boxed"
+                            or model_by_uid.get(entry["uid"]) not in ("ams1", "ams2")):
                             model_by_uid[entry["uid"]] = m
-                bound = {pu["bound"] for pu in getattr(self, "_pool_units", [])
+                bound = {pu["bound"] for pu in self._pool_units
                          if pu.get("bound")}
 
                 def _slot_laneno(u: str) -> Tuple[int, str]:
@@ -4746,9 +4394,7 @@ class afcBridgeBox:
                     return (9999, u)
 
                 # One offline sample resets a unit's continuous online time.
-                online_since = getattr(self, "_online_since", None)
-                if online_since is None:
-                    online_since = self._online_since = {}
+                online_since = self._online_since
                 # A tick with nobody online says nothing about who left.
                 if online_idx:
                     left = ({u for u in online_since if u not in online_uids}
@@ -4762,9 +4408,7 @@ class afcBridgeBox:
                 for u in list(online_since):
                     if u not in online_uids:
                         del online_since[u]
-                rel_at = getattr(self, "_released_at", None)
-                if rel_at is None:
-                    rel_at = self._released_at = {}
+                rel_at = self._released_at
                 # Lowest lane first, so T# numbers line up with lanes.
                 claimable = online_uids - bound
                 for u in sorted(claimable, key=_slot_laneno):
@@ -4783,25 +4427,15 @@ class afcBridgeBox:
                             and not self._is_printing()):
                             # Queued so a burst of adds serialize, none lost.
                             self._queue_popup(("new", u))
-                online_seen = getattr(self, "_last_online", None)
-                if online_seen is None:
-                    online_seen = self._last_online = {}
+                online_seen = self._last_online
                 # Only a run held for release_settle clears the release clock, so a phantom online
                 # flag that merely blips can never cancel a drop.
-                run = getattr(self, "_online_run", None)
-                if run is None:
-                    run = self._online_run = {}
+                run = self._online_run
                 # A settled return spanning _REPLUG_ABSENCE restores its follower.
-                away = getattr(self, "_away", None)
-                if away is None:
-                    away = self._away = {}
+                away = self._away
                 returned = []
                 bound_now = {pu["bound"] for pu in self._pool_units
                              if pu.get("bound")}
-                # Kept claimed past the grace because a lane is still in a toolhead.
-                drop_held = getattr(self, "_drop_held", None)
-                if drop_held is None:
-                    drop_held = self._drop_held = set()
                 for b in bound_now:
                     if not link_up:
                         # The release clock restarts at the reconnect, so a unit slow to answer
@@ -4815,7 +4449,7 @@ class afcBridgeBox:
                             first, last = away.pop(b, (0.0, 0.0))
                             if last - first >= self._REPLUG_ABSENCE:
                                 returned.append((b, run[b], last - first))
-                            drop_held.discard(b)
+                            self._drop_held.discard(b)
                     else:
                         run.pop(b, None)
                         online_seen.setdefault(b, eventtime)
@@ -4823,9 +4457,8 @@ class afcBridgeBox:
                         away[b][1] = eventtime
                 for b, since, gone_s in returned:
                     self._restore_returned(b, since, gone_s, "callback")
-                announce = getattr(self, "_announce_pending", None)
-                if announce:
-                    self._announce_pending = []
+                if self._announce_pending:
+                    announce, self._announce_pending = self._announce_pending, []
                     self._announce_enrolled(announce)
                 # So a restart brings each recorded unit back to its bay.
                 if self._roster_source == "option":
@@ -4834,8 +4467,10 @@ class afcBridgeBox:
                     recorded = {_norm_uid(e.partition(":")[2])
                                 for e in entries}
                 self._pin_recorded_units(recorded, eventtime, online_since)
+                # Nor in the middle of a command: a load by hand needs its unit to the end.
                 if (self.auto_drop
-                    and not self._is_printing()):
+                    and not self._is_printing()
+                    and not self.afc.gcode.get_mutex().test()):
                     for b in list(bound_now):
                         if (b not in online_uids
                             and eventtime - online_seen.get(b, eventtime) >= self.release_grace):
@@ -4844,20 +4479,16 @@ class afcBridgeBox:
                                  if pu.get("bound") == b), None)
                             loaded = self._toolhead_lanes(b)
                             if loaded:
-                                if b not in drop_held:
-                                    drop_held.add(b)
-                                    routine_info(self.logger,
-                                        f"{self.name}: "
-                                        f"{gone or b} (UID {b}) is offline but "
-                                        f"AFC records "
-                                        f"{', '.join(ln.name for ln in loaded)}"
-                                        f" as loaded to the toolhead -- "
-                                        f"keeping it claimed. Unload it ("
-                                        + self._unset_hint(
-                                            [ln.name for ln in loaded])
-                                        + " if the filament is already out) "
-                                          "and it is released on the next "
-                                          "check.")
+                                if b not in self._drop_held:
+                                    self._drop_held.add(b)
+                                    names = [ln.name for ln in loaded]
+                                    routine_info(
+                                        self.logger,
+                                        f"{self.name}: {gone or b} (UID {b}) is offline but AFC "
+                                        f"records {', '.join(names)} as loaded to the toolhead "
+                                        f"-- keeping it claimed. Unload it "
+                                        f"({self._unset_hint(names)} if the filament is already "
+                                        f"out) and it is released on the next check.")
                                 continue
                             self._release_pool_unit(b, "callback")
                             online_seen.pop(b, None)
@@ -4866,47 +4497,31 @@ class afcBridgeBox:
                             self._queue_popup(("removed", b, gone))
                 self._track_absence(eventtime, bridge, online_uids, online_idx, online_since)
                 self._offer_replace(eventtime, online_uids, online_since)
-                # One dialog per _POPUP_HOLD, so a burst of plug/unplugs is shown in turn.
-                self._pump_popups(eventtime)
-            # The "chain" command only reads cached state and never touches the bus.
-            self._watch_next = self.hotplug_poll
+            # One dialog per _POPUP_HOLD, so a burst of plug/unplugs is shown in turn.
+            self._pump_popups(eventtime)
             entries = self._refine_models(snap, online_idx, entries, sec)
             self._save_held_ids(bridge)
             self._prune_missing(bridge, uids, entries, eventtime, sec, online_idx)
             # So get_status can show the recorded chain beside the running one.
             self._recorded_raw = self._state_get(sec, "roster") or ""
         except Exception as e:
-            msg = f"{type(e).__name__}: {e}"
-            self._watch_state = f"error: {msg}"
-            if msg != getattr(self, "_tick_err_logged", None):
-                self._tick_err_logged = msg
-                try:
-                    self.logger.warning(f"{self.name}: chain watch tick failed "
-                                        f"({msg}); will keep retrying.")
-                except Exception:
-                    pass
-        return eventtime + getattr(self, "_watch_next", self.hotplug_poll)
+            self._watch_state = f"error: {type(e).__name__}: {e}"
+            self._log_fault("the chain watch", e)
+        return eventtime + self.hotplug_poll
 
     def _is_printing(self) -> bool:
         """
         Whether a print is active or paused.
 
-        :return bool: True while a print is active or paused
+        :return bool: True while a print is on the printer
         """
-        try:
-            now = self.printer.get_reactor().monotonic()
-        except Exception:
-            now = 0.0
+        now = self.printer.get_reactor().monotonic()
         for name, states in (("print_stats", ("printing", "paused")),
                              ("idle_timeout", ("Printing",))):
-            try:
-                obj = self.printer.lookup_object(name, None)
-                if obj is not None:
-                    st = obj.get_status(now).get("state")
-                    if st in states:
-                        return True
-            except Exception:
-                pass
+            obj = self.printer.lookup_object(name, None)
+            if (obj is not None
+                and obj.get_status(now).get("state") in states):
+                return True
         return False
 
     def _prompt(self, title: str, lines: List[str], buttons: List[Tuple[str, str, str]],
@@ -4922,52 +4537,50 @@ class afcBridgeBox:
         :param timeout: seconds before the dialog self-dismisses
         :param dismiss: the label of the footer button that closes it
         """
-        gcode = self.printer.lookup_object("gcode", None)
-        if gcode is None:
+        respond = self.afc.gcode.respond_raw
+        self._popups.shown += 1
+        respond(f"// action:prompt_begin {title}")
+        for ln in lines:
+            respond(f"// action:prompt_text {ln}")
+        for label, cmd, style in buttons:
+            respond(f"// action:prompt_button {label}|{cmd}|{style}")
+        respond(f"// action:prompt_footer_button "
+                f"{dismiss}|RESPOND TYPE=command MSG=action:prompt_end|info")
+        respond("// action:prompt_show")
+        if not timeout:
             return
-        try:
-            # Each popup's auto-dismiss timer only closes it while it is still the current popup.
-            gen = getattr(self, "_prompt_gen", 0) + 1
-            self._prompt_gen = gen
-            respond = gcode.respond_raw
-            respond(f"// action:prompt_begin {title}")
-            for ln in lines:
-                respond(f"// action:prompt_text {ln}")
-            for label, cmd, style in buttons:
-                respond(f"// action:prompt_button {label}|{cmd}|{style}")
-            respond(f"// action:prompt_footer_button "
-                    f"{dismiss}|RESPOND TYPE=command MSG=action:prompt_end|info")
-            respond("// action:prompt_show")
-            if timeout:
-                reactor = self.printer.get_reactor()
 
-                def _close(e: float, _gen: int = gen) -> None:
-                    """
-                    Close the prompt if it is still the one this timer armed.
+        def _close(_eventtime: float, number: int = self._popups.shown) -> None:
+            """
+            Close the popup unless another one was shown since.
 
-                    :param e: reactor event time
-                    :param _gen: prompt generation this callback belongs to
-                    """
-                    if getattr(self, "_prompt_gen", 0) == _gen:
-                        gcode.respond_raw("// action:prompt_end")
-                reactor.register_callback(_close, reactor.monotonic() + timeout)
-        except Exception as ex:
-            self.logger.warning(f"{self.name}: prompt error: {ex}")
+            :param _eventtime: reactor time of this firing
+            :param number: the popup's number
+            """
+            if self._popups.shown == number:
+                respond("// action:prompt_end")
+
+        reactor = self.printer.get_reactor()
+        reactor.register_callback(_close, reactor.monotonic() + timeout)
 
     def _close_prompt(self) -> None:
         """
         Close whatever action:prompt dialog is open.
         """
-        gcode = self.printer.lookup_object("gcode", None)
-        if gcode is None:
-            return
-        self._prompt_gen = getattr(self, "_prompt_gen", 0) + 1
-        try:
-            gcode.respond_raw("// action:prompt_end")
-        except Exception:
-            pass
+        self._popups.shown += 1
+        self.afc.gcode.respond_raw("// action:prompt_end")
 
     _MAX_BAY_BUTTONS = 8
+
+    def _bay_lanes(self, pu: Dict[str, Any]) -> List[Any]:
+        """
+        The AFC lanes of a pool bay, claimed or not.
+
+        :param pu: pool unit record
+        :return list: the lanes, in slot order
+        """
+        lanes = (self.printer.lookup_object(f"AFC_lane {name}", None) for name in pu["lanes"])
+        return [lane for lane in lanes if lane is not None]
 
     def _bay_of_uid(self, uid: str) -> Optional[Dict[str, Any]]:
         """
@@ -4977,7 +4590,7 @@ class afcBridgeBox:
         :return dict: the pool unit record, or None
         """
         uid = _norm_uid(uid)
-        pools = getattr(self, "_pool_units", [])
+        pools = self._pool_units
         return (next((pu for pu in pools
                       if _norm_uid(pu.get("bound")) == uid), None)
                 or next((pu for pu in pools
@@ -4991,11 +4604,11 @@ class afcBridgeBox:
         :return bool: True when the unit is on its saved bay
         """
         uid = _norm_uid(uid)
-        pu = next((p for p in getattr(self, "_pool_units", [])
+        pu = next((p for p in self._pool_units
                    if _norm_uid(p.get("bound")) == uid), None)
         return (pu is not None
                 and _norm_uid(pu.get("uid")) == uid
-                and getattr(self, "_name_map", {}).get(uid) == pu.get("name")
+                and self._name_map.get(uid) == pu.get("name")
                 and not self._unlisted(uid))
 
     def _prompt_new_unit(self, uid: str, timeout: float = 45.0) -> None:
@@ -5010,7 +4623,7 @@ class afcBridgeBox:
         if here is None:
             return
         family = here.get("family")
-        pools = getattr(self, "_pool_units", [])
+        pools = self._pool_units
 
         head = (f"UID {uid} is on {here['name']!r} "
                 + ("(its T# and lanes are live)." if here.get("bound")
@@ -5088,40 +4701,51 @@ class afcBridgeBox:
         if choice is None:
             self._state_set({self._learned_section(uid): {"firmware_offered": unit.fw_version}})
             return
-        self._queue_popup(("firmware", uid, unit.name, unit.fw_version, choice))
+        self._queue_popup(("firmware", uid, unit, unit.fw_version, choice))
 
-    def _prompt_firmware(self, uid: str, name: str, have: str, choice: Dict[str, Any]) -> None:
+    def _prompt_firmware(self, first: Tuple[Any, ...]) -> bool:
         """
-        The update offer; showing it is the one time it is made.
+        The update offer, in one popup with those that wait for the other units of every chain.
+        Showing it is the one time it is made.
 
-        :param uid: the unit's uid
-        :param name: the unit's name
-        :param have: the firmware it runs
-        :param choice: the newest image it can take: its version, and the file holding it or ""
+        :param first: the offer that is due (see _queue_popup)
+        :return bool: whether it was shown, False when no unit runs the firmware it was offered for
+        any more
         """
-        version = choice["version"]
-        self._state_set({self._learned_section(uid): {"firmware_offered": version}})
-        cmd = f"AFC_BAMBU_FIRMWARE UNIT={name} VERSION={version} CONFIRM=1"
-        if choice.get("file"):
-            cmd += f" FILE={choice['file']}"
-        self._prompt(f"Update {name}?",
-                     [f"{name} runs AMS firmware {have}, and Bambu's newest for it is {version}.",
-                      "The update takes a few minutes. The units on its bridge read offline "
-                      "until it is done, and Klipper keeps running.",
-                      "Not now: you are not asked again unless the unit is forgotten. "
-                      "AFC_BAMBU_FIRMWARE updates it any time."],
-                     [(f"Update to {version}", cmd, "primary")], timeout=0, dismiss="Not now")
+        offers = [(self, first)]
+        for chain in self._all_chains():
+            offers += [(chain, ev) for ev in chain._popup_queue if ev[0] == "firmware"]
+            chain._popup_queue = [ev for ev in chain._popup_queue if ev[0] != "firmware"]
+        lines: List[str] = []
+        buttons: List[Tuple[str, str, str]] = []
+        for chain, (_kind, uid, unit, have, choice) in offers:
+            if (_norm_uid(unit.unit_uid) != uid
+                or unit.fw_version != have):
+                continue
+            version = choice["version"]
+            chain._state_set({chain._learned_section(uid): {"firmware_offered": version}})
+            cmd = f"AFC_BAMBU_FIRMWARE UNIT={unit.name} VERSION={version} CONFIRM=1"
+            if choice.get("file"):
+                cmd += f" FILE={choice['file']}"
+            lines.append(f"{unit.name} runs AMS firmware {have}, and Bambu's newest for it is "
+                         f"{version}.")
+            buttons.append((f"Update {unit.name} to {version}", cmd, "primary"))
+        if not buttons:
+            return False
+        lines += ["An update takes a few minutes. The units on its BridgeBox read offline until it "
+                  "is done, and Klipper keeps running.",
+                  "Not now: a unit is not offered again unless it is forgotten. "
+                  "AFC_BAMBU_FIRMWARE updates it any time."]
+        self._prompt("AMS firmware update", lines, buttons, timeout=0, dismiss="Not now")
+        return True
 
     def _reactor_now(self) -> float:
         """
         The current reactor time.
 
-        :return float: reactor time, 0.0 when there is no reactor to ask
+        :return float: reactor time
         """
-        try:
-            return self.printer.get_reactor().monotonic()
-        except Exception:
-            return 0.0
+        return self.printer.get_reactor().monotonic()
 
     def _family_of_uid(self, uid: str) -> Optional[str]:
         """
@@ -5133,7 +4757,7 @@ class afcBridgeBox:
         uid = _norm_uid(uid)
         model = self._model_for_uid(uid) or self._no_bay.get(uid)
         if model:
-            return "ht" if model in _HT_MODELS_BB else "ams"
+            return "ht" if model in _HT_MODELS else "ams"
         bay = self._bay_of_uid(uid)
         return bay.get("family") if bay is not None else None
 
@@ -5147,7 +4771,7 @@ class afcBridgeBox:
         :return list: those bays, lowest lane first
         """
         out = []
-        for pu in sorted(getattr(self, "_pool_units", None) or [], key=_pool_laneno):
+        for pu in sorted(self._pool_units, key=_pool_laneno):
             uid = _norm_uid(pu.get("uid"))
             if (not uid
                 or pu.get("family") != family):
@@ -5183,13 +4807,9 @@ class afcBridgeBox:
         """
         if pu.get("bound"):
             return [ln.name for ln in self._toolhead_lanes(pu["bound"])]
-        afc = self.printer.lookup_object("AFC", None)
-        named = {getattr(e, "lane_loaded", None)
-                 for e in (getattr(afc, "tools", None) or {}).values()}
-        return [n for n in pu["lanes"]
-                if n in named
-                   or getattr(self.printer.lookup_object(
-         f"AFC_lane {n}", None), "tool_loaded", False)]
+        named = {ext.lane_loaded for ext in self.afc.tools.values()}
+        named |= {lane.name for lane in self._bay_lanes(pu) if lane.tool_loaded}
+        return [n for n in pu["lanes"] if n in named]
 
     def _clear_bay_toolhead(self, pu: Dict[str, Any]) -> List[str]:
         """
@@ -5198,24 +4818,16 @@ class afcBridgeBox:
         :param pu: an unbound pool bay
         :return list: the lanes whose record was cleared
         """
-        afc = self.printer.lookup_object("AFC", None)
-        cleared = []
-        for n in pu["lanes"]:
-            lane = self.printer.lookup_object(f"AFC_lane {n}", None)
-            hit = bool(getattr(lane, "tool_loaded", False))
-            if hit:
+        cleared = self._bay_loaded(pu)
+        for lane in self._bay_lanes(pu):
+            if lane.name in cleared:
                 lane.tool_loaded = False
                 lane.loaded_to_hub = False
-            for ext in (getattr(afc, "tools", None) or {}).values():
-                if getattr(ext, "lane_loaded", None) == n:
-                    ext.lane_loaded = None
-                    hit = True
-            if hit:
-                cleared.append(n)
-        if (cleared
-            and afc is not None):
-            try: afc.save_vars()
-            except Exception: pass
+        for ext in self.afc.tools.values():
+            if ext.lane_loaded in cleared:
+                ext.lane_loaded = None
+        if cleared:
+            self.afc.save_vars()
         return cleared
 
     def _track_absence(self, now: float, bridge: Any, online: Set[str], online_idx: set,
@@ -5230,7 +4842,7 @@ class afcBridgeBox:
         :param online_idx: the chain indices online this tick
         :param online_since: uid -> start of its continuous online run
         """
-        if (getattr(bridge, "_serial", None) is None
+        if (not bridge.is_connected()
             or not online_idx):
             self._missing_since.clear()
             return
@@ -5265,7 +4877,7 @@ class afcBridgeBox:
             or self._is_printing()):
             return
         for uid in due:
-            fam = "ht" if self._no_bay[uid] in _HT_MODELS_BB else "ams"
+            fam = "ht" if self._no_bay[uid] in _HT_MODELS else "ams"
             if all(self._bay_loaded(pu) for pu in
                    self._replace_candidates(fam, now, online)):
                 continue
@@ -5295,12 +4907,13 @@ class afcBridgeBox:
                    for pu, old, loaded in rows
                    if not loaded][:self._MAX_BAY_BUTTONS]
         if (not rows
-            or (auto and not buttons)):
+            or (auto
+                and not buttons)):
             return False
         what = "AMS HT" if fam == "ht" else "AMS"
         printing = self._is_printing()
         # A recorded AMS this start gave no bay is not new.
-        unbayed = getattr(self, "_unbayed", None) or {}
+        unbayed = self._unbayed
         if uid in unbayed:
             title = f"No bay for {what} {uid}"
             head = (f"UID {uid} is recorded but has no bay: every {what} bay "
@@ -5401,13 +5014,16 @@ class afcBridgeBox:
         """
         if (not bays
             or self._roster_source == "option"
-            or not (self.pool_ams or self.pool_ht)):
+            or not self._pooled):
             return ""
         old = bays[0]["name"] if len(bays) == 1 else "<that unit's bay>"
         return (f" AFC_BRIDGEBOX_REPLACE CHAIN={self.name} UID={uid} "
                 f"OLD={old} does both in one step.")
 
     _POPUP_HOLD = 20.0
+    #: The offers that wait for an idle printer and for the other popups, in the order they show:
+    #: they stay until they are answered, so a popup after them would hide them.
+    _LAST_POPUPS = {"firmware": 1}
 
     def _queue_popup(self, ev: Tuple[Any, ...]) -> None:
         """
@@ -5415,51 +5031,58 @@ class afcBridgeBox:
         other (Mainsail shows only the newest prompt).
 
         :param ev: ("new", uid), ("removed", uid, name), ("replace", uid) or
-        ("firmware", uid, name, version it runs, the image offered)
+        ("firmware", uid, unit, version it runs, the image offered)
         """
-        q = getattr(self, "_popup_queue", None)
-        if q is None:
-            q = self._popup_queue = []
-        key = (ev[0], ev[1])
-        q[:] = [e for e in q if (e[0], e[1]) != key]
-        q.append(ev)
+        self._popup_queue = [e for e in self._popup_queue if e[:2] != ev[:2]] + [ev]
 
     def _pump_popups(self, eventtime: float) -> None:
         """
-        Show the next queued popup if the last one has had its turn.
+        Show the next queued popup if the last one, of any chain, has had its turn.
 
         :param eventtime: reactor time of the watch tick
         """
-        q = getattr(self, "_popup_queue", None)
         # Before PREP the web UIs are not connected yet, so a popup shown then is never seen.
-        if (not q
-            or eventtime < getattr(self, "_popup_active_until", 0.0)
+        if (not self._popup_queue
+            or eventtime < self._popups.active_until
             or not self._prep_settled()):
             return
-        for ev in list(q):
-            # An update offer waits for an idle printer.
-            if (ev[0] == "firmware"
-                and self._is_printing()):
+        order = self._LAST_POPUPS
+        due = min(order.get(ev[0], 0) for chain in self._all_chains() for ev in chain._popup_queue)
+        for ev in list(self._popup_queue):
+            rank = order.get(ev[0], 0)
+            if (rank > due
+                or (rank
+                    and self._is_printing())):
                 continue
-            q.remove(ev)
-            if ev[0] == "firmware":
-                self._prompt_firmware(*ev[1:])
-            elif ev[0] == "new":
-                if self._bay_of_uid(ev[1]) is None:
-                    continue
-                self._prompt_new_unit(ev[1], timeout=self._POPUP_HOLD)
-            elif ev[0] == "replace":
-                if (ev[1] not in self._no_bay
-                    or self._is_printing()
-                    or not self._prompt_replace_unit(
-                        ev[1], eventtime, timeout=self._POPUP_HOLD,
-                        auto=True)):
-                    self._replace_offered.discard(ev[1])
-                    continue
-            else:
-                self._prompt_removed_unit(ev[1], ev[2], timeout=self._POPUP_HOLD)
-            self._popup_active_until = eventtime + self._POPUP_HOLD
-            return
+            self._popup_queue.remove(ev)
+            if self._show_popup(ev, eventtime):
+                self._popups.active_until = eventtime + self._POPUP_HOLD
+                return
+
+    def _show_popup(self, ev: Tuple[Any, ...], eventtime: float) -> bool:
+        """
+        Show a queued popup, unless what it is about has changed since.
+
+        :param ev: the popup (see _queue_popup)
+        :param eventtime: reactor time of the watch tick
+        :return bool: whether it was shown
+        """
+        kind, uid = ev[:2]
+        if kind == "firmware":
+            return self._prompt_firmware(ev)
+        if kind == "removed":
+            self._prompt_removed_unit(uid, ev[2], timeout=self._POPUP_HOLD)
+        elif kind == "new":
+            if self._bay_of_uid(uid) is None:
+                return False
+            self._prompt_new_unit(uid, timeout=self._POPUP_HOLD)
+        elif (uid not in self._no_bay
+              or self._is_printing()
+              or not self._prompt_replace_unit(uid, eventtime, timeout=self._POPUP_HOLD,
+                                               auto=True)):
+            self._replace_offered.discard(uid)
+            return False
+        return True
 
     _REPLUG_ABSENCE = 2.0
 
@@ -5472,19 +5095,10 @@ class afcBridgeBox:
         :param gone_s: how long it read offline, first read to last
         :param gcmd: command context the unit's lane select runs through
         """
-        name = next((pu.get("name") for pu in self._pool_units
-                     if pu.get("bound") == uid), None)
-        unit = (self.printer.lookup_object(f"AFC_BambuAMS {name}", None)
-                if name else None)
-        restore = getattr(unit, "restore_follower_on_return", None)
-        if restore is None:
-            return
-        try:
-            engaged = bool(restore(since, gcmd))
-        except Exception as e:
-            self.logger.warning(f"{self.name}: follower restore for {name} "
-                                f"(UID {uid}) on its return failed: {e}")
-            return
+        name = next(pu["name"] for pu in self._pool_units if pu.get("bound") == uid)
+        unit = self.printer.lookup_object(f"AFC_BambuAMS {name}")
+        engaged = self._guarded(f"restoring the follower of {name}",
+                                unit.restore_follower_on_return, since, gcmd)
         self.logger.debug(f"{self.name}: {name} (UID {uid}) is back after "
                           f"{gone_s:.0f}s offline and stayed bound; its loaded-lane "
                           f"follower restore {'engaged' if engaged else 'engaged nothing'}.")
@@ -5497,18 +5111,12 @@ class afcBridgeBox:
         :param uid: the bound unit's uid
         :return list: those lanes, empty when there are none or nothing is bound to ``uid``
         """
-        uid = _norm_uid(uid)
-        afc = self.printer.lookup_object("AFC", None)
-        for pu in getattr(self, "_pool_units", []):
-            if pu.get("bound") != uid:
-                continue
-            lanes = (self.printer.lookup_object(f"AFC_lane {n}", None)
-                     for n in pu["lanes"])
-            return [ln for ln in lanes
-                    if ln is not None
-                       and not getattr(ln, "unassigned", True)
-                       and lane_in_toolhead(ln, afc)]
-        return []
+        pu = next((p for p in self._pool_units if p.get("bound") == _norm_uid(uid)), None)
+        if pu is None:
+            return []
+        return [lane for lane in self._bay_lanes(pu)
+                if (not lane.unassigned
+                    and lane_in_toolhead(lane, self.afc))]
 
     def _refuse_toolhead_release(self, gcmd: Any, cmd: str, uid: str) -> None:
         """
@@ -5533,6 +5141,26 @@ class afcBridgeBox:
                    "out from under it)" if self._is_printing() else ""))
             raise gcmd.error(error_str)
 
+    def _refuse_in_print(self, gcmd: Any, cmd: str, pu: Optional[Dict[str, Any]],
+                         act: str) -> None:
+        """
+        Refuse a command that takes the lanes of a claimed unit away during a print, unless
+        FORCE=1.
+
+        :param gcmd: the command being run
+        :param cmd: its name, for the error
+        :param pu: the unit's bay, None when it has none
+        :param act: what the command does to the unit, for the error
+        """
+        if (pu is not None
+            and pu.get("bound")
+            and self._is_printing()
+            and not gcmd.get_int("FORCE", 0)):
+            error_str = (f"{cmd}: {pu['bound']} is on {pu['name']} and a print is active -- "
+                         f"dropping its lanes now would disrupt the print. Finish the print, or "
+                         f"FORCE=1 to {act} it anyway")
+            raise gcmd.error(error_str)
+
     def _unset_hint(self, lanes: List[str]) -> str:
         """
         The UNSET_LANE_LOADED step for a loaded lane whose filament is already out.
@@ -5540,17 +5168,14 @@ class afcBridgeBox:
         :param lanes: the loaded lanes' names
         :return str: "UNSET_LANE_LOADED", or "UNSET_LANE_LOADED with <tool> as the active tool"
         """
-        afc = self.printer.lookup_object("AFC", None)
-        tools = getattr(afc, "tools", None) or {}
-        exts = [n for n, e in tools.items()
-                if getattr(e, "lane_loaded", None) in set(lanes)]
-        try:
-            current = afc.function.get_current_extruder()
-        except Exception:
-            current = None
-        other = [n for n in exts if n != current]
+        tools = self.afc.tools
+        current = self.afc.function.get_current_extruder()
+        other = [name for name, ext in tools.items()
+                 if (ext.lane_loaded in lanes
+                     and name != current)]
         if (not other
-            or (current is None and len(tools) <= 1)):
+            or (current is None
+                and len(tools) <= 1)):
             return "UNSET_LANE_LOADED"
         return f"UNSET_LANE_LOADED with {' and '.join(other)} as the active tool"
 
@@ -5563,7 +5188,7 @@ class afcBridgeBox:
         :param bay: the bay's name
         :param old: the uid it is held for
         :param loaded: those lanes
-        :param act: what FORCE=1 then does, e.g.
+        :param act: what FORCE=1 then does
         :return str: the error text
         """
         return (f"{cmd}: AFC records {', '.join(loaded)} on {bay} as loaded "
@@ -5660,12 +5285,10 @@ class afcBridgeBox:
         :param entries: the roster entries just recorded, `<model>:<uid>`
         """
         on_bay = {_norm_uid(pu.get("bound")) for pu in self._pool_units}
-        on_spare = {_norm_uid(pu.get("bound")) for pu in self._pool_units
-                    if pu.get("spare")}
         uids = [_norm_uid(e.partition(":")[2]) for e in entries]
         waiting = [u for u in uids
-                   if u not in on_bay and u not in self._no_bay_told]
-        placed = [u for u in uids if u in on_spare]
+                   if (u not in on_bay
+                       and u not in self._no_bay_told)]
         text = (f"{self.name}: NEW unit(s) on the chain: "
                 f"{', '.join(entries)} -- recorded.")
         if len(waiting) == 1:
@@ -5673,14 +5296,6 @@ class afcBridgeBox:
         elif waiting:
             text += (f" {', '.join(waiting)} have no bay yet and take the "
                      f"next free ones of their family.")
-        if (placed
-            and waiting):
-            text += (f" A restart adds the temperature card{'s' if len(placed) > 1 else ''} of "
-                     f"{', '.join(placed)}.")
-        elif placed:
-            text += (" A restart adds its temperature card."
-                     if len(placed) == 1
-                     else " A restart adds their temperature cards.")
         self.logger.info(text)
 
     def _save_refusal(self, pu: Dict[str, Any], uid: str,
@@ -5694,13 +5309,13 @@ class afcBridgeBox:
         :return tuple: (reason, text, True for a warning), or None when it can be saved there
         """
         name = pu["name"]
-        saved = getattr(self, "_name_map", {}).get(uid)
+        saved = self._name_map.get(uid)
         if (saved not in (None, name)
             and any(p.get("name") == saved for p in self._pool_units)):
             return ("elsewhere", f"{uid} is on {name} this session, not on {saved}, the "
                     f"bay it is saved on; it comes back to {saved} after a restart.", False)
         model = self._model_for_uid(uid)
-        fam = (("ht" if model in _HT_MODELS_BB else "ams") if model
+        fam = (("ht" if model in _HT_MODELS else "ams") if model
                else pu["family"])
         if fam != pu["family"]:
             return ("family", f"{uid} is recorded as {model} but is on "
@@ -5727,10 +5342,7 @@ class afcBridgeBox:
         :param eventtime: reactor time
         :param online_since: uid -> start of its continuous online run
         """
-        warned = getattr(self, "_pin_warned", None)
-        if warned is None:
-            warned = self._pin_warned = set()
-        for pu in sorted(getattr(self, "_pool_units", []), key=_pool_laneno):
+        for pu in sorted(self._pool_units, key=_pool_laneno):
             uid = _norm_uid(pu.get("bound"))
             if (not uid
                 or uid not in recorded
@@ -5743,8 +5355,8 @@ class afcBridgeBox:
             refusal = self._save_refusal(pu, uid, recorded)
             if refusal is not None:
                 reason, text, warn = refusal
-                if (uid, name, reason) not in warned:
-                    warned.add((uid, name, reason))
+                if (uid, name, reason) not in self._pin_warned:
+                    self._pin_warned.add((uid, name, reason))
                     (self.logger.warning if warn else self.logger.info)(
                         f"{self.name}: {text}")
                 continue
@@ -5768,68 +5380,49 @@ class afcBridgeBox:
         :param why: the command releasing it; None for an unplug
         """
         uid = _norm_uid(uid)
-        afc = self.printer.lookup_object("AFC", None)
-        held = getattr(self, "_drop_held", None)
-        if held is not None:
-            held.discard(uid)
-        for pu in getattr(self, "_pool_units", []):
-            if pu.get("bound") != uid:
-                continue
-            gcode = self.printer.lookup_object("gcode", None)
-            # Taken while the lanes are still registered and mapped, and before a toolhead record is
-            # cleared from them.
-            recs = self._bay_records(pu)
-            cleared = []
-            for lname in pu["lanes"]:
-                lane = self.printer.lookup_object(f"AFC_lane {lname}", None)
-                if (lane is None
-                    or getattr(lane, "unassigned", True)):
-                    continue
-                # Drop this lane's T#s, or TcmdAssign pushes the re-claim onto the next free set.
-                cmds = set(getattr(lane, "map", None) or [])
-                if afc is not None:
-                    for m, owner in list(afc.tool_cmds.items()):
-                        if owner == lane.name:
-                            cmds.add(m)
-                            afc.tool_cmds.pop(m, None)
-                for cmd in cmds:
-                    if (cmd
-                        and cmd != "NONE"
-                        and gcode is not None):
-                        try: gcode.register_command(cmd, None)
-                        except Exception: pass
-                try:
-                    if unset_tool_loaded(lane, gcmd, afc):
-                        cleared.append(lane.name)
-                except Exception: pass
-                try: deactivate_to_pool(lane)
-                except Exception: pass
-            unit = self.printer.lookup_object(f"AFC_BambuAMS {pu['name']}", None)
-            if unit is not None:
-                try: unit.release()
-                except Exception: pass
-            pu["bound"] = None
-            getattr(self, "_away", {}).pop(uid, None)
-            if recs:
-                self._held = getattr(self, "_held", None) or {}
-                self._held[pu["name"]] = {"uid": uid, "lanes": recs}
-            # Save lane_loaded cleared, or the next boot restores the pooled lane as loaded.
-            if (cleared
-                and afc is not None):
-                try: afc.save_vars()
-                except Exception: pass
-            held_bay = self._bay_held(pu)
-            if not held_bay:
-                pu["uid"] = None
-            self.logger.info(
-                f"{self.name}: released {pu['name']} (UID {uid}"
-                + (f", {why}" if why
-                   else f" offline >{self.release_grace:.0f}s")
-                + "); lanes dropped live"
-                + (", slot kept for re-plug" if held_bay and not why else "")
-                + (f"; cleared {', '.join(cleared)} from the toolhead"
-                   if cleared else ""))
+        self._drop_held.discard(uid)
+        pu = next((p for p in self._pool_units if p.get("bound") == uid), None)
+        if pu is None:
             return
+        # Taken while the lanes are still registered and mapped, and before a toolhead record is
+        # cleared from them.
+        recs = self._bay_records(pu)
+        cleared = []
+        for lane in self._bay_lanes(pu):
+            if lane.unassigned:
+                continue
+            # Drop this lane's T#s, or TcmdAssign pushes the re-claim onto the next free set.
+            cmds = {cmd for cmd, owner in self.afc.tool_cmds.items() if owner == lane.name}
+            cmds |= {cmd for cmd in lane.map if cmd not in self.afc.tool_cmds}
+            for cmd in cmds - {"NONE"}:
+                self.afc.tool_cmds.pop(cmd, None)
+                self.afc.gcode.register_command(cmd, None)
+            if self._guarded(f"clearing {lane.name} from the toolhead", unset_tool_loaded, lane,
+                             gcmd, self.afc):
+                cleared.append(lane.name)
+            self._guarded(f"taking {lane.name} out", deactivate_to_pool, lane)
+        unit = self.printer.lookup_object(f"AFC_BambuAMS {pu['name']}", None)
+        if unit is not None:
+            self._guarded(f"releasing {pu['name']}", unit.release)
+        pu["bound"] = None
+        self._away.pop(uid, None)
+        if recs:
+            self._held[pu["name"]] = {"uid": uid, "lanes": recs}
+        # Save lane_loaded cleared, or the next boot restores the pooled lane as loaded.
+        if cleared:
+            self.afc.save_vars()
+        held_bay = self._bay_held(pu)
+        if not held_bay:
+            pu["uid"] = None
+        self.logger.info(
+            f"{self.name}: released {pu['name']} (UID {uid}"
+            + (f", {why}" if why
+               else f" offline >{self.release_grace:.0f}s")
+            + "); lanes dropped live"
+            + (", slot kept for re-plug" if (held_bay
+                                             and not why) else "")
+            + (f"; cleared {', '.join(cleared)} from the toolhead"
+               if cleared else ""))
 
     def _bay_records(self, pu: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         """
@@ -5838,20 +5431,8 @@ class afcBridgeBox:
         :param pu: the pool bay being released
         :return dict: lane name -> record
         """
-        recs: Dict[str, Dict[str, Any]] = {}
-        for lname in pu["lanes"]:
-            lane = self.printer.lookup_object(f"AFC_lane {lname}", None)
-            if (lane is None
-                or getattr(lane, "unassigned", True)):
-                continue
-            try:
-                rec = copy.deepcopy(lane.get_status(save_to_file=True))
-            except Exception:
-                continue
-            if (isinstance(rec, dict)
-                and rec):
-                recs[lname] = rec
-        return recs
+        return {lane.name: copy.deepcopy(lane.get_status(save_to_file=True))
+                for lane in self._bay_lanes(pu) if not lane.unassigned}
 
     def _last_bay(self, uid: str, family: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
@@ -5862,29 +5443,67 @@ class afcBridgeBox:
         :return dict: the bay, when it is unbound and reserved for no unit
         """
         uid = _norm_uid(uid)
-        owners = self._owners()
-        return next((pu for pu in getattr(self, "_pool_units", None) or []
-                     if pu.get("bound") is None
-                        and pu.get("uid") is None
-                        and (family is None or pu.get("family") == family)
-                        and owners.get(pu.get("name")) == uid), None)
+        owners = self._bay_owner
+        return next((pu for pu in self._pool_units
+                     if (pu.get("bound") is None
+                         and pu.get("uid") is None
+                         and (family is None
+                              or pu.get("family") == family)
+                         and owners.get(pu.get("name")) == uid)), None)
 
-    def _live_access_tracking(self, config: Any = None) -> dict:
+    @staticmethod
+    def _sensor_keys(name: str) -> Dict[str, Any]:
+        """
+        :param name: the pool unit's name, also its sensor's
+        :return dict: the options of the unit's [temperature_sensor <name>]
+        """
+        return {"sensor_type": "aht2x", "bambu_unit": name, "min_temp": 0, "max_temp": 90}
+
+    def _add_live_sensor(self, name: str) -> None:
+        """
+        Make a claimed spare's [temperature_sensor <name>] after startup, and list it in
+        configfile.settings, where Mainsail and Fluidd read its sensor_type. They show the card
+        after a browser refresh.
+
+        :param name: the pool unit's name
+        """
+        section = f"temperature_sensor {name}"
+        if self.printer.lookup_object(section, None) is not None:
+            return
+        import configfile
+        fileconfig = configparser.RawConfigParser()
+        fileconfig.add_section(section)
+        keys = self._sensor_keys(name)
+        for k, v in keys.items():
+            fileconfig.set(section, k, str(v))
+        tracking: Dict[Any, Any] = {}
+        try:
+            wrapper = configfile.ConfigWrapper(self.printer, fileconfig, tracking, section)
+            self.printer.load_object(wrapper, section)
+        except Exception as e:
+            self._log_fault(f"making the temperature sensor of {name}", e)
+            return
+        self.printer.lookup_object(f"aht10 {name}").start()
+        cf = self.printer.lookup_object("configfile", None)
+        settings = getattr(getattr(cf, "validate", None), "status_settings", None)
+        if isinstance(settings, dict):
+            entry = settings.setdefault(section.lower(), {})
+            entry.update(keys)
+            entry.update({opt: value for (sec, opt), value in tracking.items()
+                          if sec == section.lower()})
+
+    def _live_access_tracking(self, config: Any) -> dict:
         """
         The printer's own config access-tracking dict, or a throwaway.
 
-        :param config: this section's wrapper, when there is one
+        :param config: this section's wrapper
         :return dict: the live tracking dict, or a fresh one if not found
         """
-        try:
-            cf = self.printer.lookup_object("configfile", None)
-            for owner in (config, getattr(cf, "validate", None), cf):
-                at = getattr(owner, "access_tracking", None)
-                if isinstance(at, dict):
-                    return at
-        except Exception as e:
-            self.logger.debug(f"{self.name}: no access tracking to share "
-                              f"({e}); fabricated sections stay out of configfile.settings")
+        cf = self.printer.lookup_object("configfile", None)
+        for owner in (config, getattr(cf, "validate", None), cf):
+            tracking = getattr(owner, "access_tracking", None)
+            if isinstance(tracking, dict):
+                return tracking
         return {}
 
     def _claim_pool_unit(self, uid: str, model: str,
@@ -5898,24 +5517,19 @@ class afcBridgeBox:
         :return object: the claimed unit object, or None if none was free/possible
         """
         uid = _norm_uid(uid)
-        if not uid:
+        if (not uid
+            or not self._prep_settled()):
             return None
-        afc = self.printer.lookup_object("AFC", None)
-        if afc is None:
-            return None
-        if not self._prep_settled():
-            return None
-        try:
-            self._pack_at_start()
-        except Exception:
-            pass
-        pools = getattr(self, "_pool_units", [])
+        self._guarded("packing the T#s", self._pack_at_start)
+        afc = self.afc
+        pools = self._pool_units
         if any(pu.get("bound") == uid for pu in pools):
             return None
         family = "ht" if model == "ht" else "ams"
         # Prefer the slot this uid owns, else the next free spare of its family.
         chosen = next((pu for pu in pools
-                       if pu.get("bound") is None and pu.get("uid") == uid),
+                       if (pu.get("bound") is None
+                           and pu.get("uid") == uid)),
                       None)
         adopted = False
         if chosen is None:
@@ -5923,16 +5537,18 @@ class afcBridgeBox:
                     if pu.get("bound") is None
                        and pu.get("uid") is None
                        and pu.get("family") == family]
-            names = getattr(self, "_name_map", {})
+            names = self._name_map
             chosen = next((pu for pu in free
                            if pu.get("name") == names.get(uid)), None)
             if (chosen is None
                 and free):
                 recorded = self._recorded_uids()
-                waiting = (set(getattr(self, "_online_since", None) or ())
+                waiting = (set(self._online_since)
                            - {_norm_uid(pu.get("bound")) for pu in pools})
                 taken = {n for u, n in names.items()
-                         if u != uid and (u in recorded or u in waiting)}
+                         if (u != uid
+                             and (u in recorded
+                                  or u in waiting))}
                 last = self._last_bay(uid, family)
                 if (last is not None
                     and last.get("name") not in taken):
@@ -5952,59 +5568,42 @@ class afcBridgeBox:
             return None
         unit = self.printer.lookup_object(f"AFC_BambuAMS {chosen['name']}", None)
         if (unit is None
-            or not getattr(unit, "pool", False)):
+            or not unit.pool):
             if adopted:
                 chosen["uid"] = None
             return None
         held = self._held_for(uid, chosen["name"])
         # Lanes get their T# only after the claim succeeds (see _map_claimed_lanes).
-        live = getattr(afc, "lanes", None) or {}
-        for lname in chosen["lanes"]:
-            lane = self.printer.lookup_object(f"AFC_lane {lname}", None)
-            if lane is None:
-                continue
-            for m in list(getattr(lane, "map", None) or []):
-                if afc.tool_cmds.get(m) not in live:
+        activated = self._bay_lanes(chosen)
+        for lane in activated:
+            for m in lane.map:
+                if afc.tool_cmds.get(m) not in afc.lanes:
                     afc.tool_cmds.pop(m, None)
             for m, owner in list(afc.tool_cmds.items()):
-                if owner == lname:
-                    afc.tool_cmds.pop(m, None)
+                if owner == lane.name:
+                    afc.tool_cmds.pop(m)
             lane.map = []
             lane._map = []
             lane.current_map = ""
-        activated = []
-        for lname in chosen["lanes"]:
-            lane = self.printer.lookup_object(f"AFC_lane {lname}", None)
-            if lane is None:
-                continue
-            try:
-                activate_from_pool(lane)
-                activated.append(lane)
-            except Exception as ex:
-                self.logger.warning(f"{self.name}: pool lane {lname} "
-                                    f"activate failed: {ex}")
+        for lane in activated:
+            activate_from_pool(lane)
         # The unit never parsed a section naming this master, so this is its only way back.
-        try: unit.set_master(self)
-        except Exception: pass
+        unit.set_master(self)
         # Before claim(), so the held records are on the lanes before any save.
-        hold = getattr(unit, "hold_lanes", None)
-        if callable(hold):
-            try: hold(held)
-            except Exception: pass
+        unit.hold_lanes(held)
         # Before claim(): the index adoption the claim starts sends it to the firmware.
         self._apply_model_measure(unit, model)
         self._claim_plans = self._claim_map_plans(activated, held)
-        if not unit.claim(uid, model, gcmd):
+        if not self._guarded(f"claiming {uid} onto {chosen['name']}", unit.claim, uid, model, gcmd):
             self._claim_plans = {}
             for lane in activated:
-                try: deactivate_to_pool(lane)
-                except Exception: pass
-            if callable(hold):
-                try: hold({})
-                except Exception: pass
+                deactivate_to_pool(lane)
+            unit.hold_lanes({})
             if adopted:
                 chosen["uid"] = None
             return None
+        # The unit is live from here on, whatever happens to a step below.
+        chosen["bound"] = uid
         # TcmdAssign saves the vars, and AFC.var.unit must not hold this unit's lanes under a bay
         # recorded as another's.
         self._set_bay_owner(chosen["name"], uid)
@@ -6014,19 +5613,16 @@ class afcBridgeBox:
             self._claim_plans = {}
         # As PREP's lane test sends it for every lane it walks.
         for lane in activated:
-            push = getattr(lane, "send_lane_data", None)
-            if callable(push):
-                try: push()
-                except Exception: pass
-        try: afc.save_vars()
-        except Exception: pass
+            self._guarded(f"sending {lane.name} to Moonraker", lane.send_lane_data)
+        afc.save_vars()
         self._clear_standalone(activated)
-        chosen["bound"] = uid
         self._no_bay_told.discard(uid)
         self._no_bay.pop(uid, None)
         self._replace_offered.discard(uid)
         self._apply_model_dryer(unit, model)
         self._apply_learned(unit, uid, model)
+        if not is_bmcu_uid(uid):
+            self._add_live_sensor(chosen["name"])
         self.logger.info(f"{self.name}: CLAIMED {uid} as {model} onto "
                          f"{chosen['name']} ({len(activated)} lanes) -- live, no restart.")
         return unit
@@ -6088,7 +5684,7 @@ class afcBridgeBox:
         ranked = []
         for i, (model, u) in enumerate(roster):
             if (u == uid
-                or model in _HT_MODELS_BB):
+                or model in _HT_MODELS):
                 continue
             tier = (0 if u in self._name_map
                     else 1 if u in self._lane_map else 2)
@@ -6136,12 +5732,14 @@ class afcBridgeBox:
             if len(ahead) >= _MAX_AMS_BAYS:
                 return (f"{self.name}: AMS {uid} has no bay: "
                         + self._all_ams_bays_held(uid, ahead, live=True))
-        pools = sorted(getattr(self, "_pool_units", []), key=_pool_laneno)
+        pools = sorted(self._pool_units, key=_pool_laneno)
         ams = [pu for pu in pools if pu.get("family") == "ams"]
         fam, pool = (("HT", "pool_ht") if family == "ht"
                      else ("AMS", "pool_ams"))
-        head = (f"{self.name}: new {fam} {uid} has no free "
-                f"bay: every {fam} bay built belongs to a known unit.")
+        built = any(pu.get("family") == family for pu in pools)
+        head = (f"{self.name}: new {fam} {uid} has no free bay: "
+                + (f"every {fam} bay built belongs to a known unit." if built
+                   else f"this chain has no {fam} bays."))
         if self._unlisted(uid):
             return (f"{head} roster: is set and does not list it: add "
                     f"{self._roster_entry(uid)} to roster: and RESTART to give it a bay.")
@@ -6153,7 +5751,7 @@ class afcBridgeBox:
                          _norm_uid(pu.get("uid") or pu.get("bound")))
                         for pu in ams], live=True))
         offline = (self._held_offline(family)
-                   if (self.pool_ams or self.pool_ht)
+                   if self._pooled
                    and self._roster_source != "option" else [])
         units = [(pu["name"], _norm_uid(pu["uid"])) for pu in offline]
         forget = f"AFC_BRIDGEBOX_FORGET CHAIN={self.name} UID="
@@ -6172,8 +5770,9 @@ class afcBridgeBox:
             and any(pu.get("family") == "ht" for pu in pools)):
             held = {(_pool_laneno(pu) - self.lane_base) // 4 for pu in ams}
             rank = min((r for r in range(_MAX_AMS_BAYS) if r not in held), default=None)
-            grow = (0 if rank is None
-                    else rank + 1 - getattr(self, "_ams_band", rank + 1))
+            grow = (0 if (rank is None
+                          or self._ams_band is None)
+                    else rank + 1 - self._ams_band)
             if grow > 0:
                 moves = f", past the AMS band, which moves the HT lanes up {grow * 4}"
         return (f"{head} Once it is recorded, RESTART builds it one{moves}; "
@@ -6190,7 +5789,7 @@ class afcBridgeBox:
         :param lane_name: an AFC lane name
         :return bool: True while the record is the old unit's
         """
-        return lane_name in (getattr(self, "_lane_moves", None) or {})
+        return lane_name in self._lane_moves
 
     def bay_records_uid(self, bay: str) -> Optional[str]:
         """
@@ -6200,9 +5799,9 @@ class afcBridgeBox:
         :return str: the uid the records are held for, else the one bay_owner names for the bay;
         None when neither names one
         """
-        entry = (getattr(self, "_held", None) or {}).get(bay) or {}
+        entry = self._held.get(bay) or {}
         return (_norm_uid(entry.get("uid"))
-                or self._owners().get(bay)
+                or self._bay_owner.get(bay)
                 or None)
 
     def _check_moved_loaded(self) -> None:
@@ -6210,32 +5809,23 @@ class afcBridgeBox:
         Once PREP has restored AFC's loaded-lane records, warn once per lane about an extruder that
         records a lane this boot gave to another unit, and stop tracking every moved lane no
         extruder records.
-
-        :return None: runs every watch tick; a no-op with no moved lanes
         """
-        moves = getattr(self, "_lane_moves", None)
-        if not moves:
-            return
-        afc = self.printer.lookup_object("AFC", None)
-        if (afc is None
-            or not getattr(afc, "prep_done", False)):
+        moves = self._lane_moves
+        if (not moves
+            or not self.afc.prep_done):
             return
         loaded: Dict[str, List[str]] = {}
-        for ext_name, ext in (getattr(afc, "tools", None) or {}).items():
-            ln = getattr(ext, "lane_loaded", None)
-            if (isinstance(ln, str)
-                and ln in moves):
-                loaded.setdefault(ln, []).append(ext_name)
-        told: Set[str] = getattr(self, "_moved_told", None) or set()
-        self._moved_told = told
+        for ext_name, ext in self.afc.tools.items():
+            if ext.lane_loaded in moves:
+                loaded.setdefault(ext.lane_loaded, []).append(ext_name)
         for ln in list(moves):
             if ln not in loaded:
                 del moves[ln]
-                told.discard(ln)
+                self._moved_told.discard(ln)
                 continue
-            if ln in told:
+            if ln in self._moved_told:
                 continue
-            told.add(ln)
+            self._moved_told.add(ln)
             mv = moves[ln]
             fam = "HT" if mv["family"] == "ht" else "AMS"
             was = f"{fam} {mv['uid']}" + (f" ({mv['name']})" if mv["name"]
@@ -6278,12 +5868,8 @@ class afcBridgeBox:
             :param current: its current_map
             """
             lane.map, lane._map, lane.current_map = maps, [], current
-            try:
-                assign_pool_tcmd(lane, afc)
-            except Exception as ex:
-                self.logger.warning(f"{self.name}: TcmdAssign {lane.name} "
-                                    f"failed: {ex}")
-            (getattr(self, "_claim_plans", None) or {}).pop(lane.name, None)
+            self._guarded(f"giving {lane.name} its T#", assign_pool_tcmd, lane, afc)
+            self._claim_plans.pop(lane.name, None)
 
         stand_ins = self._take_back_from_stand_ins(afc, lanes, held)
         unmapped = []
@@ -6372,9 +5958,8 @@ class afcBridgeBox:
         :return dict: lane name -> saved record
         """
         out: Dict[str, Dict[str, Any]] = {}
-        held = getattr(self, "_held", None) or {}
-        for pu in getattr(self, "_pool_units", None) or []:
-            entry = held.get(pu.get("name")) or {}
+        for pu in self._pool_units:
+            entry = self._held.get(pu.get("name")) or {}
             if (pu.get("bound") is not None
                 or not self._bay_held(pu)
                 or _norm_uid(entry.get("uid")) != _norm_uid(pu.get("uid"))):
@@ -6400,8 +5985,7 @@ class afcBridgeBox:
 
         :return list: the chains, in config order; a chain Klipper does not list counts itself
         """
-        return [obj for _name, obj in self.printer.lookup_objects(self._BASE_SECTION)
-                if isinstance(obj, afcBridgeBox)] or [self]
+        return self._earlier_chains() or [self]
 
     def _others_tools(self, afc: Any, ours: Set[str], stand_ins: bool) -> Set[str]:
         """
@@ -6458,10 +6042,7 @@ class afcBridgeBox:
             lane.map = maps
         for lname in plan:
             assign_pool_tcmd(lanes[lname], afc)
-            try:
-                lanes[lname].send_lane_data()
-            except Exception:
-                pass
+            self._guarded(f"sending {lname} to Moonraker", lanes[lname].send_lane_data)
         left -= {cmd for lane in afc.lanes.values() for cmd in lane.map}
         for cmd in sorted(left):
             afc.gcode.register_command(cmd, None)
@@ -6472,33 +6053,27 @@ class afcBridgeBox:
         one below them is free or they cannot all come back (see _needs_pack). They stay as they
         are while a lane has no T# or several, as a print's own mapping leaves it.
         """
-        if getattr(self, "_pack_checked", False):
-            return
-        afc = self.printer.lookup_object("AFC", None)
-        if (afc is None
-            or not getattr(afc, "prep_done", False)):
+        if (self._pack_checked
+            or not self.afc.prep_done):
             return
         chains = self._all_chains()
         for chain in chains:
             chain._pack_checked = True
         if any(pu.get("bound") for chain in chains
-               for pu in getattr(chain, "_pool_units", None) or []):
+               for pu in chain._pool_units):
             return
         recs = {lname: rec for chain in chains
-                for entry in (getattr(chain, "_held", None) or {}).values()
+                for entry in chain._held.values()
                 for lname, rec in (entry.get("lanes") or {}).items()
                 if isinstance(rec, dict)}
         lanes = {lname: _parse_map(rec.get("map")) for lname, rec in recs.items()}
-        taken = self._others_tools(afc, set(), False)
+        taken = self._others_tools(self.afc, set(), False)
         if (any(len(maps) != 1 for maps in lanes.values())
             or not _needs_pack([maps[0] for maps in lanes.values()], taken)):
             return
         plan = _pack_plan(lanes, taken)
         self._pack_records(recs, plan)
-        try:
-            afc.save_vars()
-        except Exception:
-            pass
+        self.afc.save_vars()
         self.logger.info(f"{self.name}: the T#s saved for the Bambu lanes pack down in lane "
                          f"order: {', '.join(_pack_moves(lanes, plan))}")
 
@@ -6529,17 +6104,11 @@ class afcBridgeBox:
 
         :return dict: lane name -> lane
         """
-        out: Dict[str, Any] = {}
-        for pu in getattr(self, "_pool_units", None) or []:
-            if not pu.get("bound"):
-                continue
-            for lname in pu["lanes"]:
-                lane = self.printer.lookup_object(f"AFC_lane {lname}", None)
-                if (lane is not None
-                    and not getattr(lane, "unassigned", True)):
-                    out[lname] = lane
-        return out
+        return {lane.name: lane for pu in self._pool_units if pu.get("bound")
+                for lane in self._bay_lanes(pu) if not lane.unassigned}
 
+    cmd_AFC_BRIDGEBOX_PACK_help = ("Pack the T#s of every BridgeBox lane down into the lowest free "
+                                   "ones, in lane order, with no restart: AFC_BRIDGEBOX_PACK")
     def cmd_AFC_BRIDGEBOX_PACK(self, gcmd: Any) -> None:
         """
         Pack the T#s of every BridgeBox lane down into the lowest free ones, in lane order, with no
@@ -6559,12 +6128,11 @@ class afcBridgeBox:
         if self._is_printing():
             error_str = "BridgeBox: the T#s cannot pack during a print. Run it once the print ends."
             raise gcmd.error(error_str)
-        afc = self.printer.lookup_object("AFC")
-        moved = self._pack_live(afc)
+        moved = self._pack_live(self.afc)
         if not moved:
             gcmd.respond_info("BridgeBox: the T#s are packed already.")
             return
-        afc.save_vars()
+        self.afc.save_vars()
         gcmd.respond_info(f"BridgeBox: the T#s packed down: {', '.join(moved)}")
 
     def _next_tool(self, afc: Any) -> Optional[str]:
@@ -6597,6 +6165,22 @@ class afcBridgeBox:
 
         :param lanes: the lanes the claim just activated
         """
+        self.leave_standalone(self.afc, lanes, self.logger, self.name)
+        self._quiet_u1_feeders()
+
+    @staticmethod
+    def leave_standalone(afc: Any, lanes: List[Any], logger: Any, name: str) -> None:
+        """
+        Take the extruders of lanes a hot swap claim just brought in out of standalone mode. At
+        startup those lanes are not registered yet, so the extruder reads as a standalone tool and
+        AFC refuses to eject its lanes. The T#s its stand-in lane still has go too, so none stays
+        behind as a command with no lane.
+
+        :param afc: the AFC object
+        :param lanes: the lanes the claim just activated
+        :param logger: where it is noted
+        :param name: the unit or chain whose lanes they are, for the note
+        """
         seen = set()
         for lane in lanes:
             ext = getattr(lane, "extruder_obj", None)
@@ -6611,10 +6195,11 @@ class afcBridgeBox:
                 and tc.name in getattr(ext, "lanes", {})):
                 continue
             ext.no_lanes = False
-            self._free_stand_in(tc)
-            self.logger.debug(f"{self.name}: {ext.name} left standalone mode "
-                              f"(claimed lanes attached)")
-        self._quiet_u1_feeders()
+            for cmd in list(getattr(tc, "map", None) or []):
+                if afc.tool_cmds.get(cmd) == tc.name:
+                    afc.tool_cmds.pop(cmd)
+                    afc.gcode.register_command(cmd, None)
+            logger.debug(f"{name}: {ext.name} left standalone mode (claimed lanes attached)")
 
     def _fed_extruders(self) -> List[Any]:
         """
@@ -6623,17 +6208,14 @@ class afcBridgeBox:
 
         :return list: AFC_extruder objects, each once
         """
-        afc = self.printer.lookup_object("AFC", None)
-        names = {str(pu.get("name")) for pu in getattr(self, "_pool_units", None) or []}
+        names = {str(pu.get("name")) for pu in self._pool_units}
         found: Dict[int, Any] = {}
-        for lane in list((getattr(afc, "lanes", None) or {}).values()):
-            ext = getattr(lane, "extruder_obj", None)
-            if (getattr(lane, "unit", None) not in names
-                or getattr(lane, "unassigned", False)
-                or ext is None
-                or lane.name not in (getattr(ext, "lanes", None) or {})):
-                continue
-            found[id(ext)] = ext
+        for lane in self.afc.lanes.values():
+            ext = lane.extruder_obj
+            if (lane.unit in names
+                and ext is not None
+                and lane.name in ext.lanes):
+                found[id(ext)] = ext
         if found:
             for _name, switch in self.printer.lookup_objects("AFC_BridgeBox_switch"):
                 if getattr(switch, "chain", None) is not self:
@@ -6660,12 +6242,8 @@ class afcBridgeBox:
             chans = list(getattr(feeder, "filament_ch", None) or [])
             if idx not in chans:
                 continue
-            try:
-                st = feeder.get_status(self.printer.get_reactor().monotonic()).get(
-                    f"extruder{idx}") or {}
-            except Exception:
-                return None
-            return feeder, chans.index(idx), st
+            status = feeder.get_status(self.printer.get_reactor().monotonic())
+            return feeder, chans.index(idx), status.get(f"extruder{idx}") or {}
         return None
 
     def _quiet_u1_feeders(self) -> None:
@@ -6677,9 +6255,7 @@ class afcBridgeBox:
         # Only a U1 has a feeder.
         if not self.printer.lookup_objects("filament_feed"):
             return
-        pending = getattr(self, "_feed_auto_pending", None)
-        if pending is None:
-            pending = self._feed_auto_pending = set()
+        pending = self._feed_auto_pending
         for ext in self._fed_extruders():
             found = self._u1_feeder(ext)
             if found is None:
@@ -6705,32 +6281,16 @@ class afcBridgeBox:
                 :param ext_name: the extruder the channel feeds
                 """
                 try:
-                    self.printer.lookup_object("gcode").run_script(cmd)
+                    self.afc.run_script(cmd, "callback")
                     self.logger.info(f"{self.name}: turned off the U1's automatic loading on "
                                      f"{ext_name}, which this chain's units feed.")
                 except Exception as e:
-                    self.logger.debug(f"{self.name}: {cmd} failed ({e}); trying again shortly")
+                    # The watch tries it again.
+                    self._log_fault(f"turning the U1's automatic loading off on {ext_name}", e)
                 finally:
                     pending.discard(key)
 
             self.printer.get_reactor().register_callback(_off)
-
-    def _free_stand_in(self, lane: Optional[Any]) -> None:
-        """
-        Take away the T#s an extruder's stand-in lane still has once the extruder's own lanes
-        replaced it, so none stays behind as a command with no lane.
-
-        :param lane: the stand-in lane, None for an extruder that made none
-        """
-        afc = self.printer.lookup_object("AFC", None)
-        if (lane is None
-            or afc is None):
-            return
-        for cmd in list(getattr(lane, "map", None) or []):
-            if afc.tool_cmds.get(cmd) != lane.name:
-                continue
-            afc.tool_cmds.pop(cmd)
-            afc.gcode.register_command(cmd, None)
 
     #: An AMS 2 answers 0x3702 within ~1.5 s and an AMS 1 never does.
     _AMS1_ASK_FLOOR = 12
@@ -6740,7 +6300,7 @@ class afcBridgeBox:
         """
         Confirm `boxed` roster entries' generation from the bus dialect.
 
-        :param snap: the tick's _chain_snapshot
+        :param snap: the tick's chain reply (see BambuBridge.chain_snapshot)
         :param online_idx: chain indices the tick's status reads online
         :param entries: the recorded roster, parsed to entry strings
         :param sec: the state section holding the roster
@@ -6779,11 +6339,8 @@ class afcBridgeBox:
         saved = False
         if (told
             and not self._is_printing()):
-            try:
-                told[-1]._send_bindings(told[-1]._bridge)
-                saved = True
-            except Exception:
-                pass
+            saved = self._guarded("saving the bridge's unit table", told[-1]._send_bindings,
+                                  told[-1]._bridge)
         if changed:
             self._state_set({sec: {"roster": ", ".join(refined)}})
             self.logger.debug(
@@ -6792,7 +6349,8 @@ class afcBridgeBox:
                 f"running unit and recorded. Lanes and names do not move."
                 + (" The bridge has it in RAM and saves it at the next "
                    "connect (no flash write mid-print)."
-                   if told and not saved else ""))
+                   if (told
+                       and not saved) else ""))
         return refined
 
     def hold_id_save(self, unit: Any) -> bool:
@@ -6804,15 +6362,11 @@ class afcBridgeBox:
         """
         if not self._is_printing():
             return False
-        first = getattr(self, "_ids_held", None) is None
+        first = self._ids_held is None
         self._ids_held = unit
         if first:
-            try:
-                self.logger.debug(f"{self.name}: {getattr(unit, 'name', '?')} "
-                                  f"bound in the bridge's RAM; the table is saved when the "
-                                  f"print ends (no flash write mid-print).")
-            except Exception:
-                pass
+            self.logger.debug(f"{self.name}: {unit.name} bound in the bridge's RAM; the table is "
+                              f"saved when the print ends (no flash write mid-print).")
         return True
 
     def _save_held_ids(self, bridge: Any) -> None:
@@ -6821,15 +6375,12 @@ class afcBridgeBox:
 
         :param bridge: the chain's bridge
         """
-        unit = getattr(self, "_ids_held", None)
+        unit = self._ids_held
         if (unit is None
             or self._is_printing()):
             return
         self._ids_held = None
-        try:
-            unit._send_bindings(bridge)
-        except Exception:
-            pass
+        self._guarded("saving the bridge's unit table", unit._send_bindings, bridge)
 
     #: Options a model override may re-apply to a live unit.
     _LATE_MODEL_KEYS = frozenset({"measure_on_insert"})
@@ -6845,30 +6396,27 @@ class afcBridgeBox:
         :param persist: passed to _send_ht_flag; False when the caller saves the binding table
         itself
         """
-        ov = (getattr(self, "_overrides", None) or {}).get("model:" + _norm_model(model))
+        ov = self._overrides.get("model:" + _norm_model(model))
         if not ov:
             return
         # Precedence: chain defaults < model < unit.
-        name = f"{self._UNIT_SECTION} {getattr(obj, 'name', '')}"
-        per_unit = (getattr(self, "_overrides", None) or {}).get(name) or {}
+        name = f"{self._UNIT_SECTION} {obj.name}"
+        per_unit = self._overrides.get(name) or {}
         for key in self._LATE_MODEL_KEYS:
             if (key in per_unit
                 or key not in ov):
                 continue
             val = str(ov[key]).strip().lower() in ("1", "true", "yes", "on")
-            if bool(getattr(obj, key, False)) == val:
+            if getattr(obj, key) == val:
                 continue
             setattr(obj, key, val)
-            self.logger.debug(f"{self.name}: {getattr(obj, 'name', '?')} is a "
+            self.logger.debug(f"{self.name}: {obj.name} is a "
                               f"{model}; applied {key}={val} from [AFC_BridgeBox {model}] "
                               f"(the bay was fabricated as a spare, before its model was known)")
             # Only once the index is this unit's (see _may_tell).
             if not self._may_tell(obj, index):
                 continue
-            try:
-                obj._send_ht_flag(obj._bridge, persist=persist)
-            except Exception:
-                pass
+            obj._send_ht_flag(obj._bridge, persist=persist)
 
     @staticmethod
     def _may_tell(obj: Any, index: Optional[int] = None) -> bool:
@@ -6881,10 +6429,10 @@ class afcBridgeBox:
         :return bool: True when the unit has a bridge, a pinned index, and (given index) holds that
         index
         """
-        return (getattr(obj, "_bridge", None) is not None
-                and bool(getattr(obj, "_id_resolved", False))
+        return (obj._bridge is not None
+                and obj._id_resolved
                 and (index is None
-                     or getattr(obj, "ams_index", None) == index))
+                     or obj.ams_index == index))
 
     def _unit_override(self, obj: Any, model: str, key: str) -> Optional[str]:
         """
@@ -6895,9 +6443,9 @@ class afcBridgeBox:
         :param key: the unit-section option
         :return str: the configured value as written, or None
         """
-        ov = getattr(self, "_overrides", None) or {}
-        for src in (ov.get(f"{self._UNIT_SECTION} {getattr(obj, 'name', '')}"),
-                    ov.get("model:" + _norm_model(model)), getattr(self, "_chain_defaults", None)):
+        for src in (self._overrides.get(f"{self._UNIT_SECTION} {obj.name}"),
+                    self._overrides.get("model:" + _norm_model(model)),
+                    self._chain_defaults):
             if (src
                 and key in src):
                 return src[key]
@@ -6916,8 +6464,8 @@ class afcBridgeBox:
         if raw is not None:
             heater = str(raw).strip().lower() in ("1", "true", "yes", "on")
         obj.has_heater = heater
-        ceiling = (_dry_ceiling(getattr(self, "dry_max_temp", 0), model)
-                   if model in _HEATED_MODELS else spec[3])
+        ceiling = (_dry_ceiling(self.dry_max_temp, model)
+                   if model in _HEATED_MODELS else spec[2])
         raw = self._unit_override(obj, model, "dry_max_temp")
         if raw is not None:
             try:
@@ -6934,9 +6482,6 @@ class afcBridgeBox:
         :param uid: the uid it was claimed for
         :param model: the model it was claimed as
         """
-        apply = getattr(obj, "apply_learned", None)
-        if apply is None:
-            return
         record = self._learned_for(uid)
         values: Dict[str, float] = {}
         used = []
@@ -6953,15 +6498,10 @@ class afcBridgeBox:
         pull_back = _learned_length(self._state_get(self._learned_section(uid), "bmcu_pull_back"))
         if pull_back is not None:
             values["bmcu_pull_back"] = pull_back
-        try:
-            apply(values)
-        except Exception as e:
-            self.logger.warning(f"{self.name}: learned values for "
-                                f"{getattr(obj, 'name', '?')} (UID {uid}) not applied: {e}")
-            return
+        obj.apply_learned(values)
         if used:
-            self.logger.debug(f"{self.name}: {getattr(obj, 'name', '?')} "
-                              f"takes the {', '.join(used)} that UID {uid} learned.")
+            self.logger.debug(f"{self.name}: {obj.name} takes the {', '.join(used)} that UID "
+                              f"{uid} learned.")
 
     def _apply_model_measure(self, obj: Any, model: str) -> None:
         """
@@ -6986,25 +6526,23 @@ class afcBridgeBox:
         :return list: the units whose firmware was told
         """
         told: List[Any] = []
-        try:
-            for u in self.units:
-                if u.get("uid") == uid:
-                    u["model"] = model
-            for _name, obj in self.printer.lookup_objects("AFC_BambuAMS"):
-                if str(getattr(obj, "unit_uid", "")).upper() == uid:
-                    obj.ams_model = model
-                    self._apply_model_dryer(obj, model)
-                    if self._may_tell(obj, index):
-                        obj._send_unit_model(obj._bridge)
-                        obj._send_bindings(obj._bridge, only_uid=uid, persist=False)
-                        told.append(obj)
-                    self._reapply_model_override(obj, model, index=index, persist=False)
-        except Exception:
-            pass
+        for u in self.units:
+            if u.get("uid") == uid:
+                u["model"] = model
+        for _name, obj in self.printer.lookup_objects(self._UNIT_SECTION):
+            if _norm_uid(obj.unit_uid) != uid:
+                continue
+            obj.ams_model = model
+            self._apply_model_dryer(obj, model)
+            if self._may_tell(obj, index):
+                obj._send_unit_model(obj._bridge)
+                obj._send_bindings(obj._bridge, only_uid=uid, persist=False)
+                told.append(obj)
+            self._reapply_model_override(obj, model, index=index, persist=False)
         return told
 
     def _prune_missing(self, bridge: Any, uids: List[str], entries: List[str], eventtime: float,
-                       sec: str, online_idx: Optional[set] = None) -> None:
+                       sec: str, online_idx: Set[int]) -> None:
         """
         Drop rostered units that have been provably gone for removal_grace.
 
@@ -7013,25 +6551,20 @@ class afcBridgeBox:
         :param entries: the recorded roster, parsed to entry strings
         :param eventtime: reactor time
         :param sec: the state section holding the roster
-        :param online_idx: the tick's online chain indices; read from the bridge when not given
+        :param online_idx: the tick's online chain indices
         """
         # Never prune with a pool (a re-plug keeps its named slot) or a roster: option.
-        if (self.pool_ams
-            or self.pool_ht
+        if (self._pooled
             or self._roster_source == "option"):
             self._watch_state = "watching"
             return
         if not self.removal_grace:
             self._watch_state = "removal-disabled"
             return
-        if getattr(bridge, "_serial", None) is None:
+        if not bridge.is_connected():
             self._watch_state = "link-down"
             self._missing_since.clear()
             return
-        if online_idx is None:
-            latest = bridge.latest_status() or {}
-            online_idx = {u.get("n") for u in (latest.get("units") or [])
-                          if u.get("online")}
         if not online_idx:
             self._watch_state = "chain-dark"
             self._missing_since.clear()
@@ -7050,7 +6583,7 @@ class afcBridgeBox:
                 continue
             if uid not in self._missing_since:
                 self._missing_since[uid] = eventtime
-                name = getattr(self, "_name_map", {}).get(uid, uid)
+                name = self._name_map.get(uid, uid)
                 routine_info(self.logger, f"{self.name}: {name} ({uid}) is offline "
                                           f"on a live chain -- if it stays gone "
                                           f"{self.removal_grace:.0f}s it will be recorded as "
@@ -7066,7 +6599,7 @@ class afcBridgeBox:
             gone = {_norm_uid(e.partition(":")[2]) for e in dropped}
             waiting = sorted(
                 u for u in (set(self._no_bay) | set(self._no_bay_told)
-                            | set(getattr(self, "_unbayed", None) or ()))
+                            | set(self._unbayed))
                 if u not in gone)
             self.logger.info(
                 f"{self.name}: unit(s) gone from the chain for "
@@ -7090,13 +6623,13 @@ class afcBridgeBox:
 
         :return list: human-readable diffs between the recorded roster and the running enrollment
         """
-        raw = getattr(self, "_recorded_raw", None)
+        raw = self._recorded_raw
         if (raw is None
             or self._roster_source == "option"):
             return []
         try:
             recorded = self._parse_roster(raw) if raw.strip() else []
-        except Exception:
+        except ValueError:
             return []
         rec = {u["uid"]: u["model"] for u in recorded}
         run = {u["uid"]: u["model"] for u in self.units}
@@ -7119,63 +6652,48 @@ class afcBridgeBox:
         :return dict: the roster as fabricated
         """
         enrolled = {u["uid"] for u in self.units}
-        # A stand-in time would make up ages (0.0 gave negative ones).
-        now: Optional[float]
-        try:
-            now = self.printer.get_reactor().monotonic()
-        except Exception:
-            now = None
+        now = self.printer.get_reactor().monotonic()
         dialect: Dict[str, Any] = {}
-        try:
-            bridge = (self._chain_bridge()
-                      or getattr(self, "_bridge", None))
-            if (bridge is not None
-                and getattr(bridge, "_serial", None) is not None):
-                snap = self._chain_snapshot(bridge)
-                a2mask, a2asks = snap["a2mask"], snap["a2asks"]
-                htmask = snap["htmask"]
-                latest = bridge.latest_status() or {}
-                online = {u.get("n") for u in (latest.get("units") or [])
-                          if u.get("online")}
-                uids = snap["uids"]
-                dialect = {
-                    "ams1_ask_floor": self._AMS1_ASK_FLOOR,
-                    "chain": [
-                        {"i": i, "uid": (u or "").upper(),
-                         "online": i in online,
-                         "ht": bool(htmask >> i & 1),
-                         "answered_3702": bool(a2mask >> i & 1),
-                         "asks_3702": a2asks[i] if i < len(a2asks) else 0}
-                        for i, u in enumerate(uids) if (u or "").strip()],
-                }
-        except Exception as e:
-            dialect = {"error": str(e)}
+        bridge = self._live_bridge()
+        if bridge is not None:
+            snap = bridge.chain_snapshot()
+            a2asks = snap["a2asks"]
+            online = self._online_indices(bridge)
+            dialect = {
+                "ams1_ask_floor": self._AMS1_ASK_FLOOR,
+                "chain": [
+                    {"i": i, "uid": uid,
+                     "online": i in online,
+                     "ht": bool(snap["htmask"] >> i & 1),
+                     "answered_3702": bool(snap["a2mask"] >> i & 1),
+                     "asks_3702": a2asks[i] if i < len(a2asks) else 0}
+                    for i, uid in enumerate(snap["uids"]) if uid],
+            }
         # Fresh copies: Moonraker diffs against its cached result.
         return {"units": [dict(u) for u in self.units],
                 "lane_base": self.lane_base,
                 "dialect": dialect,
                 "roster_source": self._roster_source,
                 "tombstones": sorted(
-                    set(getattr(self, "_lane_map", {})) - enrolled
-                    - {pu["bound"] for pu in getattr(self, "_pool_units", [])
+                    set(self._lane_map) - enrolled
+                    - {pu["bound"] for pu in self._pool_units
                        if pu.get("bound")}
                     - ({_norm_uid(e.partition(":")[2]) for e in
-                        (getattr(self, "_recorded_raw", None) or "").split(",")
+                        (self._recorded_raw or "").split(",")
                         if e.partition(":")[2].strip()}
                        if self._roster_source != "option" else set())),
                 # Running countdowns in seconds (see _track_absence).
-                "missing": {uid: None if now is None else int(now - t)
+                "missing": {uid: int(now - t)
                             for uid, t in self._missing_since.items()
-                            if now is None
-                               or not (self.pool_ams or self.pool_ht)
+                            if not self._pooled
                                or now - t < self.release_grace},
                 "waiting_for_bay": sorted(self._no_bay),
+                # The AMS updater reads the WiFi address and link key there.
+                "state_file": self.state_file,
                 # Roster changes land in the record and apply at the next restart.
                 "pending_restart": self._pending_restart(),
-                "watch_ticks": getattr(self, "_tick_count", 0),
-                "held_bays": {bay: e.get("uid") for bay, e in
-                              (getattr(self, "_held", None) or {}).items()},
-                "watch_state": getattr(self, "_watch_state", "not-started"),
+                "held_bays": {bay: e.get("uid") for bay, e in self._held.items()},
+                "watch_state": self._watch_state,
                 "filament_switch": self._switch_status()}
 
     def _switch_status(self) -> Optional[Dict[str, Any]]:
@@ -7185,13 +6703,10 @@ class afcBridgeBox:
 
         :return dict: on, route, position and inlets, or None when no switch has answered
         """
-        try:
-            st = self._switch_state()
-        except Exception:
-            return None
+        st = self._switch_state()
         if st is None:
             return None
-        st.pop("values", None)
+        st.pop("values")
         return st
 
 
@@ -7208,15 +6723,11 @@ class BridgeBoxOverrideHolder:
         :param config: the override section
         """
         self.name = config.get_name().split(None, 1)[-1]
-        try:
-            for opt in config.get_prefix_options(""):
-                config.get(opt)
-        except Exception:
-            pass
+        for opt in config.get_prefix_options(""):
+            config.get(opt)
 
 
 def load_config_prefix(config: Any) -> Any:
-    # serial_port is the discriminator.
     """
     Build a chain master, or an override holder when the section has no serial_port.
 

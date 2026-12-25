@@ -45,6 +45,7 @@ check() {  # $1 relpath  $2 stock  $3 patched
     echo "OTHER ($cur)"; return 1
 }
 bad=0
+stock=""
 for row in \
     "reader/fm175xx/rfid.py $STOCK_rfid $PATCHED_rfid" \
     "reader/mifare_ultralight_reader.py $STOCK_iface $PATCHED_iface" \
@@ -53,6 +54,7 @@ for row in \
     "main.py $STOCK_main $PATCHED_main"; do
     set -- $row
     state=$(check "$1" "$2" "$3") || bad=1
+    if [ "$state" = "stock" ]; then stock="$stock $1"; fi
     echo "  $1: $state"
 done
 if [ "$bad" = "1" ]; then
@@ -62,9 +64,9 @@ if [ "$bad" = "1" ]; then
 fi
 
 echo "backing up to $BAK"
-mkdir -p "$BAK/reader/fm175xx" "$BAK/controllers"
-for f in reader/fm175xx/rfid.py reader/mifare_ultralight_reader.py \
-         reader/gpio_enabled_rfid_reader.py runtime.py main.py; do
+mkdir -p "$BAK/reader/fm175xx"
+# Stock files only: on a second run the others already hold this patch.
+for f in $stock; do
     cp -p "$R/$f" "$BAK/$f.orig"
 done
 
@@ -84,8 +86,8 @@ if ! grep -q "^\[file_write_watch" "$USER_CFG" 2>/dev/null; then
     cat >> "$USER_CFG" <<CFG
 
 # Added by contrib/openrfid-ntag-write: lets AFC_RFID_WRITE program blank NTAG
-# stickers through this daemon. request_dir must match AFC_U1_rfid's
-# openrfid_write_dir (same default).
+# stickers through this daemon. request_dir must be the folder AFC leaves its
+# write requests in (openrfid_write_dir, same default).
 [file_write_watch afc]
 request_dir = $WRITE_DIR
 poll_interval_seconds = 0.5

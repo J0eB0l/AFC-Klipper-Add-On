@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import traceback
 from configparser import Error as error
-import inspect
+import hashlib
 import json
 import os
 import re
@@ -21,6 +21,7 @@ import zlib
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
+    from extras.AFC_BambuAMS_rfid import BambuSpoolman
     from extras.AFC_utils import AFCGcmd
 
 # Transport lives in AFC_BambuAMS_bridge so it can be tested without a printer.
@@ -68,10 +69,42 @@ def firmware_image(blob: bytes) -> Tuple[bytes, Optional[str]]:
         chip_id = struct.unpack_from("<H", blob, 12)[0]
         chip = ESP_CHIP_IDS.get(chip_id)
         if chip is None:
-            error_str = f"an ESP image for chip id {chip_id}, which no bridge uses"
+            error_str = f"an ESP image for chip id {chip_id}, which no BridgeBox uses"
             raise ValueError(error_str)
         return blob, chip
+    if not blob.startswith(struct.pack("<I", UF2_MAGIC0)):
+        error_str = "the file is not a BridgeBox firmware image; download it again"
+        raise ValueError(error_str)
     return uf2_to_image(blob)
+
+
+def manifest_commands(path: str, image: bytes) -> List[dict]:
+    """
+    The commands that hand a firmware image's signed manifest to the BridgeBox.
+
+    :param path: The manifest's path
+    :param image: The image as it is sent
+    :return List[dict]: The digest's command, then the signature's
+    """
+    name = os.path.basename(path)
+    if not os.path.isfile(path):
+        error_str = (f"{name} is not beside the image. The BridgeBox takes only a signed image, "
+                     f"so upload both files")
+        raise ValueError(error_str)
+    try:
+        with open(path) as fh:
+            man = json.load(fh)
+        digest = man["sha512"]
+        signature = {"cmd": "fwsig", "ver": int(man["ver"]), "hex": man["sig"]}
+        if man.get("flags"):
+            signature["flags"] = int(man["flags"])
+    except (KeyError, TypeError, ValueError):
+        error_str = f"{name} is damaged; upload it again"
+        raise ValueError(error_str)
+    if digest != hashlib.sha512(image).hexdigest():
+        error_str = f"{name} belongs to another image; upload both files of one version"
+        raise ValueError(error_str)
+    return [{"cmd": "fwsha", "hex": digest}, signature]
 
 
 def uf2_to_image(blob: bytes) -> Tuple[bytes, Optional[str]]:
@@ -100,20 +133,18 @@ def uf2_to_image(blob: bytes) -> Tuple[bytes, Optional[str]]:
         if flags & UF2_FLAG_NOT_MAIN:
             continue                     # metadata, not flash content
         if flags & UF2_FLAG_FAMILY:
-            if (fam not in UF2_FAMILY_CHIP
-                and fam not in (UF2_FAMILY_ABSOLUTE, UF2_FAMILY_DATA)):
-                error_str = f"block {blkno} has unknown chip family 0x{fam:08X}"
-                raise ValueError(error_str)
             if fam in (UF2_FAMILY_ABSOLUTE, UF2_FAMILY_DATA):
-                # picotool's --abs-block marker (block 0 of an RP2350 image.
+                # picotool's --abs-block marker, block 0 of an RP2350 image.
                 continue
             chip = UF2_FAMILY_CHIP.get(fam)
-            if chip is not None:
-                if (chips
-                    and chip not in chips):
-                    error_str = f"image mixes chips: {sorted(chips)[0]} and {chip}"
-                    raise ValueError(error_str)
-                chips.add(chip)
+            if chip is None:
+                error_str = f"block {blkno} has unknown chip family 0x{fam:08X}"
+                raise ValueError(error_str)
+            if (chips
+                and chip not in chips):
+                error_str = f"image mixes chips: {sorted(chips)[0]} and {chip}"
+                raise ValueError(error_str)
+            chips.add(chip)
         if size > UF2_BLOCK - 36:
             error_str = f"block {blkno} claims {size} payload bytes, more than a block holds"
             raise ValueError(error_str)
@@ -162,6 +193,8 @@ except:
 
 try: from extras.AFC_BambuAMS_bridge import (
     BambuBridge,
+    FaultGuard,
+    TRAY_NONE,
     TcpPort,
     routine_info,
     split_tcp_key,
@@ -172,8 +205,6 @@ except:
 
 from extras import AFC_BambuAMS_bridge as _bridge_mod  # noqa: E402
 from extras.AFC_BambuAMS_firmware import (  # noqa: E402
-    board_name,
-    board_of_code,
     crc8,
     crc16,
     is_bmcu,
@@ -182,6 +213,7 @@ from extras.AFC_BambuAMS_firmware import (  # noqa: E402
     lane_status_answer,
     lane_status_frame,
     manager as firmware_manager,
+    model_name,
     pull_back_answer,
     pull_back_frame,
     PULL_BACK_MM,
@@ -222,14 +254,13 @@ except:
 #: Bambu's own filament brand.
 BAMBU_BRAND = "Bambu"
 
-#: Bambu names a filament "<material> <variant>" ("PLA Matte", "PETG HF").
-def _split_bambu_material(text: str) -> tuple:
-    """
-    Split a Bambu tag material string into (material, sub_type).
 
-    :param text: the tag's material string, e.g.
-    :return tuple: (material, sub_type); sub_type is "" when there is no variant, and the whole
-    string is returned as the material
+def _split_bambu_material(text: str) -> Tuple[str, str]:
+    """
+    Split a Bambu tag's filament name into its material and variant.
+
+    :param text: the name, such as "PLA Matte" or "PETG HF"
+    :return Tuple[str, str]: the material and the variant, "" for one the name does not have
     """
     parts = (text or "").split()
     if not parts:
@@ -242,7 +273,7 @@ def _materials_differ(lane_material: Any, tag_material: Any) -> bool:
     Whether a lane's material and a tag's base material are plainly two different materials.
 
     :param lane_material: the lane's material text
-    :param tag_material: the tag's base material, e.g.
+    :param tag_material: the tag's base material, such as "PLA"
     :return bool: True only when no word of the lane's text matches
     """
     tag = [t for t in re.findall(r"[a-z0-9]+", str(tag_material or "").lower())
@@ -265,9 +296,9 @@ MAX_AMS_HT = 8
 
 # Only guards a fat-fingered config.
 DRY_TEMP_HARD_MAX = 85
+#: The longest cycle a printer offers, in minutes.
+DRY_TIME_MAX = 1440
 
-# AMS type -> (has_heater, dry_dev_addr, dry_ams_id, dry_max_temp), picked by `ams_model`.
-MAX_DRY_TEMP_C = 65
 
 # The id byte is the bus address the firmware derives from the chain index.
 def mc_id_for_index(idx: int) -> int:
@@ -283,25 +314,31 @@ def mc_id_for_index(idx: int) -> int:
     return i if i < 4 else (0x80 + (i - 4)) & 0xFF
 
 
-#: The one model table.
+#: ``ams_model`` -> (has a heater, its dry_dev_addr, dry_max_temp).
 _AMS_MODELS = {
-    # heater dev_addr ams_id max_temp
-    "ams1":    (False,  0x0700,   None,   65),   # AMS (no heater)
-    "ams2":    (True,   0x0700,   None,   65),   # AMS 2 Pro
-    "ht":      (True,   0x1800,   None,   85),   # AMS HT
+    # heater dev_addr max_temp
+    "ams1":    (False,  0x0700,   65),   # AMS (no heater)
+    "ams2":    (True,   0x0700,   65),   # AMS 2 Pro
+    "ht":      (True,   0x1800,   85),   # AMS HT
     # AFC_BridgeBox's own tags, which it writes into the sections it builds.
-    "boxed":   (False,  0x0700,   None,   65),   # 0x0700, generation unconfirmed
-    "lite":    (False,  0x1200,   None,   65),   # AMS Lite (no heater)
+    "boxed":   (False,  0x0700,   65),   # 0x0700, generation unconfirmed
+    "lite":    (False,  0x1200,   65),   # AMS Lite (no heater)
 }
-
-# MC poll addressing: device = the unit class, id = the bus address.
-_MC_ADDRESSING = {m: (spec[1], 0x00) for m, spec in _AMS_MODELS.items()}
 
 _HT_MODELS = ("ht",)
 #: The AMS Lite: an A1's four-tray unit.
 _LITE_MODELS = ("lite",)
 #: Models whose insert measurement gets one automatic retry when it one-edges.
 _RETRY_MEASURE_MODELS = _HT_MODELS + ("ams2",)
+
+#: Why a bay is scanned: a spool was just put in, a new spool's scan had to be put off with its lane
+#: on defaults, a command asked for the tag or for a measurement, or the unit read a new spool
+#: without measuring it.
+SCAN_INSERT = "insert"
+SCAN_LATE = "late"
+SCAN_ASKED = "asked"
+SCAN_MEASURE = "measure"
+SCAN_AGAIN = "again"
 
 
 def check_ams_limits(models: List[str]) -> Optional[str]:
@@ -378,45 +415,38 @@ def _ams_box_logo_error(title: str, n_slots: int, name: str) -> str:
     return f"<span class=error--text>{body}</span>\n   {name}\n"
 
 
-def bridge_color_to_rgb(color: Any) -> Optional[str]:
+def bridge_color_to_rgb(color: str) -> Optional[str]:
     """
-    Normalize the bridge's 0xRRGGBBAA hex color to a 6-digit RRGGBB string.
+    The RRGGBB part of the bridge's RRGGBBAA color.
 
-    :param color: The bridge 'color' field (an 8-hex-digit string)
-    :return Optional[str]: uppercase RRGGBB, or None if unusable/zero
+    :param color: the bridge's 'color' field, "" without one
+    :return Optional[str]: uppercase RRGGBB, or None for black, which no color reads as too
     """
-    if (not isinstance(color, str)
-        or len(color) < 6):
-        return None
-    try:
-        int(color, 16)
-    except ValueError:
-        return None
     rgb = color[:6].upper()
-    return None if rgb == "000000" else rgb
+    return rgb if rgb.strip("0") else None
 
 
-def _colour_key(colour: Any) -> str:
+def _color_key(color: Any) -> str:
     """
-    A colour as RRGGBB for comparison, whichever way it is written.
+    A color as RRGGBB for comparison, whichever way it is written.
 
-    :param colour: a record's or a lane's colour, or None
+    :param color: a record's or a lane's color, or None
     :return str: uppercase RRGGBB, or "" when there is none
     """
-    c = str(colour or "").strip().lstrip("#").upper()
+    c = str(color or "").strip().lstrip("#").upper()
     return c[:6]
 
 
-def _lane_colour_is_records(lane: Any, info: dict) -> bool:
+def _lane_color_is_records(lane: Any, info: dict) -> bool:
     """
-    Whether an unbound lane's colour says the bay's record is its spool's.
+    Whether an unbound lane's color says the bay's record is its spool's.
 
     :param lane: the lane mapped to the bay
     :param info: the bay's normalized record
-    :return bool: True when the colours agree
+    :return bool: True when the colors agree
     """
-    lc = _colour_key(getattr(lane, "color", ""))
-    rc = _colour_key(info.get("color"))
+    lc = _color_key(lane.color)
+    rc = info.get("color")
     if (lc
         and lc == rc):
         return True
@@ -428,8 +458,8 @@ def _lane_colour_is_records(lane: Any, info: dict) -> bool:
     if lc == "000000":
         return True
     _base, sub = _split_bambu_material(info.get("material"))
-    lane_sub = str(getattr(lane, "sub_type", "") or "").strip().lower()
-    return bool(sub) and lane_sub == sub.strip().lower()
+    return (bool(sub)
+            and (lane.sub_type or "").strip().lower() == sub.lower())
 
 
 def bridge_slot_to_info(slot: dict) -> dict:
@@ -439,24 +469,24 @@ def bridge_slot_to_info(slot: dict) -> dict:
     :param slot: One entry from a bridge status frame's 'slots' list
     :return dict: normalized info (present, state, material, sku, color, temps)
     """
+    def known(key: str, least: int) -> Optional[int]:
+        """
+        A number of the slot, which the bridge sends as 0 or -1 while it has none.
+
+        :param key: the bridge's name for it
+        :param least: the lowest number that means something
+        :return Optional[int]: the number, or None
+        """
+        value = slot.get(key, -1)
+        return value if value >= least else None
+
     material = slot.get("material") or None
-    sku = slot.get("sku") or None
-
-    def _temp(v: Any) -> Optional[int]:
-        """
-        A positive integer temperature, or None for anything else.
-
-        :param v: the raw tag field
-        :return Optional[int]: the temperature, or None
-        """
-        return v if isinstance(v, int) and v > 0 else None
-
-    # The tag's bed temperature first, the material table only when the tag is silent (usually 0.
-    tag_bed = (slot.get("bedt") if isinstance(slot.get("bedt"), int)
-               and 0 < slot.get("bedt") <= 200 else None)
-    if tag_bed is not None:
-        bed_temp, bed_temp_source = tag_bed, "tag"
-    else:
+    color = slot.get("color") or ""
+    # The tag's bed temperature first, the material table only when the tag is silent, which most
+    # are.
+    bed_temp = known("bedt", 1)
+    bed_temp_source: Optional[str] = "tag"
+    if bed_temp is None:
         bed_temp = bed_temp_for_material(material or "")
         bed_temp_source = "material" if bed_temp is not None else None
     return {
@@ -464,48 +494,36 @@ def bridge_slot_to_info(slot: dict) -> dict:
         "present": bool(slot.get("present")),
         "state": slot.get("state") or "empty",
         "material": material,
-        "sku": sku,                         # Bambu profile code, e.g.
+        "sku": slot.get("sku") or None,     # Bambu profile code, such as GFA00
         # The tag's material variant id ("A00-M7"), which names its color.
         "variant_id": slot.get("vid") or None,
-        "color": bridge_color_to_rgb(slot.get("color")),
+        "color": bridge_color_to_rgb(color),
         # A black tag, which "color" cannot say (it maps 000000 to None).
-        "color_black": (isinstance(slot.get("color"), str)
-                        and slot["color"].upper() == "000000FF"),
-        "temp_min": _temp(slot.get("tmin")),
-        "temp_max": _temp(slot.get("tmax")),
+        "color_black": color.upper() == "000000FF",
+        "temp_min": known("tmin", 1),
+        "temp_max": known("tmax", 1),
         "weight": slot.get("weight") or None,
         # None when neither the tag nor the material gives one.
         "bed_temp": bed_temp,
         "bed_temp_source": bed_temp_source,
         # From the tag's persisted remain fraction.
-        "remain_pct": (slot.get("remain")
-                       if isinstance(slot.get("remain"), int)
-                       and slot.get("remain") >= 0 else None),
+        "remain_pct": known("remain", 0),
         # The tag UID.
-        "rfid_uid": (slot.get("uid") or None),
-        "tray_uid": (slot.get("tray_uid") or None),
+        "rfid_uid": slot.get("uid") or None,
+        "tray_uid": slot.get("tray_uid") or None,
         # The firmware's scan verdict.
-        "scan_seq": (slot.get("sseq")
-                     if isinstance(slot.get("sseq"), int) else None),
-        "scan_res": (slot.get("sres")
-                     if isinstance(slot.get("sres"), int) else None),
-        # The measured percent, attributed by the firmware to the bay that produced it (the host
-        # cannot.
-        "meas_pct": (slot.get("mpct")
-                     if isinstance(slot.get("mpct"), int)
-                     and slot.get("mpct") >= 0 else None),
-        "meas_seq": (slot.get("mseq")
-                     if isinstance(slot.get("mseq"), int) else None),
+        "scan_seq": slot.get("sseq"),
+        "scan_res": slot.get("sres"),
+        # The measured percent, attributed by the firmware to the bay that produced it, which the
+        # host cannot tell.
+        "meas_pct": known("mpct", 0),
+        "meas_seq": slot.get("mseq"),
         # The radius (mm) that percent came from.
-        "meas_radius_mm": (slot.get("mrad")
-                           if isinstance(slot.get("mrad"), int)
-                           and slot.get("mrad") > 0 else None),
+        "meas_radius_mm": known("mrad", 1),
         # The firmware still owes this bay a re-read.
         "reread_pending": bool(slot.get("rrq")),
-        # The bay's outlet (hub) sensor, raw, from bridge firmware 2.83 on (see HUB_EMPTY_MAX).
-        "hub_raw": (slot.get("hubv")
-                    if isinstance(slot.get("hubv"), int)
-                    and slot.get("hubv") > 0 else None),
+        # The bay's outlet (hub) sensor, raw (see HUB_EMPTY_MAX).
+        "hub_raw": known("hubv", 1),
     }
 
 
@@ -521,7 +539,7 @@ def build_slot_map(lanes: Dict[str, Any], slots_per_unit: int) -> Dict[str, int]
     slot_map: Dict[str, int] = {}
     owner: Dict[int, str] = {}
     for name, lane in lanes.items():
-        idx = getattr(lane, "index", 0)
+        idx = lane.index
         if not 1 <= idx <= slots_per_unit:
             error_str = (f"lane '{name}' has index {idx}, outside this unit's slots "
                          f"1..{slots_per_unit}")
@@ -557,7 +575,7 @@ def prep_lane_state(info: dict, tool_loaded: bool, online: bool,
     else:
         msg = 'EMPTY READY FOR SPOOL'
     if not online:
-        msg += " <span class=warning--text>(AMS offline, bridge protocol bring-up)</span>"
+        msg += " <span class=warning--text>(AMS offline)</span>"
     return present, present, bool(tool_loaded), msg
 
 
@@ -574,8 +592,10 @@ def unit_env(latest: Optional[dict], ams_index: int) -> tuple:
     for u in latest.get("units") or []:
         if u.get("n") == ams_index:
             h, t = u.get("humidity"), u.get("temp")
-            hum = h if isinstance(h, int) and h >= 0 else None
-            tmp = round(t / 10.0, 1) if isinstance(t, int) and t >= 0 else None
+            hum = h if (isinstance(h, int)
+                        and h >= 0) else None
+            tmp = round(t / 10.0, 1) if (isinstance(t, int)
+                                         and t >= 0) else None
             return hum, tmp
     return None, None
 
@@ -608,15 +628,9 @@ def _unit_tool_loaded(unit: Any) -> bool:
     :param unit: the AMS unit
     :return bool: True if a slot-mapped lane on this unit is tool_loaded
     """
-    try:
-        for lane in getattr(unit, "lanes", {}).values():
-            if not getattr(lane, "tool_loaded", False):
-                continue
-            if unit._slot_of(lane) is not None:
-                return True
-    except Exception:
-        return False
-    return False
+    return any((lane.tool_loaded
+                and unit._slot_of(lane) is not None)
+               for lane in unit.lanes.values())
 
 
 def _lane_in_toolhead(unit: Any) -> Any:
@@ -626,27 +640,13 @@ def _lane_in_toolhead(unit: Any) -> Any:
     :param unit: the AMS unit
     :return: the first such lane, or None
     """
-    try:
-        for lane in getattr(unit, "lanes", {}).values():
-            if (getattr(lane, "tool_loaded", False)
-                or getattr(lane, "status", None) in (AFCLaneState.TOOL_LOADED,
-                                                     AFCLaneState.TOOL_LOADING,
-                                                     AFCLaneState.TOOL_UNLOADING)):
-                return lane
-    except Exception:
-        return None
+    for lane in unit.lanes.values():
+        if (lane.tool_loaded
+            or lane.status in (AFCLaneState.TOOL_LOADED,
+                               AFCLaneState.TOOL_LOADING,
+                               AFCLaneState.TOOL_UNLOADING)):
+            return lane
     return None
-
-
-def _mono(obj: Any) -> float:
-    """
-    Reactor monotonic time for a unit, or 0.0 where there is no reactor.
-
-    :param obj: anything that may carry a ``reactor``
-    :return float: current monotonic time, or 0.0
-    """
-    mono = getattr(getattr(obj, "reactor", None), "monotonic", None)
-    return mono() if callable(mono) else 0.0
 
 
 def _refuse_while_printing(printer: Any, reactor: Any, gcmd: Any, cmd: str) -> None:
@@ -658,13 +658,8 @@ def _refuse_while_printing(printer: Any, reactor: Any, gcmd: Any, cmd: str) -> N
     :param gcmd: the command being refused, for its error type
     :param cmd: command name for the message
     """
-    state = None
-    try:
-        ps = printer.lookup_object("print_stats", None)
-        if ps is not None:
-            state = ps.get_status(reactor.monotonic()).get("state")
-    except Exception:
-        state = None
+    ps = printer.lookup_object("print_stats", None)
+    state = ps.get_status(reactor.monotonic()).get("state") if ps is not None else None
     if state in ("printing", "paused"):
         error_str = f"{cmd}: not while a print is active (print_stats state={state})"
         raise gcmd.error(error_str)
@@ -773,6 +768,9 @@ class _BambuBufferChip:
         """
         self.printer = unit.printer
         self._unit = unit
+        # The units behind this buffer, which a scout stub is not.
+        self._units: List[Any] = []
+        self.add_unit(unit)
         self._name = name
         self._report_time = report_time
         self._pins: List[_BambuBufferADC] = []
@@ -805,14 +803,40 @@ class _BambuBufferChip:
             reactor = self.printer.get_reactor()
             self._timer = reactor.register_timer(self._update, reactor.NOW)
 
+    def add_unit(self, unit: Any) -> None:
+        """
+        Add a unit behind this chip's buffer. The first real unit takes a scout stub's place.
+
+        :param unit: the AFC_BambuAMS unit, or a scout stub
+        """
+        if getattr(unit, "scout_stub", False):
+            return
+        if getattr(self._unit, "scout_stub", False):
+            self._unit = unit
+        if unit not in self._units:
+            self._units.append(unit)
+
+    def _reading(self) -> Optional[float]:
+        """
+        The buffer value to publish. Every unit behind the buffer reports it, and the one a motion
+        report names has the newest reading.
+
+        :return Optional[float]: 0.0..1.0, or None while no unit on this chip has a reading
+        """
+        for unit in sorted(self._units, key=lambda u: not u.buffer_reading_live()):
+            v = unit.fps_buffer_value()
+            if v is not None:
+                return v
+        return None
+
     def _update(self, eventtime: float) -> float:
         """
-        Timer callback: push the master's live buffer value to every pin.
+        Timer callback: push the buffer's live value to every pin.
 
         :param eventtime: reactor time of this firing
         :return float: the next firing time
         """
-        v = self._unit.fps_buffer_value()
+        v = self._reading()
         if v is not None:
             for adc in self._pins:
                 adc.push(v)
@@ -833,9 +857,7 @@ def _register_bambu_buffer_chip(unit: Any) -> None:
     name = getattr(unit, "buffer_chip_name", _BUFFER_CHIP_NAME)
     chip = chips.get(name)
     if chip is not None:
-        if (getattr(getattr(chip, "_unit", None), "scout_stub", False)
-            and not getattr(unit, "scout_stub", False)):
-            chip._unit = unit
+        chip.add_unit(unit)
         return
     chips[name] = _BambuBufferChip(unit, name)
 
@@ -875,15 +897,27 @@ ANNOUNCE_SETTLE_S = 1.0
 #: that are about to be renumbered.
 RELINK_SETTLE_S = 3.0
 
-#: AMS mode values (`fstate` in every status frame).
+#: The ``fstate`` of a status frame while the unit neither moves nor assists.
 AMS_MODE_IDLE = 0
-AMS_MODE_ASSIST = 1
-AMS_MODE_MOVING = 2
-AMS_MODE_DONE = 3
-AMS_MODE_FOLLOWING = 4
 
 #: Hard ceiling on any single move's watchdog, in seconds.
 MOVE_DEADLINE_MAX_S = 35.0
+
+#: The bridge ends a pull back after this long, in seconds.
+RETRACT_MAX_S = 60.0
+
+#: After a feed is stopped: the longest its reports are waited for, and how long they have to
+#: stay quiet before the next move is sent, in seconds.
+FEED_STOP_MAX_S = 6.0
+FEED_STOP_QUIET_S = 1.0
+
+#: How far before a retract wait its ran-out report reaches back for the unit's narration, in
+#: seconds.
+DEADLINE_REPORT_BACK_S = 15.0
+
+#: How many narration lines that report quotes, and how much of each.
+DEADLINE_REPORT_LINES = 6
+DEADLINE_REPORT_CHARS = 70
 
 #: Ceiling on the load-to-sensor window.
 LOAD_SENSOR_MAX_S = 180.0
@@ -934,6 +968,12 @@ LITE_CLEAR_S = 0.3
 #: stopped.
 LITE_CLOG_MM = 60.0
 LITE_CLOG_GAP_S = 5.0
+#: A boxed unit (AMS, AMS 2, AMS HT) ends a feed by itself at this length, in mm, and latches in its
+#: error state.
+BOXED_FEED_MAX_MM = 5000.0
+#: A load it has fed this far, in mm, is stopped before that: its tube is not connected, or its
+#: feeder turns on filament that is stuck.
+BOXED_FED_OUT_MM = 4800.0
 #: In a print, on a boxed unit (AMS, AMS 2, AMS HT).
 FEED_STOP_MM = 100.0
 FEED_STOP_SWING = 0.15
@@ -948,6 +988,8 @@ GRIP_RETRIES = 1
 #: wait for that answer, and how many unanswered unloads in a row before it is sent no more.
 PULL_BACK_WAIT_S = 1.0
 PULL_BACK_TRIES = 2
+#: How often an unload that left filament at the toolhead is asked for again.
+UNLOAD_KICKS = 2
 #: How long a filament switch gets to read empty after a pull back, in seconds.
 SWITCH_CLEAR_S = 2.0
 #: How far past the splitter's switch a pull back ends when its hub sets no `hub_clear_move_dis`,
@@ -981,8 +1023,8 @@ BMCU_PRESS_STILL_S = 0.6
 #: Feeding this much more than the extruder drew means something else had stopped it: over a 36mm
 #: draw one fed 40 to 61mm at the gears, and 78 to 84mm short of them.
 BMCU_GRIP_OVER_MM = 34.0
-# Drag can stop a BMCU anywhere in a long tube. While each try gets GRIP_BACK_MM farther than the one
-# before, a load is fed again up to this often.
+#: Drag can stop a BMCU anywhere in a long tube. While each try gets GRIP_BACK_MM farther than the
+#: one before, a load is fed again up to this often.
 BMCU_REFEEDS_MAX = 20
 #: A BMCU that did not take the unload length pulls back its own (200mm on most) and is asked again
 #: until the whole length is back: at most BMCU_STEPS_MAX asks, each over once its odometer has held
@@ -1002,8 +1044,8 @@ BMCU_PULL_START_S = 10.0
 #: further back has.
 BMCU_PULL_AGAIN_S = 1.0
 BMCU_PULLED_MM = 5
-#: How often a BMCU that answers the lane status op is asked while it moves filament. Asked every 0.1s
-#: it left the bridge no room to read the odometer, which then seemed to stand still.
+#: How often a BMCU that answers the lane status op is asked while it moves filament. Asked every
+#: 0.1s it left the bridge no room to read the odometer, which then seemed to stand still.
 BMCU_STATUS_S = 0.25
 #: How long after a BMCU did not answer how far to stage a lane it is told again.
 BMCU_TELL_AGAIN_S = 10.0
@@ -1032,26 +1074,17 @@ def _gcmd_int(gcmd: Any, name: str, default: int, minval: int, maxval: int) -> i
     :param minval: Lowest accepted value, inclusive
     :param maxval: Highest accepted value, inclusive
     :return int: the parsed value
+    :raises gcmd.error: when the value is no number or out of range
     """
-    # Klipper's own parse first, so decimal input keeps its exact behaviour (including Klipper's
-    # range errors) and only a value it rejects, such as a hex literal, reaches the fallback below.
-    try:
+    raw = gcmd.get(name, "")
+    if not raw.lower().startswith("0x"):
         return gcmd.get_int(name, default, minval=minval, maxval=maxval)
-    except Exception:
-        pass
     try:
-        raw = gcmd.get(name, None)
-    except Exception:
-        raw = None
-    if raw is None:
-        return default
-    try:
-        val = int(str(raw).strip(), 0)
-    except (TypeError, ValueError):
+        val = int(raw, 16)
+    except ValueError:
         error_str = f"Error on '{gcmd.get_commandline()}': unable to parse {raw}"
         raise gcmd.error(error_str)
-    if (val < minval
-        or val > maxval):
+    if not minval <= val <= maxval:
         error_str = (f"Error on '{gcmd.get_commandline()}': {name}={raw} is outside "
                      f"{minval}..{maxval}")
         raise gcmd.error(error_str)
@@ -1092,18 +1125,12 @@ def _register_lane_command(unit: Any, cmd: str, handler: Callable, desc: str,
     command may offer UNIT=
     """
     unit.gcode.register_mux_command(cmd, "UNIT", unit.name, handler, desc=desc)
-    handlers = getattr(unit, "_lane_handlers", None)
-    if handlers is None:
-        handlers = {}
-        unit._lane_handlers = handlers
-    handlers[cmd] = handler
+    unit._lane_handlers[cmd] = handler
     try:
         unit.gcode.register_mux_command(
             cmd, "UNIT", None,
-            lambda gcmd, _c=cmd, _u=unit, _a=unit_alone: _run_by_lane(
-                getattr(_u, "printer", None), _c, gcmd, unit_alone=_a),
-            desc=desc)
-    except Exception:
+            lambda gcmd: _run_by_lane(unit.printer, cmd, gcmd, unit_alone=unit_alone), desc=desc)
+    except error:
         pass                    # another unit on this printer claimed it
 
 
@@ -1117,13 +1144,8 @@ def _run_by_lane(printer: Any, cmd: str, gcmd: Any, unit_alone: bool = False) ->
     :param unit_alone: the command also runs with UNIT= and no LANE=
     """
     lane_name = gcmd.get("LANE", None)
-    units = []
-    try:
-        units = [u for _n, u in printer.lookup_objects("AFC_BambuAMS")
-                 if cmd in (getattr(u, "_lane_handlers", None) or {})]
-    except Exception:
-        pass
-    names = ", ".join(sorted(str(u.name) for u in units)) or "none"
+    units = [unit for _, unit in printer.lookup_objects("AFC_BambuAMS")]
+    names = ", ".join(sorted(unit.name for unit in units))
     # No angle brackets in these.
     if not lane_name:
         if unit_alone:
@@ -1132,9 +1154,9 @@ def _run_by_lane(printer: Any, cmd: str, gcmd: Any, unit_alone: bool = False) ->
             raise gcmd.error(error_str)
         error_str = f"{cmd}: needs LANE= naming the lane"
         raise gcmd.error(error_str)
-    for u in units:
-        if lane_name in (getattr(u, "lanes", None) or {}):
-            u._lane_handlers[cmd](gcmd)
+    for unit in units:
+        if lane_name in unit.lanes:
+            unit._lane_handlers[cmd](gcmd)
             return
     error_str = f"{cmd}: no Bambu unit holds a lane named '{lane_name}' (Bambu units: {names})"
     raise gcmd.error(error_str)
@@ -1151,7 +1173,8 @@ def _fault_reason(text: str) -> str:
         return text
     parts = [p.strip() for p in re.split(r"(?=\[AMS_)", text) if p.strip()]
     keep = [p for p in parts
-            if not p.startswith(_FAULT_NOISE) or _FAULT_SIGNAL.search(p)]
+            if (not p.startswith(_FAULT_NOISE)
+                or _FAULT_SIGNAL.search(p))]
     return "  ".join(keep) if keep else text.strip()
 
 
@@ -1203,26 +1226,46 @@ def _bridge_log_tag(serial_port: str) -> str:
     if not _bridge_mod._BRIDGES:
         return ""
     base = str(serial_port).rsplit("/", 1)[-1]
-    safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in base)
+    safe = "".join(c if (c.isalnum()
+                         or c in "-_") else "_" for c in base)
     return safe[-24:].strip("_") or "alt"
 
 
 # AFC unit
 
-class afcBambuAMS(afcUnit):
+class _ScanCycle:
+    """
+    A tag scan the unit was sent, kept until the bridge takes the next one.
+    """
+
+    def __init__(self, slot: int, sent: float, kind: str, percent: bool) -> None:
+        """
+        Note a scan that goes out.
+
+        :param slot: 0-based AMS slot index of the bay
+        :param sent: when it goes out, on the reactor's clock
+        :param kind: why the bay is scanned, one of the SCAN_ kinds
+        :param percent: whether the unit measures the spool too
+        """
+        #: The bay, None once its spool came out.
+        self.slot: Optional[int] = slot
+        self.sent = sent
+        self.kind = kind
+        #: Whether the measured percent is still to come.
+        self.percent = percent
+        #: Whether measuring was switched on for this scan alone.
+        self.switched_on = False
+
+
+class afcBambuAMS(FaultGuard, afcUnit):
     """
     AFC unit for a stock Bambu AMS behind the Pico Bambu-Bus bridge.
     """
 
     SLOTS_PER_UNIT = SLOTS_PER_UNIT
 
-    # Backstop for the motion guard when a unit never announces its scan end (normally last_scan_end
-    # closes it).
-    SCAN_MOTION_QUIET_S = 90.0
-
-    # Backstop only: how long a scan may stay open with the unit silent, so a unit or bridge that
-    # stops narrating mid-cycle cannot leave a bay waiting.
-    SCAN_FALLBACK_CAP = 45.0
+    #: The bridge ignores a bay's next scan when the last one was sent a shorter time ago.
+    SCAN_AGAIN_S = 60.0
 
     # Backstop for the firmware-verdict path (scan_seq/scan_res).
     SCAN_VERDICT_CAP = 90.0
@@ -1274,7 +1317,8 @@ class afcBambuAMS(afcUnit):
         self.tool_bite_mm = config.getfloat("tool_bite_mm", 0.0, minval=0.0)
         # Cap (s) on waiting for the unit to stop after the toolhead sensor trips.
         self.arrival_assist_delay_s = config.getfloat("arrival_assist_delay_s", 4.0, minval=0.0)
-        # printer (default).
+        # printer: a load the buffer finds at the toolhead is handed over as Bambu's printers do.
+        # stop: its feed just ends.
         self.arrival_handoff = config.getchoice("arrival_handoff",
                                                 {"stop": "stop", "printer": "printer"}, "printer")
         self.arrival_buffer = config.getfloat("arrival_buffer", 0.8, minval=0.3, maxval=1.0)
@@ -1288,6 +1332,8 @@ class afcBambuAMS(afcUnit):
         # Chain indices reshuffle across power cycles, so the index carrying this UID becomes
         # ams_index on connect.
         self.unit_uid = (config.get("unit_uid", "") or "").strip().upper() or None
+        # The [AFC_BridgeBox] that made this unit, None for one with its own section.
+        self._master: Optional[Any] = None
         # A pool unit (AFC_BridgeBox hot-enroll) is inert until claimed.
         self.pool = config.getboolean("pool", False)
         # Gated to idle and latched once per insertion.
@@ -1306,7 +1352,7 @@ class afcBambuAMS(afcUnit):
         self._bmcu_off: Set[str] = set()
         # Opt-in: on an AMS 2 Pro it can wedge the controller until AFC_BAMBU_RELINK.
         self.calibrate_on_insert = config.getboolean("calibrate_on_insert", False)
-        # The AMS idles its follower when the buffer centres, and re-arming every poll twitches the
+        # The AMS idles its follower when the buffer centers, and re-arming every poll twitches the
         # feeder, so re-select only when the extruder advances.
         self.follow_poll_interval = config.getfloat("follow_poll_interval", 0.1, above=0.0)
         self.follow_min_extrude = config.getfloat("follow_min_extrude", 0.1, above=0.0)
@@ -1323,9 +1369,9 @@ class afcBambuAMS(afcUnit):
         self._auto_resume_count = 0
         # RESUME reloads only while this is set, so an ordinary pause resumes unchanged.
         self._resume_needs_reload = False
-        # The lane whose load last failed outside a print, cleared by the next load that arrives.
         # Whether a BMCU load that failed was already pulled back.
         self._bmcu_reeled = False
+        # The lane whose load last failed outside a print, cleared by the next load that arrives.
         self._failed_load_lane = None
         # A latch because the signal is intermittent (see _on_status).
         self._declared_since_fault = False
@@ -1337,6 +1383,7 @@ class afcBambuAMS(afcUnit):
         # A separate odometer range for the load.
         self._load_odom_lo: Optional[float] = None
         self._load_odom_hi: Optional[float] = None
+        self._load_odom_slot: Optional[int] = None  # the only bay it is read for, None for any
         # Unset: the configured units plus one spare per class.
         self.rollcall_span_boxed = config.getint("rollcall_span_boxed", None, minval=0, maxval=4)
         self.rollcall_span_ht = config.getint("rollcall_span_ht", None, minval=0, maxval=8)
@@ -1347,6 +1394,18 @@ class afcBambuAMS(afcUnit):
         self.link_loss_pause_s = config.getfloat("link_loss_pause_s", 5.0, minval=0.)
         self._fault_seen: int = 0
         self._fault_lane: Any = None
+        # Until when the follow-up reports of a stall are ignored.
+        self._fault_quiet_until = 0.0
+        self._stalled_seen = False
+        # The lane whose assist timed out with the buffer nearly full, and until when the unit
+        # ignores commands after it.
+        self._overfeed_lane: Optional[Any] = None
+        self._overfeed_until = 0.0
+        # What the checks for a print whose filament stopped moving last saw, and when.
+        self._clog_base: Optional[Tuple[float, float]] = None
+        self._clog_t: Optional[float] = None
+        self._feed_stop_base: Optional[tuple] = None
+        self._feed_stop_t: Optional[float] = None
         self.ams_model = config.get("ams_model", "ams2").strip().lower()
         # An unknown model is a typo: refuse it rather than guess an addressing.
         if self.ams_model not in _AMS_MODELS:
@@ -1354,11 +1413,8 @@ class afcBambuAMS(afcUnit):
                          f"known model. Valid: {', '.join(sorted(_AMS_MODELS))}")
             raise config.error(error_str)
         _is_ht = self.ams_model in _HT_MODELS
-        _spec = _AMS_MODELS[self.ams_model]
-        _model_heater, self.dry_dev_addr, self.dry_ams_id, _dry_default_max = _spec
+        _model_heater, self.dry_dev_addr, _dry_default_max = _AMS_MODELS[self.ams_model]
         self.has_heater = config.getboolean("heater", _model_heater)
-        # Above chain index 3 this is untested.
-        self._dry_id_follows_index = self.dry_ams_id is None
         if self._is_lite():
             if self.variant == "ams":
                 error_str = (f"[{config.get_name()}] variant: ams is a boxed AMS's bus, "
@@ -1389,13 +1445,11 @@ class afcBambuAMS(afcUnit):
             self._check_lite_config(config)
         # Arrays stay SLOTS_PER_UNIT long, but everything user-visible is clamped to unit_slots.
         self.unit_slots = 1 if self.ams_model in _HT_MODELS else SLOTS_PER_UNIT
-        _mc = _MC_ADDRESSING.get(self.ams_model, (0x0700, 0x00))
-        self.mc_dev_addr = config.getint("mc_dev_addr", _mc[0], minval=0, maxval=0xFFFF)
-        self.mc_id_base = config.getint("mc_id_base", _mc[1], minval=0, maxval=0xFF)
-        # -1 derives it as mc_id_base mc_id_for_index(ams_index).
+        self.mc_dev_addr = config.getint("mc_dev_addr", self.dry_dev_addr, minval=0, maxval=0xFFFF)
+        self.mc_id_base = config.getint("mc_id_base", 0, minval=0, maxval=0xFF)
+        # -1 derives it from mc_id_base and the chain index.
         self.mc_ams_id = config.getint("mc_ams_id", -1, minval=-1, maxval=0xFF)
-        if self._dry_id_follows_index:
-            self.dry_ams_id = mc_id_for_index(self.ams_index)
+        self.dry_ams_id = mc_id_for_index(self.ams_index)
         self.dry_max_temp = config.getint("dry_max_temp", _dry_default_max, minval=1,
                                           maxval=DRY_TEMP_HARD_MAX)
         # A second AMS 2 Pro heating off the bus wire collapses the supply and takes the whole bus
@@ -1407,12 +1461,11 @@ class afcBambuAMS(afcUnit):
         self._load_in_progress = False
         # How far a BMCU load had fed where its odometer stopped it short, None when it did not.
         self._bmcu_stop_mm: Optional[float] = None
-        #: How far in this load was when a pressed buffer ended its feed, or None.
-        #: Whether this load of a BMCU began with its tip at home, not where an unload left it.
+        # Whether this load of a BMCU began with its tip at home, not where an unload left it.
         self._bmcu_from_home = False
-        #: What a BMCU with a set pull back pulled back at once, None until it did.
+        # What a BMCU with a set pull back pulled back at once, None until it did.
         self._bmcu_set_pull: Optional[float] = None
-        #: How far out of its bay each slot's last unload parked it, in mm.
+        # How far back each slot's last unload pulled it, in mm, which its next load feeds again.
         self._bmcu_parked: Dict[int, float] = {}
         # Slots whose filament may be parked from before this start.
         self._bmcu_unsure: Set[int] = set(range(4))
@@ -1433,9 +1486,9 @@ class afcBambuAMS(afcUnit):
         # Where the last pull back ended by the odometer, and where the splitter's switch read
         # empty, None while it sees filament.
         self._bmcu_ended = 0
+        self._bmcu_clear_at: Optional[int] = None
         # What the BMCU said of its lanes right before its last pull back, None when unanswered.
         self._bmcu_lanes: Optional[List[LaneStatus]] = None
-        self._bmcu_clear_at: Optional[int] = None
         # Lanes whose spool ran out (handle_runout).
         self._runout_empty: Set[str] = set()
         # Lanes whose tail is in the path, with the extruder position it is used up at.
@@ -1446,40 +1499,63 @@ class afcBambuAMS(afcUnit):
         # Extruders with the last bit of a tail above them, where the next load stops short.
         self._tail_ends: Set[str] = set()
         self._load_retried = False
+        # The odometer where this load's feed began and at the toolhead sensor, and what a BMCU's
+        # read before it.
+        self._load_odom_start: Optional[float] = None
+        self._load_odom_at_sensor: Optional[float] = None
+        self._load_odom_held: Optional[float] = None
+        # Whether the load began at the bay, and what is known of the path it measures.
+        self._load_full_path = False
+        self._path_wait_load = False
+        self._path_adopted = False
+        # When the buffer said that the filament arrived, and the unit's last finish by then.
+        self._arrival_t: Optional[float] = None
+        self._arrival_mark: Optional[int] = None
+        self._arrival_short_said = False
+        # The stall an AMS Lite reported in this load, and how far it had fed by then.
+        self._lite_fault_err: Optional[Any] = None
+        self._lite_stall_mm: Optional[float] = None
+        self._fault_said_this_load = False
         # The lane an unload left half done.
         self._reeled_home_lane: Optional[str] = None
         # The AMS's words for the fault that ended the current load, kept because
         # _ams_declared_fault consumes the sequence.
         self._declared_fault_text = None
-        # The firmware holds the follower off while drying, so the keep-alive tick stops too.
-        self._drying: bool = False
-        #: Last (dryrem, when) seen from the unit.
-        self._dryrem_seen: Optional[Tuple[int, float]] = None
-        # Chamber telemetry must be newer than this to speak for the current cycle.
-        self._dry_adopt_after: float = 0.0
-        # A freshly started dry has not reported yet and must not be released as finished.
-        self._dry_seen_live: bool = False
+        self._reset_dry_state()
         self._follow_last_e: Optional[float] = None
         self._follow_timer = None
         self._detector_timer = None
         self._uid_watch_timer = None
-        #: Whether unit_uid resolved to a chain index.
+        # Whether unit_uid resolved to a chain index.
         self._id_resolved = False
         self._announce_deferred = False
         self._announce_defer_t0: float = 0.0
         self._announce_defer_warned: bool = False
         self._follow_last_log: float = 0.0
+        self._follow_standdown_log: float = 0.0
+        self._follow_reassert_last: float = 0.0
+        # Whether the lane in a toolhead got its follower back since the last claim, when, and how
+        # often that was tried.
+        self._loaded_restore_done = False
+        self._loaded_restore_at: Optional[float] = None
+        self._loaded_restore_tries = 0
         # Off by default: get_status shows them live.
         self.follow_debug_interval = config.getfloat("follow_debug_interval", 0.0, minval=0.0)
         self._follow_last_dbg: Optional[tuple] = None
-        # Only a changed message is logged, or a stuck fault would warn on every frame.
-        self._status_err_last: Optional[str] = None
+        # Step -> the last fault logged for it (see _guarded).
+        self._faults: Dict[str, str] = {}
         # Set by AFC_BAMBU_FOLLOWER ENABLE=0 to keep the auto-arm off.
         self._follow_manual_off: bool = False
         # A run-out lane whose leftover the follower still pushes after its unload, or None.
         self._runout_drain: Optional[Any] = None
         # A run-out lane still at the toolhead whose hub reads clear.
         self._runout_cleared: Optional[Any] = None
+        # Since when that hub, or the one of a leftover being pushed out, reads clear.
+        self._runout_hub_clear_t: Optional[float] = None
+        # When each bay emptied under a printing lane, until that is confirmed as a runout, and when
+        # the inlet switch that started one cleared.
+        self._runout_pending: Dict[int, float] = {}
+        self._inlet_runout_armed: Dict[int, float] = {}
         # state:0 is the AMS's resting state after an assist, so the follower re-arms only this long
         # after real extrusion, or it would loop and nudge the motor.
         self.follow_rearm_window = config.getfloat("follow_rearm_window", 3.0, above=0.0)
@@ -1491,22 +1567,42 @@ class afcBambuAMS(afcUnit):
         self._link_loss_paused: bool = False
         self._slot_map: Dict[str, int] = {}
         self._bridge: Optional[BambuBridge] = None
+        self._tcp_said = False
+        # What the bridge was told about a lane in a toolhead, None until it was.
+        self._pathload_sent: Optional[int] = None
         self._slots: List[dict] = [{} for _ in range(self.SLOTS_PER_UNIT)]
         self._prev_present: List[bool] = [False] * self.SLOTS_PER_UNIT
-        self._auto_scanned: List[bool] = [False] * self.SLOTS_PER_UNIT
-        # Also built in _handle_disconnect.
-        self._untagged_rearmed: List[bool] = [False] * self.SLOTS_PER_UNIT
-        self._scan_defer: List[bool] = [False] * self.SLOTS_PER_UNIT
+        # Bays that read empty while a move could have been the reason: first and last such frame.
+        self._empty_in_move: Dict[int, Tuple[float, float]] = {}
+        # When each bay's spool last went in.
+        self._inserted_at: Dict[int, float] = {}
+        # Bays of an AMS Lite that hold a spool put in this session.
+        self._lite_fresh: Set[int] = set()
+        # The spool set for the next load, kept for the bay a spool went into until it is read.
+        self._staged_spool: Dict[int, Any] = {}
+        # The scan the unit runs, the bays whose scan waits for its turn and why they want it, and
+        # when each bay's last one was sent.
+        self._scan_cycle: Optional[_ScanCycle] = None
+        self._held_scans: Dict[int, str] = {}
+        self._scan_sent: Dict[int, float] = {}
+        # Bays whose new spool the bridge did not scan.
+        self._insert_skipped: Set[int] = set()
+        # The last percent of the unit's narration that was looked at.
+        self._percent_t: Optional[float] = None
         # When this slot's scan was commanded.
         self._scan_t0: List[Optional[float]] = [None] * self.SLOTS_PER_UNIT
+        # The bay's scan counter at that time, and whether it has moved without a read.
+        self._scan_seq0: Dict[int, Optional[int]] = {}
+        self._cycle_end_seen: Dict[int, bool] = {}
         # The scan ended with no tag.
         self._scan_notag: List[bool] = [False] * self.SLOTS_PER_UNIT
+        # The verdict and the tag of each bay as last logged.
+        self._trace_verdict: Dict[int, str] = {}
+        self._readout_last: Dict[Any, tuple] = {}
         # Bays whose lane AFC already owns at PREP.
         self._afc_owned: set = set()
         # The bridge polls before PREP restores the var file, so filament data waits for PREP.
         self._prep_seen: bool = False
-        # When the scan's motion began.
-        self._scan_motion_t0: List[Optional[float]] = ([None] * self.SLOTS_PER_UNIT)
         # Set once the boot presence baseline is taken, so spools in at boot don't scan.
         self._scan_primed: bool = False
         # Presence answered on this connection, and priming waiting for it.
@@ -1520,6 +1616,9 @@ class afcBambuAMS(afcUnit):
         self._restored_bays: set = set()
         # Lane records a master handed over with a claim.
         self._held_lanes: Optional[Dict[str, Dict[str, Any]]] = None
+        # The spool links those records lost, and the lanes they save as loaded.
+        self._dropped_links: Dict[str, str] = {}
+        self._toolhead_records: Optional[Set[str]] = None
         # A bridge that had not polled this unit, or a reconnect: re-check scans and presence.
         self._booted_under_us: bool = False
         self._scans_to_check: bool = False
@@ -1543,19 +1642,25 @@ class afcBambuAMS(afcUnit):
         self._lookup_refused: dict = {}
         # Bays whose measurement stamp was looked at.
         self._stamp_looked: set = set()
+        # Bays whose lookups are match-only (_note_dropped_link).
+        self._match_only_bays: Set[int] = set()
+        # (measurement counter, percent) of each bay as last seen.
+        self._meas_seen: Dict[int, Tuple[int, int]] = {}
         # Bays whose _meas_seen came from that first look, not an apply.
         self._meas_baselined: set = set()
+        # What keeps the measurements: the Spoolman delegate, or without one a stand-in that never
+        # talks to Spoolman. Made on first use (_measure).
+        self._spool_obj: Optional["BambuSpoolman"] = None
+        self._meas_obj: Optional["BambuSpoolman"] = None
         self.logo = self._make_logo(error=False)
         self.logo_error = self._make_logo(error=True)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler("klippy:disconnect", self._handle_disconnect)
-        # A buffer is optional, so the 'bambu_buffer' ADC pin is best-effort.
         self.buffer_chip_name = config.get("buffer_chip_name", _BUFFER_CHIP_NAME)
-        try:
-            _register_bambu_buffer_chip(self)
-        except Exception as e:
-            self.logger.warning(f"{self.name}: buffer pin unavailable: {e}")
+        _register_bambu_buffer_chip(self)
         self.gcode = self.printer.lookup_object('gcode')
+        # What runs each command that also takes LANE= alone (_register_lane_command).
+        self._lane_handlers: Dict[str, Callable[[Any], None]] = {}
         self._register_gcode_commands()
         # The firmware the unit reports, and its model code; read by the AMS firmware manager.
         self.fw_version: Optional[str] = None
@@ -1569,17 +1674,12 @@ class afcBambuAMS(afcUnit):
         self._pull_back_held: Optional[int] = None
 
         # Humidity and chamber temperature on the Mainsail/Fluidd card.
-        try:
-            from extras.temperature_bambu import TemperatureBambu
-            from extras.temperature_afc import register_on_heaters
-            pheaters = self.printer.load_object(config, "heaters")
-            pheaters.add_sensor_factory("temperature_bambu", TemperatureBambu)
-            # Fluidd shows humidity only for sensor types it knows.
-            register_on_heaters(pheaters)
-        except Exception as e:
-            self.logger.warning(f"AFC_BambuAMS: temperature_bambu factory not registered ({e}); "
-                                "use a [temperature_bambu <name>] section instead")
-    # Lifecycle
+        from extras.temperature_bambu import TemperatureBambu
+        from extras.temperature_afc import register_on_heaters
+        pheaters = self.printer.load_object(config, "heaters")
+        pheaters.add_sensor_factory("temperature_bambu", TemperatureBambu)
+        # Fluidd shows humidity only for sensor types it knows.
+        register_on_heaters(pheaters)
 
     def _register_gcode_commands(self) -> None:
         """
@@ -1587,129 +1687,104 @@ class afcBambuAMS(afcUnit):
         that act on a lane also take LANE= alone, see _register_lane_command) plus the printer-wide
         AFC_BAMBU_UIDS and AFC_BAMBU_FAULT_RELOAD.
         """
-        _register_lane_command(
-            self, "AFC_BAMBU_FOLLOWER", self.cmd_AFC_BAMBU_FOLLOWER,
-            desc="Engage/stop the AMS self-centering follower (mode:4) for a "
-                 "loaded lane. AFC_BAMBU_FOLLOWER LANE=<lane> [ENABLE=1]")
-        _register_lane_command(
-            self, "AFC_BAMBU_PRIME", self.cmd_AFC_BAMBU_PRIME,
-            desc="Issue a feeder-only preload (~2s, RFID reader dormant) to "
-                 "pull one bay's filament up to the hub -- the motion-only "
-                 "pull-in. AFC_BAMBU_PRIME LANE=<lane>")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_BITE", "UNIT", self.name, self.cmd_AFC_BAMBU_BITE,
-            desc="Set the extruder BITE taken at the toolhead sensor before "
-                 "the follower is armed, in mm (0 = none, advance tool_stn in "
-                 "one go). AFC_BAMBU_BITE UNIT=<unit> [MM=<mm>]")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_ARRIVAL", "UNIT", self.name, self.cmd_AFC_BAMBU_ARRIVAL,
-            desc="Set the delay between the arrival and arming the hold; the "
-                 "printer waits ~4s. Runtime only. "
-                 "AFC_BAMBU_ARRIVAL UNIT=<unit> [ASSIST=<seconds>] "
-                 "[MODE=stop|printer] [BUFFER=<0.3-1.0>]")
-        _register_lane_command(
-            self, "AFC_BAMBU_RECOVER", self.cmd_AFC_BAMBU_RECOVER,
-            desc="Recover a stuck/failed load: relink the AMS, stop motion, reel "
-                 "the lane's filament back to the bay, and reset its state. "
-                 "AFC_BAMBU_RECOVER LANE=<lane>")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_RELINK", "UNIT", self.name, self.cmd_AFC_BAMBU_RELINK,
-            desc="Force an AMS relink / error-recovery reset (deregister + "
-                 "re-register) to clear a TIMEOUT/error state without a power "
-                 "cycle. AFC_BAMBU_RELINK UNIT=<unit>")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_SAVEIDS", "UNIT", self.name,
-            self.cmd_AFC_BAMBU_SAVEIDS,
-            desc="Commit the configured unit_uids to the bridge and restart "
-                 "onto them, so a config change takes effect NOW instead of "
-                 "at the next power-up. AFC_BAMBU_SAVEIDS UNIT=<unit> "
-                 "[RESET=0] [RESTART=0]. Never during a print.")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_FLASH", "UNIT", self.name, self.cmd_AFC_BAMBU_FLASH,
-            desc="Send a .uf2 (Pico) or .bin (S3) to the bridge and have it "
-                 "write its own flash, over the link Klipper already holds -- "
-                 "no bootloader, no mount, no root. AFC_BAMBU_FLASH "
-                 "UNIT=<unit> FILE=<name.uf2|name.bin> [APPLY=0]. Never "
-                 "during a print.")
-        _register_lane_command(
-            self, "AFC_BAMBU_SCAN", self.cmd_AFC_BAMBU_SCAN,
-            desc="Trigger an RFID/tag scan on demand -- the same read the "
-                 "auto-scan runs on a fresh insert. AFC_BAMBU_SCAN LANE=<lane>, "
-                 "or UNIT=<unit> alone for every slot on the unit. Use it on "
-                 "the AMS HT, whose tag only reads when polled at 0x1800.",
-            unit_alone=True)
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_AUTOSCAN", "UNIT", self.name, self.cmd_AFC_BAMBU_AUTOSCAN,
-            desc="Turn this unit's insert-edge tag scan on/off at runtime. "
-                 "AFC_BAMBU_AUTOSCAN UNIT=<unit> ON=<0|1>")
+        _register_lane_command(self, "AFC_BAMBU_FOLLOWER", self.cmd_AFC_BAMBU_FOLLOWER,
+                               desc=self.cmd_AFC_BAMBU_FOLLOWER_help)
+        _register_lane_command(self, "AFC_BAMBU_PRIME", self.cmd_AFC_BAMBU_PRIME,
+                               desc=self.cmd_AFC_BAMBU_PRIME_help)
+        self.gcode.register_mux_command("AFC_BAMBU_BITE", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_BITE, desc=self.cmd_AFC_BAMBU_BITE_help)
+        self.gcode.register_mux_command("AFC_BAMBU_ARRIVAL", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_ARRIVAL,
+                                        desc=self.cmd_AFC_BAMBU_ARRIVAL_help)
+        _register_lane_command(self, "AFC_BAMBU_RECOVER", self.cmd_AFC_BAMBU_RECOVER,
+                               desc=self.cmd_AFC_BAMBU_RECOVER_help)
+        self.gcode.register_mux_command("AFC_BAMBU_RELINK", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_RELINK,
+                                        desc=self.cmd_AFC_BAMBU_RELINK_help)
+        self.gcode.register_mux_command("AFC_BAMBU_SAVEIDS", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_SAVEIDS,
+                                        desc=self.cmd_AFC_BAMBU_SAVEIDS_help)
+        self.gcode.register_mux_command("AFC_BAMBU_FLASH", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_FLASH,
+                                        desc=self.cmd_AFC_BAMBU_FLASH_help)
+        _register_lane_command(self, "AFC_BAMBU_SCAN", self.cmd_AFC_BAMBU_SCAN,
+                               desc=self.cmd_AFC_BAMBU_SCAN_help, unit_alone=True)
+        self.gcode.register_mux_command("AFC_BAMBU_AUTOSCAN", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_AUTOSCAN,
+                                        desc=self.cmd_AFC_BAMBU_AUTOSCAN_help)
         # Printer-wide, without UNIT.
-        try:
-            self.gcode.register_command(
-                "AFC_BAMBU_FAULT_RELOAD", self.cmd_AFC_BAMBU_FAULT_RELOAD,
-                desc="Reload whichever lane a Bambu AMS fault emptied, on any "
-                     "unit -- it finds the one holding the fault. Outside a "
-                     "print it retries the last failed load. Safe to call "
-                     "when nothing is wrong: it returns silently. "
-                     "AFC_BAMBU_FAULT_RELOAD")
-        except Exception:
-            pass
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_CLEARFAULT", "UNIT", self.name, self.cmd_AFC_BAMBU_CLEARFAULT,
-            desc="Stream the printer's 0E clear at a parked unit for ~2s, then "
-                 "report whether it actually left its fault. An ATTEMPT -- it "
-                 "fails if the jam is still there. AFC_BAMBU_CLEARFAULT UNIT=<unit>")
-        try:
-            self.gcode.register_command(
-                "BAMBU_CLEAR", self.cmd_BAMBU_CLEAR,
-                desc="Clear the fault on every Bambu unit that reports one, or "
-                     "on one unit or lane's unit: BAMBU_CLEAR [UNIT=<unit>] "
-                     "[LANE=<lane>]")
-        except Exception:
-            pass
-        _register_lane_command(
-            self, "AFC_BAMBU_REID", self.cmd_AFC_BAMBU_REID,
-            desc="Send the printer menu's 're-identify' to one bay and nothing "
-                 "else. On a boxed AMS this is the SECOND tag detection, "
-                 "without which the unit cannot measure the spool. "
-                 "AFC_BAMBU_REID LANE=<lane>")
-        _register_lane_command(
-            self, "AFC_BAMBU_CAPSCAN", self.cmd_AFC_BAMBU_CAPSCAN,
-            desc="Run the printer's capacity-measuring re-scan on a bay: the "
-                 "AMS re-reads the tag AND measures spool remain%. "
-                 "AFC_BAMBU_CAPSCAN LANE=<lane>")
-        _register_lane_command(
-            self, "AFC_BAMBU_FEED", self.cmd_AFC_BAMBU_FEED,
-            desc="Feed a bounded length from a lane's slot. "
-                 "AFC_BAMBU_FEED LANE=<lane> [MM=20] [SPEED=]")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_BUFFER_PROBE", "UNIT", self.name, self.cmd_AFC_BAMBU_BUFFER_PROBE,
-            desc="Dump the raw AMS motion reply + buffer decode state. "
-                 "AFC_BAMBU_BUFFER_PROBE UNIT=<unit>")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_VERSION", "UNIT", self.name, self.cmd_AFC_BAMBU_VERSION,
-            desc="Ask an AMS for its firmware version and board and print them. "
-                 "AFC_BAMBU_VERSION UNIT=<unit>")
+        self._register_printer_command("AFC_BAMBU_FAULT_RELOAD", self.cmd_AFC_BAMBU_FAULT_RELOAD,
+                                       desc=self.cmd_AFC_BAMBU_FAULT_RELOAD_help)
+        self.gcode.register_mux_command("AFC_BAMBU_CLEARFAULT", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_CLEARFAULT,
+                                        desc=self.cmd_AFC_BAMBU_CLEARFAULT_help)
+        self._register_printer_command("BAMBU_CLEAR", self.cmd_BAMBU_CLEAR,
+                                       desc=self.cmd_BAMBU_CLEAR_help)
+        _register_lane_command(self, "AFC_BAMBU_REID", self.cmd_AFC_BAMBU_REID,
+                               desc=self.cmd_AFC_BAMBU_REID_help)
+        _register_lane_command(self, "AFC_BAMBU_CAPSCAN", self.cmd_AFC_BAMBU_CAPSCAN,
+                               desc=self.cmd_AFC_BAMBU_CAPSCAN_help)
+        _register_lane_command(self, "AFC_BAMBU_FEED", self.cmd_AFC_BAMBU_FEED,
+                               desc=self.cmd_AFC_BAMBU_FEED_help)
+        self.gcode.register_mux_command("AFC_BAMBU_BUFFER_PROBE", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_BUFFER_PROBE,
+                                        desc=self.cmd_AFC_BAMBU_BUFFER_PROBE_help)
+        self.gcode.register_mux_command("AFC_BAMBU_VERSION", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_VERSION,
+                                        desc=self.cmd_AFC_BAMBU_VERSION_help)
         # Not a gcode_macro: Klipper upper-cases macro names, so Bambu_Heater_Start would collide.
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_HEATER_START", "UNIT", self.name, self.cmd_AFC_BAMBU_HEATER_START,
-            desc="Start AMS drying (AMS2 Pro / AMS HT). "
-                 "AFC_BAMBU_HEATER_START UNIT=<unit> [TEMP=55] [TIME=480] [ROTATE=0]")
+        self.gcode.register_mux_command("AFC_BAMBU_HEATER_START", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_HEATER_START,
+                                        desc=self.cmd_AFC_BAMBU_HEATER_START_help)
         self.gcode.register_mux_command("AFC_BAMBU_HEATER_STOP", "UNIT", self.name,
                                         self.cmd_AFC_BAMBU_HEATER_STOP,
-                                        desc="Stop AMS drying. AFC_BAMBU_HEATER_STOP UNIT=<unit>")
-        self.gcode.register_mux_command(
-            "AFC_BAMBU_SNIFF", "UNIT", self.name, self.cmd_AFC_BAMBU_SNIFF,
-            desc="Put this unit's bridge into passive listen-only mode, or back. "
-                 "AFC_BAMBU_SNIFF UNIT=<unit> ON=<0 or 1>")
+                                        desc=self.cmd_AFC_BAMBU_HEATER_STOP_help)
+        self.gcode.register_mux_command("AFC_BAMBU_SNIFF", "UNIT", self.name,
+                                        self.cmd_AFC_BAMBU_SNIFF,
+                                        desc=self.cmd_AFC_BAMBU_SNIFF_help)
         # Bus-wide UID list, read off the wire for each unit's `unit_uid`.
+        self._register_printer_command("AFC_BAMBU_UIDS", self.cmd_AFC_BAMBU_UIDS,
+                                       desc=self.cmd_AFC_BAMBU_UIDS_help)
+
+    def _register_printer_command(self, cmd: str, handler: Callable[[Any], None],
+                                  desc: str) -> None:
+        """
+        Register a command that takes no UNIT=, once for all units of the printer.
+
+        :param cmd: the command name
+        :param handler: this unit's handler for it
+        :param desc: the command's help text
+        """
         try:
-            self.gcode.register_command(
-                "AFC_BAMBU_UIDS", self.cmd_AFC_BAMBU_UIDS,
-                desc="List the AMS UIDs on the bus (chain index -> UID, with what "
-                     "each holds) so you can pin units via unit_uid. "
-                     "AFC_BAMBU_UIDS [CHAIN=<chain>]")
-        except Exception:
-            pass
+            self.gcode.register_command(cmd, handler, desc=desc)
+        except error:
+            pass                # another unit on this printer registered it
+
+    def _port_bridge(self) -> Any:
+        """
+        The bridge on this unit's port. A pool unit whose AMS was taken off has no other.
+
+        :return Any: the bridge, or None when the unit has no port
+        """
+        return self._bridge or _bridge_mod._BRIDGES.get(self.serial_port)
+
+    def _linked_bridge(self, cmd: str, gcmd: Any, board: bool = False) -> Any:
+        """
+        The bridge a command sends to. A command is refused while its link is down, since the bridge
+        drops what it is sent then.
+
+        :param cmd: The command name, for the error text
+        :param gcmd: The Klipper GCodeCommand
+        :param board: True for a command to the BridgeBox itself, which needs no AMS on this unit
+        :return Any: this unit's bridge
+        """
+        bridge = self._port_bridge() if board else self._bridge
+        if (bridge is None
+            or not bridge.is_connected()):
+            error_str = f"{cmd}: BridgeBox not connected for {self.name}"
+            raise gcmd.error(error_str)
+        return bridge
+
     def _gcmd_lane_slot(self, cmd: str, gcmd: Any, lane_name: Optional[str]) -> Tuple[Any, int]:
         """
         Resolve a lane command's LANE to this unit's lane and AMS slot.
@@ -1719,20 +1794,21 @@ class afcBambuAMS(afcUnit):
         :param lane_name: The LANE argument
         :return tuple: (lane, slot)
         """
-        lane = (getattr(self, "lanes", None) or {}).get(lane_name)
+        lane = self.lanes.get(lane_name)
         if lane is None:
             error_str = (f"{cmd}: lane '{lane_name}' not on unit {self.name} "
-                         f"(lanes: {', '.join(getattr(self, 'lanes', None) or {}) or 'none'})")
+                         f"(lanes: {', '.join(self.lanes) or 'none'})")
             raise gcmd.error(error_str)
-        if self._bridge is None:
-            error_str = f"{cmd}: bridge not connected for {self.name}"
-            raise gcmd.error(error_str)
+        self._linked_bridge(cmd, gcmd)
         slot = self._slot_of(lane)
         if slot is None:
             error_str = f"{cmd}: {lane_name} is not mapped to an AMS slot"
             raise gcmd.error(error_str)
         return lane, slot
 
+    cmd_AFC_BAMBU_PRIME_help = ("Issue a feeder-only preload (~2s, RFID reader dormant) to pull "
+                                "one bay's filament up to the hub -- the motion-only pull-in. "
+                                "AFC_BAMBU_PRIME LANE=<lane>")
     def cmd_AFC_BAMBU_PRIME(self, gcmd: Any) -> None:
         """
         Issue a feeder-only preload that pulls one bay's filament up to the hub.
@@ -1753,6 +1829,8 @@ class afcBambuAMS(afcUnit):
         gcmd.respond_info(f"AFC_BAMBU_PRIME: sent feeder-only prime (~2s, reader dormant) to "
                           f"{lane_name} (slot {slot}) on {self.name}")
 
+    cmd_AFC_BAMBU_FOLLOWER_help = ("Engage/stop the AMS self-centering follower (mode:4) for a "
+                                   "loaded lane. AFC_BAMBU_FOLLOWER LANE=<lane> [ENABLE=1]")
     def cmd_AFC_BAMBU_FOLLOWER(self, gcmd: Any) -> None:
         """
         Engage or stop the AMS self-centering follower for a loaded lane.
@@ -1782,12 +1860,15 @@ class afcBambuAMS(afcUnit):
         else:
             # Latched, or the auto-arm re-engages on the next tick.
             self._follow_manual_off = True
-            afcBambuAMS._end_runout_drain(self, "AFC_BAMBU_FOLLOWER ENABLE=0", drop=False)
+            self._end_runout_drain("AFC_BAMBU_FOLLOWER ENABLE=0", drop=False)
             self.set_feed_assist(lane, False)
             gcmd.respond_info(f"AFC_BAMBU_FOLLOWER: stopped follower for {lane_name} on "
                               f"{self.name}; LED should go solid. Stays off until "
                               f"AFC_BAMBU_FOLLOWER LANE={lane_name} ENABLE=1 or the next load.")
 
+    cmd_AFC_BAMBU_BITE_help = ("Set the extruder BITE taken at the toolhead sensor before the "
+                               "follower is armed, in mm (0 = none, advance tool_stn in one go). "
+                               "AFC_BAMBU_BITE UNIT=<unit> [MM=<mm>]")
     def cmd_AFC_BAMBU_BITE(self, gcmd: Any) -> None:
         """
         Set the extruder bite in mm taken at the toolhead sensor before the follower is armed.
@@ -1813,6 +1894,9 @@ class afcBambuAMS(afcUnit):
             f"{'OFF (single advance)' if self.tool_bite_mm <= 0 else f'{self.tool_bite_mm:.2f}mm'}"
             f"{'' if mm is None else '  (runtime only -- a restart restores the config value)'}")
 
+    cmd_AFC_BAMBU_ARRIVAL_help = ("Set the delay between the arrival and arming the hold; the "
+                                  "printer waits ~4s. Runtime only. AFC_BAMBU_ARRIVAL UNIT=<unit> "
+                                  "[ASSIST=<seconds>] [MODE=stop|printer] [BUFFER=<0.3-1.0>]")
     def cmd_AFC_BAMBU_ARRIVAL(self, gcmd: Any) -> None:
         """
         Set how the load hands off once the toolhead sensor trips.
@@ -1852,6 +1936,9 @@ class afcBambuAMS(afcUnit):
                           f"(the printer waits ~4s), handoff={self.arrival_handoff}, "
                           f"buffer={self.arrival_buffer:.2f}{note}")
 
+    cmd_AFC_BAMBU_RECOVER_help = ("Recover a stuck/failed load: relink the AMS, stop motion, reel "
+                                  "the lane's filament back to the bay, and reset its state. "
+                                  "AFC_BAMBU_RECOVER LANE=<lane>")
     def cmd_AFC_BAMBU_RECOVER(self, gcmd: Any) -> None:
         """
         Recover a stuck or failed load: stop motion, reel the lane's filament back to the bay, and
@@ -1875,6 +1962,10 @@ class afcBambuAMS(afcUnit):
                           f"feeder, the bay filament tip is jammed -- open the AMS, trim the "
                           f"tip, and reinsert.")
 
+    cmd_AFC_BAMBU_SAVEIDS_help = ("Commit the configured unit_uids to the BridgeBox and restart "
+                                  "onto them, so a config change takes effect now instead of at "
+                                  "the next power-up. AFC_BAMBU_SAVEIDS UNIT=<unit> [RESET=0] "
+                                  "[RESTART=0]. Never during a print.")
     def cmd_AFC_BAMBU_SAVEIDS(self, gcmd: Any) -> None:
         """
         Commit the configured unit_uids to the bridge and restart onto them, so a config change
@@ -1898,42 +1989,34 @@ class afcBambuAMS(afcUnit):
         do_wipe = gcmd.get_int("WIPE", 0) != 0
         # This drops the bus and restarts the host.
         _refuse_while_printing(self.printer, self.afc.reactor, gcmd, "AFC_BAMBU_SAVEIDS")
-        bridge = self._bridge
-        if bridge is None:
-            error_str = "AFC_BAMBU_SAVEIDS: bridge not connected"
-            raise gcmd.error(error_str)
-        try:
-            with bridge._lock:
-                bridge._last_idsave = None
-        except Exception:
-            pass
+        bridge = self._linked_bridge("AFC_BAMBU_SAVEIDS", gcmd, board=True)
+        with bridge._lock:
+            bridge._last_idsave = None
         if do_wipe:
             # Erase: the next power-up enrolls from announce order.
             bridge.send({"cmd": "idwipe"})
-        else:
-            self._send_bindings(bridge)
+        elif not self._send_bindings(bridge):
+            error_str = "AFC_BAMBU_SAVEIDS: no unit on this BridgeBox has a unit_uid to save"
+            raise gcmd.error(error_str)
         # reactor.pause yields, so the wait does not hold the reactor.
         reactor = self.afc.reactor
         end = reactor.monotonic() + 5.0
         got = None
         while reactor.monotonic() < end:
-            try:
-                with bridge._lock:
-                    got = bridge._last_idsave
-            except Exception:
-                got = None
+            with bridge._lock:
+                got = bridge._last_idsave
             if got is not None:
                 break
             reactor.pause(reactor.monotonic() + 0.05)
         if got is None:
-            error_str = ("AFC_BAMBU_SAVEIDS: the bridge never answered; nothing was "
-                         "changed and the Pico was NOT rebooted")
+            error_str = ("AFC_BAMBU_SAVEIDS: the BridgeBox did not answer, so it was not "
+                         "restarted. Run the command again")
             raise gcmd.error(error_str)
         state, n = got[0], got[1]
         if state == "failed":
-            error_str = ("AFC_BAMBU_SAVEIDS: the bridge could not store the "
-                         "identities; the Pico was NOT rebooted. The chain will keep "
-                         "enrolling from announce order.")
+            error_str = ("AFC_BAMBU_SAVEIDS: the BridgeBox could not store the identities, so it "
+                         "was not restarted. It keeps numbering its units in the order they "
+                         "announce themselves")
             raise gcmd.error(error_str)
         self.gcode.respond_info(
             f"AFC_BAMBU_SAVEIDS: {n} unit identities "
@@ -1943,17 +2026,13 @@ class afcBambuAMS(afcUnit):
             self.gcode.respond_info("AFC_BAMBU_SAVEIDS: RESET=0 -- they take effect at the next "
                                     "power-up.")
             return
-        try:
-            bridge.send({"cmd": "reset"})
-        except Exception as e:
-            error_str = f"AFC_BAMBU_SAVEIDS: reset failed: {e}"
-            raise gcmd.error(error_str)
+        bridge.send({"cmd": "reset"})
         if not do_restart:
-            self.gcode.respond_info("AFC_BAMBU_SAVEIDS: Pico rebooting; RESTART=0, so the bridge "
-                                    "stays offline until you restart Klipper.")
+            self.gcode.respond_info("AFC_BAMBU_SAVEIDS: the BridgeBox restarts onto the stored "
+                                    "identities and connects again by itself.")
             return
-        self.gcode.respond_info("AFC_BAMBU_SAVEIDS: Pico rebooting onto the stored identities; "
-                                "restarting Klipper onto the result.")
+        self.gcode.respond_info("AFC_BAMBU_SAVEIDS: the BridgeBox restarts onto the stored "
+                                "identities, and Klipper restarts with it.")
         self.afc.run_script("FIRMWARE_RESTART", gcmd)
 
     def _resolve_uf2(self, name: str) -> str:
@@ -1962,15 +2041,11 @@ class afcBambuAMS(afcUnit):
         directory.
 
         :param name: The FILE= value
-        :return str: Absolute path to the .uf2
+        :return str: Absolute path to the image
         """
         if os.path.isabs(name):
             return name
-        cfg_dir = ""
-        try:
-            cfg_dir = os.path.dirname(self.printer.get_start_args().get("config_file", "") or "")
-        except Exception:
-            cfg_dir = ""
+        cfg_dir = os.path.dirname(self.printer.get_start_args().get("config_file") or "")
         if not cfg_dir:
             cfg_dir = os.path.expanduser("~/printer_data/config")
         full = os.path.normpath(os.path.join(cfg_dir, name))
@@ -1979,16 +2054,13 @@ class afcBambuAMS(afcUnit):
             raise ValueError(error_str)
         return full
 
-    def _wait_fw(self, bridge: Any, want: tuple, timeout: float, skip: tuple = ()) -> tuple:
+    def _wait_fw(self, bridge: Any, timeout: float, skip: tuple = ()) -> tuple:
         """
         Wait for the bridge's next {"evt":"fw"} line.
 
         :param bridge: The bridge transport
-        :param want: States that count as success
         :param timeout: Seconds to wait
-        :param skip: Intermediate states to keep waiting through rather than return, e.g. the sha_ok
-        that precedes sig_ok when the manifest is sent as two commands, so an earlier ack is not
-        read as the answer to a later question.
+        :param skip: States to keep waiting through, such as the sha_ok that comes before sig_ok
         :return tuple: (state, detail); state is "" when nothing arrived
         """
         reactor = self.afc.reactor
@@ -1997,114 +2069,82 @@ class afcBambuAMS(afcUnit):
             with bridge._lock:
                 got = bridge._last_fw
             if (got is not None
-                and got[0]):
-                if got[0] in skip:
-                    with bridge._lock:
-                        if bridge._last_fw == got:
-                            bridge._last_fw = None
-                    reactor.pause(reactor.monotonic() + 0.02)
-                    continue
-                if got[0] in want:
-                    return got
+                and got[0]
+                and got[0] not in skip):
                 return got
             reactor.pause(reactor.monotonic() + 0.02)
         return ("", "no answer")
 
+    cmd_AFC_BAMBU_FLASH_help = ("Update the BridgeBox's own firmware over the link Klipper already "
+                                "holds, from an image and its .manifest.json. AFC_BAMBU_FLASH "
+                                "UNIT=<unit> FILE=<signed_c3.bin> [APPLY=0], or ABORT=1 to drop a "
+                                "stuck transfer. Never during a print.")
     def cmd_AFC_BAMBU_FLASH(self, gcmd: Any) -> None:
         """
-        Send a firmware image to the bridge and have it write its own flash over the existing link.
+        Update the BridgeBox's own firmware over the link it already uses.
 
-        FILE takes a .uf2 for a Pico or a .bin for an S3. ABORT=1 drops any staged transfer.
-        Refused during a print.
+        FILE is the image, with its .manifest.json beside it. APPLY=0 sends it and leaves the
+        running firmware as it is. ABORT=1 drops a transfer that is stuck. Refused during a print.
 
         Usage
         -------
-        `AFC_BAMBU_FLASH UNIT=<unit> [FILE=<file>] [APPLY=<1 or 0>] [ABORT=<0 or 1>]`
+        `AFC_BAMBU_FLASH UNIT=<unit> FILE=<file> [APPLY=<1 or 0>]`
+        `AFC_BAMBU_FLASH UNIT=<unit> ABORT=1`
 
         Example
         -------
         ```
-        AFC_BAMBU_FLASH UNIT=Bambu_AMS_1 FILE=bridge.uf2
+        AFC_BAMBU_FLASH UNIT=Bambu_AMS_1 FILE=signed_s3.bin
         ```
         """
-        name = gcmd.get("FILE", ".bridge_firmware.uf2")
-        do_apply = gcmd.get_int("APPLY", 1) != 0
-
         if gcmd.get_int("ABORT", 0):
-            bridge = self._bridge
-            if bridge is None:
-                error_str = "AFC_BAMBU_FLASH: bridge not connected"
-                raise gcmd.error(error_str)
-            bridge.send({"cmd": "fwabort"})
+            self._linked_bridge("AFC_BAMBU_FLASH", gcmd, board=True).send({"cmd": "fwabort"})
             gcmd.respond_info("AFC_BAMBU_FLASH: sent fwabort; any staged transfer is dropped")
             return
 
+        name = gcmd.get("FILE")
+        do_apply = gcmd.get_int("APPLY", 1) != 0
         # The write stops the bus for a second or two, then reboots the master.
         _refuse_while_printing(self.printer, self.afc.reactor, gcmd, "AFC_BAMBU_FLASH")
-
-        bridge = self._bridge
-        if bridge is None:
-            error_str = "AFC_BAMBU_FLASH: bridge not connected"
-            raise gcmd.error(error_str)
+        bridge = self._linked_bridge("AFC_BAMBU_FLASH", gcmd, board=True)
 
         try:
             path = self._resolve_uf2(name)
             with open(path, "rb") as fh:
-                blob = fh.read()
-            # UF2 (Pico) or app .bin (S3).
-            img, img_chip = firmware_image(blob)
+                img, img_chip = firmware_image(fh.read())
+            manifest = manifest_commands(f"{path}.manifest.json", img)
         except (OSError, ValueError) as e:
             error_str = f"AFC_BAMBU_FLASH: {e}"
             raise gcmd.error(error_str)
 
-        # RP2040 and RP2350 bridges both exist, and a wrong-chip image bricks the board.
-        bridge_chip = None
-        try:
-            bridge_chip = bridge.chip()
-        except AttributeError:
-            bridge_chip = None
-        if (img_chip
-            and bridge_chip
-            and img_chip != bridge_chip):
-            error_str = f"AFC_BAMBU_FLASH: image is for {img_chip}, the bridge is {bridge_chip}"
+        # An image for another chip bricks the board.
+        chip = bridge.chip()
+        if chip is None:
+            bridge.request_info()
+            error_str = ("AFC_BAMBU_FLASH: the BridgeBox has not said which chip it has yet; try "
+                         "again in a few seconds")
             raise gcmd.error(error_str)
-        if (img_chip
-            and not bridge_chip):
-            self.gcode.respond_info(f"AFC_BAMBU_FLASH: bridge does not report its chip (older "
-                                    f"firmware); sending a {img_chip} image unchecked")
+        if img_chip != chip:
+            error_str = (f"AFC_BAMBU_FLASH: the image is for {img_chip or 'no named chip'}, the "
+                         f"BridgeBox is {chip}")
+            raise gcmd.error(error_str)
 
         crc = zlib.crc32(img) & 0xFFFFFFFF
         self.gcode.respond_info(f"AFC_BAMBU_FLASH: {os.path.basename(path)} -> {len(img)} bytes, "
                                 f"crc 0x{crc:08X}")
 
-        # The manifest goes first so the bridge refuses fwapply for an unsigned image.
-        man = None
-        man_path = path + ".manifest.json"
-        try:
-            with open(man_path) as fh:
-                man = json.load(fh)
-        except (OSError, ValueError):
-            man = None
-        if (man
-            and man.get("format") in ("BBFW1", "BBFW2")):
-            with bridge._lock:
-                bridge._last_fw = None
-            bridge.send({"cmd": "fwsha", "hex": man["sha512"]})
-            sig_cmd = {"cmd": "fwsig", "ver": int(man["ver"]), "hex": man["sig"]}
-            if man.get("flags"):
-                sig_cmd["flags"] = int(man["flags"])
-            bridge.send(sig_cmd)
-            # Consumed here so the fwbegin wait does not read a stale sig_ok.
-            got = self._wait_fw(bridge, ("sig_ok",), 5.0, skip=("sha_ok",))
-            if got[0] != "sig_ok":
-                error_str = (f"AFC_BAMBU_FLASH: the bridge rejected the "
-                             f"manifest ({got[0] or 'silence'}: {got[1]})")
-                raise gcmd.error(error_str)
-            self.gcode.respond_info(f"AFC_BAMBU_FLASH: signed manifest v{man['ver']} accepted")
-        else:
-            self.gcode.respond_info("AFC_BAMBU_FLASH: no .manifest.json beside the image -- a "
-                                    "signed-update bridge (>= AFC-1.20) will refuse APPLY. Use "
-                                    "the published image together with its .manifest.json")
+        # The manifest goes first, so the bridge refuses fwapply for an unsigned image.
+        with bridge._lock:
+            bridge._last_fw = None
+        for cmd in manifest:
+            bridge.send(cmd)
+        # Consumed here so the fwbegin wait does not read a stale sig_ok.
+        got = self._wait_fw(bridge, 5.0, skip=("sha_ok",))
+        if got[0] != "sig_ok":
+            error_str = (f"AFC_BAMBU_FLASH: the BridgeBox rejected the "
+                         f"manifest ({got[0] or 'silence'}: {got[1]})")
+            raise gcmd.error(error_str)
+        self.gcode.respond_info(f"AFC_BAMBU_FLASH: signed manifest v{manifest[1]['ver']} accepted")
 
         # The port is exclusive until the finally: any other send would land inside the image.
         reactor = self.afc.reactor
@@ -2113,9 +2153,9 @@ class afcBambuAMS(afcUnit):
             with bridge._lock:
                 bridge._last_fw = None
             bridge.send({"cmd": "fwbegin", "len": len(img), "crc": crc})
-            got = self._wait_fw(bridge, ("ready",), 5.0)
+            got = self._wait_fw(bridge, 5.0)
             if got[0] != "ready":
-                error_str = (f"AFC_BAMBU_FLASH: the bridge would not start "
+                error_str = (f"AFC_BAMBU_FLASH: the BridgeBox would not start "
                              f"({got[0] or 'silence'}: {got[1]}); nothing was changed")
                 raise gcmd.error(error_str)
 
@@ -2126,11 +2166,11 @@ class afcBambuAMS(afcUnit):
             for i in range(0, len(img), chunk):
                 if not bridge.write_raw(img[i:i + chunk]):
                     error_str = ("AFC_BAMBU_FLASH: the link died mid-transfer; the "
-                                 "bridge discards a partial image, so nothing was changed")
+                                 "BridgeBox discards a partial image, so nothing was changed")
                     raise gcmd.error(error_str)
                 reactor.pause(reactor.monotonic() + 0.002)
 
-            got = self._wait_fw(bridge, ("crc_ok",), 30.0)
+            got = self._wait_fw(bridge, 30.0)
             if got[0] != "crc_ok":
                 error_str = (f"AFC_BAMBU_FLASH: the image did not verify "
                              f"({got[0] or 'silence'}: {got[1]}); nothing was changed")
@@ -2141,31 +2181,34 @@ class afcBambuAMS(afcUnit):
         if not do_apply:
             bridge.send({"cmd": "fwabort"})
             self.gcode.respond_info("AFC_BAMBU_FLASH: APPLY=0 -- the image transferred and "
-                                    "verified, and was then discarded. The bridge is still "
+                                    "verified, and was then discarded. The BridgeBox is still "
                                     "running what it was running.")
             return
 
         with bridge._lock:
             bridge._last_fw = None
         bridge.send({"cmd": "fwapply"})
-        got = self._wait_fw(bridge, ("applying",), 5.0)
+        got = self._wait_fw(bridge, 5.0)
         # Silence is normal after an apply, since the board reboots.
         if (got[0]
             and got[0] != "applying"):
-            error_str = (f"AFC_BAMBU_FLASH: the bridge refused the image "
+            error_str = (f"AFC_BAMBU_FLASH: the BridgeBox refused the image "
                          f"({got[0]}: {got[1]}); nothing was changed")
             raise gcmd.error(error_str)
         if not got[0]:
-            self.gcode.respond_info("AFC_BAMBU_FLASH: apply sent; the bridge stopped answering "
-                                    "without confirming. That is the NORMAL outcome -- it reboots "
-                                    "into the new image before its reply can land. NOT confirmed "
-                                    "either way here: check the firmware line once the link is "
-                                    "back (AFC_BAMBU_UIDS, or the info REPLY in the log).")
+            self.gcode.respond_info("AFC_BAMBU_FLASH: apply sent; the BridgeBox stopped "
+                                    "answering without confirming. That is the NORMAL outcome -- "
+                                    "it reboots into the new image before its reply can land. NOT "
+                                    "confirmed either way here: check the firmware line once the "
+                                    "link is back (AFC_BAMBU_UIDS, or the info REPLY in the log).")
             return
-        self.gcode.respond_info("AFC_BAMBU_FLASH: the bridge is writing its own flash and will "
-                                "reboot. The link drops for a few seconds; AFC_BAMBU_UIDS shows "
-                                "the new build once it is back.")
+        self.gcode.respond_info("AFC_BAMBU_FLASH: the BridgeBox is writing its own flash and "
+                                "will reboot. The link drops for a few seconds; AFC_BAMBU_UIDS "
+                                "shows the new build once it is back.")
 
+    cmd_AFC_BAMBU_RELINK_help = ("Force an AMS relink / error-recovery reset (deregister + "
+                                 "re-register) to clear a TIMEOUT/error state without a power "
+                                 "cycle. AFC_BAMBU_RELINK UNIT=<unit>")
     def cmd_AFC_BAMBU_RELINK(self, gcmd: Any) -> None:
         """
         Force an AMS relink and error-recovery reset to clear a timeout or error state without a
@@ -2181,19 +2224,18 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_RELINK UNIT=Bambu_AMS_1
         ```
         """
-        if self._bridge is None:
-            msg = f"AFC_BAMBU_RELINK: bridge not connected for {self.name}"
-            raise gcmd.error(msg)
+        self._linked_bridge("AFC_BAMBU_RELINK", gcmd)
         self.relink()
         gcmd.respond_info(f"AFC_BAMBU_RELINK: sent AMS relink/reset for {self.name}.")
 
+    cmd_AFC_BAMBU_FEED_help = "Feed a set length from a lane's slot. AFC_BAMBU_FEED LANE= [MM=20]"
     def cmd_AFC_BAMBU_FEED(self, gcmd: Any) -> None:
         """
-        Feed a bounded length from a lane's slot toward the toolhead.
+        Feed a set length from a lane's slot toward the toolhead, and stop it there.
 
         Usage
         -------
-        `AFC_BAMBU_FEED LANE=<lane> [MM=<mm>] [SPEED=<speed>]`
+        `AFC_BAMBU_FEED LANE=<lane> [MM=<mm>]`
 
         Example
         -------
@@ -2202,13 +2244,13 @@ class afcBambuAMS(afcUnit):
         ```
         """
         lane_name = gcmd.get("LANE")
-        mm = gcmd.get_float("MM", 20.0, above=0.0, maxval=200.0)
-        speed = gcmd.get_float("SPEED", 0.0, minval=0.0)
+        mm = gcmd.get_float("MM", 20.0, minval=1.0, maxval=200.0)
         lane, _slot = self._gcmd_lane_slot("AFC_BAMBU_FEED", gcmd, lane_name)
-        ok = self.feed(lane, mm, speed if speed > 0 else None)
-        gcmd.respond_info(f"AFC_BAMBU_FEED: {'issued' if ok else 'FAILED to issue'} {mm:.0f}mm on "
-                          f"{lane_name} ({self.name}).")
+        self.lane_move(lane, mm)
+        gcmd.respond_info(f"AFC_BAMBU_FEED: fed {lane_name} on {self.name} {mm:.0f}mm.")
 
+    cmd_AFC_BAMBU_AUTOSCAN_help = ("Turn this unit's insert-edge tag scan on/off at runtime. "
+                                   "AFC_BAMBU_AUTOSCAN UNIT=<unit> ON=<0|1>")
     def cmd_AFC_BAMBU_AUTOSCAN(self, gcmd: Any) -> None:
         """
         Turn this unit's insert-edge tag scan on or off at runtime.
@@ -2228,6 +2270,11 @@ class afcBambuAMS(afcUnit):
         gcmd.respond_info(f"AFC_BAMBU_AUTOSCAN: {self.name} insert-edge scan "
                           f"{'ON' if on else 'OFF -- the AMS is left to run its own sequence'}")
 
+    cmd_AFC_BAMBU_FAULT_RELOAD_help = ("Reload whichever lane a Bambu AMS fault emptied, on any "
+                                       "unit -- it finds the one holding the fault. Outside a "
+                                       "print it retries the last failed load. Safe to call when "
+                                       "nothing is wrong: it returns silently. "
+                                       "AFC_BAMBU_FAULT_RELOAD")
     def cmd_AFC_BAMBU_FAULT_RELOAD(self, gcmd: Any) -> None:
         """
         Reload whichever lane a Bambu AMS fault emptied, on any unit.
@@ -2254,6 +2301,8 @@ class afcBambuAMS(afcUnit):
             self.logger.warning(f"{self.name}: reload-after-fault check failed "
                                 f"({e}); resuming anyway. If the toolhead is empty, pause and "
                                 f"load the lane by hand.")
+            self.logger.debug(f"{self.name}: the reload after a fault",
+                              traceback=traceback.format_exc())
 
     def _retry_failed_load(self, gcmd: Any) -> bool:
         """
@@ -2262,16 +2311,13 @@ class afcBambuAMS(afcUnit):
         :param gcmd: The Klipper GCodeCommand (for operator-facing output)
         :return bool: True if there was a failed load to retry
         """
-        try:
-            if self.afc.function.in_print():
-                return False
-        except Exception:
+        if self.afc.function.in_print():
             return False
         for unit in self._bambu_units():
-            lane = getattr(unit, "_failed_load_lane", None)
+            lane = unit._failed_load_lane
             if lane is None:
                 continue
-            if getattr(lane, "tool_loaded", False):
+            if lane.tool_loaded:
                 unit._failed_load_lane = None
                 return True
             # Kept until a load arrives, so a retry AFC refuses can be run again.
@@ -2287,34 +2333,24 @@ class afcBambuAMS(afcUnit):
         :param gcmd: The Klipper GCodeCommand (for operator-facing output)
         :raises gcmd.error: if the reload did not take
         """
-        try:
-            if not self.afc.function.is_paused():
-                return
-        except Exception:
+        if not self.afc.function.is_paused():
             return
         # A manual resume restores the full auto_error_recovery_limit budget.
-        try:
-            units = list(self._bambu_units())
-            if not any(getattr(u, "_in_auto_recover", False) for u in units):
-                for u in units:
-                    u._auto_resume_count = 0
-        except Exception:
-            pass
+        units = self._bambu_units()
+        if not any(unit._in_auto_recover for unit in units):
+            for unit in units:
+                unit._auto_resume_count = 0
         unit, lane = self._resume_reload_target()
-        if (unit is None
-            or lane is None):
+        if lane is None:
             return
-        name = getattr(lane, "name", None)
-        if not name:
-            return
-        if getattr(lane, "tool_loaded", False):
+        if lane.tool_loaded:
             unit._resume_needs_reload = False
             return
-        gcmd.respond_info(f"{unit.name}: reloading {name} before resuming (a Bambu fault "
+        gcmd.respond_info(f"{unit.name}: reloading {lane.name} before resuming (a Bambu fault "
                           f"left the toolhead empty)...")
-        self.afc.run_script(f"CHANGE_TOOL LANE={name}", gcmd)
-        if not getattr(lane, "tool_loaded", False):
-            error_str = (f"{unit.name}: {name} did NOT reload -- the toolhead is empty, "
+        self.afc.run_script(f"CHANGE_TOOL LANE={lane.name}", gcmd)
+        if not lane.tool_loaded:
+            error_str = (f"{unit.name}: {lane.name} did NOT reload -- the toolhead is empty, "
                          f"so the print stays PAUSED. Clear the jam and resume again.")
             raise gcmd.error(error_str)
         unit._resume_needs_reload = False
@@ -2327,19 +2363,13 @@ class afcBambuAMS(afcUnit):
         :return tuple: (unit, lane) or (None, None) if no reload is pending
         """
         for unit in self._bambu_units():
-            if not getattr(unit, "_resume_needs_reload", False):
+            if not unit._resume_needs_reload:
                 continue
-            lane = getattr(unit, "_fault_lane", None)
-            if lane is not None:
-                return unit, lane
+            if unit._fault_lane is not None:
+                return unit, unit._fault_lane
             # The fault latch cleared its lane but the reload is still owed.
-            try:
-                cur = getattr(self.afc, "current", None)
-            except Exception:
-                cur = None
-            if (cur
-                and cur in unit.lanes):
-                return unit, unit.lanes[cur]
+            if self.afc.current in unit.lanes:
+                return unit, unit.lanes[self.afc.current]
         return None, None
 
     def _bambu_units(self) -> list:
@@ -2349,16 +2379,17 @@ class afcBambuAMS(afcUnit):
         :return list: the Bambu units, self first, no duplicates
         """
         units = [self]
-        try:
-            for lane in self.afc.lanes.values():
-                unit = getattr(lane, "unit_obj", None)
-                if (isinstance(unit, type(self))
-                    and unit not in units):
-                    units.append(unit)
-        except Exception:
-            pass
+        for lane in self.afc.lanes.values():
+            unit = lane.unit_obj
+            if (isinstance(unit, type(self))
+                and unit not in units):
+                units.append(unit)
         return units
 
+    cmd_AFC_BAMBU_CLEARFAULT_help = ("Stream the printer's 0E clear at a parked unit for ~2s, then "
+                                     "report whether it actually left its fault. An ATTEMPT -- it "
+                                     "fails if the jam is still there. AFC_BAMBU_CLEARFAULT "
+                                     "UNIT=<unit>")
     def cmd_AFC_BAMBU_CLEARFAULT(self, gcmd: Any) -> None:
         """
         Stream the printer's fault clear at a parked unit for about 2 seconds, then report whether
@@ -2374,11 +2405,11 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_CLEARFAULT UNIT=Bambu_AMS_1
         ```
         """
-        if self._bridge is None:
-            error_str = "AFC_BAMBU_CLEARFAULT: bridge not connected"
-            raise gcmd.error(error_str)
+        self._linked_bridge("AFC_BAMBU_CLEARFAULT", gcmd)
         self._clear_fault(gcmd, "AFC_BAMBU_CLEARFAULT")
 
+    cmd_BAMBU_CLEAR_help = ("Clear the fault on every Bambu unit that reports one, or on one unit "
+                            "or lane's unit: BAMBU_CLEAR [UNIT=<unit>] [LANE=<lane>]")
     def cmd_BAMBU_CLEAR(self, gcmd: Any) -> None:
         """
         Clear the fault on every Bambu unit that reports one, or on one unit or a lane's unit.
@@ -2398,7 +2429,7 @@ class afcBambuAMS(afcUnit):
         unit_name = gcmd.get("UNIT", None)
         if lane_name is not None:
             lane = self.afc.lanes.get(lane_name)
-            unit = getattr(lane, "unit_obj", None)
+            unit = lane.unit_obj if lane is not None else None
             if unit not in units:
                 error_str = f"BAMBU_CLEAR: {lane_name} is not a lane on a Bambu unit"
                 raise gcmd.error(error_str)
@@ -2417,8 +2448,9 @@ class afcBambuAMS(afcUnit):
                 gcmd.respond_info("BAMBU_CLEAR: no Bambu unit reports a fault.")
                 return
         for unit in units:
-            if unit._bridge is None:
-                gcmd.respond_info(f"BAMBU_CLEAR: {unit.name}: bridge not connected")
+            if (unit._bridge is None
+                or not unit._bridge.is_connected()):
+                gcmd.respond_info(f"BAMBU_CLEAR: {unit.name}: BridgeBox not connected")
                 continue
             unit._clear_fault(gcmd, "BAMBU_CLEAR")
 
@@ -2431,7 +2463,7 @@ class afcBambuAMS(afcUnit):
         """
         before = self._unit_state(self._bridge.latest_status())
         # Addressed, or the clear goes to whichever unit was last fed or selected.
-        self._bridge.send({"cmd": "clearfault", "unit": int(getattr(self, "ams_index", 0) or 0)})
+        self._bridge.send({"cmd": "clearfault", "unit": int(self.ams_index)})
         # The burst is ~2 s, plus time for the state to settle.
         self.afc.reactor.pause(self.afc.reactor.monotonic() + 2.6)
         after = self._unit_state(self._bridge.latest_status())
@@ -2446,7 +2478,7 @@ class afcBambuAMS(afcUnit):
             gcmd.respond_info(f"{command}: {self.name}: nothing to clear -- the "
                               f"unit was not in a fault state before the burst (state "
                               f"{before}) and is not now ({after}). The clear was still sent "
-                              f"to unit {getattr(self, 'ams_index', 0)}. If its LEDs are red, "
+                              f"to unit {self.ams_index}. If its LEDs are red, "
                               f"the cause is not a parked feeder: try AFC_BAMBU_RELINK "
                               f"UNIT={self.name}, which re-registers the unit without a power "
                               f"cycle.")
@@ -2454,6 +2486,8 @@ class afcBambuAMS(afcUnit):
         gcmd.respond_info(f"{command}: {self.name}: cleared (state {before} -> "
                           f"{after}); the unit accepted the operation and left its park.")
 
+    cmd_AFC_BAMBU_BUFFER_PROBE_help = ("Dump the raw AMS motion reply + buffer decode state. "
+                                       "AFC_BAMBU_BUFFER_PROBE UNIT=<unit>")
     def cmd_AFC_BAMBU_BUFFER_PROBE(self, gcmd: Any) -> None:
         """
         Dump the AMS's raw motion reply and the buffer decode's own state.
@@ -2468,17 +2502,22 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_BUFFER_PROBE UNIT=Bambu_AMS_1
         ```
         """
-        if self._bridge is None:
-            msg = f"AFC_BAMBU_BUFFER_PROBE: bridge not connected for {self.name}"
-            raise gcmd.error(msg)
-        self._bridge.send({"cmd": "reply"})
+        bridge = self._linked_bridge("AFC_BAMBU_BUFFER_PROBE", gcmd)
+        bridge.send({"cmd": "reply"})
         self.afc.reactor.pause(self.afc.reactor.monotonic() + 0.3)
-        latest = self._bridge.latest_status() or {}
-        with self._bridge._lock:
-            frame = self._bridge._last_raw_reply
+        latest = bridge.latest_status() or {}
+        with bridge._lock:
+            frame = bridge._last_raw_reply
+        ack = bridge.mcaddr_ack(self.ams_index)
+        own = self._buffer_frame(latest)
+        if own is latest:
+            own = None
         gcmd.respond_info(
             f"{self.name}: buff={latest.get('buff')} raw={latest.get('buffraw')} "
             f"replylen={latest.get('bufflen')} reads={latest.get('buffn')} "
+            # This unit's own; buff above is the last unit heard.
+            f"unit_buff={own.get('buff') if own else None} "
+            f"unit_raw={own.get('buffraw') if own else None} "
             f"fstate={latest.get('fstate')} fstate_reads={latest.get('fstaten')} "
             # Per-unit; fstate above is bus-wide, so the two can disagree.
             f"arm_acked={self._follow_arm_acked(latest)} "
@@ -2488,16 +2527,18 @@ class afcBambuAMS(afcUnit):
             f"dbg_texts={latest.get('dbgtexts')} "
             f"dbg_cut={latest.get('dbgtrunc')} "
             # Without the MC-address announce the drain polls 0x0700 and never asks an HT at 0x1800.
-            f"mcack={self._mcaddr_ack_str()} "
+            f"mcack={'none' if ack is None else f'0x{ack:04X}'} "
             # buff_pos is the live position.
             f"tube_len={self.measured_path_mm()} "
             # The unit's end-of-feed length, the second source for the bowden length.
             f"dw_len={self._dw_len_str()} "
             f"bowden={self.afc_bowden_length:.0f} "
-            f"buff_pos={self._bridge_call('last_buff_pos')} "
-            f"refill={self._bridge_call('last_buff_refill')}")
+            f"buff_pos={bridge.last_buff_pos()} "
+            f"refill={bridge.last_buff_refill()}")
         gcmd.respond_info(f"{self.name}: frame={frame or '(none)'}")
 
+    cmd_AFC_BAMBU_VERSION_help = ("Ask an AMS for its firmware version and board and print them. "
+                                  "AFC_BAMBU_VERSION UNIT=<unit>")
     def cmd_AFC_BAMBU_VERSION(self, gcmd: Any) -> None:
         """
         Ask the unit for its firmware version and board, and print them.
@@ -2512,29 +2553,26 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_VERSION UNIT=Bambu_AMS_1
         ```
         """
-        if self._bridge is None:
-            msg = f"AFC_BAMBU_VERSION: bridge not connected for {self.name}"
-            raise gcmd.error(msg)
+        bridge = self._linked_bridge("AFC_BAMBU_VERSION", gcmd)
         ams_id = mc_id_for_index(self.ams_index)
-        with self._bridge._lock:
-            self._bridge._last_raw_reply = ""
-        self._bridge.send({"cmd": "raw", "hex": version_query(ams_id), "us": 100000})
+        with bridge._lock:
+            bridge._last_raw_reply = ""
+        bridge.send({"cmd": "raw", "hex": version_query(ams_id), "us": 100000})
         reactor = self.afc.reactor
         deadline = reactor.monotonic() + 3.0
         got = None
         while (got is None
                and reactor.monotonic() < deadline):
             reactor.pause(reactor.monotonic() + 0.1)
-            with self._bridge._lock:
-                rx = self._bridge._last_raw_reply
+            with bridge._lock:
+                rx = bridge._last_raw_reply
             got = version_answer(rx, ams_id)
         if got is None:
             gcmd.respond_info(f"{self.name}: no answer to the version query (bus id "
                               f"0x{ams_id:02x})")
             return
         self.take_firmware(*got)
-        model = board_name(board_of_code(got[1])) or "unknown model"
-        gcmd.respond_info(f"{self.name}: {model} ({got[1]}) "
+        gcmd.respond_info(f"{self.name}: {model_name(*got)} ({got[1]}) "
                           f"firmware {got[0]}, bus id 0x{ams_id:02x}")
 
     def take_firmware(self, version: str, model: str) -> None:
@@ -2556,11 +2594,8 @@ class afcBambuAMS(afcUnit):
             or (self.unit_uid
                 and not self._id_resolved)):
             return
-        try:
-            bridge.send({"cmd": "capen", "unit": self.ams_index,
-                         "on": 1 if self.measure_on_insert else 0})
-        except Exception as e:
-            self.logger.debug(f"{self.name}: measure_on_insert not sent: {e!r}")
+        bridge.send({"cmd": "capen", "unit": self.ams_index,
+                     "on": 1 if self.measure_on_insert else 0})
 
     def _read_slots(self, obj: dict) -> None:
         """
@@ -2597,9 +2632,7 @@ class afcBambuAMS(afcUnit):
         :return bool: True when measure_on_insert changed
         """
         was = self.measure_on_insert
-        off = getattr(self, "_bmcu_off", None)
-        if off is None:
-            off = self._bmcu_off = set()
+        off = self._bmcu_off
         if self._is_bmcu():
             turned = [key for key in BMCU_OFF
                       if getattr(self, key, False)
@@ -2625,10 +2658,9 @@ class afcBambuAMS(afcUnit):
         :param key: the option
         :return bool: True when the config sets it
         """
-        override = getattr(getattr(self, "_master", None), "_unit_override", None)
-        if override is not None:
-            return override(self, self.ams_model, key) is not None
-        return key in getattr(self, "_options_set", ())
+        if self._master is not None:
+            return self._master._unit_override(self, self.ams_model, key) is not None
+        return key in self._options_set
 
     def _is_bmcu(self) -> bool:
         """
@@ -2637,10 +2669,10 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True for a BMCU
         """
-        version = getattr(self, "fw_version", None)
+        version = self.fw_version
         if version is None:
-            return is_bmcu_uid(getattr(self, "unit_uid", None))
-        return is_bmcu(version, getattr(self, "fw_model", None))
+            return is_bmcu_uid(self.unit_uid)
+        return is_bmcu(version, self.fw_model)
 
     @property
     def has_humidity(self) -> bool:
@@ -2665,63 +2697,91 @@ class afcBambuAMS(afcUnit):
             or not self._unit_online(bridge.latest_status())):
             return None
         for _name, unit in self.printer.lookup_objects("AFC_BambuAMS"):
-            if (getattr(unit, "_bridge", None) is bridge
-                and getattr(unit, "_drying", False)):
+            if (unit._bridge is bridge
+                and unit._drying):
                 return None
         return bridge, mc_id_for_index(self.ams_index)
 
-    def _bridge_call_arg(self, name: str, arg: Any) -> Any:
+    def _scan_blocked_by(self, lane: Any) -> Any:
         """
-        Call an optional one-argument bridge accessor, returning None if it is absent or raises; the
-        accessor may legitimately not exist while the bridge is still connecting.
+        The lane of this unit in a toolhead that keeps a tag read of this lane's bay from
+        running: the read feeds the spool into the unit's path and pulses its follower. An AMS Lite
+        reads its tags without moving anything.
 
-        :param name: accessor name
-        :param arg: its single argument
-        :return Any: its value, or None if unavailable or it raised
+        :param lane: an AFC lane of the unit
+        :return: the lane in the way, or None
         """
-        fn = getattr(self._bridge, name, None)
-        if not callable(fn):
+        if self._is_lite():
             return None
-        try:
-            return fn(arg)
-        except Exception:
+        if (lane.tool_loaded
+            or lane.status in (AFCLaneState.TOOL_LOADED,
+                               AFCLaneState.TOOL_LOADING,
+                               AFCLaneState.TOOL_UNLOADING)):
+            return lane
+        if self._is_ht():
             return None
+        return _lane_in_toolhead(self)
 
-    def _bridge_call(self, name: str) -> Any:
+    def _refuse_scan(self, cmd: str, gcmd: Any) -> None:
         """
-        Call an optional bridge accessor, tolerating an older bridge.
+        Refuse a scan or a spool measurement on a BMCU.
 
-        :param name: accessor name
-        :return Any: its value, or None if unavailable or it raised
+        :param cmd: The command name, for the error text
+        :param gcmd: The Klipper GCodeCommand
         """
-        fn = getattr(self._bridge, name, None)
-        if not callable(fn):
-            return None
-        try:
-            return fn()
-        except Exception:
-            return None
+        if self._is_bmcu():
+            error_str = (f"{cmd}: {self.name} is a BMCU, which has no tag reader. Set its spools "
+                         f"by hand.")
+            raise gcmd.error(error_str)
 
-    def _mcaddr_ack_str(self) -> str:
+    def _ask_scans(self, cmd: str, kind: str, lanes: List[Any], gcmd: Any) -> None:
         """
-        This unit's acknowledged MC address, formatted for the probe.
+        Scan the spools of lanes for a command, each as soon as the unit can take it.
 
-        :return str: "0xNNNN", "none", or "?" if the bridge is too old to say
+        :param cmd: The command name, for its texts
+        :param kind: SCAN_ASKED to read the tags, SCAN_MEASURE to measure the spools as well
+        :param lanes: Lanes of this unit
+        :param gcmd: The Klipper GCodeCommand
         """
-        getter = getattr(self._bridge, "mcaddr_ack", None)
-        if not callable(getter):
-            return "?"
-        try:
-            ack = getter(self.ams_index)
-        except Exception:
-            return "?"
-        return "none" if ack is None else f"0x{int(ack):04X}"
+        for lane in lanes:
+            loaded = self._scan_blocked_by(lane)
+            if loaded is not None:
+                error_str = (f"{cmd}: {lane.name} can't be scanned while {loaded.name} is in a "
+                             f"toolhead, because the scan feeds the spool into its path. Unload "
+                             f"{loaded.name} first.")
+                raise gcmd.error(error_str)
+        full = [lane for lane in lanes
+                if self._slots[self._slot_map[lane.name]].get("present")]
+        if not full:
+            error_str = (f"{cmd}: there is no spool in "
+                         f"{', '.join(lane.name for lane in lanes) or self.name}")
+            raise gcmd.error(error_str)
+        started, waiting = [], []
+        until = ""
+        for lane in full:
+            slot = self._slot_map[lane.name]
+            self._held_scans[slot] = kind
+            waits_for = self._start_held_scan(slot)
+            if waits_for is None:
+                started.append(lane.name)
+            else:
+                waiting.append(lane.name)
+                until = until or waits_for
+        parts = [", ".join(started)] if started else []
+        if waiting:
+            parts.append(f"{', '.join(waiting)} once {until}")
+        gcmd.respond_info(f"{cmd}: scanning {', then '.join(parts)}. Each scan takes up to a "
+                          f"minute, and the lane shows what it finds.")
 
+    cmd_AFC_BAMBU_SCAN_help = ("Trigger an RFID/tag scan on demand -- the same read the auto-scan "
+                               "runs on a fresh insert. AFC_BAMBU_SCAN LANE=<lane>, or UNIT=<unit> "
+                               "alone for every slot on the unit.")
     def cmd_AFC_BAMBU_SCAN(self, gcmd: Any) -> None:
         """
-        Trigger an RFID tag scan on demand, the same read the auto-scan runs on a fresh insert.
+        Read the tag of a spool, as an insert does, and measure the spool where that is on.
 
-        Give LANE for one slot, or UNIT alone for every slot on the unit.
+        Give LANE for one spool, or UNIT alone for every spool in the unit. A scan the unit cannot
+        run yet waits for its turn.
 
         Usage
         -------
@@ -2733,291 +2793,231 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_SCAN LANE=lane1
         ```
         """
-        if self._bridge is None:
-            msg = f"AFC_BAMBU_SCAN: bridge not connected for {self.name}"
-            raise gcmd.error(msg)
+        self._linked_bridge("AFC_BAMBU_SCAN", gcmd)
+        self._refuse_scan("AFC_BAMBU_SCAN", gcmd)
         lane_name = gcmd.get("LANE", None)
-        if lane_name is not None:
-            lane, slot = self._gcmd_lane_slot("AFC_BAMBU_SCAN", gcmd, lane_name)
-            busy = self._measure_in_flight_slot()
-            if busy is not None:
-                error_str = (f"AFC_BAMBU_SCAN: {self.name} is already measuring slot "
-                             f"{busy} (AMS bay {busy + 1}) -- one bay at a time, so this "
-                             f"would be dropped. Wait ~40s, then retry.")
-                raise gcmd.error(error_str)
-            # A manual scan always re-reads and resolves like an auto-scan.
-            if 0 <= slot < len(self._auto_scanned):
-                self._auto_scanned[slot] = False
-            # Opened once the capscan is accepted, or a refused claim leaves it armed to wipe lanes.
-            if not afcBambuAMS._start_capscan(self, slot):
-                msg = f"AFC_BAMBU_SCAN: scan command not issued for {lane_name} on {self.name}"
-                raise gcmd.error(msg)
-            self._open_scan(slot)
-            gcmd.respond_info(f"AFC_BAMBU_SCAN: scanning {lane_name} (slot {slot}) on {self.name} "
-                              f"at 0x{getattr(self, 'dry_dev_addr', 0):04X}; material lands "
-                              f"when the tag reads, remaining % when the measurement "
-                              f"finishes (~30s).")
-            return
-        nslots = min(len(self._auto_scanned), getattr(self, "unit_slots", len(self._auto_scanned)))
-        for i in range(nslots):
-            self._auto_scanned[i] = False
-            # An empty bay has nothing to answer.
-            if (self._slots[i] or {}).get("present"):
-                self._open_scan(i)
-        if not self.scan(None):
-            msg = f"AFC_BAMBU_SCAN: scan command not issued for {self.name}"
-            raise gcmd.error(msg)
-        gcmd.respond_info(f"AFC_BAMBU_SCAN: scanning {nslots} slot(s) on {self.name} at "
-                          f"0x{getattr(self, 'dry_dev_addr', 0):04X}.")
-
-    def _run_calibrate(self, lane: Any, slot: int) -> Optional[str]:
-        """
-        Run a spool measurement on one bay.
-
-        :param lane: the lane whose bay to measure
-        :param slot: that lane's 0-based AMS slot
-        :return Optional[str]: None on success, else why it did not start
-        """
-        if self._bridge is None:
-            return "the bridge is not connected"
-        if not (0 <= slot < len(self._slots)):
-            return f"slot {slot} is not on this unit"
-        if not (self._slots[slot] or {}).get("present"):
-            return f"no spool present in slot {slot} (AMS bay {slot + 1})"
-        # A measurement pulls the spool.
-        if afcBambuAMS._afc_motion_busy(self):
-            return "a lane is loading/unloading"
-        # Interrupting the unit's own pull aborts it and leaves the assist grinding.
-        try:
-            if self._bridge.cap_calibrating(int(getattr(self, "dry_dev_addr", 0))):
-                return "the unit is already measuring"
-        except Exception:
-            pass
-        if 0 <= slot < len(self._auto_scanned):
-            self._auto_scanned[slot] = False
-        # Armed, the firmware runs the load sequence and never reads the tag.
-        if not afcBambuAMS._start_capscan(self, slot, cali=True):
-            return "another spool operation owns the bus"
-        # So the auto-measure does not take a one-edged calibrate for a failed cycle.
-        self._cali_epoch = getattr(self, "_cap_pending_t0", 0.0)
-        # No _open_scan: its defaults branch would overwrite the measurement just taken.
-        return None
-
-    #: A measure holds the unit ~40 s and the unit drops a second one inside this window.
-    _MEASURE_WINDOW_S = 50.0
-
-    #: How long a bay waits for its measurement.
-    _PENDING_MAX_S = 180.0
-
-    def _cap_open_pending(self, slot: int, asked: bool = False) -> None:
-        """
-        Mark a bay as expecting a measurement.
-
-        :param slot: 0-based AMS slot index now expecting a measurement
-        :param asked: True when a command asked for this measurement (a capscan, a calibrate, a scan
-        by hand) rather than an insert edge; it decides how loudly an unanswered wait is reported on
-        expiry
-        """
-        try:
-            now = self.afc.reactor.monotonic()
-        except Exception:
-            now = 0.0
-        pend = getattr(self, "_cap_pending", None)
-        if pend is None:
-            pend = self._cap_pending = {}
-        # Pruned here: a bay that never got its answer must not claim a later measurement.
-        afcBambuAMS._cap_expire_pending(self, pend, now)
-        pend[slot] = now
-        self._cap_pending_slot: Optional[int] = slot
-        self._cap_pending_t0 = now
-        asked_set = getattr(self, "_cap_pending_asked", None)
-        if asked_set is None:
-            self._cap_pending_asked: set = set()
-            asked_set = self._cap_pending_asked
-        if asked:
-            asked_set.add(slot)
+        if lane_name is None:
+            lanes = [self.lanes[name] for name in self._slot_map]
         else:
-            asked_set.discard(slot)
-        (getattr(self, "_cap_answered", None) or set()).discard(slot)
+            lanes = [self._gcmd_lane_slot("AFC_BAMBU_SCAN", gcmd, lane_name)[0]]
+        self._ask_scans("AFC_BAMBU_SCAN", SCAN_ASKED, lanes, gcmd)
 
-    def _cap_close_pending(self, slot: Optional[int]) -> None:
+    def _awaits_percent(self, slot: int) -> bool:
         """
-        A bay's measurement arrived (or was given up on): stop expecting it.
+        Whether the unit still owes a bay the percent of the scan it runs.
 
-        :param slot: the bay to drop, or None to drop the legacy marker only
+        :param slot: 0-based AMS slot index on this unit
+        :return bool: True until the percent is in or the scan is over
         """
-        pend = getattr(self, "_cap_pending", None) or {}
-        if slot is not None:
-            pend.pop(slot, None)
-            (getattr(self, "_cap_pending_asked", None) or set()).discard(slot)
-            (getattr(self, "_cap_answered", None) or set()).discard(slot)
+        return (self._scan_in_flight(slot)
+                and self._scan_cycle.percent)
+
+    def _send_scan(self, slot: int, kind: str) -> None:
+        """
+        Send a bay's scan. An AMS HT scans a spool that was just put in by itself.
+
+        :param slot: 0-based AMS slot index on this unit
+        :param kind: why the bay is scanned, one of the SCAN_ kinds
+        """
+        self.logger.debug(f"{self.name}: scanning {self._bay_name(slot)} ({kind})")
+        if self._is_lite():
+            # Its scan moves nothing and is over at once.
+            self.scan(slot)
+            return
+        self._drop_scan_cycle()
+        now = self.reactor.monotonic()
+        self._bridge.try_claim_bus(self.name, now)
+        self._scan_sent[slot] = now
+        self._scan_cycle = _ScanCycle(slot, now, kind,
+                                      (self.measure_on_insert
+                                       or kind == SCAN_MEASURE))
+        if (self._is_ht()
+            and kind == SCAN_INSERT):
+            return
+        self._insert_skipped.discard(slot)
+        if (kind == SCAN_MEASURE
+            and not self.measure_on_insert
+            and self.ams_model != "ams2"):
+            # An AMS 2 is told with the command itself.
+            self._scan_cycle.switched_on = True
+            self._bridge.send({"cmd": "capen", "unit": self.ams_index, "on": 1})
+        if self._is_ht():
+            self.scan(slot)
+        elif (kind in (SCAN_MEASURE, SCAN_AGAIN)
+              or (kind != SCAN_ASKED
+                  and self.calibrate_on_insert)):
+            # The printer's calibrate, which measures a spool the unit knows as well.
+            self._bridge.send({"cmd": "cali", "auto": 0 if kind == SCAN_MEASURE else 1,
+                               "unit": self.ams_index, "slot": slot})
+        else:
+            self._bridge.send({"cmd": "capscan", "trig": 1, "ins": 0 if kind == SCAN_ASKED else 1,
+                               "unit": self.ams_index, "slot": slot})
+
+    def _drop_scan_cycle(self) -> None:
+        """
+        Forget the unit's scan, so that it or another unit of the chain can scan.
+        """
+        cycle, self._scan_cycle = self._scan_cycle, None
+        if cycle is None:
+            return
+        self._bridge.release_bus(self.name)
+        if cycle.switched_on:
+            self._bridge.send({"cmd": "capen", "unit": self.ams_index, "on": 0})
+
+    def _scan_over(self, cycle: _ScanCycle) -> bool:
+        """
+        Whether the unit is done with a scan and the bridge takes the next one.
+
+        :param cycle: the scan
+        :return bool: True once it does
+        """
+        now = self.reactor.monotonic()
+        if self._bridge.scan_running(now):
+            return False
+        # Without a sign of it the unit never began.
+        return (self._bridge.scan_seen_since(cycle.sent)
+                or now - cycle.sent >= self.SCAN_VERDICT_CAP)
+
+    def _end_scan_cycle(self) -> None:
+        """
+        Let the next scan go out when the unit is done with this one. A new spool that was read
+        without being measured is scanned once more.
+        """
+        cycle = self._scan_cycle
+        if cycle is None:
+            return
+        if cycle.slot in self._insert_skipped:
+            # A lane of the chain was on its way to a toolhead, or another unit was scanning.
+            self._insert_skipped.discard(cycle.slot)
+            self._drop_scan_cycle()
+            if self._is_ht():
+                # Nothing was sent, so nothing keeps the bay from being scanned.
+                del self._scan_sent[cycle.slot]
+            self._put_scan_off(cycle.slot)
+            return
+        if not self._scan_over(cycle):
+            return
+        slot = cycle.slot
+        if (slot is not None
+            and cycle.percent):
+            # What the unit said is lost with the link, and the bay's record still has it.
+            self._take_stamped_percent(slot, self._slots[slot])
+        self._drop_scan_cycle()
         if (slot is None
-            or getattr(self, "_cap_pending_slot", None) == slot):
-            # Newest still waiting, so "is a measure running" stays true.
-            if pend:
-                nxt = max(pend, key=lambda s: pend[s])
-                self._cap_pending_slot = nxt
-                self._cap_pending_t0 = pend[nxt]
-            else:
-                self._cap_pending_slot = None
+            or not cycle.percent
+            or not (cycle.kind == SCAN_MEASURE
+                    or self._tag_read(slot))):
+            # A unit measures only a spool whose tag it read.
+            return
+        name = self._bay_name(slot)
+        said = self._bridge.last_scan_end(self.dry_dev_addr)
+        rst = said["rst"] if (said is not None
+                              and said["t"] >= cycle.sent) else 0
+        if (cycle.kind in (SCAN_INSERT, SCAN_LATE)
+            and self.ams_model in _RETRY_MEASURE_MODELS
+            and rst == 0
+            and not self._drying):
+            self.logger.debug(f"{self.name}: the scan of {name} ended without a measurement, so "
+                              f"it is run once more")
+            self._held_scans[slot] = SCAN_AGAIN
+            return
+        msg = (f"{self.name}: {name} was scanned, but the unit did not measure its spool. "
+               f"AFC_BAMBU_CAPSCAN LANE={name} tries it again, which often helps with a full "
+               f"spool.")
+        if cycle.kind in (SCAN_ASKED, SCAN_MEASURE):
+            self.logger.info(msg)
+        else:
+            routine_info(self.logger, msg)
 
-    def _cap_live_pending(self) -> dict:
+    def _take_narrated_percent(self) -> None:
         """
-        The bays still expecting a measurement, pruned of the expired ones.
+        Give the bay being scanned the percent the unit said it measured. A unit that did not get
+        the chain for its scan is not measured, and the percent is another one's.
+        """
+        cycle = self._scan_cycle
+        if (cycle is None
+            or cycle.slot is None
+            or not cycle.percent
+            or self._bridge.bus_owner() != self.name):
+            return
+        said = self._bridge.last_cap_measure(self.dry_dev_addr)
+        if (said is None
+            or said["t"] <= cycle.sent
+            or said["t"] == self._percent_t):
+            return
+        self._percent_t = said["t"]
+        if (said["restored"]
+            or said["save_tray"] not in (None, cycle.slot)):
+            # The unit's own record of the spool before, or of another bay.
+            self.logger.debug(f"{self.name}: the {said['pct_raw']}% the unit said is not a "
+                              f"measurement of {self._bay_name(cycle.slot)}")
+            return
+        cycle.percent = False
+        self._adopt_measured_remain(cycle.slot, said["pct_raw"], "capscan", seq=said["t"])
 
-        :return dict: {slot: t0}, newest last
+    def _bay_name(self, slot: int) -> str:
         """
-        pend = getattr(self, "_cap_pending", None)
-        if pend is None:
-            s = getattr(self, "_cap_pending_slot", None)
-            return {} if s is None else {s: getattr(self, "_cap_pending_t0", 0.0)}
-        try:
-            now = self.afc.reactor.monotonic()
-        except Exception:
-            now = 0.0
-        afcBambuAMS._cap_expire_pending(self, pend, now)
-        if (not pend
-            and getattr(self, "_cap_pending_slot", None) is not None):
-            self._cap_pending_slot = None
-        return pend
+        What to call a bay in a message.
 
-    def _cap_expire_pending(self, pend: dict, now: float) -> None:
+        :param slot: 0-based AMS slot index on this unit
+        :return str: the name of its lane, or its number when it has none
         """
-        Drop the bays whose measurement is past _PENDING_MAX_S, saying so once.
+        lane = self._lane_for_slot(slot)
+        return lane.name if lane is not None else f"slot {slot}"
 
-        :param pend: the {slot: t0} map, pruned in place
-        :param now: reactor time
+    def _scan_waits_for(self, slot: int) -> Optional[str]:
         """
-        asked = getattr(self, "_cap_pending_asked", None) or set()
-        answered = getattr(self, "_cap_answered", None) or set()
-        for s, t in list(pend.items()):
-            if not (now and t and now - t > self._PENDING_MAX_S):
-                continue
-            del pend[s]
-            loud = s in asked
-            asked.discard(s)
-            if s in answered:
-                answered.discard(s)
-                continue
-            try:
-                lane = self._lane_for_slot(s)
-                where = (f"{lane.name} (slot {s})" if lane is not None
-                         else f"slot {s}")
-                msg = (f"{self.name}: {where} capscan ended without "
-                       f"a measurement (no reading within "
-                       f"{self._PENDING_MAX_S:.0f} s); it is no longer waiting for one")
-                if loud:
-                    self.logger.info(msg)
-                else:
-                    self.logger.debug(msg)
-            except Exception:
-                pass
+        What a bay's scan has to wait for. The bridge scans one bay of the chain at a time.
 
-    def _cap_owner_of(self, meas: dict) -> Optional[int]:
+        :param slot: 0-based AMS slot index on this unit
+        :return Optional[str]: the end of a sentence with "once", None when nothing is in its way
         """
-        Which waiting bay a narrated measurement belongs to, or None.
-
-        :param meas: the bridge's last_cap_measure record
-        :return int: the slot to adopt onto, or None to leave it alone
-        """
-        pend = self._cap_live_pending()
-        if not pend:
+        if self._afc_motion_busy():
+            return "AFC is done moving filament"
+        if self._is_lite():
             return None
-        tray = meas.get("save_tray") if isinstance(meas, dict) else None
-        if tray is not None:
-            return tray if tray in pend else None
-        if len(pend) == 1:
-            return next(iter(pend))
+        now = self.reactor.monotonic()
+        cycle = self._scan_cycle
+        if (cycle is not None
+            and cycle.slot is not None):
+            return f"the scan of {self._bay_name(cycle.slot)} is over"
+        if (cycle is not None
+            or self._bridge.bus_taken(self.name, now)):
+            return f"{self._bridge.bus_owner() or 'another unit'} is done with its scan"
+        if (slot in self._scan_sent
+            and now - self._scan_sent[slot] < self.SCAN_AGAIN_S):
+            return "a minute has passed since its last scan"
         return None
 
-    def _measure_ended_by_narration(self, t0: float) -> bool:
+    def _start_held_scan(self, slot: int) -> Optional[str]:
         """
-        Has the unit narrated the end of the measure that started at ``t0``?
+        Start the scan a bay waits for, if nothing is in its way. A new spool's scan is put off
+        while a lane is in a toolhead or a print runs.
 
-        :param t0: monotonic time the measure was started
-        :return bool: True if this unit narrated a terminal after ``t0``
+        :param slot: 0-based AMS slot index on this unit
+        :return Optional[str]: what it still waits for, as _scan_waits_for says it, or None
         """
-        if (self._bridge is None
-            or not t0):
-            return False
-        try:
-            owner = self._bridge.bus_owner()
-            if (owner is not None
-                and owner != self.name):
-                return False
-            term = self._bridge.last_terminal(getattr(self, "dry_dev_addr", 0))
-        except Exception:
-            return False
-        return term is not None and term > t0
-
-    def _measure_in_flight_slot(self) -> Optional[int]:
-        """
-        The slot this unit began measuring within the last _MEASURE_WINDOW_S, or None.
-
-        :return int: the busy slot index, or None if idle / the marker is stale
-        """
-        pend = getattr(self, "_cap_pending_slot", None)
-        if pend is None:
+        kind = self._held_scans[slot]
+        blocked = (self._scan_blocked_by(self._lane_for_slot(slot)) is not None
+                   or (kind != SCAN_ASKED
+                       and self._print_running())
+                   or (kind not in (SCAN_ASKED, SCAN_MEASURE)
+                       and self._chain_lane_in_toolhead() is not None))
+        if blocked:
+            if kind == SCAN_INSERT:
+                self._put_scan_off(slot)
+            elif kind == SCAN_AGAIN:
+                del self._held_scans[slot]
             return None
-        try:
-            now = self.afc.reactor.monotonic()
-        except Exception:
-            return None
-        t0 = getattr(self, "_cap_pending_t0", 0.0)
-        if now - t0 > self._MEASURE_WINDOW_S:
-            return None
-        if self._measure_ended_by_narration(t0):
-            return None
-        return pend
+        waits_for = self._scan_waits_for(slot)
+        if waits_for is None:
+            del self._held_scans[slot]
+            self._start_tag_scan(slot, kind)
+        return waits_for
 
-    def _start_capscan(self, slot: int, cali: bool = False, insert: bool = False) -> bool:
-        """
-        Kick the capacity choreography for one slot: one tag read, then the spool measurement, with
-        the narrated percent attributed back to this slot (remain_pct + lane grams).
-
-        :param slot: 0-based AMS slot index
-        :param cali: True to run the full screen-calibrate choreography
-        :param insert: True when triggered by a fresh physical insert
-        :return bool: True if the command was issued
-        """
-        if self._bridge is None:
-            return False
-        if self._is_lite():
-            # Alone on its bus with nothing running, a scan is a fresh tag read.
-            return self.scan(slot)
-        # One spool operation per bus: two units scanning at once can take Klipper down.
-        claim = getattr(self._bridge, "try_claim_bus", None)
-        if callable(claim):
-            try:
-                now = self.afc.reactor.monotonic()
-            except Exception:
-                now = 0.0
-            if not claim(self.name, now):
-                who = self._bridge.bus_owner()
-                # Retries come every 5 s for up to 2 minutes, so only the first defer logs at INFO.
-                retrying = getattr(self, "_scan_claim_tries", {}).get(slot, 0)
-                msg = (f"{self.name}: deferring the scan of slot "
-                       f"{slot} -- {who} has a spool operation running on this "
-                       f"bus. It will be retried; nothing is lost.")
-                if retrying:
-                    self.logger.debug(msg)
-                else:
-                    routine_info(self.logger, msg)
-                return False
-        afcBambuAMS._cap_open_pending(self, slot, asked=not insert)
-        if self._is_ht():
-            # The HT measures on every scan, so cali is ignored.
-            return self.scan(slot)
-        if cali:
-            # The printer's screen-calibrate sequence.
-            self._bridge.send({"cmd": "cali", "auto": 1 if insert else 0, "unit": self.ams_index,
-                               "slot": slot})
-            return True
-        # Only the host knows whether this is an insert or a re-read.
-        self._bridge.send({"cmd": "capscan", "trig": 1, "ins": 1 if insert else 0,
-                           "unit": self.ams_index, "slot": slot})
-        return True
-
+    cmd_AFC_BAMBU_REID_help = ("Send the printer menu's 're-identify' to one bay and nothing else. "
+                               "On a boxed AMS this is the SECOND tag detection, without which the "
+                               "unit cannot measure the spool. AFC_BAMBU_REID LANE=<lane>")
     def cmd_AFC_BAMBU_REID(self, gcmd: Any) -> None:
         """
         Send the printer's re-identify to one bay, on its own.
@@ -3040,10 +3040,13 @@ class afcBambuAMS(afcUnit):
         gcmd.respond_info(f"AFC_BAMBU_REID: sent re-identify to {self.name} bay {slot} "
                           f"({lane_name}). Watch for 'second detected' and a measurement.")
 
+    cmd_AFC_BAMBU_CAPSCAN_help = ("Run the printer's capacity-measuring re-scan on a bay: the AMS "
+                                  "re-reads the tag AND measures spool remain%. AFC_BAMBU_CAPSCAN "
+                                  "LANE=<lane>")
     def cmd_AFC_BAMBU_CAPSCAN(self, gcmd: Any) -> None:
         """
-        Run the printer's capacity-measuring re-scan on one bay, which re-reads the tag and
-        measures the spool's remaining percent.
+        Read a spool's tag again and measure how much filament the spool holds, whatever
+        measure_on_insert is set to. A scan the unit cannot run yet waits for its turn.
 
         Usage
         -------
@@ -3055,38 +3058,18 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_CAPSCAN LANE=lane1
         ```
         """
-        if self._bridge is None:
-            error_str = "AFC_BAMBU_CAPSCAN: bridge not connected"
+        self._linked_bridge("AFC_BAMBU_CAPSCAN", gcmd)
+        self._refuse_scan("AFC_BAMBU_CAPSCAN", gcmd)
+        if self._is_lite():
+            error_str = (f"AFC_BAMBU_CAPSCAN: {self.name} is an AMS Lite, which can't measure its "
+                         f"spools")
             raise gcmd.error(error_str)
-        # HT units take the same enable at unit byte 0x80 (068005008000).
-        try:
-            if self.afc.function.in_print():
-                error_str = "AFC_BAMBU_CAPSCAN: refused while printing"
-                raise gcmd.error(error_str)
-        except AttributeError:
-            pass
-        if _unit_tool_loaded(self):
-            error_str = ("AFC_BAMBU_CAPSCAN: refused -- a lane on this unit is tool-loaded "
-                         "and the probe bounces the unit's link mode")
+        if self._print_running():
+            error_str = "AFC_BAMBU_CAPSCAN: not while a print is active"
             raise gcmd.error(error_str)
-        lane_name = gcmd.get("LANE")
-        lane, slot = self._gcmd_lane_slot("AFC_BAMBU_CAPSCAN", gcmd, lane_name)
-        busy = self._measure_in_flight_slot()
-        if busy is not None:
-            error_str = (f"AFC_BAMBU_CAPSCAN: {self.name} is already measuring slot "
-                         f"{busy} (AMS bay {busy + 1}) -- one bay at a time, so this "
-                         f"would be dropped. Wait ~40s, then retry.")
-            raise gcmd.error(error_str)
-        # No card-cache clear: it misses a boxed unit's record.
-        why = afcBambuAMS._run_calibrate(self, lane, slot)
-        if why is not None:
-            error_str = f"AFC_BAMBU_CAPSCAN: not started -- {why}"
-            raise gcmd.error(error_str)
-        gcmd.respond_info(f"AFC_BAMBU_CAPSCAN: capacity re-scan armed for {lane_name} "
-                          f"(slot {slot}) on {self.name} -- the AMS pulls the spool, "
-                          f"re-reads the tag and measures remain%; check the slot's "
-                          f"remain_pct in about a minute")
-        afcBambuAMS._warn_bound_without_spoolman(self, lane)
+        lane, _slot = self._gcmd_lane_slot("AFC_BAMBU_CAPSCAN", gcmd, gcmd.get("LANE"))
+        self._ask_scans("AFC_BAMBU_CAPSCAN", SCAN_MEASURE, [lane], gcmd)
+        self._warn_bound_without_spoolman(lane)
 
     def _warn_bound_without_spoolman(self, lane: Any) -> None:
         """
@@ -3095,22 +3078,19 @@ class afcBambuAMS(afcUnit):
 
         :param lane: the lane being measured
         """
-        try:
-            sid = getattr(lane, "spool_id", None)
-            if sid in (None, "", 0):
-                return
-            if getattr(getattr(self, "afc", None), "spoolman", None) is None:
-                return
-            if self._spool is not None:
-                return
-            name = getattr(lane, "name", "?")
-            self.logger.warning(f"{self.name}: {name} is bound to Spoolman spool "
-                                f"{sid}, and with the Spoolman module ([AFC_BambuAMS_rfid]) "
-                                f"off this measurement stays on the lane and is not written "
-                                f"to that spool. AFC reloads a bound lane's weight from "
-                                f"Spoolman at restart, so {name} and spool {sid} can disagree.")
-        except Exception:
-            pass
+        sid = lane.spool_id
+        if sid in (None, "", 0):
+            return
+        if self.afc.spoolman is None:
+            return
+        if self._spool is not None:
+            return
+        name = lane.name
+        self.logger.warning(f"{self.name}: {name} is bound to Spoolman spool "
+                            f"{sid}, and with the Spoolman module ([AFC_BambuAMS_rfid]) "
+                            f"off this measurement stays on the lane and is not written "
+                            f"to that spool. AFC reloads a bound lane's weight from "
+                            f"Spoolman at restart, so {name} and spool {sid} can disagree.")
 
     def _supply_reading(self) -> Tuple[Optional[float], bool]:
         """
@@ -3118,14 +3098,11 @@ class afcBambuAMS(afcUnit):
 
         :return tuple: (volts or None, whether it is recent enough to act on)
         """
-        rec = self._chamber_record() if self._bridge is not None else None
-        if (not isinstance(rec, dict)
-            or rec.get("ad_v") is None):
+        rec = self._chamber_record()
+        if (rec is None
+            or "ad_v" not in rec):
             return None, False
-        mono = getattr(self.reactor, "monotonic", None)
-        nowm = mono() if callable(mono) else 0.0
-        fresh = (not nowm) or (nowm - rec.get("seen", 0.0) < EXT_SUPPLY_MAX_AGE)
-        return float(rec["ad_v"]), fresh
+        return rec["ad_v"], self.reactor.monotonic() - rec["seen"] < EXT_SUPPLY_MAX_AGE
 
     def _heating_now(self) -> bool:
         """
@@ -3133,15 +3110,13 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True while a cycle is running on this unit
         """
-        if getattr(self, "_drying", False):
+        if self._drying:
             return True
-        rec = self._chamber_record() if self._bridge is not None else None
-        if not isinstance(rec, dict):
-            return False
+        rec = self._chamber_record()
         # A stopping unit emits another line or two, which must not read as a running cycle.
-        return (self._record_fresh(rec)
-                and rec.get("seen", 0.0) > getattr(self, "_dry_adopt_after",
-                                                   0.0))
+        return (rec is not None
+                and self._record_fresh(rec)
+                and rec["seen"] > self._dry_adopt_after)
 
     def _bus_supply_conflict(self) -> str:
         """
@@ -3154,19 +3129,13 @@ class afcBambuAMS(afcUnit):
             or self._is_ht()):
             return ""
         for _n, u in self.printer.lookup_objects("AFC_BambuAMS"):
-            if (u is self
-                or not getattr(u, "has_heater", False)):
-                continue
             # An unclaimed pool unit owns no chamber and would read another unit's telemetry.
-            if getattr(u, "pool", False):
-                continue
-            try:
-                if (u._is_ht()
-                    or u._bridge is not self._bridge):
-                    continue
-                if not u._heating_now():
-                    continue
-            except Exception:
+            if (u is self
+                or not u.has_heater
+                or u.pool
+                or u._is_ht()
+                or u._bridge is not self._bridge
+                or not u._heating_now()):
                 continue
             volts, fresh = u._supply_reading()
             if (volts is not None
@@ -3188,12 +3157,15 @@ class afcBambuAMS(afcUnit):
                     f"through with it still running. FORCE=1 overrides.")
         return ""
 
+    cmd_AFC_BAMBU_HEATER_START_help = ("Start AMS drying (AMS2 Pro / AMS HT). "
+                                       "AFC_BAMBU_HEATER_START UNIT=<unit> [TEMP=55] [TIME=480] "
+                                       "[ROTATE=0]")
     def cmd_AFC_BAMBU_HEATER_START(self, gcmd: Any) -> None:
         """
-        Start drying on an AMS with a heater, such as the AMS2 Pro or AMS HT.
+        Start drying on an AMS with a heater, such as the AMS 2 Pro or AMS HT.
 
-        FORCE=1 starts it even when the bus supply check reports a conflict or an AMSID/ADDR
-        override does not match the unit's own addressing.
+        TIME is in minutes, up to 1440. FORCE=1 starts it even when the bus supply check reports a
+        conflict.
 
         Usage
         -------
@@ -3205,12 +3177,10 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_HEATER_START UNIT=Bambu_AMS_1 TEMP=55 TIME=480
         ```
         """
-        if self._bridge is None:
-            msg = f"AFC_BAMBU_HEATER_START: bridge not connected for {self.name}"
-            raise gcmd.error(msg)
+        bridge = self._linked_bridge("AFC_BAMBU_HEATER_START", gcmd)
         if not self.has_heater:
             gcmd.respond_info(f"AFC_BAMBU_HEATER_START: {self.name} has no drying heater "
-                              f"(heater: false). Only the AMS2 Pro can dry -- ignoring.")
+                              f"(heater: false). Only an AMS 2 Pro or an AMS HT can dry.")
             return
         # Checked before the frame goes out.
         conflict = (self._bus_supply_conflict()
@@ -3224,7 +3194,8 @@ class afcBambuAMS(afcUnit):
         # Both refusals come before anything changes, so a refused start leaves the unit as it was.
         amsid = _gcmd_int(gcmd, "AMSID", self.dry_ams_id, 0, 0xFFFF)
         addr = _gcmd_int(gcmd, "ADDR", self.dry_dev_addr, 0, 0xFFFF)
-        if ((amsid != self.dry_ams_id or addr != self.dry_dev_addr)
+        if ((amsid != self.dry_ams_id
+             or addr != self.dry_dev_addr)
             and gcmd.get_int("FORCE", 0) != 1):
             error_str = (f"AFC_BAMBU_HEATER_START: AMSID/ADDR override ({amsid}/0x{addr:04X}) "
                          f"does not match {self.name}'s own addressing "
@@ -3233,58 +3204,49 @@ class afcBambuAMS(afcUnit):
                          f"FORCE=1 for deliberate diagnostics.")
             raise gcmd.error(error_str)
         # Refused only when telemetry says the unit is absent.
-        online = getattr(self, "_unit_online", None)
-        getst = getattr(self._bridge, "latest_status", None)
-        latest = getst() if callable(getst) else None
+        latest = bridge.latest_status()
         if (latest
-            and callable(online)
-            and not online(latest)):
+            and not self._unit_online(latest)):
             error_str = (f"AFC_BAMBU_HEATER_START: {self.name} is not online -- nothing on "
                          f"the bus is answering for it, so the heater command would go "
                          f"nowhere. Check the unit is powered and chained, then retry.")
             raise gcmd.error(error_str)
         # Nothing else clears an HT's last refusal, which would then show over a dry that started.
-        try:
-            self._bridge.clear_dry_error(self.ams_index)
-        except Exception:
-            pass
+        bridge.clear_dry_error(self.ams_index)
         # Clamped to dry_max_temp (65 AMS 2 Pro, 85 AMS HT).
         temp = gcmd.get_int("TEMP", 55, minval=0)
         if temp > self.dry_max_temp:
             gcmd.respond_info(f"AFC_BAMBU_HEATER_START: TEMP {temp}C exceeds {self.name}'s drying "
                               f"max {self.dry_max_temp}C -- clamping to {self.dry_max_temp}C.")
             temp = self.dry_max_temp
-        tmin = gcmd.get_int("TIME", 480, minval=0, maxval=65535)
+        tmin = gcmd.get_int("TIME", 480, minval=1, maxval=DRY_TIME_MAX)
         rot = gcmd.get_int("ROTATE", 0, minval=0, maxval=1)
         # The unit will not turn a spool with filament in its feeder, so the flag is dropped.
         if rot:
             committed = self._committed_lanes()
             if committed:
                 rot = 0
-                names = ", ".join(getattr(ln, "name", "?") for ln in committed)
+                names = ", ".join(ln.name for ln in committed)
                 gcmd.respond_info(f"AFC_BAMBU_HEATER_START: ROTATE disabled for {self.name} -- "
                                   f"{names} still has filament in the feeder, and the unit "
                                   f"will not turn a spool that does. Unload the bays and "
                                   f"leave the spools free to spin to dry with rotation. "
                                   f"Drying without it.")
-        # Follower quiet unless a lane on this unit prints.
+        # Follower quiet unless a lane on this unit is in a toolhead.
         self._dry_host_refusal = ""
         self._drying = True
         # Telemetry from before now belongs to the old cycle.
-        self._dry_adopt_after = _mono(self)
+        self._dry_adopt_after = self.reactor.monotonic()
         self._dry_seen_live = False
         self._dryrem_at_stop = None
         if (self._following_lane is not None
             and self._tool_loaded_lane() is None):
-            try:
-                self.set_feed_assist(self._following_lane, False)
-            except Exception:
-                pass
+            self.set_feed_assist(self._following_lane, False)
             self._following_lane = None
-        self._bridge.send({"cmd": "dry", "unit": self.ams_index, "on": 1, "temp": temp,
-                           "time": tmin, "rotate": rot, "addr": addr, "amsid": amsid})
+        bridge.send({"cmd": "dry", "unit": self.ams_index, "on": 1, "temp": temp, "time": tmin,
+                     "rotate": rot, "addr": addr, "amsid": amsid})
         # The AMS does not report the duration, so time remaining exists only here.
-        self._dry_started_at = _mono(self)
+        self._dry_started_at = self.reactor.monotonic()
         self._dry_minutes = int(tmin)
         self._dry_rotate = 1 if rot else 0
         # A boxed dry deafens the bridge's receiver while heating, so the target may never arrive.
@@ -3293,6 +3255,7 @@ class afcBambuAMS(afcUnit):
                           f"{' with spool rotation' if rot else ''}"
                           f" (addr 0x{addr:04X}, id {amsid}).")
 
+    cmd_AFC_BAMBU_HEATER_STOP_help = "Stop AMS drying. AFC_BAMBU_HEATER_STOP UNIT=<unit>"
     def cmd_AFC_BAMBU_HEATER_STOP(self, gcmd: Any) -> None:
         """
         Stop drying on an AMS with a heater.
@@ -3307,35 +3270,67 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_HEATER_STOP UNIT=Bambu_AMS_1
         ```
         """
-        if self._bridge is None:
-            msg = f"AFC_BAMBU_HEATER_STOP: bridge not connected for {self.name}"
-            raise gcmd.error(msg)
         if not self.has_heater:
             gcmd.respond_info(f"AFC_BAMBU_HEATER_STOP: {self.name} has no drying heater "
                               f"(heater: false) -- nothing to stop.")
             return
+        bridge = self._bridge
+        if (bridge is None
+            or not bridge.is_connected()):
+            error_str = (f"AFC_BAMBU_HEATER_STOP: BridgeBox not connected for {self.name}, so it "
+                         f"was NOT told to stop and may still be heating. Run this again once it "
+                         f"is connected, or switch the AMS off.")
+            raise gcmd.error(error_str)
         # Same addr/amsid as the start, or an HT never hears the stop.
+        bridge.send({"cmd": "dry", "unit": self.ams_index, "on": 0, "addr": self.dry_dev_addr,
+                     "amsid": self.dry_ams_id})
         self._dry_host_refusal = ""
-        self._bridge.send({"cmd": "dry", "unit": self.ams_index, "on": 0, "addr": self.dry_dev_addr,
-                           "amsid": self.dry_ams_id})
+        self._forget_dry()
+        gcmd.respond_info(f"AFC_BAMBU_HEATER_STOP: {self.name} drying stopped.")
+
+    def _reset_dry_state(self) -> None:
+        """
+        Start with no drying cycle known, as for a unit that was just put on this bay.
+        """
+        # The firmware holds the follower off while drying, so the keep-alive tick stops too.
+        self._drying: bool = False
+        # What the host asked for; the AMS does not report it.
+        self._dry_started_at: Optional[float] = None
+        self._dry_minutes: int = 0
+        self._dry_rotate: int = 0
+        self._dry_temp: Optional[int] = None
+        # Chamber telemetry must be newer than this to speak for the current cycle.
+        self._dry_adopt_after: float = 0.0
+        # A freshly started dry has not reported yet and must not be released as finished.
+        self._dry_seen_live: bool = False
+        # Last (dryrem, when) seen from the unit, when it last ticked, and what it stood at when a
+        # cycle ended.
+        self._dryrem_seen: Optional[Tuple[int, float]] = None
+        self._dryrem_ticked_at: float = 0.0
+        self._dryrem_at_stop: Optional[int] = None
+        # Why the host refused the last start, and whether the unit's own refusal was logged.
+        self._dry_host_refusal: str = ""
+        self._dry_refusal_logged: bool = False
+
+    def _forget_dry(self) -> None:
+        """
+        Drop a drying cycle that is over, so its wind-down is not taken for a running one.
+        """
         self._drying = False
         self._dry_started_at = None
         self._dry_minutes = 0
         self._dry_rotate = 0
-        # So wind-down telemetry does not re-adopt the cycle.
-        self._dry_adopt_after = _mono(self) + DRY_STOP_GRACE
+        self._dry_adopt_after = self.reactor.monotonic() + DRY_STOP_GRACE
         self._dry_seen_live = False
         # dryrem freezes when replies stop decoding, so get_status re-arms on it only once it ticks.
         self._dryrem_at_stop = None
-        try:
-            u = afcBambuAMS._unit_entry(self, self._bridge.latest_status() or {})
-            if (u is not None
-                and u.get("dryrem") is not None):
-                self._dryrem_at_stop = int(u["dryrem"])
-        except Exception:
-            pass
-        gcmd.respond_info(f"AFC_BAMBU_HEATER_STOP: {self.name} drying stopped.")
+        entry = self._unit_entry(self._bridge.latest_status())
+        if (entry is not None
+            and entry.get("dryrem") is not None):
+            self._dryrem_at_stop = int(entry["dryrem"])
 
+    cmd_AFC_BAMBU_SNIFF_help = ("Put this unit's BridgeBox into passive listen-only mode, or back. "
+                                "AFC_BAMBU_SNIFF UNIT=<unit> ON=<0 or 1>")
     def cmd_AFC_BAMBU_SNIFF(self, gcmd: Any) -> None:
         """
         Put this unit's bridge into passive listen-only mode, or take it back out.
@@ -3350,33 +3345,29 @@ class afcBambuAMS(afcUnit):
         AFC_BAMBU_SNIFF UNIT=Bambu_AMS_1 ON=1
         ```
         """
-        if self._bridge is None:
-            msg = f"AFC_BAMBU_SNIFF: bridge not connected for {self.name}"
-            raise gcmd.error(msg)
+        bridge = self._linked_bridge("AFC_BAMBU_SNIFF", gcmd, board=True)
         on = gcmd.get_int("ON", 1, minval=0, maxval=1)
         if on:
             # A bridge that silently stops driving mid-print costs the print.
-            try:
-                printing = bool(self.afc.function.in_print())
-            except Exception:
-                printing = False
-            if printing:
+            if self.afc.function.in_print():
                 error_str = (f"AFC_BAMBU_SNIFF: refusing to sniff on {self.name} while "
                              f"a print is running -- sniff mode transmits nothing, so "
-                             f"every load and unload on this bridge would go nowhere.")
+                             f"every load and unload on this BridgeBox would go nowhere.")
                 raise gcmd.error(error_str)
-        self._bridge.send({"cmd": "sniff", "on": on})
+        bridge.send({"cmd": "sniff", "on": on})
         if on:
-            gcmd.respond_info(f"AFC_BAMBU_SNIFF: {self.name} bridge going listen-only. It "
+            gcmd.respond_info(f"AFC_BAMBU_SNIFF: {self.name}'s BridgeBox only listens now. It "
                               f"will NOT drive its AMS units until ON=0 (or a reboot). "
                               f"Captured frames go to AFC.log as SNIFF lines.")
         else:
-            gcmd.respond_info(f"AFC_BAMBU_SNIFF: {self.name} bridge back to driving the bus.")
+            gcmd.respond_info(f"AFC_BAMBU_SNIFF: {self.name}'s BridgeBox drives its units again.")
 
+    cmd_AFC_BAMBU_UIDS_help = ("List the AMS UIDs on the bus, with what each unit holds, and the "
+                               "BridgeBox's chip and firmware. AFC_BAMBU_UIDS [CHAIN=<chain>]")
     def cmd_AFC_BAMBU_UIDS(self, gcmd: Any) -> None:
         """
-        List the AMS UIDs on the bus, read straight off the wire, so units can be pinned with
-        unit_uid.
+        List the AMS UIDs on the bus, read straight off the wire, with the BridgeBox's chip and
+        firmware.
 
         Usage
         -------
@@ -3389,125 +3380,88 @@ class afcBambuAMS(afcUnit):
         ```
         """
         chain = gcmd.get("CHAIN", None)
+        unit = self
         if chain is not None:
             master = self.printer.lookup_object(f"AFC_BridgeBox {chain}", None)
-            port = getattr(master, "serial_port", None)
-            unit = next((u for _n, u in self.printer.lookup_objects("AFC_BambuAMS")
-                         if port and getattr(u, "serial_port", None) == port), None)
+            unit = next((u for _, u in self.printer.lookup_objects("AFC_BambuAMS")
+                         if (master is not None
+                             and u.serial_port == master.serial_port)), None)
             if unit is None:
                 error_str = f"AFC_BAMBU_UIDS: no BridgeBox chain named {chain}"
                 raise gcmd.error(error_str)
-            if unit is not self:
-                unit.cmd_AFC_BAMBU_UIDS(gcmd)
-                return
-        if self._bridge is None:
-            error_str = "AFC_BAMBU_UIDS: bridge not connected"
-            raise gcmd.error(error_str)
-        self._bridge.send({"cmd": "chain"})
-        try:
-            self.afc.reactor.register_callback(self._report_uids,
-                                               self.afc.reactor.monotonic() + 0.5)
-        except Exception:
-            self._report_uids(0)
+        bridge = unit._linked_bridge("AFC_BAMBU_UIDS", gcmd, board=True)
+        bridge.send({"cmd": "chain"})
+        reactor = self.afc.reactor
+        reactor.register_callback(lambda et: self._report_uids(bridge), reactor.monotonic() + 0.5)
 
-    def _report_uids(self, eventtime: float) -> None:
-        """
-        Emit the cached chain UIDs and per-index occupancy to the console.
+    #: What became of the chain's last request to measure a spool, by the bridge's number for it.
+    CAP_WHY = {0: "none since the BridgeBox started", 1: "opened",
+               2: "refused, another one was open",
+               3: "refused, the bay had one within 45s",
+               4: "refused, measuring is off for the unit",
+               5: "waits for the open one to close"}
 
-        :param eventtime: reactor time supplied by the callback; unused
+    def _report_uids(self, bridge: Any) -> None:
         """
-        uids = self._bridge.chain_uids() if self._bridge else []
+        Emit a chain's UIDs and per-index occupancy to the console, and the bridge's counters to
+        AFC.log.
+
+        :param bridge: the chain's bridge
+        """
+        htmask, fw, (locked, sent, acked) = bridge.chain_diag()
+        chip = bridge.chip()
+        board = f"BridgeBox chip {chip}, firmware {fw}" if chip else f"BridgeBox firmware {fw}"
+        uids = bridge.chain_uids()
         if not uids:
-            self.gcode.respond_info(
-                "AFC_BAMBU_UIDS: no AMS UIDs read yet -- run it again in a moment.")
+            self.gcode.respond_info(f"AFC_BAMBU_UIDS: no AMS UIDs read yet ({board}) -- run it "
+                                    f"again in a moment.")
             return
-        latest = (self._bridge.latest_status() if self._bridge else None) or {}
-        slots = latest.get("slots", []) or []
-        diag = getattr(self._bridge, "chain_diag", None) if self._bridge else None
-        htmask, fw, sel = diag() if callable(diag) else (0, "", (-1, 0, 0))
-        # None means this firmware does not report it, not that nothing measures.
-        capmask = (getattr(self._bridge, "_chain_capmask", None)
-                   if self._bridge else None)
-        lines = [f"Bambu AMS bus (firmware {fw or 'pre-0.3.0'}) -- copy each "
-                 f"UID into that unit's `unit_uid`:"]
-        for i, u in enumerate(uids):
-            occ = [f"slot{s.get('i')}={s.get('material') or 'present'}"
-                   for s in slots
-                   if s.get("unit") == i and s.get("present")]
-            hint = ("  <- " + ", ".join(occ)) if occ else "  <- (empty)"
-            ht = "  [HT-flagged]" if htmask & (1 << i) else ""
+        slots = (bridge.latest_status() or {}).get("slots") or []
+        tags = dict(enumerate(bridge._chain_tags.split(",")))
+        lines = [f"Bambu AMS bus ({board}), the UID of each unit:"]
+        for i, uid in enumerate(uids):
+            held = [f"slot{s['i']}={s.get('material') or 'present'}" for s in slots
+                    if (s["unit"] == i
+                        and s.get("present"))]
+            flag = "  [HT-flagged]" if htmask & (1 << i) else ""
             # Announce-reply tag byte, for observation only: one unit can report different values.
-            tags = (getattr(self._bridge, "_chain_tags", "") or "").split(",")
-            tg = f"  tag={tags[i]}" if i < len(tags) and tags[i] else ""
-            lines.append(f"  chain index {i}: {u or '(none)'}{ht}{tg}{hint}")
-        # capn = lifetime capacity frames.
-        cd = getattr(self._bridge, "_chain_capdiag", 0) if self._bridge else 0
-        cn = getattr(self._bridge, "_chain_capn", 0) if self._bridge else 0
-        # Which guard refused the last capacity window.
-        cw = getattr(self._bridge, "_chain_capwhy", None) if self._bridge else None
-        _CAPWHY = {0: "no measurement window requested since boot",
-                   1: "a window opened",
-                   2: "REFUSED -- another window was already live",
-                   3: "REFUSED -- this bay ran a window inside the last 45s",
-                   4: "REFUSED -- measure is off for this unit and the "
-                      "scan did not force it",
-                   5: "DEFERRED -- arrived while another window was running, "
-                      "held and run when that one closed"}
-        lines.append(f"  capacity: capn={cn} poll_ub=0x{(cd>>8)&0xFF:02X} boxed_burst={cd & 1}")
-        if cw is not None:
-            _wu = getattr(self._bridge, "_chain_capwhy_unit", None)
-            _ws = getattr(self._bridge, "_chain_capwhy_slot", None)
-            _who = (f" [unit {_wu} slot {_ws}]"
-                    if isinstance(_wu, int) and _wu < 8 else "")
-            lines.append(f"  last capacity window{_who}: {_CAPWHY.get(cw, f'unknown ({cw})')}")
-        # The id the HT acked its type-07 select at (-1 = still probing or never acked).
-        selid, selsent, selack = sel
-        if selsent:
-            lines.append(f"HT select probe: sent={selsent} acked={selack} "
-                         f"locked_id={'none yet' if selid < 0 else hex(selid)}")
-        # Without it the narration drain falls back to 0x0700, which never asks an AMS HT at 0x1800.
-        getter = getattr(self._bridge, "chain_mcaddr", None) \
-            if self._bridge else None
-        mcaddr = getter() if callable(getter) else None
-        if (isinstance(mcaddr, list)
-            and any(mcaddr)):
-            shown = ", ".join(f"{i}:0x{int(a):04X}" for i, a in enumerate(mcaddr) if a)
-            lines.append(f"Firmware MC addressing: {shown}")
-        elif mcaddr is not None:
-            lines.append("Firmware MC addressing: NONE SET -- the log drain falls back "
-                         "to 0x0700 only, so an HT at 0x1800 is never asked for narration")
-        # An HT whose flag is missing from its index gets no insert-scan.
+            tag = f"  tag={tags[i]}" if tags.get(i) else ""
+            lines.append(f"  chain index {i}: {uid or '(none)'}{flag}{tag}  <- "
+                         f"{', '.join(held) or '(empty)'}")
         lines.append("Configured units:")
-        try:
-            for _, unit in self.printer.lookup_objects("AFC_BambuAMS"):
-                if getattr(unit, "_bridge", None) is not self._bridge:
-                    continue
-                idx = getattr(unit, "ams_index", "?")
-                is_ht = bool(getattr(unit, "has_heater", False)
-                             and getattr(unit, "dry_dev_addr", 0) == 0x1800)
-                mark = ""
-                if is_ht:
-                    flagged = isinstance(idx, int) and bool(htmask & (1 << idx))
-                    mark = ("  [HT, flag OK]" if flagged
-                            else "  [HT, FLAG MISSING -- insert-scan will NOT "
-                                 "fire]")
-                # They differ only if a push was lost, which nothing else shows.
-                want = bool(getattr(unit, "measure_on_insert", False))
-                if capmask is None:
-                    meas = (f'  measure={("on" if want else "off")} (firmware pre-dates the '
-                            f'readback)')
-                elif not isinstance(idx, int):
-                    meas = f'  measure={("on" if want else "off")}'
-                else:
-                    got = bool(capmask & (1 << idx))
-                    meas = f'  measure={("on" if got else "off")}'
-                    if got != want:
-                        meas += (f'  [MISMATCH -- config says {("on" if want else "off")}; re-push '
-                                 f'with a Klipper restart]')
-                lines.append(f"  {getattr(unit, 'name', '?')} -> chain index {idx}{mark}{meas}")
-        except Exception:
-            pass
+        measuring = bridge._chain_capmask or 0
+        for _, unit in self.printer.lookup_objects("AFC_BambuAMS"):
+            # A pool unit without an AMS has no place in the chain.
+            if (unit._bridge is not bridge
+                or unit.pool):
+                continue
+            bit = 1 << unit.ams_index
+            mark = ""
+            if unit._is_ht():
+                # An HT without its flag gets no insert scan.
+                mark = ("  [HT, flag OK]" if htmask & bit
+                        else "  [HT, FLAG MISSING -- insert-scan will NOT fire]")
+            on = bool(measuring & bit)
+            line = (f"  {unit.name} -> chain index {unit.ams_index}{mark}  "
+                    f"measure={'on' if on else 'off'}")
+            # They differ only if a push was lost, which nothing else shows.
+            cycle = unit._scan_cycle
+            if (on != unit.measure_on_insert
+                and (cycle is None
+                     or not cycle.switched_on)):
+                line += (f"  [MISMATCH -- config says {'on' if unit.measure_on_insert else 'off'}; "
+                         f"re-push with a Klipper restart]")
+            # An AMS HT whose address the bridge was not given is never asked what it has to say.
+            address = bridge.mcaddr_ack(unit.ams_index)
+            line += "  address=" + ("not set" if address is None else f"0x{address:04X}")
+            lines.append(line)
         self.gcode.respond_info("\n".join(lines))
+        why = bridge._chain_capwhy
+        bay = f"unit {bridge._chain_capwhy_unit} slot {bridge._chain_capwhy_slot} " if why else ""
+        self.logger.debug(f"{self.name}: AFC_BAMBU_UIDS: last measuring window: {bay}"
+                          f"{self.CAP_WHY.get(why, 'unknown')}, {bridge._chain_capn} capacity "
+                          f"frames, diag 0x{bridge._chain_capdiag:04X}; HT select sent={sent} "
+                          f"acked={acked} id={locked}")
 
     def _recover_to_bay(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
@@ -3519,47 +3473,37 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the reel-back and LED macros run through
         """
         # So the re-arm timer doesn't fight the reel-back.
-        try:
-            self.set_feed_assist(lane, False)
-        except Exception:
-            pass
+        self.set_feed_assist(lane, False)
         try:
             # A TIMEOUT/error (state:7) blocks the reel-back.
             if self._clear_latched_error(lane, "the reel-back"):
                 self.eject_lane(lane, gcmd)
         except Exception as e:
-            self.logger.warning(f"{self.name}: recover reel-back for "
-                                f"{getattr(lane, 'name', '?')} did not complete: {e}")
+            self.logger.warning(f"{self.name}: recover reel-back for {lane.name} did not "
+                                f"complete: {e}")
+            self.logger.debug(f"{self.name}: the reel-back of {lane.name} failed",
+                              traceback=traceback.format_exc())
         # A reeled-back spool stays in the bay, so a present bay is LOADED.
-        try:
-            lane.tool_loaded = False
-            slot = self._slot_of(lane)
-            info = (self._slots[slot]
-                    if slot is not None and 0 <= slot < len(self._slots)
-                    else {})
-            if info.get("present"):
-                lane.loaded_to_hub = True
-                lane.status = AFCLaneState.LOADED
-                try:
-                    self.lane_loaded(lane, gcmd=gcmd)
-                    self.lane_illuminate_spool(lane)
-                except Exception:
-                    pass
-            else:
-                lane.loaded_to_hub = False
-                lane.status = AFCLaneState.NONE
-                try:
-                    self.lane_not_ready(lane, gcmd)
-                except Exception:
-                    pass
-            if self._is_virtual_hub(lane):
-                lane._load_state = False
-        except Exception:
-            pass
-        try:
-            self.afc.save_vars()
-        except Exception:
-            pass
+        extruder = lane.extruder_obj
+        if (extruder is not None
+            and extruder.lane_loaded == lane.name):
+            # Or AFC takes the lane for loaded, and a change to it feeds nothing.
+            lane.set_tool_unloaded(normal_toolchange=lane.name == self.afc.current, gcmd=gcmd)
+        lane.tool_loaded = False
+        slot = self._slot_of(lane)
+        if (slot is not None
+            and self._slots[slot].get("present")):
+            lane.loaded_to_hub = True
+            lane.status = AFCLaneState.LOADED
+            self.lane_loaded(lane, gcmd=gcmd)
+            self.lane_illuminate_spool(lane)
+        else:
+            lane.loaded_to_hub = False
+            lane.status = AFCLaneState.NONE
+            self.lane_not_ready(lane, gcmd)
+        if self._is_virtual_hub(lane):
+            lane._load_state = False
+        self.afc.save_vars()
 
     def _handle_disconnect(self) -> None:
         """
@@ -3567,58 +3511,8 @@ class afcBambuAMS(afcUnit):
         """
         bridge = _bridge_mod._BRIDGES.pop(self.serial_port, None)
         if bridge is not None:
-            try:
-                bridge.stop()
-            except Exception:
-                pass
+            bridge.stop()
         self._bridge = None
-        self._slots = [{} for _ in range(self.SLOTS_PER_UNIT)]
-        self._prev_present = [False] * self.SLOTS_PER_UNIT
-        self._auto_scanned = [False] * self.SLOTS_PER_UNIT
-        self._scan_notag = [False] * self.SLOTS_PER_UNIT
-        self._untagged_rearmed = [False] * self.SLOTS_PER_UNIT
-        # Inserts held back while a lane on this unit was at the toolhead.
-        self._scan_defer = [False] * self.SLOTS_PER_UNIT
-        # Set here because get_status reads them from the start.
-        self._dry_started_at = None
-        self._dry_minutes = 0
-        self._dry_rotate = 0
-        self._dry_refusal_logged = False
-        self._scan_t0 = [None] * self.SLOTS_PER_UNIT
-        self._scan_motion_t0 = [None] * self.SLOTS_PER_UNIT
-        # One lookup per insert: this runs every frame, and blocking HTTP risks "Timer too close".
-        self._spoolman_latched = set()
-        self._scan_primed = False
-        self._prime_waiting = False
-        self._stamp_looked = set()
-        # A reconnect is a fresh look at the hardware, so the boot hold re-engages.
-        sb = getattr(self, "_scanned_bays", None)
-        if isinstance(sb, set):
-            sb.clear()
-        # So a still unidentified bay gets another attempt.
-        ra = getattr(self, "_untagged_rearmed", None)
-        if ra is not None:
-            for i in range(len(ra)):
-                ra[i] = False
-        # A spool swapped while the bridge was down leaves no removal edge.
-        latch = getattr(self, "_spoolman_latched", None)
-        if isinstance(latch, set):
-            latch.clear()
-        # With the rfid module on these live on the Spoolman delegate.
-        for obj in afcBambuAMS._built_measure_objs(self):
-            for name in ("_bound_uid", "_binding_check", "_measured_remain", "_meas_seen",
-                         "_pending_summary", "_scan_seq0", "_scan_claim_tries"):
-                memo = getattr(obj, name, None)
-                if isinstance(memo, dict):
-                    memo.clear()
-            miss = getattr(obj, "_spoolman_no_match", None)
-            if isinstance(miss, set):
-                miss.clear()
-        bl = getattr(self, "_meas_baselined", None)
-        if isinstance(bl, set):
-            bl.clear()
-        afcBambuAMS._reset_connection_state(self)
-        afcBambuAMS._reset_lookup_state(self)
 
     def _reset_connection_state(self) -> None:
         """
@@ -3658,20 +3552,20 @@ class afcBambuAMS(afcUnit):
         """
         # Before the first poll every bay reads empty, and a blank record would give the lane
         # defaults over the real tag.
-        if (not getattr(self, "_presence_ok", True)
-            or afcBambuAMS._rereads_owed(self)):
-            if not getattr(self, "_prime_waiting", False):
+        if (not self._presence_ok
+            or self._rereads_owed()):
+            if not self._prime_waiting:
                 self._prime_waiting = True
                 self.logger.debug(f"{self.name}: scan priming waits until the "
-                                  f"bridge has polled this unit and re-read its bays")
+                                  f"BridgeBox has polled this unit and re-read its bays")
             return
         self._prime_waiting = False
         self._reread_wait_t0 = None
         self._scan_primed = True
         # A pool unit claimed live missed PREP's lane test.
-        claimed_live = not getattr(self, "_prep_seen", False)
+        claimed_live = not self._prep_seen
         # Checked before the passes below read those lanes.
-        if getattr(self, "_held_lanes", None):
+        if self._held_lanes:
             self._resolve_held_lanes(gcmd)
         if claimed_live:
             self._prep_claimed_lanes(gcmd)
@@ -3680,7 +3574,7 @@ class afcBambuAMS(afcUnit):
         self._reconcile_empty_bays()
         self._restore_untagged_defaults(claimed_live=claimed_live, gcmd=gcmd)
         # Once only: a reconnect must not bring back a lane the user has cleared.
-        if getattr(self, "_held_lanes", None):
+        if self._held_lanes:
             self._held_lanes = {}
 
     # (saved key, lane attribute) pairs AFC_prep copies off VarFile.unit.
@@ -3713,79 +3607,57 @@ class afcBambuAMS(afcUnit):
         :return bool: True if the record carries a spool (a Spoolman link or a material)
         """
         if saved is None:
-            persisted = getattr(self, "_persisted_lane", None)
-            saved = (persisted(getattr(lane, "name", "")) or {}
-                     if persisted is not None else {})
+            saved = self._persisted_lane(lane.name)
         if not saved:
             return False
         spool_id = saved.get("spool_id")
+        has_spool_id = spool_id not in (None, "", 0)
         # With no spool named, its temperatures and weight are the last spool's.
-        spool = (spool_id not in (None, "", 0)
-                 or saved.get("material") not in (None, ""))
+        names_spool = (has_spool_id
+                       or saved.get("material") not in (None, ""))
+        if names_spool:
+            self._restore_spool_fields(lane, saved)
+        linked = (has_spool_id
+                  and self.afc.spoolman is not None)
+        if ("need_purge" in saved
+            and not linked):
+            lane.need_purge = bool(saved["need_purge"])
+        if "runout_lane" in saved:
+            runout = saved["runout_lane"]
+            lane.runout_lane = None if runout in (None, "", "NONE") else runout
+        if isinstance(saved.get("td1_data"), dict):
+            lane.td1_data = dict(saved["td1_data"])
+        if has_spool_id:
+            lane.spool_id = spool_id
+        if linked:
+            self.afc.spool.set_spoolID(
+                lane, spool_id, save_vars=False,
+                on_done=lambda: self._link_landed(lane, spool_id, "callback"), gcmd=gcmd)
+        return names_spool
+
+    @staticmethod
+    def _restore_spool_fields(lane: Any, saved: Dict[str, Any]) -> None:
+        """
+        Give a lane the spool values of its saved record.
+
+        :param lane: The AFC lane object
+        :param saved: the lane's record
+        """
         sub = str(saved.get("sub_type") or "").strip()
-        if (spool
-            and sub
-            and not getattr(lane, "sub_type", "")):
-            try:
-                lane.sub_type = sub
-            except Exception:
-                pass
-        numeric = afcBambuAMS._CLAIM_NUMERIC_FIELDS
-        for key, attr in (afcBambuAMS._CLAIM_RESTORE_FIELDS if spool else ()):
+        if (sub
+            and not lane.sub_type):
+            lane.sub_type = sub
+        for key, attr in afcBambuAMS._CLAIM_RESTORE_FIELDS:
             val = saved.get(key)
             if val in (None, "", "NONE"):
                 continue
-            if (key in numeric
+            if (key in afcBambuAMS._CLAIM_NUMERIC_FIELDS
                 and not isinstance(val, (int, float))):
                 try:
                     val = float(val)
                 except (TypeError, ValueError):
                     continue
-            if isinstance(val, list):
-                val = list(val)
-            try:
-                setattr(lane, attr, val)
-            except Exception:
-                pass
-        afc = getattr(self, "afc", None)
-        linked = (spool_id not in (None, "", 0)
-                  and getattr(afc, "spoolman", None) is not None)
-        extras = []
-        if ("need_purge" in saved
-            and not linked):
-            extras.append(("need_purge", bool(saved.get("need_purge"))))
-        if "runout_lane" in saved:
-            runout = saved.get("runout_lane")
-            extras.append(("runout_lane", None if runout in (None, "", "NONE") else runout))
-        if isinstance(saved.get("td1_data"), dict):
-            extras.append(("td1_data", dict(saved["td1_data"])))
-        for attr, val in extras:
-            try:
-                setattr(lane, attr, val)
-            except Exception:
-                pass
-        if spool_id not in (None, "", 0):
-            try:
-                lane.spool_id = spool_id
-            except Exception:
-                return False
-            if linked:
-                try:
-                    fetch = afc.spool.set_spoolID
-                    kw: Dict[str, Any] = {"save_vars": False}
-                    try:
-                        takes_done = "on_done" in inspect.signature(fetch).parameters
-                    except (TypeError, ValueError):
-                        takes_done = False
-                    if takes_done:
-                        kw["on_done"] = lambda: afcBambuAMS._link_landed(
-                            self, lane, spool_id, "callback")
-                    fetch(lane, spool_id, gcmd=gcmd, **kw)
-                except Exception as e:
-                    self.logger.debug(f"{self.name}: could not re-fetch spool "
-                                      f"{spool_id} for {getattr(lane, 'name', lane)}: {e}")
-            return True
-        return saved.get("material") not in (None, "")
+            setattr(lane, attr, list(val) if isinstance(val, list) else val)
 
     def _apply_held_lanes(self, gcmd: AFCGcmd) -> None:
         """
@@ -3794,22 +3666,23 @@ class afcBambuAMS(afcUnit):
 
         :param gcmd: command context a lane re-synced to its extruder runs through
         """
-        held = getattr(self, "_held_lanes", None)
+        held = self._held_lanes
         self._dropped_links = {}
         # Lanes this claim's records save as loaded.
         self._toolhead_records = (
             None if held is None
             else {n for n, r in held.items() if (r or {}).get("tool_loaded")})
         for name, rec in (held or {}).items():
-            lane = (getattr(self, "lanes", None) or {}).get(name)
+            lane = self.lanes.get(name)
             if (lane is None
                 or not rec):
                 continue
             try:
-                afcBambuAMS._restore_claimed_lane_vars(self, lane, rec, gcmd=gcmd)
-            except Exception as e:
-                self.logger.debug(f"{self.name}: claim restore {name}: {e}")
-        afcBambuAMS._restore_toolhead_lane(self, gcmd)
+                self._restore_claimed_lane_vars(lane, rec, gcmd=gcmd)
+            except Exception:
+                self.logger.debug(f"{self.name}: could not restore {name}'s saved record",
+                                  traceback=traceback.format_exc())
+        self._restore_toolhead_lane(gcmd)
 
     def _toolhead_record_is_mine(self, lane_name: str) -> bool:
         """
@@ -3818,12 +3691,11 @@ class afcBambuAMS(afcUnit):
         :param lane_name: a lane of this unit
         :return bool: True when the record may be restored onto the lane
         """
-        moved = getattr(getattr(self, "_master", None), "loaded_lane_moved", None)
-        if (callable(moved)
-            and moved(lane_name)):
+        if (self._master is not None
+            and self._master.loaded_lane_moved(lane_name)):
             return False
-        mine = getattr(self, "_toolhead_records", None)
-        return mine is None or lane_name in mine
+        return (self._toolhead_records is None
+                or lane_name in self._toolhead_records)
 
     def _not_mine_text(self, ext_name: str, lane_name: str) -> str:
         """
@@ -3834,25 +3706,14 @@ class afcBambuAMS(afcUnit):
         :param lane_name: the lane, one of this unit's
         :return str: the warning
         """
-        uid = getattr(self, "unit_uid", None)
-        master = getattr(self, "_master", None)
-        rec = (getattr(self, "_held_lanes", None) or {}).get(lane_name)
-        other = None
-        owner_of = getattr(master, "bay_records_uid", None)
-        if callable(owner_of):
-            try:
-                other = owner_of(self.name)
-            except Exception:
-                other = None
-        hint = "UNSET_LANE_LOADED"
-        hint_of = getattr(master, "_unset_hint", None)
-        if callable(hint_of):
-            try:
-                hint = hint_of([lane_name]) or hint
-            except Exception:
-                pass
+        uid = self.unit_uid
+        master = self._master
+        rec = (self._held_lanes or {}).get(lane_name)
+        other = master.bay_records_uid(self.name) if master is not None else None
+        hint = master._unset_hint([lane_name]) if master is not None else "UNSET_LANE_LOADED"
         if (rec
-            or (other and str(other).strip().upper() != str(uid or "").strip().upper())):
+            or (other
+                and str(other).strip().upper() != str(uid or "").strip().upper())):
             why = (f"{lane_name} was not saved loaded under this unit "
                    f"({uid}), so the filament in {ext_name} is not from this unit and")
         else:
@@ -3870,38 +3731,30 @@ class afcBambuAMS(afcUnit):
 
         :param gcmd: command context the re-sync to the extruder runs through
         """
-        afc = getattr(self, "afc", None)
-        try:
-            current = afc.function.get_current_lane()
-        except Exception:
-            current = None
-        lanes = getattr(self, "lanes", None) or {}
-        for ext_name, ext in (getattr(afc, "tools", None) or {}).items():
-            name = getattr(ext, "lane_loaded", None)
-            lane = lanes.get(name) if name else None
+        current = self.afc.function.get_current_lane()
+        for ext_name, ext in self.afc.tools.items():
+            lane = self.lanes.get(ext.lane_loaded)
             if lane is None:
                 continue
-            if not afcBambuAMS._toolhead_record_is_mine(self, name):
-                moved = getattr(getattr(self, "_master", None), "loaded_lane_moved", None)
-                if not (callable(moved) and moved(name)):
-                    self.logger.warning(afcBambuAMS._not_mine_text(self, ext_name, name))
+            if not self._toolhead_record_is_mine(lane.name):
+                if not self._lane_was_moved(lane.name):
+                    self.logger.warning(self._not_mine_text(ext_name, lane.name))
                 continue
             lane.tool_loaded = True
-            if name == current:
-                try:
-                    lane.sync_to_extruder(gcmd=gcmd)
-                except Exception:
-                    pass
-            try:
-                self._prep_tooled_lane(lane, current, gcmd)
-            except Exception as e:
-                self.logger.debug(f"{self.name}: claim tooled {name}: {e}")
-            params = getattr(getattr(afc, "spool", None), "set_snapmaker_filament_params", None)
-            if callable(params):
-                try:
-                    params(lane)
-                except Exception as e:
-                    self.logger.debug(f"{self.name}: print task config for {name}: {e}")
+            if lane.name == current:
+                lane.sync_to_extruder(gcmd=gcmd)
+            self._prep_tooled_lane(lane, current, gcmd)
+            self.afc.spool.set_snapmaker_filament_params(lane)
+
+    def _lane_was_moved(self, name: str) -> bool:
+        """
+        Whether AFC's loaded-lane record for a lane belongs to the unit that held the lane before.
+
+        :param name: the lane's name
+        :return bool: True while the record is the other unit's
+        """
+        return (self._master is not None
+                and self._master.loaded_lane_moved(name))
 
     def _prep_tooled_lane(self, lane: Any, current: Optional[str], gcmd: AFCGcmd) -> None:
         """
@@ -3923,30 +3776,29 @@ class afcBambuAMS(afcUnit):
     def _lane_on_defaults(self, lane: Any) -> bool:
         """
         Whether a lane carries only AFC's defaults: no Spoolman link and no variant, AFC's default
-        material, its default colour or none, and what apply_filament_defaults leaves besides: no
+        material, its default color or none, and what apply_filament_defaults leaves besides: no
         extruder temperature, the 1000 g it seeds or no weight, and the bed temperature it derives
         from the material or none.
 
         :param lane: the lane
         :return bool: True when nothing on the lane is more than the defaults
         """
-        afc = getattr(self, "afc", None)
-        dmat = str(getattr(afc, "default_material_type", "") or "").strip()
+        afc = self.afc
+        dmat = str(afc.default_material_type or "").strip()
         if (not dmat
-            or getattr(lane, "spool_id", None) not in (None, "", 0)
-            or str(getattr(lane, "sub_type", "") or "").strip()):
+            or lane.spool_id not in (None, "", 0)
+            or str(lane.sub_type or "").strip()):
             return False
-        material = str(getattr(lane, "material", "") or "").strip()
+        material = str(lane.material or "").strip()
         if material.lower() != dmat.lower():
             return False
-        if _colour_key(getattr(lane, "color", "")) not in (
-            "", _colour_key(getattr(afc, "default_color", ""))):
+        if _color_key(lane.color) not in ("", _color_key(getattr(afc, "default_color", ""))):
             return False
-        if getattr(lane, "extruder_temp", None) not in (None, ""):
+        if lane.extruder_temp not in (None, ""):
             return False
         try:
-            weight = float(getattr(lane, "weight", 0) or 0)
-            bed = getattr(lane, "bed_temp", None)
+            weight = float(lane.weight or 0)
+            bed = lane.bed_temp
             bed = None if bed in (None, "") else float(bed)
         except (TypeError, ValueError):
             return False
@@ -3955,7 +3807,8 @@ class afcBambuAMS(afcUnit):
             return False
         derived = {bed_temp_for_material(material), default_bed_temp_for_material(material)}
         return (bed is None
-                or any(d is not None and abs(bed - float(d)) < 0.05
+                or any((d is not None
+                        and abs(bed - float(d)) < 0.05)
                        for d in derived))
 
     @staticmethod
@@ -3973,13 +3826,13 @@ class afcBambuAMS(afcUnit):
             or str(tag).lower() == "unknown"):
             return False
         material, sub = _split_bambu_material(tag)
-        lane_sub = str(getattr(lane, "sub_type", "") or "").strip().lower()
+        lane_sub = str(lane.sub_type or "").strip().lower()
         if (lane_sub
             and sub
             and sub.strip().lower() != lane_sub):
             return True
-        lc = _colour_key(getattr(lane, "color", ""))
-        rc = _colour_key(info.get("color"))
+        lc = _color_key(lane.color)
+        rc = _color_key(info.get("color"))
         if (lc
             and rc
             and lc != rc):
@@ -3994,9 +3847,9 @@ class afcBambuAMS(afcUnit):
             and lane_sub
             and not info.get("color_black")):
             return True
-        if not _materials_differ(getattr(lane, "material", ""), material):
+        if not _materials_differ(lane.material, material):
             return False
-        return not _lane_colour_is_records(lane, info)
+        return not _lane_color_is_records(lane, info)
 
     def _held_verdict(self, lane: Any, info: dict) -> str:
         """
@@ -4006,15 +3859,15 @@ class afcBambuAMS(afcUnit):
         :param info: the bay's normalized record, tagged
         :return str: "keep", "other" (another spool's tag) or "defaults"
         """
-        if getattr(lane, "spool_id", None) not in (None, "", 0):
+        if lane.spool_id not in (None, "", 0):
             return "keep"
-        if afcBambuAMS._lane_on_defaults(self, lane):
+        if self._lane_on_defaults(lane):
             return "defaults"
         return "other" if afcBambuAMS._other_spool(lane, info) else "keep"
 
     def _take_tag_identity(self, lane: Any, info: dict) -> bool:
         """
-        Give a lane that keeps its restored record the material and colour of the tag of the same
+        Give a lane that keeps its restored record the material and color of the tag of the same
         spool.
 
         :param lane: the lane mapped to the bay
@@ -4024,43 +3877,36 @@ class afcBambuAMS(afcUnit):
         changed = False
         material, _sub = _split_bambu_material(info.get("material") or "")
         if (material
-            and getattr(lane, "material", "") != material):
-            had = bool(getattr(lane, "material", ""))
-            density = getattr(lane, "filament_density", None)
+            and lane.material != material):
+            had = bool(lane.material)
+            density = lane.filament_density
             lane.material = material
             if (had
                 and density is not None):
                 lane.filament_density = density
             changed = True
         color = info.get("color")
-        if color:
-            color = color if color.startswith("#") else "#" + color
-            if _colour_key(getattr(lane, "color", "")) != _colour_key(color):
-                lane.color = color
-                changed = True
+        if (color
+            and _color_key(lane.color) != color):
+            lane.color = f"#{color}"
+            changed = True
         if changed:
-            try:
-                lane.send_lane_data()
-            except Exception:
-                pass
+            lane.send_lane_data()
         return changed
 
     def _keep_held_record(self, lane: Any, info: dict) -> None:
         """
-        Keep a record the bay's tag shows is its spool's: the tag's material and colour go on the
+        Keep a record the bay's tag shows is its spool's: the tag's material and color go on the
         lane (_take_tag_identity), and the bay is held like any lane AFC restored (_afc_owned).
 
         :param lane: the lane mapped to the bay
         :param info: the bay's normalized record, tagged
         """
         slot = info.get("index")
-        if afcBambuAMS._take_tag_identity(self, lane, info):
-            self._save_lane_vars()
-        owned = getattr(self, "_afc_owned", None)
-        if owned is None:
-            owned = self._afc_owned = set()
-        owned.add(slot)
-        afcBambuAMS._check_kept_link(self, lane, info)
+        if self._take_tag_identity(lane, info):
+            self.afc.save_vars()
+        self._afc_owned.add(slot)
+        self._check_kept_link(lane, info)
 
     def _drop_held_record(self, lane: Any, info: dict, defaults: bool = False,
                           why: Optional[str] = None) -> None:
@@ -4073,35 +3919,31 @@ class afcBambuAMS(afcUnit):
         :param info: the bay's normalized record, tagged
         :param defaults: the record is only AFC's defaults
         :param why: how the tag was found to be another spool's, for the line; None when its
-        material, variant or colour says so
+        material, variant or color says so
         """
         slot = info.get("index")
         bay = f"bay {slot + 1}" if isinstance(slot, int) else "its bay"
-        sid = getattr(lane, "spool_id", None)
+        sid = lane.spool_id
         if defaults:
             routine_info(self.logger, f"{self.name}: {lane.name} -- the tag in {bay} "
                                       f"replaces the AFC defaults saved for this lane")
         else:
-            was = " ".join(str(v) for v in (
-                getattr(lane, "material", ""), getattr(lane, "color", ""))
-                if v)
+            was = " ".join(str(v) for v in (lane.material, lane.color) if v)
             routine_info(self.logger,
-                f"{self.name}: {lane.name} -- the tag in {bay} "
-                f"({info.get('material')}"
-                + (f" #{_colour_key(info.get('color'))}"
-                   if info.get("color") else "")
-                + ") is not the spool saved for this lane"
-                + (f" ({why})" if why else f" ({was})" if was else "")
-                + "; the tag replaces the saved record"
-                + (f" and its link to spool {sid}"
-                   if sid not in (None, "", 0) else ""))
+                         f"{self.name}: {lane.name} -- the tag in {bay} "
+                         f"({info.get('material')}"
+                         + (f" #{_color_key(info.get('color'))}"
+                            if info.get("color") else "")
+                         + ") is not the spool saved for this lane"
+                         + (f" ({why})" if why else f" ({was})" if was else "")
+                         + "; the tag replaces the saved record"
+                         + (f" and its link to spool {sid}"
+                            if sid not in (None, "", 0) else ""))
         self._clear_lane_filament(lane)
         self._unbind_spool(lane, "the tag in the bay is another spool's")
         afcBambuAMS._forget_lane_extras(lane)
-        afcBambuAMS._note_dropped_link(self, lane, sid)
-        owned = getattr(self, "_afc_owned", None)
-        if owned is not None:
-            owned.discard(slot)
+        self._note_dropped_link(lane, sid)
+        self._afc_owned.discard(slot)
 
     @staticmethod
     def _forget_lane_extras(lane: Any) -> None:
@@ -4113,10 +3955,7 @@ class afcBambuAMS(afcUnit):
         """
         for attr, blank in (("extruder_temp", None), ("bed_temp", None), ("td1_data", {}),
                             ("need_purge", False)):
-            try:
-                setattr(lane, attr, blank)
-            except Exception:
-                pass
+            setattr(lane, attr, blank)
 
     def _note_dropped_link(self, lane: Any, spool_id: Any, tagged: bool = True) -> None:
         """
@@ -4130,17 +3969,11 @@ class afcBambuAMS(afcUnit):
         """
         if spool_id in (None, "", 0):
             return
-        dropped = getattr(self, "_dropped_links", None)
-        if dropped is None:
-            dropped = self._dropped_links = {}
-        dropped[getattr(lane, "name", "")] = str(spool_id)
-        slot = (getattr(self, "_slot_map", None) or {}).get(getattr(lane, "name", ""))
+        self._dropped_links[lane.name] = str(spool_id)
+        slot = self._slot_map.get(lane.name)
         if (tagged
             and slot is not None):
-            bays = getattr(self, "_match_only_bays", None)
-            if bays is None:
-                bays = self._match_only_bays = set()
-            bays.add(slot)
+            self._match_only_bays.add(slot)
 
     def _link_landed(self, lane: Any, spool_id: Any, gcmd: AFCGcmd) -> None:
         """
@@ -4150,71 +3983,73 @@ class afcBambuAMS(afcUnit):
         :param spool_id: the link it fetched
         :param gcmd: command context the bay's Spoolman bind runs through
         """
-        dropped = getattr(self, "_dropped_links", None) or {}
-        name = getattr(lane, "name", "")
-        if (dropped.get(name) != str(spool_id)
-            or str(getattr(lane, "spool_id", "")) != str(spool_id)):
+        name = lane.name
+        if (self._dropped_links.get(name) != str(spool_id)
+            or str(lane.spool_id) != str(spool_id)):
             return
-        del dropped[name]
+        del self._dropped_links[name]
         self.logger.debug(f"{self.name}: spool {spool_id}'s Spoolman data landed "
                           f"on {name} after its saved record was dropped -- clearing it again")
         self._clear_lane_filament(lane)
         self._unbind_spool(lane, "its saved record was dropped")
         afcBambuAMS._forget_lane_extras(lane)
-        slot = (getattr(self, "_slot_map", None) or {}).get(name)
-        slots = getattr(self, "_slots", None) or []
-        info = (slots[slot] if isinstance(slot, int)
-                and 0 <= slot < len(slots) else None) or {}
+        slot = self._slot_map.get(name)
+        info = self._slots[slot] if slot is not None else {}
         if (info.get("present")
             and info.get("material")):
-            (getattr(self, "_spoolman_latched", None) or set()).discard(slot)
+            self._spoolman_latched.discard(slot)
             self._surface_slot_info(lane, info, gcmd)
-        try:
-            lane.send_lane_data()
-        except Exception:
-            pass
-        self._save_lane_vars()
+        lane.send_lane_data()
+        self.afc.save_vars()
 
-    def _check_kept_link(self, lane: Any, info: dict) -> None:
+    def _check_kept_link(self, lane: Any, info: dict,
+                         answered: Optional[Callable[..., None]] = None) -> bool:
         """
         Ask Spoolman, off the reactor, whether the spool a kept record links is the reel in its bay
         (_kept_link_proof).
 
         :param lane: the lane mapped to the bay
         :param info: the bay's normalized record, tagged
+        :param answered: called on the reactor with every answer, in place of
+        _kept_link_contradicted: what shows another reel, or None, and the gcmd to go on with
+        :return bool: True when Spoolman is being asked
         """
-        sid = getattr(lane, "spool_id", None)
+        sid = lane.spool_id
         uid = info.get("rfid_uid")
         tray = afcBambuAMS._norm_tray(info.get("tray_uid") or "")
         slot = info.get("index")
-        afc = getattr(self, "afc", None)
+        afc = self.afc
         if (sid in (None, "", 0)
             or not uid
             or slot is None
-            or getattr(afc, "spoolman", None) is None):
-            return
-        sp = getattr(self, "_spool", None)
-        check = getattr(sp, "_binding_contradicted", None)
-        run = getattr(sp, "_spoolman_bg", None)
-        if (not callable(check)
-            or not callable(run)):
-            return
+            or afc.spoolman is None):
+            return False
+        spoolman = self._spool
+        if spoolman is None:
+            return False
         reactor = self.afc.reactor
 
-        def job() -> None:
+        def job(log: Any) -> None:
             """
             Worker-thread half: Spoolman's answer, no Klipper state.
+
+            :param log: takes what is said here
             """
             try:
-                why = afcBambuAMS._kept_link_proof(self, sid, uid, tray, check)
-            except Exception:
-                return
-            if not why:
-                return
-            reactor.register_async_callback(lambda _et: afcBambuAMS._kept_link_contradicted(
-                self, slot, sid, uid, why, gcmd="callback"))
+                why = self._kept_link_proof(sid, uid, tray, spoolman._binding_contradicted)
+            except Exception as e:
+                # Spoolman did not answer, which shows nothing.
+                log.debug(f"{self.name}: could not check spool #{sid} in Spoolman: {e}",
+                          traceback=traceback.format_exc())
+                why = None
+            if answered is not None:
+                reactor.register_async_callback(lambda _et: answered(why, "callback"))
+            elif why:
+                reactor.register_async_callback(
+                    lambda _et: self._kept_link_contradicted(slot, sid, uid, why, gcmd="callback"))
 
-        run(job)
+        spoolman._spoolman_bg(job)
+        return True
 
     @staticmethod
     def _norm_tray(tray_uid: Any) -> str:
@@ -4222,12 +4057,10 @@ class afcBambuAMS(afcUnit):
         Normalize a tag's tray UID as Spoolman's tray_uid is.
 
         :param tray_uid: a tag's tray UID as the bay's record carries it
-        :return str: lowercase hex, "" for none or an unread all-zero one, and "" without
-        [AFC_BambuAMS_rfid]'s Spoolman half
+        :return str: lowercase hex, "" for none or an unread all-zero one
         """
         from extras import AFC_BambuAMS_rfid as rfid
-        norm = getattr(rfid, "_norm_tray_uid", None)
-        return norm(tray_uid) if callable(norm) and tray_uid else ""
+        return rfid._norm_tray_uid(tray_uid) if tray_uid else ""
 
     def _linked_spool(self, spool_id: Any) -> Tuple[Any, Any, Optional[dict]]:
         """
@@ -4238,9 +4071,7 @@ class afcBambuAMS(afcUnit):
         and spool are None when Spoolman cannot be asked or does not answer
         """
         from extras import AFC_BambuAMS_rfid as rfid
-        client_of = getattr(rfid, "_bambu_spoolman_client", None)
-        client = (client_of(getattr(self, "afc", None))
-                  if callable(client_of) else None)
+        client = rfid._bambu_spoolman_client(self.afc)
         spool = client.get_spool(int(spool_id)) if client is not None else None
         return rfid, client, (spool if isinstance(spool, dict) else None)
 
@@ -4258,7 +4089,7 @@ class afcBambuAMS(afcUnit):
         if (not tray
             and check(spool_id, uid)):
             return f"Spoolman records other tags for spool {spool_id}"
-        rfid, client, spool = afcBambuAMS._linked_spool(self, spool_id)
+        rfid, client, spool = self._linked_spool(spool_id)
         if spool is None:
             return None
         held = rfid._spool_tray_uid(spool) if tray else ""
@@ -4267,49 +4098,12 @@ class afcBambuAMS(afcUnit):
                     f"Spoolman records another reel for spool {spool_id}")
         if rfid._norm_uid(uid) in rfid._spool_uids(spool):
             return None
-        match = getattr(rfid, "match_spool_for_tag", None)
-        if not callable(match):
-            return None
-        found, by_tray, _dupe = match(client, uid, tray)
+        found, by_tray, _dupe = rfid.match_spool_for_tag(client, uid, tray)
         fid = (found or {}).get("id")
         if (fid in (None, "")
             or str(fid) == str(spool_id)):
             return None
         return f"Spoolman records this {'reel' if by_tray else 'tag'} on spool {fid}"
-
-    def _answer_binding_check(self, sp: Any, lane: Any, info: dict) -> None:
-        """
-        Answer by the reel the check a read of a bound bay makes of a binding its Spoolman delegate
-        did not make from this bay's tag.
-
-        :param sp: the unit's Spoolman delegate
-        :param lane: the lane the read is for
-        :param info: the bay's normalized record
-        """
-        try:
-            sid = getattr(lane, "spool_id", None)
-            uid = info.get("rfid_uid")
-            slot = info.get("index")
-            memo = getattr(sp, "_binding_check", None)
-            if (sid in (None, "", 0)
-                or not uid
-                or slot is None
-                or not info.get("present")
-                or not isinstance(memo, dict)
-                or (getattr(sp, "_bound_uid", None) or {}).get(slot) is not None):
-                return
-            key = (str(sid), str(uid))
-            tray = afcBambuAMS._norm_tray(info.get("tray_uid") or "")
-            if (not tray
-                or key in memo):
-                return
-            rfid, _client, spool = afcBambuAMS._linked_spool(self, sid)
-            if spool is None:
-                return
-            held = rfid._spool_tray_uid(spool)
-            memo[key] = bool(held) and held != tray
-        except Exception:
-            return
 
     def _kept_link_contradicted(self, slot: int, spool_id: Any, uid: str,
                                 why: Optional[str] = None, *, gcmd: AFCGcmd) -> None:
@@ -4325,20 +4119,18 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the bay's Spoolman bind runs through
         """
         lane = self._lane_for_slot(slot)
-        slots = getattr(self, "_slots", None) or []
-        info = slots[slot] if 0 <= slot < len(slots) else None
+        info = self._slots[slot]
         if (lane is None
-            or not info
             or not info.get("present")
             or info.get("rfid_uid") != uid
-            or str(getattr(lane, "spool_id", "")) != str(spool_id)):
+            or str(lane.spool_id) != str(spool_id)):
             return
-        (getattr(self, "_restored_bays", None) or set()).discard(slot)
-        afcBambuAMS._drop_held_record(
-            self, lane, info, why=why or f"Spoolman records other tags for spool {spool_id}")
-        (getattr(self, "_spoolman_latched", None) or set()).discard(slot)
+        self._restored_bays.discard(slot)
+        self._drop_held_record(lane, info,
+                               why=why or f"Spoolman records other tags for spool {spool_id}")
+        self._spoolman_latched.discard(slot)
         self._surface_slot_info(lane, info, gcmd)
-        self._save_lane_vars()
+        self.afc.save_vars()
 
     def _resolve_held_lanes(self, gcmd: AFCGcmd) -> None:
         """
@@ -4346,49 +4138,44 @@ class afcBambuAMS(afcUnit):
 
         :param gcmd: command context a bay's Spoolman bind runs through
         """
-        held = getattr(self, "_held_lanes", None) or {}
-        slots = getattr(self, "_slots", None) or []
+        held = self._held_lanes or {}
+        slots = self._slots
         kept: List[str] = []
         stock: List[str] = []
-        order = sorted((getattr(self, "_slot_map", None) or {}).items(), key=lambda kv: kv[1])
+        order = sorted(self._slot_map.items(), key=lambda kv: kv[1])
         for name, slot in order:
             rec = held.get(name) or {}
-            lane = (getattr(self, "lanes", None) or {}).get(name)
+            lane = self.lanes.get(name)
             if (lane is None
                 or not (0 <= slot < len(slots))
-                or (rec.get("spool_id") in (None, "", 0) and rec.get("material") in (None, ""))):
+                or (rec.get("spool_id") in (None, "", 0)
+                    and rec.get("material") in (None, ""))):
                 continue
             info = slots[slot] or {}
             if not info.get("present"):
                 continue
-            if (getattr(lane, "spool_id", None) in (None, "", 0)
-                and getattr(lane, "material", None) in (None, "")):
+            if (lane.spool_id in (None, "", 0)
+                and lane.material in (None, "")):
                 continue
             tag = info.get("material")
             if (tag
                 and str(tag).lower() != "unknown"
                 and not info.get("reread_pending")):
-                verdict = afcBambuAMS._held_verdict(self, lane, info)
+                verdict = self._held_verdict(lane, info)
                 if verdict != "keep":
-                    afcBambuAMS._drop_held_record(self, lane, info, defaults=verdict == "defaults")
+                    self._drop_held_record(lane, info, defaults=verdict == "defaults")
                     self._surface_slot_info(lane, info, gcmd)
                     continue
-                afcBambuAMS._keep_held_record(self, lane, info)
+                self._keep_held_record(lane, info)
                 self.logger.debug(f"{self.name}: {lane.name} keeps its saved "
                                   f"record: the tag in bay {slot + 1} ({tag}) is the same spool")
                 continue
-            if afcBambuAMS._lane_on_defaults(self, lane):
-                dfl = getattr(self, "_defaulted_bays", None)
-                if dfl is None:
-                    dfl = self._defaulted_bays = set()
-                dfl.add(slot)
+            if self._lane_on_defaults(lane):
+                self._defaulted_bays.add(slot)
                 stock.append(lane.name)
                 continue
-            rb = getattr(self, "_restored_bays", None)
-            if rb is None:
-                rb = self._restored_bays = set()
-            rb.add(slot)
-            sid = getattr(lane, "spool_id", None)
+            self._restored_bays.add(slot)
+            sid = lane.spool_id
             kept.append(lane.name + (f" (spool {sid})"
                                      if sid not in (None, "", 0) else ""))
         parts = []
@@ -4415,20 +4202,17 @@ class afcBambuAMS(afcUnit):
         :param lane: the lane mapped to the bay
         :param info: the bay's normalized record, occupied
         """
-        rb = getattr(self, "_restored_bays", None)
         slot = info.get("index")
-        if (not rb
-            or slot not in rb):
-            return
         tag = info.get("material")
-        if (not tag
+        if (slot not in self._restored_bays
+            or not tag
             or str(tag).lower() == "unknown"):
             return
-        rb.discard(slot)
-        if afcBambuAMS._held_verdict(self, lane, info) != "keep":
-            afcBambuAMS._drop_held_record(self, lane, info)
+        self._restored_bays.discard(slot)
+        if self._held_verdict(lane, info) != "keep":
+            self._drop_held_record(lane, info)
             return
-        afcBambuAMS._keep_held_record(self, lane, info)
+        self._keep_held_record(lane, info)
 
     def _prep_claimed_lanes(self, gcmd: AFCGcmd) -> None:
         """
@@ -4436,10 +4220,9 @@ class afcBambuAMS(afcUnit):
 
         :param gcmd: command context a bay's Spoolman bind runs through
         """
-        slots = getattr(self, "_slots", None) or []
-        waiting = ((getattr(self, "_restored_bays", None) or set())
-                   | (getattr(self, "_defaulted_bays", None) or set()))
-        for name, slot in (getattr(self, "_slot_map", None) or {}).items():
+        slots = self._slots
+        waiting = self._restored_bays | self._defaulted_bays
+        for name, slot in self._slot_map.items():
             lane = self.lanes.get(name)
             if (lane is None
                 or not (0 <= slot < len(slots))):
@@ -4449,8 +4232,8 @@ class afcBambuAMS(afcUnit):
                 or not info.get("present")
                 or slot in waiting):
                 continue
-            if (getattr(lane, "material", "")
-                or getattr(lane, "spool_id", None)):
+            if (lane.material
+                or lane.spool_id):
                 self._afc_owned.add(slot)
             elif (info.get("material")
                   or info.get("rfid_uid")):
@@ -4461,27 +4244,22 @@ class afcBambuAMS(afcUnit):
         """
         Print the PREP block a live-claimed unit missed at boot.
         """
-        try:
-            self.logger.info(f"{self.type} {self.name} Prepping lanes")
-            slots = getattr(self, "_slots", None) or []
-            latest = self._bridge.latest_status() if self._bridge else None
-            online = self._unit_online(latest)
-            ok = self._bridge is not None
-            order = sorted((getattr(self, "_slot_map", None) or {}).items(), key=lambda kv: kv[1])
-            for name, slot in order:
-                lane = self.lanes.get(name)
-                if lane is None:
-                    continue
-                info = slots[slot] if 0 <= slot < len(slots) else {}
-                _p, _s, _l, msg = prep_lane_state(info or {},
-                                                  getattr(lane, "tool_loaded", False), online,
-                                                  fallback_material=getattr(lane, "material", None))
-                _map_txt = (lane.map_to_string()
-                            if hasattr(lane, "map_to_string") else lane.map)
-                self.logger.info(f"{lane.name} tool cmd: {_map_txt} {msg}")
-            self.logger.raw(self.logo if ok else self.logo_error)
-        except Exception as e:
-            self.logger.debug(f"{self.name}: claimed-unit PREP printout failed: {e}")
+        self.logger.info(f"{self.type} {self.name} Prepping lanes")
+        slots = self._slots
+        latest = self._bridge.latest_status() if self._bridge else None
+        online = self._unit_online(latest)
+        ok = self._bridge is not None
+        order = sorted(self._slot_map.items(), key=lambda kv: kv[1])
+        for name, slot in order:
+            lane = self.lanes.get(name)
+            if lane is None:
+                continue
+            info = slots[slot] if 0 <= slot < len(slots) else {}
+            _p, _s, _l, msg = prep_lane_state(info or {},
+                                              lane.tool_loaded, online,
+                                              fallback_material=lane.material)
+            self.logger.info(f"{lane.name} tool cmd: {lane.map_to_string()} {msg}")
+        self.logger.raw(self.logo if ok else self.logo_error)
 
     def _handle_ready(self) -> None:
         """
@@ -4503,7 +4281,7 @@ class afcBambuAMS(afcUnit):
                              f"leftover in AFC_auto_vars.cfg for a renamed or removed "
                              f"unit; it is safe to delete that section.)")
             return
-        # Reuse the bridge already open on this serial port, else open one.
+        # One bridge per serial port, shared by the chained units.
         bridge = _bridge_mod._BRIDGES.get(self.serial_port)
         fresh = bridge is None
         if fresh:
@@ -4513,14 +4291,10 @@ class afcBambuAMS(afcUnit):
             _bridge_mod.attach_wifi(self.serial_port, bridge)
             _bridge_mod.attach_led(self.serial_port, bridge)
             # One narration file per master: boxed units on different buses all narrate as 0x0700.
-            try:
-                import os
-                log_file = self.printer.start_args.get("log_file", None)
-                if log_file:
-                    bridge.set_narration_log(os.path.dirname(log_file),
-                                             _bridge_log_tag(self.serial_port))
-            except Exception as e:
-                self.logger.warning(f"{self.name}: no narration log ({e})")
+            log_file = self.printer.start_args.get("log_file")
+            if log_file:
+                bridge.set_narration_log(os.path.dirname(log_file),
+                                         _bridge_log_tag(self.serial_port))
             _bridge_mod._BRIDGES[self.serial_port] = bridge
         self._bridge = bridge
         bridge.add_listener(self._on_status)
@@ -4528,81 +4302,54 @@ class afcBambuAMS(afcUnit):
         if self.pool:
             # Idle pool unit: no announce, index or timers until claim() runs.
             if fresh:
-                try:
-                    bridge.start(defer_open=self._bridge_may_be_late())
-                    if self.variant != "auto":
-                        bridge.send({"cmd": "variant", "set": self.variant})
-                    bridge.send({"cmd": "status"})
-                    self.logger.debug(f"{self.name}: brought the bridge up as the "
-                                      f"pool owner on {self.serial_port} (variant="
-                                      f"{self.variant}); units claim onto it live.")
-                except Exception as e:
-                    self.logger.warning(f"{self.name}: pool-owner bridge init "
-                                        f"failed: {e}")
+                bridge.start(may_be_late=self._bridge_may_be_late())
+                if self.variant != "auto":
+                    bridge.send({"cmd": "variant", "set": self.variant})
+                bridge.send({"cmd": "status"})
+                self.logger.debug(f"{self.name}: brought the BridgeBox up as the "
+                                  f"pool owner on {self.serial_port} (variant="
+                                  f"{self.variant}); units claim onto it live.")
             return
         # A tool-loaded lane needs the mode-07 signal, or a blind feed at idle stall-retracts.
-        try:
-            self.afc.reactor.register_callback(lambda et: self._startup_restore_loaded("callback"),
-                                               self.afc.reactor.monotonic() + 5.0)
-        except Exception:
-            pass
+        self.afc.reactor.register_callback(lambda et: self._startup_restore_loaded("callback"),
+                                           self.afc.reactor.monotonic() + 5.0)
         # So only real inserts scan, and present bays with no tag get defaults.
-        try:
-            self.afc.reactor.register_callback(
-                lambda et: self._prime_scan_baseline(gcmd="callback"),
-                self.afc.reactor.monotonic() + 8.0)
-        except Exception:
-            self._scan_primed = True
+        self.afc.reactor.register_callback(lambda et: self._prime_scan_baseline(gcmd="callback"),
+                                           self.afc.reactor.monotonic() + 8.0)
         # Re-selects only on real extrusion.
-        try:
-            if self._follow_timer is None:
-                self._follow_timer = self.afc.reactor.register_timer(
-                    self._follow_tick, self.afc.reactor.monotonic() + self.follow_poll_interval)
-        except Exception:
-            pass
+        if self._follow_timer is None:
+            self._follow_timer = self.afc.reactor.register_timer(
+                self._follow_tick, self.afc.reactor.monotonic() + self.follow_poll_interval)
         # A power-cycled unit can re-enroll elsewhere.
-        try:
-            if (self.unit_uid
-                and self._uid_watch_timer is None):
-                self._uid_watch_timer = self.afc.reactor.register_timer(
-                    self._uid_watch_tick, self.afc.reactor.monotonic() + 30.0)
-        except Exception:
-            pass
+        if (self.unit_uid
+            and self._uid_watch_timer is None):
+            self._uid_watch_timer = self.afc.reactor.register_timer(
+                self._uid_watch_tick, self.afc.reactor.monotonic() + 30.0)
         # Chain indices shuffle across power cycles and everything per-unit is keyed by ams_index.
         if not fresh:
             if self.unit_uid:
                 self._resolve_uid_blocking()
             self._announce_unit()
-            self.logger.debug(f"{self.name}: sharing bridge on {self.serial_port} "
+            self.logger.debug(f"{self.name}: sharing the BridgeBox on {self.serial_port} "
                               f"(ams_index={self.ams_index})")
             return
-        try:
-            bridge.start(defer_open=self._bridge_may_be_late())
-            # 'auto' lets the firmware probe both bus addresses.
-            if self.variant != "auto":
-                bridge.send({"cmd": "variant", "set": self.variant})
-            if self.unit_uid:
-                self._resolve_uid_blocking()
-            self._announce_unit()
-            # So the lanes show real presence before the first periodic poll.
-            bridge.send({"cmd": "status"})
-            self.logger.debug(f"{self.name}: bridge connected on {self.serial_port} "
-                              f"(variant={self.variant}, ams_index={self.ams_index})")
-            # Bambu's bus limits: up to 4 four-slot AMS, 8 HT, 12 total.
-            try:
-                models = []
-                for _, u in self.printer.lookup_objects("AFC_BambuAMS"):
-                    m = getattr(u, "ams_model", None)
-                    if m:
-                        models.append(m)
-                warn = check_ams_limits(models)
-                if warn:
-                    self.logger.warning(f"BridgeBox: AMS bus over Bambu limits -- {warn}. Extra "
-                                        f"units past the limit may not enroll.")
-            except Exception:
-                pass
-        except Exception as e:
-            self.logger.warning(f"{self.name}: bridge connect failed: {e}")
+        bridge.start(may_be_late=self._bridge_may_be_late())
+        # 'auto' lets the firmware probe both bus addresses.
+        if self.variant != "auto":
+            bridge.send({"cmd": "variant", "set": self.variant})
+        if self.unit_uid:
+            self._resolve_uid_blocking()
+        self._announce_unit()
+        # So the lanes show real presence before the first periodic poll.
+        bridge.send({"cmd": "status"})
+        self.logger.debug(f"{self.name}: BridgeBox connected on {self.serial_port} "
+                          f"(variant={self.variant}, ams_index={self.ams_index})")
+        # Bambu's bus limits: up to 4 four-slot AMS, 8 HT, 12 total.
+        warn = check_ams_limits([unit.ams_model for _, unit
+                                 in self.printer.lookup_objects("AFC_BambuAMS")])
+        if warn:
+            self.logger.warning(f"BridgeBox: AMS bus over Bambu limits -- {warn}. Extra "
+                                f"units past the limit may not enroll.")
 
     def set_master(self, master: Any) -> None:
         """
@@ -4649,10 +4396,12 @@ class afcBambuAMS(afcUnit):
         """
         if not self.pool:
             return False
+        # A pool unit gets its lanes at the claim.
+        self._slot_map = build_slot_map(self.lanes, self.SLOTS_PER_UNIT)
         self.unit_uid = (uid or "").strip().upper() or None
         self.ams_model = model
         # A firmware read is another unit's once the uid differs; the next read is this one's.
-        if self.unit_uid != getattr(self, "_fw_uid", None):
+        if self.unit_uid != self._fw_uid:
             self.fw_version = self.fw_model = None
         self._firmware_defaults()
         # A spare can change model between claims.
@@ -4661,18 +4410,15 @@ class afcBambuAMS(afcUnit):
             self.logger.warning(f"{self.name}: claimed unknown model {model!r}; "
                                 f"assuming NO heater. Known: {', '.join(sorted(_AMS_MODELS))}")
         self.has_heater = (_spec or _AMS_MODELS["ams1"])[0]
-        if getattr(self, "_bridge", None) is None:
+        if self._bridge is None:
             bridge = _bridge_mod._BRIDGES.get(self.serial_port)
             if bridge is None:
-                self.logger.warning(f"{self.name}: claim found no live bridge on "
+                self.logger.warning(f"{self.name}: claim found no live BridgeBox on "
                                     f"{self.serial_port}; unit stays offline until restart.")
                 return False
             self._bridge = bridge
             bridge.add_listener(self._on_status)
-            try:
-                bridge.add_reconnect_listener(self._on_bridge_reconnect)
-            except Exception:
-                pass
+            bridge.add_reconnect_listener(self._on_bridge_reconnect)
         # With unit_uid set and _id_resolved False, _on_status defers every frame, so no frame
         # reaches index 0 before resolution.
         self._id_resolved = False
@@ -4681,67 +4427,40 @@ class afcBambuAMS(afcUnit):
         # A spare's bay numbers are shared bus addresses, so old latches are another unit's.
         self._spoolman_latched = set()
         self._scanned_bays = set()
-        afcBambuAMS._reset_connection_state(self)
-        afcBambuAMS._reset_lookup_state(self)
+        self._reset_connection_state()
+        self._reset_lookup_state()
         # The bays _prev_present remembers may be another unit's.
         self._prime_waiting = False
         self._seed_present_seen = False
-        try:
-            for o in afcBambuAMS._built_measure_objs(self):
-                if isinstance(getattr(o, "_spoolman_no_match", None), set):
-                    o._spoolman_no_match = set()
-        except Exception:
-            pass
         self.pool = False
-        try:
-            self._slot_map = build_slot_map(self.lanes, self.SLOTS_PER_UNIT)
-        except Exception as e:
-            self.logger.warning(f"{self.name}: claim slot map: {e}")
         # As PREP does at boot.
         self._afc_owned = set()
         try:
-            afcBambuAMS._apply_held_lanes(self, gcmd)
+            self._apply_held_lanes(gcmd)
         except Exception as e:
             self.logger.warning(f"{self.name}: claim could not restore the saved "
                                 f"lane records: {e}")
+            self.logger.debug(f"{self.name}: restoring the records failed",
+                              traceback=traceback.format_exc())
         # Once resolved, this re-seeds the lanes and replays _announce_unit at the real index.
-        try:
-            self._resolve_uid_index(0)
-        except Exception as e:
-            self.logger.warning(f"{self.name}: claim resolve: {e}")
-        try:
-            self._announce_unit()
-        except Exception:
-            pass
+        self._resolve_uid_index(0)
+        self._announce_unit()
         # So bays present at the claim form the baseline instead of re-reading as fresh inserts.
-        try:
-            self.afc.reactor.register_callback(
-                lambda et: self._prime_scan_baseline(gcmd="callback"),
-                self.afc.reactor.monotonic() + 8.0)
-        except Exception:
-            self._scan_primed = True
-        try:
-            if (self.unit_uid
-                and getattr(self, "_uid_watch_timer", None) is None):
-                self._uid_watch_timer = self.afc.reactor.register_timer(
-                    self._uid_watch_tick, self.afc.reactor.monotonic() + 30.0)
-        except Exception:
-            pass
+        self.afc.reactor.register_callback(lambda et: self._prime_scan_baseline(gcmd="callback"),
+                                           self.afc.reactor.monotonic() + 8.0)
+        if (self.unit_uid
+            and self._uid_watch_timer is None):
+            self._uid_watch_timer = self.afc.reactor.register_timer(
+                self._uid_watch_tick, self.afc.reactor.monotonic() + 30.0)
         # One toolhead per chain, so one engage, after the index resolves and PREP has run.
-        try:
-            if getattr(self, "_detector_timer", None) is None:
-                self._detector_timer = self.afc.reactor.register_timer(
-                    self._detector_tick, self.afc.reactor.monotonic() + self.follow_poll_interval)
-        except Exception:
-            pass
-        try:
-            self._loaded_restore_done = False
-            self._loaded_restore_tries = 0
-            self.afc.reactor.register_callback(
-                lambda et: self._restore_loaded_follower(gcmd="callback"),
-                self.afc.reactor.monotonic() + 8.0)
-        except Exception:
-            pass
+        if self._detector_timer is None:
+            self._detector_timer = self.afc.reactor.register_timer(
+                self._detector_tick, self.afc.reactor.monotonic() + self.follow_poll_interval)
+        self._loaded_restore_done = False
+        self._loaded_restore_tries = 0
+        self.afc.reactor.register_callback(
+            lambda et: self._restore_loaded_follower(gcmd="callback"),
+            self.afc.reactor.monotonic() + 8.0)
         self.logger.debug(f"{self.name}: claimed UID {self.unit_uid} as {model} "
                           f"and brought online live (ams_index={self.ams_index}).")
         return True
@@ -4751,16 +4470,10 @@ class afcBambuAMS(afcUnit):
         Reverse claim(): drop off the bus and return to the idle pool state so the object can be
         reclaimed by a different UID without a restart.
         """
-        bridge = getattr(self, "_bridge", None)
-        if bridge is not None:
-            for drop in ("remove_listener", "remove_reconnect_listener"):
-                try:
-                    fn = getattr(bridge, drop, None)
-                    if fn:
-                        fn(self._on_status if "reconnect" not in drop
-                           else self._on_bridge_reconnect)
-                except Exception:
-                    pass
+        if self._bridge is not None:
+            self._drop_scan_cycle()
+            self._bridge.remove_listener(self._on_status)
+            self._bridge.remove_reconnect_listener(self._on_bridge_reconnect)
         self._bridge = None
         self.unit_uid = None
         self._id_resolved = False
@@ -4768,16 +4481,16 @@ class afcBambuAMS(afcUnit):
         self._held_lanes = {}
         # Or a get_status/PREP read shows the old unit's spools before _adopt_index re-seeds them.
         self._slots = [{} for _ in range(self.SLOTS_PER_UNIT)]
-        # The next claim may be another unit.
-        try:
-            for _o in afcBambuAMS._built_measure_objs(self):
-                for _d in ("_measured_remain", "_pending_summary", "_bound_uid", "_bind_owed",
-                           "_convert_owed"):
-                    _memo = getattr(_o, _d, None)
-                    if isinstance(_memo, dict):
-                        _memo.clear()
-        except Exception:
-            pass
+        self._held_scans = {}
+        self._scan_sent = {}
+        self._scan_t0 = [None] * self.SLOTS_PER_UNIT
+        self._scan_notag = [False] * self.SLOTS_PER_UNIT
+        self._reset_dry_state()
+        # The next claim may be another unit, whose measurements count from the same numbers.
+        self._meas_seen = {}
+        self._meas_baselined = set()
+        for slot in range(self.SLOTS_PER_UNIT):
+            self._measure.forget_spool(slot)
         self.pool = True
 
     def _resolve_uid_index(self, tries: int) -> None:
@@ -4791,11 +4504,8 @@ class afcBambuAMS(afcUnit):
             return
         self._bridge.send({"cmd": "chain"})
         # The reply lands on the read thread, so chain_uids() on this tick sees the old map.
-        try:
-            self.afc.reactor.register_callback(lambda et: self._match_uid_index(tries),
-                                               self.afc.reactor.monotonic() + 0.6)
-        except Exception:
-            self._match_uid_index(tries)
+        self.afc.reactor.register_callback(lambda et: self._match_uid_index(tries),
+                                           self.afc.reactor.monotonic() + 0.6)
 
     def _match_uid_index(self, tries: int) -> None:
         """
@@ -4814,11 +4524,8 @@ class afcBambuAMS(afcUnit):
             return
         # Enrollment after a Pico reboot can take tens of seconds with a full chain.
         if tries < 40:
-            try:
-                self.afc.reactor.register_callback(lambda et: self._resolve_uid_index(tries + 1),
-                                                   self.afc.reactor.monotonic() + 1.5)
-            except Exception:
-                pass
+            self.afc.reactor.register_callback(lambda et: self._resolve_uid_index(tries + 1),
+                                               self.afc.reactor.monotonic() + 1.5)
         else:
             self.logger.warning(f"{self.name}: unit_uid {self.unit_uid} never appeared "
                                 f"on the chain ({uids}); check the unit_uid value against "
@@ -4842,19 +4549,13 @@ class afcBambuAMS(afcUnit):
             self._slots = [{} for _ in range(self.SLOTS_PER_UNIT)]
             self._presence_ok = False
             self._presence_wait_said = False
-            try:
-                self._bridge.send({"cmd": "status"})
-            except Exception:
-                pass
+            self._bridge.send({"cmd": "status"})
         if idx == old:
             # Re-confirmed on every resolve and reconnect.
-            try:
-                self.logger.debug(f"{self.name}: UID {self.unit_uid} confirmed at "
-                                  f"ams_index {idx}")
-            except Exception:
-                pass
+            self.logger.debug(f"{self.name}: UID {self.unit_uid} confirmed at "
+                              f"ams_index {idx}")
             self._send_ht_flag(self._bridge)  # the Pico may have rebooted
-            afcBambuAMS._send_unit_model(self, self._bridge)
+            self._send_unit_model(self._bridge)
             self._send_mc_addr(self._bridge)
             if self._announce_deferred:
                 self._announce_deferred = False
@@ -4863,22 +4564,19 @@ class afcBambuAMS(afcUnit):
                 self._announce_unit()
             return
         self.ams_index = idx
-        if self._dry_id_follows_index:
-            self.dry_ams_id = mc_id_for_index(idx)
+        self.dry_ams_id = mc_id_for_index(idx)
         self._slots = [{} for _ in range(self.SLOTS_PER_UNIT)]
         self._presence_ok = False
         self._presence_wait_said = False
-        try:
-            self._bridge.send({"cmd": "units", "n": idx + 1})
-            # So the firmware arms the insert-edge scan on the right unit.
-            if self._is_ht():
-                self._bridge.send({"cmd": "htunit", "unit": old, "on": 0})
-            self._send_ht_flag(self._bridge)
-            afcBambuAMS._send_unit_model(self, self._bridge)
-            self._send_mc_addr(self._bridge)
-            self._bridge.send({"cmd": "status"})
-        except Exception:
-            pass
+        self._bridge.send({"cmd": "units", "n": idx + 1})
+        # So the firmware arms the insert-edge scan on the right unit.
+        if (self._is_ht()
+            and not self._other_ht_at(old)):
+            self._bridge.send({"cmd": "htunit", "unit": old, "on": 0})
+        self._send_ht_flag(self._bridge)
+        self._send_unit_model(self._bridge)
+        self._send_mc_addr(self._bridge)
+        self._bridge.send({"cmd": "status"})
         self.logger.debug(f"{self.name}: pinned to UID {self.unit_uid} at "
                           f"chain index {idx} (was ams_index {old})")
         if self._announce_deferred:
@@ -4887,10 +4585,25 @@ class afcBambuAMS(afcUnit):
             self._announce_defer_warned = False
             self._announce_unit()
 
+    def _other_ht_at(self, idx: int) -> bool:
+        """
+        Whether another AMS HT of this bridge is known to be at a chain index.
+
+        :param idx: The chain index
+        :return bool: True if one is, so its HT flag must stay
+        """
+        return any(unit is not self
+                   and unit._bridge is self._bridge
+                   and unit._id_resolved
+                   and unit.ams_index == idx
+                   and unit._is_ht()
+                   for _name, unit in self.printer.lookup_objects("AFC_BambuAMS"))
+
     def _resolve_uid_blocking(self, timeout: float = 30.0) -> bool:
         """
         Resolve ``unit_uid`` -> ams_index synchronously, pausing the reactor until the chain map
-        arrives (or ``timeout``).
+        arrives (or ``timeout``). A bridge that is not connected is not waited for: its reconnect
+        resolves the UID.
 
         :param timeout: Max seconds to wait for the chain map
         :return bool: True if the UID was resolved
@@ -4898,42 +4611,27 @@ class afcBambuAMS(afcUnit):
         if (self._bridge is None
             or not self.unit_uid):
             return False
-        try:
-            reactor = self.afc.reactor
-            end = reactor.monotonic() + timeout
-            last_req = -10.0
-            while reactor.monotonic() < end:
-                now = reactor.monotonic()
-                if now - last_req >= 1.0:
-                    last_req = now
-                    try:
-                        self._bridge.send({"cmd": "chain"})
-                    except Exception:
-                        pass
-                uids = self._bridge.chain_uids()
-                if self.unit_uid in uids:
-                    self._adopt_index(uids.index(self.unit_uid))
-                    return True
-                reactor.pause(now + 0.25)
-        except Exception:
-            pass
-        try:
-            seen = self._bridge.chain_uids()
-        except Exception:
-            seen = []
+        reactor = self.afc.reactor
+        end = reactor.monotonic() + timeout
+        last_req = -10.0
+        while (reactor.monotonic() < end
+               and self._bridge.is_connected()):
+            now = reactor.monotonic()
+            if now - last_req >= 1.0:
+                last_req = now
+                self._bridge.send({"cmd": "chain"})
+            uids = self._bridge.chain_uids()
+            if self.unit_uid in uids:
+                self._adopt_index(uids.index(self.unit_uid))
+                return True
+            reactor.pause(now + 0.25)
         # A slow chain at startup is expected.
-        try:
-            self.logger.debug(f"{self.name}: unit_uid {self.unit_uid} not on the "
-                              f"chain after {timeout:.0f}s (chain so far: {seen or 'empty'}); "
-                              f"holding chain index {self.ams_index} until it appears "
-                              f"(background retry)")
-        except Exception:
-            pass
-        try:
-            self.afc.reactor.register_callback(lambda et: self._resolve_uid_index(0),
-                                               self.afc.reactor.monotonic() + 2.0)
-        except Exception:
-            pass
+        self.logger.debug(f"{self.name}: unit_uid {self.unit_uid} not on the "
+                          f"chain yet (chain so far: {self._bridge.chain_uids() or 'empty'}); "
+                          f"holding chain index {self.ams_index} until it appears "
+                          f"(background retry)")
+        self.afc.reactor.register_callback(lambda et: self._resolve_uid_index(0),
+                                           self.afc.reactor.monotonic() + 2.0)
         return False
 
     def _announce_unit(self) -> None:
@@ -4943,42 +4641,28 @@ class afcBambuAMS(afcUnit):
         if self._bridge is None:
             return
         # Until unit_uid resolves or a spare is claimed, any registration lands on index 0.
-        if ((self.unit_uid or getattr(self, "pool", False))
+        if ((self.unit_uid
+             or self.pool)
             and not self._id_resolved):
             self._announce_deferred = True
             # Waiting for the chain map at boot is normal.
-            if not getattr(self, "_announce_defer_t0", 0.0):
-                try:
-                    self._announce_defer_t0 = self.afc.reactor.monotonic()
-                except Exception:
-                    self._announce_defer_t0 = 0.0
-            why = (f"UID {self.unit_uid}" if self.unit_uid
-                   else "unclaimed pool slot, no UID yet")
-            self.logger.debug(f"{self.name}: chain index not resolved yet ({why}); "
-                              f"holding this unit's registrations until the chain map arrives")
+            if not self._announce_defer_t0:
+                self._announce_defer_t0 = self.afc.reactor.monotonic()
+            if self.unit_uid:
+                self.logger.debug(f"{self.name}: chain index not resolved yet (UID "
+                                  f"{self.unit_uid}); holding this unit's registrations until "
+                                  f"the chain map arrives")
             return
-        # One try per send: without _send_mc_addr the log drain never asks an HT for its moves.
-        sends: Tuple[Tuple[str, Callable[[], Any]], ...] = (
-            ("units", lambda: self._bridge.send(
-                {"cmd": "units", "n": self.ams_index + 1})),
-            ("ht flag", lambda: self._send_ht_flag(self._bridge)),
-            ("model", lambda: afcBambuAMS._send_unit_model(self, self._bridge)),
-            ("mc address", lambda: self._send_mc_addr(self._bridge)),
-            ("arm cadence", lambda: self._bridge.send(
-                {"cmd": "armms", "ms": int(FOLLOW_ARM_MS)})))
         if self._is_lite():
             # The AMS Lite only needs its bus variant, which a rebooted bridge forgets.
-            sends = (
-                ("variant", lambda: self._bridge.send(
-                    {"cmd": "variant", "set": "lite"})),
-                ("units", lambda: self._bridge.send({"cmd": "units", "n": 1})))
-        for what, fn in sends:
-            try:
-                fn()
-            except Exception as e:
-                # A silent failure looks like a unit that polls but never narrates.
-                self.logger.warning(f"{self.name}: could not announce {what} to the "
-                                    f"bridge ({e}); narration or addressing may be wrong")
+            self._bridge.send({"cmd": "variant", "set": "lite"})
+            self._bridge.send({"cmd": "units", "n": 1})
+            return
+        self._bridge.send({"cmd": "units", "n": self.ams_index + 1})
+        self._send_ht_flag(self._bridge)
+        self._send_unit_model(self._bridge)
+        self._send_mc_addr(self._bridge)
+        self._bridge.send({"cmd": "armms", "ms": int(FOLLOW_ARM_MS)})
 
     def _on_bridge_reconnect(self) -> None:
         """
@@ -4986,92 +4670,106 @@ class afcBambuAMS(afcUnit):
         replug): the firmware's unit count and HT flags are gone and the chain may have re-enrolled
         in a different order.
         """
+        if self._bridge is None:
+            # Released before its turn on the reactor.
+            return
         # A measurement taken while the link was down is baselined, not applied.
         self._stamp_looked = set()
         # A rebooted Pico reports bays empty before its first poll.
-        afcBambuAMS._reset_connection_state(self)
+        self._reset_connection_state()
         # A bay occupied before that the first real answer calls empty was emptied.
         self._seed_present_seen = True
         self._scans_to_check = True
-        # Info is only sent on request, and this early ask may be lost to link-key auth.
-        try:
-            self._bridge.request_info()
-        except Exception:
-            pass
         # No Pico reboot on reconnect: a watchdog reboot can take a USB-CAN adapter down.
-        try:
-            reactor = self.afc.reactor
-            reactor.register_callback(lambda et: self._announce_after_settle(),
-                                      reactor.monotonic() + ANNOUNCE_SETTLE_S)
-            return
-        except Exception:
-            pass
-        self._announce_after_settle()
+        self.afc.reactor.register_callback(lambda et: self._announce_after_settle(),
+                                           self.afc.reactor.monotonic() + ANNOUNCE_SETTLE_S)
 
     def _announce_after_settle(self) -> None:
         """
         The announce half of the reconnect handshake, run once the firmware has had
         ANNOUNCE_SETTLE_S to finish booting.
         """
-        # The first ask can precede link-key auth.
-        try:
-            self._bridge.request_info()
-        except Exception:
-            pass
+        if self._bridge is None:
+            # Released meanwhile.
+            return
         self._announce_unit()
         if self.unit_uid:
             self._resolve_uid_index(0)
-        try:
-            self._bridge.send({"cmd": "status"})
-        except Exception:
-            pass
+        self._bridge.send({"cmd": "status"})
         # The rebooted Pico forgot which tray is threaded.
-        try:
-            self.afc.reactor.register_callback(lambda et: self._startup_restore_loaded("callback"),
-                                               self.afc.reactor.monotonic() + 1.0)
-        except Exception:
-            pass
+        self.afc.reactor.register_callback(lambda et: self._startup_restore_loaded("callback"),
+                                           self.afc.reactor.monotonic() + 1.0)
         self._relink_after_reboot()
+
+    def _print_running(self) -> bool:
+        """
+        Whether a print is running or paused.
+
+        :return bool: True in a print, and when the print state cannot be read
+        """
+        try:
+            return bool(self.afc.function.in_print())
+        except Exception:
+            self.logger.debug(f"{self.name}: could not read the print state, taking it as a "
+                              f"running print", traceback=traceback.format_exc())
+            return True
+
+    #: How often a relink that waits for the end of a print looks again, in seconds.
+    RELINK_OWED_S = 5.0
+
+    #: A bridge restarted during a print, and its units are relinked once that is over.
+    _relink_owed: bool = False
 
     def _relink_after_reboot(self) -> None:
         """
-        Relink the chain when the bridge rebooted under it, not when the link merely dropped.
+        Relink the chain when the bridge rebooted under it, not when the link merely dropped. A
+        relink takes every unit off the bus, so during a print it waits until the print is over.
         """
         bridge = self._bridge
-        if bridge is None:
+        if (bridge is None
+            or not bridge.consume_reboot()):
             return
-        try:
-            if not bridge.consume_reboot():
-                return
-        except AttributeError:
+        if not self._print_running():
+            self._relink_chain(bridge)
             return
-        try:
-            if self.afc.function.in_print():
-                self.logger.info(f"{self.name}: bridge rebooted, but a print is "
-                                 f"running -- not relinking. Units may show a fault until "
-                                 f"the print ends; AFC_BAMBU_RELINK UNIT={self.name} clears "
-                                 f"it by hand.")
-                return
-        except Exception:
+        self.logger.info(f"{self.name}: the BridgeBox restarted during the print. Its AMS units "
+                         f"may show a fault until the print ends, then they are linked again by "
+                         f"themselves.")
+        if not self._relink_owed:
+            self._relink_owed = True
+            self._relink_when_idle(bridge)
+
+    def _relink_when_idle(self, bridge: Any) -> None:
+        """
+        Relink the chain once no print, filament move or scan is running and the link is up, looking
+        again every RELINK_OWED_S until then.
+
+        :param bridge: the bridge that restarted
+        """
+        reactor = self.afc.reactor
+        if (self._print_running()
+            or self._afc_motion_busy()
+            or bridge.bus_taken("relink", reactor.monotonic())
+            or not bridge.is_connected()):
+            reactor.register_callback(lambda et: self._relink_when_idle(bridge),
+                                      reactor.monotonic() + self.RELINK_OWED_S)
             return
-        self.logger.debug(f"{self.name}: bridge rebooted -- relinking the chain so "
+        self._relink_owed = False
+        self._relink_chain(bridge)
+
+    def _relink_chain(self, bridge: Any) -> None:
+        """
+        Send the relink a restarted bridge needs, and have every unit announce itself again after
+        it.
+
+        :param bridge: the bridge that restarted
+        """
+        self.logger.debug(f"{self.name}: BridgeBox rebooted -- relinking the chain so "
                           f"the units drop their park (they lost their master mid-frame)")
-        try:
-            bridge.send({"cmd": "relink"})
-        except Exception:
-            self.logger.debug(f"{self.name}: post-reboot relink failed",
-                              traceback=traceback.format_exc())
-            return
+        bridge.send({"cmd": "relink"})
         # The relink deregisters every unit.
-        try:
-            reactor = self.afc.reactor
-            reactor.register_callback(lambda et: bridge.replay_reconnect_listeners(),
-                                      reactor.monotonic() + RELINK_SETTLE_S)
-        except Exception:
-            try:
-                bridge.replay_reconnect_listeners()
-            except Exception:
-                pass
+        self.afc.reactor.register_callback(lambda et: bridge.replay_reconnect_listeners(),
+                                           self.afc.reactor.monotonic() + RELINK_SETTLE_S)
 
     def _uid_watch_tick(self, eventtime: float) -> float:
         """
@@ -5081,14 +4779,11 @@ class afcBambuAMS(afcUnit):
         :param eventtime: Reactor event time
         :return float: next wake time (30s cadence)
         """
-        try:
-            if (self._bridge is not None
-                and self.unit_uid):
-                self._bridge.send({"cmd": "chain"})
-                self.afc.reactor.register_callback(lambda et: self._uid_watch_check(),
-                                                   self.afc.reactor.monotonic() + 0.8)
-        except Exception:
-            pass
+        if (self._bridge is not None
+            and self.unit_uid):
+            self._bridge.send({"cmd": "chain"})
+            self.afc.reactor.register_callback(lambda et: self._uid_watch_check(),
+                                               self.afc.reactor.monotonic() + 0.8)
         return eventtime + 30.0
 
     def _uid_watch_check(self) -> None:
@@ -5109,32 +4804,44 @@ class afcBambuAMS(afcUnit):
                     # Only the config default: adopt so held registrations go out.
                     self._adopt_index(idx)
         except Exception:
-            pass
+            self.logger.debug(f"{self.name}: could not check the chain index",
+                              traceback=traceback.format_exc())
 
-    def _startup_restore_loaded(self, gcmd: AFCGcmd) -> None:
+    def _follower_owned(self) -> bool:
         """
-        Re-assert the AMS loaded/follower state for lanes tool-loaded at boot.
+        Whether a move, a stall or the user decides about the follower right now, so nothing else
+        may switch it on.
+
+        :return bool: True during a load or an unload, while a stall holds the follower off, and
+        once it was switched off by hand
+        """
+        return bool(self._load_in_progress
+                    or self._unload_in_progress
+                    or self._follow_fault_hold
+                    or self._follow_manual_off)
+
+    def _startup_restore_loaded(self, gcmd: AFCGcmd) -> bool:
+        """
+        Re-assert the AMS loaded/follower state for lanes tool-loaded at boot or when the link comes
+        back, unless something else owns the follower.
 
         :param gcmd: command context the lane select runs through
+        :return bool: True when a lane's follower was engaged
         """
-        if self._bridge is None:
-            return
-        for lane in getattr(self, "lanes", {}).values():
-            if getattr(lane, "tool_loaded", False):
-                # Routine on every restart with a lane loaded.
-                if not self._ready_to_follow(lane):
-                    # Steppers come up de-energized, so engaging now would pulse the AMS with
-                    # nothing gripping.
-                    self.logger.debug(f"{self.name}: {lane.name} loaded at "
-                                      f"startup on an unhomed machine with a de-energised "
-                                      f"extruder; leaving the follower for the poll loop to "
-                                      f"arm once either changes")
-                    continue
-                if self._refilled_behind_tail(lane):
-                    continue
-                self.logger.debug(f"{self.name}: {lane.name} loaded at startup, "
-                                  f"re-asserting AMS loaded state + follower")
-                self._engage_follower(lane, gcmd)
+        if (self._bridge is None
+            or self._follower_owned()):
+            return False
+        engaged = False
+        for lane in self.lanes.values():
+            if (not lane.tool_loaded
+                or not self._may_follow(lane)):
+                continue
+            # Routine on every restart with a lane loaded.
+            self.logger.debug(f"{self.name}: {lane.name} loaded at startup, "
+                              f"re-asserting AMS loaded state + follower")
+            self._engage_follower(lane, gcmd)
+            engaged = True
+        return engaged
 
     def _restore_loaded_follower(self, _et: Optional[float] = None, *, gcmd: AFCGcmd) -> bool:
         """
@@ -5143,52 +4850,39 @@ class afcBambuAMS(afcUnit):
         :param _et: reactor time when run as a callback (unused)
         :param gcmd: command context the lane select runs through
         :return bool: True when this call engaged the follower (this unit owns the loaded lane and
-        could be addressed); False when it latched with nothing to engage, is already latched, or
-        left a retry due
+        could be addressed); False when it latched with nothing to engage, is already latched, left
+        a retry due, or something else owns the follower
         """
-        if getattr(self, "_loaded_restore_done", False):
+        if self._loaded_restore_done:
             return False
         # Not addressable yet: retry a bounded number of times rather than miss the restore.
         if (self._bridge is None
-            or not getattr(self, "_id_resolved", False)):
-            tries = getattr(self, "_loaded_restore_tries", 0)
+            or not self._id_resolved):
+            tries = self._loaded_restore_tries
             if tries < 6:
                 self._loaded_restore_tries = tries + 1
-                try:
-                    self.afc.reactor.register_callback(
-                        lambda et: self._restore_loaded_follower(gcmd="callback"),
-                        self.afc.reactor.monotonic() + 3.0)
-                except Exception:
-                    pass
+                self.afc.reactor.register_callback(
+                    lambda et: self._restore_loaded_follower(gcmd="callback"),
+                    self.afc.reactor.monotonic() + 3.0)
             else:
                 self._loaded_restore_done = True
             return False
-        afc = self.afc
-        loaded = {ln for ln in
-                  (getattr(e, "lane_loaded", None)
-                   for e in getattr(afc, "tools", {}).values()) if ln}
+        loaded = {ext.lane_loaded for ext in self.afc.tools.values()}
         # A lane the master gave this unit in place of another carries that unit's filament, unless
         # this claim's own record says so.
-        moved = getattr(getattr(self, "_master", None), "loaded_lane_moved", None)
-        mine = [lane for lane in getattr(self, "lanes", {}).values()
+        mine = [lane for lane in self.lanes.values()
                 if lane.name in loaded
-                and not (moved is not None and moved(lane.name))
-                and (getattr(lane, "tool_loaded", False)
-                     or afcBambuAMS._toolhead_record_is_mine(self, lane.name))]
+                and not self._lane_was_moved(lane.name)
+                and (lane.tool_loaded
+                     or self._toolhead_record_is_mine(lane.name))]
         self._loaded_restore_done = True
-        try:
-            self._loaded_restore_at = afc.reactor.monotonic()
-        except Exception:
-            pass
+        self._loaded_restore_at = self.afc.reactor.monotonic()
         if not mine:
             return False
         for lane in mine:
-            if not getattr(lane, "tool_loaded", False):
-                lane.tool_loaded = True  # repair from AFC's record
-        try:
-            self._startup_restore_loaded(gcmd)  # engages the tray (mode:4) once
-        except Exception as ex:
-            self.logger.warning(f"{self.name}: loaded-follower restore failed: {ex}")
+            lane.tool_loaded = True  # repair from AFC's record
+        # Engages the tray (mode:4) once.
+        if not self._guarded("restoring the follower", self._startup_restore_loaded, gcmd):
             return False
         self.logger.debug(f"{self.name}: restored the follower for "
                           f"{', '.join(lane.name for lane in mine)} (AFC records it loaded to "
@@ -5208,16 +4902,13 @@ class afcBambuAMS(afcUnit):
         if (self.pool
             or self._bridge is None):
             return False
-        if not getattr(self, "_loaded_restore_done", True):
+        if not self._loaded_restore_done:
             return False
-        at = getattr(self, "_loaded_restore_at", None)
+        at = self._loaded_restore_at
         if (at is not None
             and at >= since):
             return False
-        if (getattr(self, "_load_in_progress", False)
-            or getattr(self, "_unload_in_progress", False)
-            or getattr(self, "_follow_fault_hold", False)
-            or getattr(self, "_follow_manual_off", False)):
+        if self._follower_owned():
             return False
         self._loaded_restore_done = False
         self._loaded_restore_tries = 0
@@ -5253,11 +4944,9 @@ class afcBambuAMS(afcUnit):
         if spec.strip().lower().startswith("tcp://"):
             host, port = TcpPort.parse(spec)
             # Logged before the connect, which can raise.
-            _say = self.logger.info if not getattr(self, "_tcp_said", False) \
-                else self.logger.debug
+            _say = self.logger.info if not self._tcp_said else self.logger.debug
             self._tcp_said = True
-            _say(f"{self.name}: bridge over TCP at tcp://{host}:{port}"
-                 f" (opt-in transport -- USB-CDC is the supported one)")
+            _say(f"{self.name}: BridgeBox over the network at tcp://{host}:{port}")
             # Every send() runs on a reactor timer, so a far end that stops reading must time out.
             return TcpPort(host, port, timeout=0.1, write_timeout=0.5, key=self.tcp_key)
         import serial
@@ -5274,9 +4963,7 @@ class afcBambuAMS(afcUnit):
         """
         builder = _ams_box_logo_error if error else _ams_box_logo
         # A 1-slot AMS HT draws one bay, not four.
-        return builder("BambuAMS", getattr(self, "unit_slots", self.SLOTS_PER_UNIT), self.name)
-
-    # PREP interface
+        return builder("BambuAMS", self.unit_slots, self.name)
 
     def system_Test(self, cur_lane: Any, delay: float, assignTcmd: bool,
                     enable_movement: bool, gcmd: AFCGcmd) -> bool:
@@ -5294,19 +4981,19 @@ class afcBambuAMS(afcUnit):
         succeeded = True
         latest = self._bridge.latest_status() if self._bridge else None
         if self._bridge is None:
-            msg = '<span class=error--text>BRIDGE NOT CONNECTED</span>'
+            msg = '<span class=error--text>BRIDGEBOX NOT CONNECTED</span>'
             succeeded = False
             self.lane_not_ready(cur_lane, gcmd)
         else:
             slot = self._slot_of(cur_lane)
             info = self._slots[slot] if slot is not None else {}
             prep, staged, live, msg = prep_lane_state(
-                info, getattr(cur_lane, 'tool_loaded', False), self._unit_online(latest),
-                fallback_material=getattr(cur_lane, 'material', None))
+                info, cur_lane.tool_loaded, self._unit_online(latest),
+                fallback_material=cur_lane.material)
             cur_lane.prep_state = prep
             cur_lane.loaded_to_hub = staged
             if self._is_virtual_hub(cur_lane):
-                cur_lane._load_state = bool(afcBambuAMS._hub_reads_filament(self, info))
+                cur_lane._load_state = bool(self._hub_reads_filament(info))
             elif self._is_lite():
                 # An AMS Lite lane has no load switch.
                 cur_lane._load_state = bool(prep)
@@ -5318,43 +5005,26 @@ class afcBambuAMS(afcUnit):
                 self.lane_loaded(cur_lane, gcmd=gcmd)
                 cur_lane.status = AFCLaneState.LOADED
                 self.lane_illuminate_spool(cur_lane)
-                if (getattr(cur_lane, "tool_loaded", False)
-                    and getattr(getattr(cur_lane, "extruder_obj", None),
-                                "lane_loaded", None) == cur_lane.name):
+                if (cur_lane.tool_loaded
+                    and cur_lane.extruder_obj.lane_loaded == cur_lane.name):
                     self._prep_tooled_lane(cur_lane, self.afc.current, gcmd)
                 # AFC_prep does not restore sub_type.
                 self._restore_sub_type(cur_lane)
-                if (getattr(cur_lane, "material", "")
-                    or getattr(cur_lane, "spool_id", None)):
+                if (cur_lane.material
+                    or cur_lane.spool_id):
                     self._afc_owned.add(slot)
                 else:
                     self._surface_slot_info(cur_lane, info, gcmd)
         self._prep_seen = True
         if assignTcmd:
-            try:
-                # A unit claimed before PREP already has its T#.
-                from extras.AFC_BridgeBox import assign_pool_tcmd
-                assign_pool_tcmd(cur_lane, self.afc)
-            except Exception as e:
-                self.logger.warning(f"BridgeBox: TcmdAssign failed: {e}")
-        try:
-            cur_lane.send_lane_data()
-        except Exception:
-            pass
-        try:
-            cur_lane.do_enable(False)
-        except Exception:
-            pass
-        _map_txt = (cur_lane.map_to_string()
-                    if hasattr(cur_lane, "map_to_string") else cur_lane.map)
-        self.logger.info(f"{cur_lane.name} tool cmd: {_map_txt} {msg}")
-        try:
-            cur_lane.set_afc_prep_done()
-        except Exception as e:
-            self.logger.warning(f"BridgeBox: set_afc_prep_done failed: {e}")
+            # A unit claimed before PREP already has its T#.
+            from extras.AFC_BridgeBox import assign_pool_tcmd
+            self._guarded(f"giving {cur_lane.name} its T#", assign_pool_tcmd, cur_lane, self.afc)
+        cur_lane.send_lane_data()
+        cur_lane.do_enable(False)
+        self.logger.info(f"{cur_lane.name} tool cmd: {cur_lane.map_to_string()} {msg}")
+        cur_lane.set_afc_prep_done()
         return succeeded
-
-    # Status mirroring
 
     def _on_status(self, obj: dict) -> None:
         """
@@ -5364,83 +5034,56 @@ class afcBambuAMS(afcUnit):
         """
         try:
             # A pooled or released unit may still hold a listener a bridge could not drop.
-            if getattr(self, "pool", False):
+            if self.pool:
                 return
             # Until the UID resolves every unit would match unit 0.
-            if (getattr(self, "unit_uid", None)
-                and not getattr(self, "_id_resolved", True)):
+            if (self.unit_uid
+                and not self._id_resolved):
                 return
-            namer = getattr(self._bridge, "name_unit", None)
-            if callable(namer):
-                namer(self.ams_index, self.name)
+            self._bridge.name_unit(self.ams_index, self.name)
             # Only some frames carry the give-up byte (byte[19] == 0x07).
-            try:
-                if self._unit_state(obj) == self.AMS_STATE_STALLED:
-                    self._declared_since_fault = True
-                self._track_odom(obj)
-            except Exception:
-                pass
+            if self._unit_state(obj) == self.AMS_STATE_STALLED:
+                self._declared_since_fault = True
+            self._track_odom(obj)
             # The firmware re-enrolls on a bus hiccup in discovery order.
-            if getattr(self, "unit_uid", ""):
-                try:
-                    uids = self._bridge.chain_uids()
-                    if (uids
-                        and self.unit_uid in uids):
-                        live = uids.index(self.unit_uid)
-                        if live != self.ams_index:
-                            self.logger.warning(f"{self.name}: chain re-enrolled -- "
-                                                f"UID {self.unit_uid} moved from index "
-                                                f"{self.ams_index} to {live}; re-adopting")
-                            self._adopt_index(live)
-                            return
-                except Exception:
-                    pass
+            if self.unit_uid:
+                uids = self._bridge.chain_uids()
+                if (uids
+                    and self.unit_uid in uids):
+                    live = uids.index(self.unit_uid)
+                    if live != self.ams_index:
+                        self.logger.warning(f"{self.name}: chain re-enrolled -- "
+                                            f"UID {self.unit_uid} moved from index "
+                                            f"{self.ams_index} to {live}; re-adopting")
+                        self._adopt_index(live)
+                        return
             # A just-booted Pico reports every bay empty until its first presence poll.
-            if not afcBambuAMS._presence_known(self, obj):
+            if not self._presence_known(obj):
                 self._booted_under_us = True
-                if not getattr(self, "_presence_wait_said", False):
+                if not self._presence_wait_said:
                     self._presence_wait_said = True
-                    self.logger.debug(f"{self.name}: the bridge has not polled "
+                    self.logger.debug(f"{self.name}: the BridgeBox has not polled "
                                       f"this unit's bays yet; keeping the lanes as they are")
                 return
             self._presence_ok = True
-            # With preslen published, a bay this frame calls empty really is empty.
-            try:
-                _pe = afcBambuAMS._unit_entry(self, obj)
-                self._presence_answered = bool(
-                    isinstance(obj.get("units"), list)
-                    and _pe is not None
-                    and _pe.get("preslen") is not None)
-            except Exception:
-                self._presence_answered = False
-            if getattr(self, "_seed_present_seen", False):
+            if self._seed_present_seen:
                 self._seed_present_seen = False
-                ent = afcBambuAMS._unit_entry(self, obj)
-                if (ent is not None
-                    and ent.get("preslen") is not None):
-                    seen = getattr(self, "_present_seen", None)
-                    if seen is None:
-                        seen = self._present_seen = set()
-                    seen.update(i for i, p in enumerate(
-                        getattr(self, "_prev_present", None) or []) if p)
+                self._present_seen.update(i for i, p in enumerate(self._prev_present) if p)
             self._read_slots(obj)
             # A scan running when the bridge restarted died with it.
-            if (getattr(self, "_booted_under_us", False)
-                or getattr(self, "_scans_to_check", False)):
-                rebooted = getattr(self, "_booted_under_us", False)
+            if (self._booted_under_us
+                or self._scans_to_check):
+                rebooted = self._booted_under_us
                 self._booted_under_us = False
                 self._scans_to_check = False
-                afcBambuAMS._close_scans_the_bridge_lost(self, rebooted)
+                self._close_scans_the_bridge_lost(rebooted)
+            self._insert_skipped.update(slot for unit, slot in obj.get("insskip", ())
+                                        if unit == self.ams_index)
             self._sync_lanes("callback")
-            if getattr(self, "_prime_waiting", False):
-                afcBambuAMS._prime_scan_baseline(self, gcmd="callback")
+            if self._prime_waiting:
+                self._prime_scan_baseline(gcmd="callback")
         except Exception as e:
-            msg = f"{self.name}: status apply error: {e}"
-            if msg != self._status_err_last:
-                self._status_err_last = msg
-                self.logger.warning(msg)
-            else:
-                self.logger.debug(msg)
+            self._log_fault("reading the unit's status", e)
 
     def _close_scans_the_bridge_lost(self, rebooted: bool) -> None:
         """
@@ -5449,35 +5092,26 @@ class afcBambuAMS(afcUnit):
         :param rebooted: the bridge was seen booting (frames from before its first presence poll);
         otherwise a scan counter that went BACKWARDS is what shows the bridge restarted
         """
-        t0s = getattr(self, "_scan_t0", None) or []
-        base = getattr(self, "_scan_seq0", None) or {}
-        for slot in range(len(t0s)):
-            if t0s[slot] is None:
-                continue
-            killed = rebooted
-            if not killed:
-                try:
-                    seq = (self._slots[slot] or {}).get("scan_seq")
-                    b = base.get(slot)
-                    killed = (seq is not None
-                              and b is not None
-                              and int(seq) < int(b))
-                except Exception:
-                    killed = False
-            if not killed:
-                continue
+        killed = []
+        for slot, began in enumerate(self._scan_t0):
+            seq, base = self._slots[slot].get("scan_seq"), self._scan_seq0.get(slot)
+            if (began is not None
+                and (rebooted
+                     or (seq is not None
+                         and base is not None
+                         and seq < base))):
+                killed.append(slot)
+        if (rebooted
+            or killed):
+            self._drop_scan_cycle()
+        for slot in killed:
             self._release_scan_hold(slot)
-            base.pop(slot, None)
-            (getattr(self, "_cycle_end_seen", None) or {}).pop(slot, None)
-            mt = getattr(self, "_scan_motion_t0", None)
-            if (mt is not None
-                and 0 <= slot < len(mt)):
-                mt[slot] = None
-            lane = self._lane_for_slot(slot)
-            name = getattr(lane, "name", None) or f"bay {slot + 1}"
-            self.logger.info(f"{self.name}: the bridge restarted during the tag "
-                             f"scan of {name}, which ended the scan; {name} is left as it "
-                             f"is. Run AFC_BAMBU_SCAN LANE={name} to scan it again")
+            self._scan_seq0.pop(slot, None)
+            self._cycle_end_seen.pop(slot, None)
+            name = self._bay_name(slot)
+            self.logger.info(f"{self.name}: the BridgeBox restarted during the tag scan of "
+                             f"{name}, which ended the scan; {name} is left as it is. Run "
+                             f"AFC_BAMBU_SCAN LANE={name} to scan it again")
 
     #: How long scan priming waits on the firmware's re-read of bays occupied at boot.
     PRIME_REREAD_WAIT_S = 30.0
@@ -5489,32 +5123,29 @@ class afcBambuAMS(afcUnit):
         :return bool: True while an occupied bay's record is flagged ``reread_pending``, for at most
         PRIME_REREAD_WAIT_S
         """
-        slots = getattr(self, "_slots", None) or []
-        n = min(len(slots), getattr(self, "unit_slots", len(slots)))
+        slots = self._slots
+        n = min(len(slots), self.unit_slots)
         owed = any(slots[i]
                    and slots[i].get("present")
                    and slots[i].get("reread_pending") for i in range(n))
         if not owed:
             self._reread_wait_t0 = None
             return False
-        try:
-            now = self.afc.reactor.monotonic()
-        except Exception:
-            return False
-        t0 = getattr(self, "_reread_wait_t0", None)
+        now = self.afc.reactor.monotonic()
+        t0 = self._reread_wait_t0
         if t0 is None:
             self._reread_wait_t0 = now
             return True
         return (now - t0) < self.PRIME_REREAD_WAIT_S
 
-    def _unit_entry(self, obj: dict) -> Optional[dict]:
+    def _unit_entry(self, latest: Optional[dict]) -> Optional[dict]:
         """
         This unit's entry in a status frame's per-unit list.
 
-        :param obj: A bridge status frame
+        :param latest: A bridge status frame, or None before the first
         :return dict: the entry, or None if the frame lists no such unit
         """
-        for u in obj.get("units") or []:
+        for u in (latest or {}).get("units") or []:
             if (isinstance(u, dict)
                 and u.get("n") == self.ams_index):
                 return u
@@ -5532,17 +5163,10 @@ class afcBambuAMS(afcUnit):
         if (not isinstance(units, list)
             or not units):
             return True
-        mine = afcBambuAMS._unit_entry(self, obj)
-        if mine is None:
-            # A rebooted Pico polls only the units it has been told of.
-            return not any(isinstance(u, dict) and "preslen" in u
-                           for u in units)
-        if mine.get("preslen") is None:
-            return True
-        try:
-            return int(mine["preslen"]) > 0
-        except (TypeError, ValueError):
-            return True
+        mine = self._unit_entry(obj)
+        # A restarted BridgeBox polls only the units it has been told of.
+        return (mine is not None
+                and mine["preslen"] > 0)
 
     def _unit_online(self, latest: Optional[dict]) -> bool:
         """
@@ -5552,11 +5176,11 @@ class afcBambuAMS(afcUnit):
         :return bool: True if this ams_index's unit reports online
         """
         # An idle pool bay keeps the default ams_index 0 and would read another unit's online flag.
-        if getattr(self, "pool", False):
+        if self.pool:
             return False
         if not latest:
             return False
-        u = afcBambuAMS._unit_entry(self, latest)
+        u = self._unit_entry(latest)
         if u is not None:
             return bool(u.get("online"))
         return bool(latest.get("online"))
@@ -5581,31 +5205,32 @@ class afcBambuAMS(afcUnit):
         :param latest: A bridge status dict (or None)
         :return int: the state byte, or None if this unit has not reported one
         """
-        if getattr(self, "pool", False):
+        if self.pool:
             return None
         if not latest:
             return None
-        u = afcBambuAMS._unit_entry(self, latest)
+        u = self._unit_entry(latest)
         if u is None:
             return None
         st = u.get("ustate")
-        return None if st is None or st == 0xFF else int(st)
+        return None if (st is None
+                        or st == 0xFF) else int(st)
 
     #: A working AMS swings nearly the whole tube.
     ODOM_MOVED_MM = 200.0
 
     def _track_odom(self, obj: dict) -> None:
         """
-        Record the range the AMS's odometer covers while a fault is pending.
+        Record the range the AMS's odometer covers while a fault is pending or a load runs.
 
         :param obj: A decoded bridge status event
         """
         fault = self._follow_fault_hold
-        load = getattr(self, "_load_in_progress", False)
+        load = self._load_in_progress
         if (not fault
             and not load):
             return
-        u = afcBambuAMS._unit_entry(self, obj)
+        u = self._unit_entry(obj)
         v = u.get("odom") if u is not None else None
         if (v is None
             or int(v) == -1):  # firmware's unknown sentinel
@@ -5615,8 +5240,17 @@ class afcBambuAMS(afcUnit):
             lo, hi = self._odom_lo, self._odom_hi
             self._odom_lo = mm if lo is None else min(lo, mm)
             self._odom_hi = mm if hi is None else max(hi, mm)
-        if load:
+        if (load
+            and self._load_odom_slot in (None, u.get("seltray"))):
+            if self._is_lite():
+                # It counts down as it feeds.
+                mm = -mm
             lo, hi = self._load_odom_lo, self._load_odom_hi
+            if (lo is not None
+                and lo == hi
+                and mm < lo):
+                # The last load's reading until here: a boxed unit starts a new feed at 0.
+                lo = hi = None
             self._load_odom_lo = mm if lo is None else min(lo, mm)
             self._load_odom_hi = mm if hi is None else max(hi, mm)
 
@@ -5641,6 +5275,23 @@ class afcBambuAMS(afcUnit):
             or self._load_odom_hi is None):
             return None
         return self._load_odom_hi - self._load_odom_lo
+
+    def _fed_out_mm(self) -> Optional[float]:
+        """
+        How far a boxed unit has fed in the current load, once that is more than any tube is long.
+
+        :return float: the distance in mm, or None while the filament can still arrive
+        """
+        if (self._is_lite()
+            or self._is_bmcu()):
+            return None
+        # The odometer keeps the last load's reading until the unit starts the new feed at 0.
+        start, now = self._load_odom_lo, self._odom_now_mm()
+        if (start is None
+            or now is None
+            or now - start < BOXED_FED_OUT_MM):
+            return None
+        return now - start
 
     def _jam_location(self, span: Optional[float] = None) -> str:
         """
@@ -5669,17 +5320,17 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the pause runs through
         :return bool: True if a fault was raised
         """
-        if (not getattr(self, "fault_detect", False)
+        if (not self.fault_detect
             or self._bridge is None):
             return False
-        if (getattr(self, "_unload_in_progress", False)
-            or getattr(self, "_drying", False)):
+        if (self._unload_in_progress
+            or self._drying):
             return False
         state = self._unit_state(self._bridge.latest_status())
         if state != self.AMS_STATE_STALLED:
             self._stalled_seen = False
             return False
-        if getattr(self, "_stalled_seen", False):
+        if self._stalled_seen:
             return False
         self._stalled_seen = True
         if self._fault_quiet():
@@ -5690,12 +5341,7 @@ class afcBambuAMS(afcUnit):
             return False
         msg = (f"{self.name}: the AMS reports it has STALLED "
                f"(state {state}) on {lane.name} -- the spool is likely tangled "
-               f"or the path jammed. Clear the snag, then resume.")
-        try:
-            if self.afc.function.in_print():
-                msg += "\nOnce cleared, click resume to continue printing"
-        except Exception:
-            pass
+               f"or the path jammed. Clear the snag.")
         self._raise_ams_fault(lane, msg, gcmd=gcmd)
         return True
 
@@ -5707,7 +5353,7 @@ class afcBambuAMS(afcUnit):
         :param lane: Lane whose hub to inspect
         :return bool: True when the lane has a hub that reports is_virtual_pin()
         """
-        hub = getattr(lane, 'hub_obj', None)
+        hub = lane.hub_obj
         return (hub is not None
                 and hasattr(hub, 'is_virtual_pin')
                 and hub.is_virtual_pin())
@@ -5721,7 +5367,7 @@ class afcBambuAMS(afcUnit):
         :param lane: Lane whose hub to inspect
         :return: the AFC_hub, or None for hub: direct, a virtual hub or a hub with no switch_pin
         """
-        hub = getattr(lane, 'hub_obj', None)
+        hub = lane.hub_obj
         if (hub is None
             or not hasattr(hub, 'is_virtual_pin')
             or hub.is_virtual_pin()
@@ -5737,18 +5383,15 @@ class afcBambuAMS(afcUnit):
         """
         Tell the bridge when a lane of this unit goes into or leaves a toolhead.
         """
-        bridge = getattr(self, "_bridge", None)
-        sent = getattr(self, "_pathload_sent", None)
+        bridge = self._bridge
+        sent = self._pathload_sent
         if (bridge is None
             or sent is None):
             return
         want = 1 if _lane_in_toolhead(self) is not None else 0
         if want == sent:
             return
-        try:
-            bridge.send({"cmd": "pathload", "unit": self.ams_index, "on": want})
-        except Exception:
-            return
+        bridge.send({"cmd": "pathload", "unit": self.ams_index, "on": want})
         self._pathload_sent = want
 
     def _chain_lane_in_toolhead(self) -> Any:
@@ -5757,16 +5400,12 @@ class afcBambuAMS(afcUnit):
 
         :return: the first such lane, or None
         """
-        bridge = getattr(self, "_bridge", None)
+        bridge = self._bridge
         if bridge is None:
             return None
-        try:
-            units = self.printer.lookup_objects("AFC_BambuAMS")
-        except Exception:
-            return None
-        for _, unit in units:
+        for _, unit in self.printer.lookup_objects("AFC_BambuAMS"):
             if (unit is self
-                or getattr(unit, "_bridge", None) is not bridge):
+                or unit._bridge is not bridge):
                 continue
             lane = _lane_in_toolhead(unit)
             if lane is not None:
@@ -5779,7 +5418,9 @@ class afcBambuAMS(afcUnit):
 
         :param gcmd: command context the LED macros and a runout run through
         """
-        afcBambuAMS._sync_pathload(self)
+        self._sync_pathload()
+        self._take_narrated_percent()
+        self._end_scan_cycle()
         for name, slot in self._slot_map.items():
             lane = self.lanes.get(name)
             if lane is None:
@@ -5789,22 +5430,18 @@ class afcBambuAMS(afcUnit):
                 continue
             present = info.get("present", False)
             # A spool put in behind a tail still printing is not the filament at the toolhead.
-            lane.prep_state = present and not getattr(lane, "tail_pending", False)
+            lane.prep_state = (present
+                               and not lane.tail_pending)
             # Before any gate and the insert edge, so a window opened here cannot exempt the stamp.
-            afcBambuAMS._baseline_meas_stamp(self, slot, info)
+            self._baseline_meas_stamp(slot, info)
             # Once the bay's sequence runs below the departed stamp, the counter restarted.
-            _dep = getattr(self, "_meas_departed", None)
-            if (_dep
-                and slot in _dep
-                and info.get("meas_seq") is not None):
-                try:
-                    if int(info["meas_seq"]) < int(_dep[slot][0]):
-                        _dep.pop(slot, None)
-                except Exception:
-                    _dep.pop(slot, None)
+            if (slot in self._meas_departed
+                and info.get("meas_seq") is not None
+                and info["meas_seq"] < self._meas_departed[slot][0]):
+                del self._meas_departed[slot]
             self._maybe_auto_scan(slot, present, info, gcmd)
-            afcBambuAMS._check_runout_drain(self, slot, info)
-            status = getattr(lane, "status", None)
+            self._check_runout_drain(slot, info)
+            status = lane.status
             active = status in self._ACTIVE_STATES
             if present:
                 # Never rendered as "detected but not loaded". A lane in its
@@ -5812,11 +5449,8 @@ class afcBambuAMS(afcUnit):
                 lane.loaded_to_hub = True
                 if (not active
                     and status not in (AFCLaneState.LOADED, AFCLaneState.TOOLED)):
-                    try:
-                        self.lane_loaded(lane, gcmd=gcmd)
-                        self.lane_illuminate_spool(lane)
-                    except Exception:
-                        pass
+                    self.lane_loaded(lane, gcmd=gcmd)
+                    self.lane_illuminate_spool(lane)
                     lane.status = AFCLaneState.LOADED
             else:
                 # So a re-inserted spool re-runs the full load path.
@@ -5825,39 +5459,28 @@ class afcBambuAMS(afcUnit):
                 # The toolhead sensor ends a tail only for a lane whose status says loaded.
                 if (not active
                     and status != AFCLaneState.NONE
-                    and not (getattr(self, "finish_tail_on_runout", False)
+                    and not (self.finish_tail_on_runout
                              and lane.tool_loaded)):
-                    try:
-                        self.lane_not_ready(lane, gcmd)
-                    except Exception:
-                        pass
+                    self.lane_not_ready(lane, gcmd)
                     lane.status = AFCLaneState.NONE
             if self._is_virtual_hub(lane):
-                lane._load_state = bool(afcBambuAMS._hub_reads_filament(self, info))
+                lane._load_state = bool(self._hub_reads_filament(info))
             elif self._is_lite():
                 # No load switch on an AMS Lite lane, and the pinless default reads loaded.
                 lane._load_state = bool(present)
             # A blank lane says nothing before PREP restores the var file.
-            if not (getattr(self, "_prep_seen", False)
-                    or getattr(getattr(self, "afc", None),
-                               "prep_done", False)):
+            if not (self._prep_seen
+                    or self.afc.prep_done):
                 continue
             # Until the unit answers, the bay still shows the previous spool's record.
             verdict = self._scan_verdict(slot)
-            try:
-                tr = getattr(self, "_trace_verdict", None)
-                if tr is None:
-                    tr = self._trace_verdict = {}
-                if tr.get(slot) != verdict:
-                    tr[slot] = verdict
-                    self.logger.debug(f"{self.name}: slot {slot} scan verdict -> "
-                                      f"{verdict} (fw seq={info.get('scan_seq')} "
-                                      f"res={info.get('scan_res')} | record: "
-                                      f"mat={info.get('material') or '-'} "
-                                      f"uid={info.get('rfid_uid') or '-'} "
-                                      f"present={info.get('present')})")
-            except Exception:
-                pass
+            if self._trace_verdict.get(slot) != verdict:
+                self._trace_verdict[slot] = verdict
+                self.logger.debug(f"{self.name}: slot {slot} scan verdict -> {verdict} "
+                                  f"(fw seq={info.get('scan_seq')} res={info.get('scan_res')} | "
+                                  f"record: mat={info.get('material') or '-'} "
+                                  f"uid={info.get('rfid_uid') or '-'} "
+                                  f"present={info.get('present')})")
             if verdict in ("read", "notag"):
                 # The unit's answer outranks what AFC restored at boot.
                 self._afc_owned.discard(slot)
@@ -5867,52 +5490,10 @@ class afcBambuAMS(afcUnit):
                 # Defaults once; the hold keeps the old profile off.
                 if (info.get("material")
                     and info.get("rfid_uid")):
-                    # A scan that visibly ran would otherwise read as a fault.
-                    fi = getattr(self, "_fresh_insert", None) or {}
-                    # The unit measures anyway, so the hold ends on its answer or the time cap.
-                    ended = True
-                    try:
-                        started = (getattr(self, "_scan_t0", None)
-                                   or [None] * 8)[slot]
-                        bridge = getattr(self, "_bridge", None)
-                        if (bridge is not None
-                            and started is not None):
-                            ended = bridge.rfid_cycle_ended_since(
-                                started, addr=getattr(self, "dry_dev_addr", None))
-                    except Exception:
-                        ended = True
-                    # Bounded by the scan's own clock, since the backstop waits on the same silence.
-                    _t0 = (getattr(self, "_scan_t0", None)
-                           or [None] * 8)[slot]
-                    _now = None
-                    try:
-                        _now = self.afc.reactor.monotonic()
-                    except Exception:
-                        _now = None
-                    _cap_s = getattr(self, "SCAN_FALLBACK_CAP", 45.0)
-                    _capped = (_t0 is not None
-                               and _now is not None
-                               and (_now - _t0) > _cap_s)
-                    if (not ended
-                        and not _capped):
-                        if fi.get(slot) == 1:
-                            fi[slot] = 2
-                            self.logger.debug(f"{self.name}: {lane.name} -- "
-                                              f"fresh insert re-read its own tag; the "
-                                              f"measurement is still coming, holding "
-                                              f"the lane for the unit's answer")
+                    # The unit measures anyway, so the hold ends with its scan.
+                    if self._scan_in_flight(slot):
                         continue
-                    # So a late result can be told from an absent one.
-                    if (_capped
-                        and not ended):
-                        self.logger.warning(f"{self.name}: {lane.name} -- "
-                                            f"gave up waiting after {_cap_s:.0f}s "
-                                            f"(SCAN_FALLBACK_CAP); the unit had NOT "
-                                            f"ended its cycle, so anything below is our "
-                                            f"timer's verdict and not the unit's. A "
-                                            f"measurement arriving after this is late, not absent.")
-                    fi.pop(slot, None)
-                    held = afcBambuAMS._held_measurements(self).get(slot)
+                    held = self._held_measurements().get(slot)
                     if held:
                         self.logger.debug(f"{self.name}: {lane.name} -- "
                                           f"cycle ended with no new read; already "
@@ -5921,14 +5502,7 @@ class afcBambuAMS(afcUnit):
                         self._scan_notag[slot] = False
                         self._surface_slot_info(lane, info, gcmd)
                         continue
-                    # The record has a UID here, so a bay never bound cannot match.
-                    _bound = None
-                    for _o in afcBambuAMS._built_measure_objs(self):
-                        _bound = (getattr(_o, "_bound_uid", None)
-                                  or {}).get(slot)
-                        if _bound is not None:
-                            break
-                    same = (info.get("rfid_uid") == _bound)
+                    same = info["rfid_uid"] == self._measure._bound_uid.get(slot)
                     # A late tag wins over defaults.
                     self.logger.debug(f"{self.name}: {lane.name} -- the unit ran "
                                       f"its scan and measure and reported no NEW read"
@@ -5947,88 +5521,34 @@ class afcBambuAMS(afcUnit):
                     self._scan_notag[slot] = True
                     self._finalize_scan(slot, gcmd=gcmd)
                 # The bind _finalize_scan sent can still attach a spool owed a measurement.
-                afcBambuAMS._apply_remain_weight(self, lane, info)
+                self._apply_remain_weight(lane, slot)
                 continue
             if verdict == "read":
-                # Some models abort a measurement on bus traffic.
-                if not self._measure_settled(slot, info):
+                if (self.profile["quiet_while_measuring"]
+                    and self._awaits_percent(slot)):
                     continue
                 self._release_scan_hold(slot)
                 self._scan_notag[slot] = False
-                afcBambuAMS._log_tag_readout(self, lane, info, force=True)
-            # A repeat measure of an unchanged spool is verdict "none" but new: dedupe on the stamp.
-            try:
-                mseq = info.get("meas_seq")
-                mpct = info.get("meas_pct")
-                if (mseq
-                    and mpct is not None):
-                    seen = getattr(self, "_meas_seen", None)
-                    if seen is None:
-                        seen = self._meas_seen = {}
-                    # An AMS 2 advances meas_seq on a stale meas_pct, so only the HT adopts here.
-                    _prev = seen.get(slot)
-                    # A presence flap hands back the departed spool's stamp: seen, not applied.
-                    _gone = (getattr(self, "_meas_departed", None)
-                             or {}).get(slot)
-                    if (_prev is None
-                        and _gone == (mseq, mpct)):
-                        seen[slot] = (mseq, mpct)
-                        _blg = getattr(self, "_meas_baselined", None)
-                        if _blg is None:
-                            _blg = self._meas_baselined = set()
-                        _blg.add(slot)
-                        self.logger.debug(f"{self.name}: slot {slot} carries "
-                                          f"measurement {mpct}% (seq {mseq}) from before its "
-                                          f"spool came out; recorded, not applied")
-                        _prev = seen[slot]
-                    # A baselined figure was never applied, so a same-percent seq can be real (a
-                    # CAPSCAN after a restart).
-                    _bl = getattr(self, "_meas_baselined", None) or set()
-                    _ours = (_prev is not None
-                             and slot in _bl
-                             and mseq != _prev[0]
-                             and slot in afcBambuAMS._cap_live_pending(self))
-                    if (_prev is None
-                        or _prev[1] != mpct
-                        or _ours):
-                        _bl.discard(slot)
-                        seen[slot] = (mseq, mpct)
-                        _took = self._adopt_measured_remain(slot, int(mpct),
-                                                            "physical AMS measurement", seq=mseq)
-                        # Marked, not closed: get_status records it and hands the bus back.
-                        _waiting = getattr(self, "_cap_pending", None) or {}
-                        if (_took
-                            and slot in _waiting):
-                            _ans = getattr(self, "_cap_answered", None)
-                            if _ans is None:
-                                self._cap_answered: set = set()
-                                _ans = self._cap_answered
-                            _ans.add(slot)
-            except Exception:
-                pass
+                self._log_tag_readout(lane, info, force=True)
+            # A repeat measure of an unchanged spool is verdict "none" but new.
+            self._take_stamped_percent(slot, info)
             if (verdict == "none"
                 and slot in self._afc_owned):
                 # The verdict is "none" for anything the host did not command, so a blank owned lane
                 # would never fill from the bay.
-                if (getattr(lane, "material", "")
-                    or getattr(lane, "spool_id", None)):
+                if (lane.material
+                    or lane.spool_id):
                     self._fill_missing_variant(lane, info)
                     # This branch skips the automatic Spoolman lookup, the bind's measurement settle
                     # and the summary drain, so all three run here.
-                    _lookup = getattr(self, "_lookup_unbound", None)
-                    if _lookup is not None:
-                        _lookup(lane, info, gcmd)
-                        afcBambuAMS._apply_remain_weight(self, lane, info)
-                        if any(getattr(_o, "_pending_summary", None)
-                               for _o in afcBambuAMS._built_measure_objs(self)):
-                            self._drain_spool_summary(slot)
+                    self._lookup_unbound(lane, info, gcmd)
+                    self._apply_remain_weight(lane, slot)
+                    self._drain_spool_summary(slot)
                     continue
                 self._afc_owned.discard(slot)
             self._surface_slot_info(lane, info, gcmd)
             # A measurement finishes before its record catches up.
-            if any(getattr(_o, "_pending_summary", None)
-                   for _o in afcBambuAMS._built_measure_objs(self)):
-                self._drain_spool_summary(slot)
+            self._drain_spool_summary(slot)
 
     def _baseline_meas_stamp(self, slot: int, info: dict) -> None:
         """
@@ -6037,83 +5557,60 @@ class afcBambuAMS(afcUnit):
         :param slot: 0-based AMS slot index
         :param info: the bay's normalized slot info
         """
-        looked = getattr(self, "_stamp_looked", None)
-        # A stand-in that skipped __init__ starts a look rather than adopting on first sight.
-        if looked is None:
-            looked = self._stamp_looked = set()
-        if slot in looked:
+        if slot in self._stamp_looked:
             return
         mseq = info.get("meas_seq")
         # So a record that later gains a stamp is still caught on first sight.
         if mseq is None:
             return
-        looked.add(slot)
+        self._stamp_looked.add(slot)
         mpct = info.get("meas_pct")
-        if not (mseq and mpct is not None):
+        if (not mseq
+            or mpct is None
+            or self._awaits_percent(slot)):
             return
-        try:
-            if slot in afcBambuAMS._cap_live_pending(self):
-                return
-        except Exception:
-            pass
-        seen = getattr(self, "_meas_seen", None)
-        if seen is None:
-            seen = self._meas_seen = {}
-        prev = seen.get(slot)
-        seen[slot] = (mseq, mpct)
-        bl = getattr(self, "_meas_baselined", None)
-        if bl is None:
-            bl = self._meas_baselined = set()
-        bl.add(slot)
+        prev = self._meas_seen.get(slot)
+        self._meas_seen[slot] = (mseq, mpct)
+        self._meas_baselined.add(slot)
         if (prev is None
             or prev[1] != mpct):
             self.logger.debug(f"{self.name}: slot {slot} carries measurement "
                               f"{mpct}% (seq {mseq}) from before this connection; recorded, "
                               f"not applied -- the lane keeps what it had")
 
-    def _measure_settled(self, slot: int, info: dict) -> bool:
+    def _take_stamped_percent(self, slot: int, info: dict) -> None:
         """
-        Whether this model's post-read measurement is done being disturbed.
+        Give a bay the percent its record carries, once per measurement.
 
-        :param slot: 0-based AMS slot index on this unit
-        :param info: Normalized slot info from bridge_slot_to_info
-        :return bool: True when the lane may be written
+        :param slot: 0-based AMS slot index
+        :param info: the bay's normalized slot info
         """
-        try:
-            if not self.profile.get("quiet_while_measuring"):
-                return True
-        except Exception:
-            return True
-        # No measurement was asked for, so the "measurement landed" exit would never fire.
-        if not getattr(self, "measure_on_insert", False):
-            return True
-        mseq = info.get("meas_seq")
-        base = (getattr(self, "_meas_seq0", None) or {}).get(slot)
-        if (mseq
-            and mseq != base):
-            return True
-        started = (getattr(self, "_scan_t0", None) or [None] * 8)[slot] \
-            if 0 <= slot < len(getattr(self, "_scan_t0", None) or []) else None
-        bridge = getattr(self, "_bridge", None)
-        if (bridge is not None
-            and started is not None):
-            try:
-                if bridge.rfid_cycle_ended_since(started, addr=getattr(self, "dry_dev_addr", None)):
-                    return True
-            except Exception:
-                return True
-        # So the wait after a visible read is not mistaken for a fault.
-        held = getattr(self, "_measure_wait_said", None)
-        if held is None:
-            held = self._measure_wait_said = set()
-        if slot not in held:
-            held.add(slot)
-            name = next((n for n, s in (getattr(self, "_slot_map", None)
-                                        or {}).items() if s == slot), None)
-            self.logger.debug(f"{self.name}: {name or f'slot {slot}'} read its "
-                              f"tag; holding the lane until the unit finishes measuring "
-                              f"the spool -- this model stops calibrating if we write mid-cycle")
-        return False
+        mseq, mpct = info.get("meas_seq"), info.get("meas_pct")
+        if (not mseq
+            or mpct is None):
+            return
+        prev = self._meas_seen.get(slot)
+        if (prev is None
+            and self._meas_departed.get(slot) == (mseq, mpct)):
+            # A presence flap hands back the departed spool's stamp.
+            self._meas_seen[slot] = (mseq, mpct)
+            self._meas_baselined.add(slot)
+            self.logger.debug(f"{self.name}: slot {slot} carries measurement {mpct}% (seq "
+                              f"{mseq}) from before its spool came out; recorded, not applied")
+            return
+        # An AMS 2 stamps an old percent again. The same one is only new where the first was never
+        # given to the lane and the bay is being measured, as after a restart.
+        if (prev is not None
+            and prev[1] == mpct
+            and (prev[0] == mseq
+                 or slot not in self._meas_baselined
+                 or not self._awaits_percent(slot))):
+            return
+        self._meas_baselined.discard(slot)
+        self._meas_seen[slot] = (mseq, mpct)
+        if (self._adopt_measured_remain(slot, mpct, "physical AMS measurement", seq=mseq)
+            and self._scan_in_flight(slot)):
+            self._scan_cycle.percent = False
 
     def _fill_missing_variant(self, lane: Any, info: dict) -> None:
         """
@@ -6123,10 +5620,10 @@ class afcBambuAMS(afcUnit):
         :param info: Normalized slot info from bridge_slot_to_info
         """
         # Prep may restore sub_type, and a bay's color lands a beat after its material.
-        if (getattr(lane, "sub_type", "")
-            and getattr(lane, "spool_vendor", "")
-            and getattr(lane, "filament_name", "")
-            and getattr(lane, "color", "")):
+        if (lane.sub_type
+            and lane.spool_vendor
+            and lane.filament_name
+            and lane.color):
             return
         tag_material = info.get("material")
         if (not tag_material
@@ -6136,41 +5633,36 @@ class afcBambuAMS(afcUnit):
         if self._uid_claimed_elsewhere(info.get("rfid_uid")):
             return
         material, sub_type = _split_bambu_material(tag_material)
-        if (getattr(lane, "material", "") or "").strip().lower() != \
-                material.strip().lower():
+        if (lane.material or "").strip().lower() != material.lower():
             return
         # A bay keeps a departed reel's record, so a lane with no spool fills only from a matching
         # color.
-        if (getattr(lane, "spool_id", None) in (None, "", 0)
-            and not _lane_colour_is_records(lane, info)):
+        if (lane.spool_id in (None, "", 0)
+            and not _lane_color_is_records(lane, info)):
             return
         filled = []
         # A tag with no variant ("PLA" alone) still has a color.
         tag_color = info.get("color")
         if (tag_color
-            and not getattr(lane, "color", "")):
-            lane.color = tag_color if tag_color.startswith("#") \
-                else "#" + tag_color
+            and not lane.color):
+            lane.color = f"#{tag_color}"
             filled.append("color " + lane.color)
         if sub_type:
-            if not getattr(lane, "sub_type", ""):
+            if not lane.sub_type:
                 lane.sub_type = sub_type
                 filled.append("variant " + sub_type)
-            if not getattr(lane, "spool_vendor", ""):
+            if not lane.spool_vendor:
                 lane.spool_vendor = BAMBU_BRAND
                 filled.append("vendor")
-            if not getattr(lane, "filament_name", ""):
+            if not lane.filament_name:
                 lane.filament_name = build_filament_name(BAMBU_BRAND, material, sub_type)
                 filled.append("name")
         if not filled:
             return
         self.logger.debug(f"{self.name}: {lane.name} -- filling in "
                           f"{' and '.join(filled)} from the bay's record ({tag_material})")
-        try:
-            lane.send_lane_data()
-        except Exception:
-            pass
-        self._save_lane_vars()
+        lane.send_lane_data()
+        self.afc.save_vars()
 
     def _restore_sub_type(self, lane: Any) -> None:
         """
@@ -6178,18 +5670,8 @@ class afcBambuAMS(afcUnit):
 
         :param lane: The AFC lane object
         """
-        if getattr(lane, "sub_type", ""):
-            return
-        try:
-            path = f"{self.afc.VarFile}.unit"
-            with open(path) as fh:
-                units = json.load(fh)
-            saved = (units.get(self.name) or {}).get(lane.name) or {}
-            sub = (saved.get("sub_type") or "").strip()
-        except Exception:
-            return
-        if sub:
-            lane.sub_type = sub
+        if not lane.sub_type:
+            lane.sub_type = str(self._persisted_lane(lane.name).get("sub_type") or "").strip()
 
     def _persisted_lane(self, lane_name: str) -> dict:
         """
@@ -6198,24 +5680,14 @@ class afcBambuAMS(afcUnit):
         :param lane_name: the lane's name, as it appears in the file
         :return dict: the saved record, or {} if there is nothing to read
         """
-        held = getattr(self, "_held_lanes", None)
-        if held is not None:
-            return dict(held.get(lane_name) or {})
+        if self._held_lanes is not None:
+            return dict(self._held_lanes.get(lane_name) or {})
         try:
             with open(f"{self.afc.VarFile}.unit") as fh:
                 units = json.load(fh)
-            return (units.get(self.name) or {}).get(lane_name) or {}
-        except Exception:
+        except (OSError, ValueError):
             return {}
-
-    def _save_lane_vars(self) -> None:
-        """
-        Persist lane state, so a profile survives a Klipper restart.
-        """
-        try:
-            self.afc.save_vars()
-        except Exception:
-            pass
+        return (units.get(self.name) or {}).get(lane_name) or {}
 
     def _restore_untagged_defaults(self, claimed_live: bool = False, *, gcmd: AFCGcmd) -> None:
         """
@@ -6226,7 +5698,7 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the spool assignment is run through
         """
         # The lane's saved record decides.
-        for slot in range(min(len(self._slots), getattr(self, "unit_slots", len(self._slots)))):
+        for slot in range(min(len(self._slots), self.unit_slots)):
             info = self._slots[slot]
             if (not info
                 or not info.get("present")
@@ -6234,36 +5706,28 @@ class afcBambuAMS(afcUnit):
                 continue
             lane = self._lane_for_slot(slot)
             if lane is not None:
-                if getattr(lane, "spool_id", None) not in (None, "", 0):
+                if lane.spool_id not in (None, "", 0):
                     continue
-                if getattr(lane, "material", None) not in (None, ""):
+                if lane.material not in (None, ""):
                     continue
                 # The saved record answers this correctly this early.
-                saved = self._persisted_lane(getattr(lane, "name", ""))
+                saved = self._persisted_lane(lane.name)
                 if (saved.get("spool_id") not in (None, "", 0)
                     or saved.get("material") not in (None, "")):
                     continue
             # Nothing knows anything about this spool, so it gets AFC's defaults.
             self._finalize_scan(slot, scanned=False, no_record=True, gcmd=gcmd)
             # The defaults are ours, so a tag the unit hands back later is written over them.
-            dfl = getattr(self, "_defaulted_bays", None)
-            if dfl is None:
-                dfl = self._defaulted_bays = set()
-            dfl.add(slot)
+            self._defaulted_bays.add(slot)
             # Not at startup: the Spoolman fetch may be in flight, and an unreadable tag would clear
             # the lane and its Spoolman link.
             if not claimed_live:
                 continue
-            ra = getattr(self, "_untagged_rearmed", None)
-            if (ra is not None
-                and 0 <= slot < len(ra)
-                and not ra[slot]
-                and 0 <= slot < len(self._prev_present)):
-                ra[slot] = True
-                self._prev_present[slot] = False
-                self._auto_scanned[slot] = False
-                self.logger.debug(f"{self.name}: slot {slot} came up with a spool "
-                                  f"and no record of it -- scanning it as a fresh insert")
+            if (self.auto_scan
+                and lane is not None):
+                self._held_scans[slot] = SCAN_LATE
+                self.logger.debug(f"{self.name}: slot {slot} came up with a spool and no record "
+                                  f"of it, so it is scanned")
 
     def _release_scan_hold(self, slot: int) -> None:
         """
@@ -6271,10 +5735,7 @@ class afcBambuAMS(afcUnit):
 
         :param slot: 0-based AMS slot index on this unit
         """
-        arr = getattr(self, "_scan_t0", None)
-        if (arr is not None
-            and 0 <= slot < len(arr)):
-            arr[slot] = None
+        self._scan_t0[slot] = None
 
     def _open_scan(self, slot: int) -> None:
         """
@@ -6283,89 +5744,28 @@ class afcBambuAMS(afcUnit):
         :param slot: 0-based AMS slot index on this unit
         """
         self._scan_notag[slot] = False
-        (getattr(self, "_restored_bays", None) or set()).discard(slot)
+        self._restored_bays.discard(slot)
         # This releases the boot hold for this bay only.
-        try:
-            self._scanned_bays.add(slot)
-        except AttributeError:
-            self._scanned_bays = {slot}
+        self._scanned_bays.add(slot)
         # The answer may have changed since the last lookup.
-        try:
-            (getattr(self, "_spoolman_latched", None) or set()).discard(slot)
-            (getattr(self, "_match_only_bays", None) or set()).discard(slot)
-            for _d in ("_lookup_retry", "_lookup_refused"):
-                (getattr(self, _d, None) or {}).pop(slot, None)
-            _cur = (self._slots[slot]
-                    if 0 <= slot < len(getattr(self, "_slots", []) or [])
-                    else None) or {}
-            _uid = str(_cur.get("rfid_uid") or "").lower()
-            if _uid:
-                for _o in afcBambuAMS._built_measure_objs(self):
-                    _miss = getattr(_o, "_spoolman_no_match", None)
-                    if _miss:
-                        for _m in [m for m in _miss
-                                   if str(m).lower() == _uid]:
-                            _miss.discard(_m)
-        except Exception:
-            pass
-        try:
-            (getattr(self, "_measure_wait_said", None) or set()).discard(slot)
-        except Exception:
-            pass
+        self._spoolman_latched.discard(slot)
+        self._match_only_bays.discard(slot)
+        self._lookup_retry.pop(slot, None)
+        self._lookup_refused.pop(slot, None)
+        self._measure.forget_misses(self._slots[slot].get("rfid_uid"))
         if self._is_lite():
             # The bridge reads every loaded AMS Lite bay each round, so the record is the bay's own.
             return
-        t0 = getattr(self, "_scan_t0", None)
-        if (t0 is None
-            or not (0 <= slot < len(t0))):
-            return
-        try:
-            t0[slot] = self.afc.reactor.monotonic()
-        except Exception:
-            t0[slot] = None
-            return
+        began = self._scan_t0[slot] = self.reactor.monotonic()
         # The verdict is "seq advanced past this", which still fires on an identical re-insert.
-        try:
-            seq0 = getattr(self, "_scan_seq0", None)
-            if seq0 is None:
-                seq0 = self._scan_seq0 = {}
-            info = (self._slots[slot]
-                    if 0 <= slot < len(getattr(self, "_slots", []) or [])
-                    else None) or {}
-            seq0[slot] = info.get("scan_seq")
-        except Exception:
-            pass
+        self._scan_seq0[slot] = self._slots[slot].get("scan_seq")
         # A leftover cycle-end arm would let this scan's first cycle-end conclude at once.
-        try:
-            (getattr(self, "_cycle_end_seen", None) or {}).pop(slot, None)
-        except Exception:
-            pass
+        self._cycle_end_seen.pop(slot, None)
         # A new scan invalidates the bay's old measurement.
-        try:
-            for _o in afcBambuAMS._built_measure_objs(self):
-                (getattr(_o, "_measured_remain", None) or {}).pop(slot, None)
-                (getattr(_o, "_meas_seq_seen", None) or {}).pop(slot, None)
-                (getattr(_o, "_bind_owed", None) or {}).pop(slot, None)
-                (getattr(_o, "_convert_owed", None) or {}).pop(slot, None)
-        except Exception:
-            pass
-        # For the models that wait for it (quiet_while_measuring).
-        try:
-            mseq0 = getattr(self, "_meas_seq0", None)
-            if mseq0 is None:
-                mseq0 = self._meas_seq0 = {}
-            info = (self._slots[slot]
-                    if 0 <= slot < len(getattr(self, "_slots", []) or [])
-                    else None) or {}
-            mseq0[slot] = info.get("meas_seq")
-        except Exception:
-            pass
+        self._measure.forget_measurement(slot)
         # For a bridge that stops talking.
-        try:
-            self.afc.reactor.register_callback(lambda et, s=slot: self._scan_timeout(s, "callback"),
-                                               t0[slot] + self.SCAN_VERDICT_CAP + 1.0)
-        except Exception:
-            pass
+        self.afc.reactor.register_callback(lambda et: self._scan_timeout(slot, "callback"),
+                                           began + self.SCAN_VERDICT_CAP + 1.0)
 
     def _scan_timeout(self, slot: int, gcmd: AFCGcmd) -> None:
         """
@@ -6375,89 +5775,48 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the spool assignment is run through
         """
         verdict = self._scan_verdict(slot)
-        if verdict == "read":
+        if (verdict == "read"
+            or (verdict == "notag"
+                and not self._bridge.is_connected())):
+            # With the link down the unit's answer got lost, and the lane keeps what it holds.
             self._release_scan_hold(slot)
         elif (verdict == "notag"
               and not self._scan_notag[slot]):
             self._scan_notag[slot] = True
             self._finalize_scan(slot, gcmd=gcmd)
 
-    def _scan_verdict(self, slot: Optional[int]) -> str:
+    def _scan_verdict(self, slot: int) -> str:
         """
         What the unit has said about the scan open on ``slot``.
 
-        :param slot: 0-based AMS slot index on this unit, or None when unknown
+        :param slot: 0-based AMS slot index on this unit
         :return str: one of "none", "waiting", "read", "notag"
         """
-        if slot is None:
-            return "none"
-        t0arr = getattr(self, "_scan_t0", None)
-        if (not t0arr
-            or not (0 <= slot < len(t0arr))):
-            return "none"
-        started = t0arr[slot]
+        started = self._scan_t0[slot]
         if started is None:
             return "none"
-        # Narration stamps are per address class, so a sibling could answer for this bay.
-        try:
-            info = (self._slots[slot]
-                    if 0 <= slot < len(getattr(self, "_slots", []) or [])
-                    else None) or {}
-            seq = info.get("scan_seq")
-            if seq is not None:
-                base = (getattr(self, "_scan_seq0", None) or {}).get(slot)
-                if seq != base:
-                    # 1 = read; 2 (foreign) and 3 (no tag) both get defaults.
-                    if info.get("scan_res") == 1:
-                        return "read"
-                    # An AMS 2 can report res=3 and carry the tag seconds later.
-                    pend = getattr(self, "_cycle_end_seen", None)
-                    if pend is None:
-                        pend = self._cycle_end_seen = {}
-                    if not pend.get(slot):
-                        pend[slot] = True
-                        return "waiting"
-                    return "notag"
-                # The firmware always resolves.
-                try:
-                    if (self.afc.reactor.monotonic() - started
-                            >= self.SCAN_VERDICT_CAP):
-                        return "notag"
-                except Exception:
-                    pass
+        if self._tag_read(slot):
+            return "read"
+        seq = self._slots[slot].get("scan_seq")
+        # A bay with no record yet has no sequence.
+        if (seq is not None
+            and seq != self._scan_seq0.get(slot)):
+            # A foreign tag and no tag both get defaults. An AMS 2 can say no tag and carry the tag
+            # seconds later.
+            if not self._cycle_end_seen.get(slot):
+                self._cycle_end_seen[slot] = True
                 return "waiting"
-        except Exception:
-            pass
-        bridge = getattr(self, "_bridge", None)
-        if bridge is None:
             return "notag"
-        dev = getattr(self, "dry_dev_addr", 0) or None
-        try:
-            if bridge.rfid_read_succeeded_since(started, addr=dev):
-                return "read"
-            if bridge.rfid_cycle_ended_since(started, addr=dev):
-                # On a boxed AMS the record surfaces after calibration, so a later frame confirms
-                # the cycle end.
-                pend = getattr(self, "_cycle_end_seen", None)
-                if pend is None:
-                    pend = self._cycle_end_seen = {}
-                if not pend.get(slot):
-                    pend[slot] = True
-                    return "waiting"
-                # A material in the record may be the previous spool's.
-                return "notag"
-        except Exception:
+        # The bridge always resolves a scan.
+        if self.reactor.monotonic() - started >= self.SCAN_VERDICT_CAP:
             return "notag"
-        # The unit said nothing at all.
-        try:
-            if self.afc.reactor.monotonic() - started >= self.SCAN_FALLBACK_CAP:
-                return "notag"
-        except Exception:
-            pass
         return "waiting"
 
     # Longer than a stray presence frame.
     RUNOUT_CONFIRM_S = 1.5
+
+    #: What AFC's own state reads while it loads or unloads a toolhead.
+    _AFC_CHANGE_STATES = ("Loading", "Unloading")
 
     def _bay_ran_out(self, lane: Any) -> bool:
         """
@@ -6466,23 +5825,14 @@ class afcBambuAMS(afcUnit):
         :param lane: the lane to check
         :return bool: True if the lane is tool-loaded and its bay reads empty
         """
-        try:
-            if not getattr(lane, "tool_loaded", False):
-                return False
-            slot = afcBambuAMS._slot_of(self, lane)
-            slots = getattr(self, "_slots", None) or []
-            if (slot is None
-                or not (0 <= slot < len(slots))):
-                return False
-            if not getattr(self, "_presence_ok", False):
-                return False
-            info = slots[slot]
-            if not info:
-                return False
-            return (not info.get("present")
-                    or afcBambuAMS._inlet_ran_out_at(self, slot) is not None)
-        except Exception:
+        slot = self._slot_of(lane)
+        if (not lane.tool_loaded
+            or slot is None
+            or not self._presence_ok
+            or not self._slots[slot]):
             return False
+        return (not self._slots[slot].get("present")
+                or self._inlet_ran_out_at(slot) is not None)
 
     def _inlet_ran_out_at(self, slot: int) -> Optional[float]:
         """
@@ -6491,24 +5841,16 @@ class afcBambuAMS(afcUnit):
         :param slot: 0-based AMS slot index on this unit
         :return float: reactor time of that narration, or None
         """
-        try:
-            getter = getattr(getattr(self, "_bridge", None), "tray_switches", None)
-            if not callable(getter):
-                return None
-            got = getter(getattr(self, "dry_dev_addr", None),
-                         getattr(self, "ams_index", None), slot)
-            if not got:
-                return None
-            sw, t = got
-            if sw & 1:
-                return None
-            inserted = (getattr(self, "_inserted_at", None) or {}).get(slot)
-            if (inserted is not None
-                and t <= inserted):
-                return None
-            return t
-        except Exception:
+        if self._bridge is None:
             return None
+        heard = self._bridge.tray_switches(self.dry_dev_addr, self.ams_index, slot)
+        if heard is None:
+            return None
+        switches, when = heard
+        if (switches & 1
+            or when <= self._inserted_at.get(slot, float("-inf"))):
+            return None
+        return when
 
     # The bay's hub sensor reads at or below this with no filament past it.
     HUB_EMPTY_MAX = 0xD0
@@ -6523,10 +5865,9 @@ class afcBambuAMS(afcUnit):
 
         :return int: the raw threshold
         """
-        return afcBambuAMS.HUB_EMPTY_MAX_BY_MODEL.get(getattr(self, "ams_model", None),
-                                                      afcBambuAMS.HUB_EMPTY_MAX)
+        return afcBambuAMS.HUB_EMPTY_MAX_BY_MODEL.get(self.ams_model, afcBambuAMS.HUB_EMPTY_MAX)
 
-    def _hub_reads_filament(self, info: Optional[dict]) -> Optional[bool]:
+    def _hub_reads_filament(self, info: dict) -> Optional[bool]:
         """
         What a bay's hub (outlet) sensor says, as the virtual hub's state.
 
@@ -6534,10 +5875,8 @@ class afcBambuAMS(afcUnit):
         :return bool: True with filament past the sensor, False without, None before the bridge has
         a reading (hubv 0 until the unit answers its first presence poll)
         """
-        raw = (info or {}).get("hub_raw")
-        if raw is None:
-            return None
-        return raw > afcBambuAMS._hub_empty_max(self)
+        raw = info.get("hub_raw")
+        return None if raw is None else raw > self._hub_empty_max()
 
     def _wait_hub_clear(self, lane: Any, quiet: bool = False) -> bool:
         """
@@ -6548,31 +5887,21 @@ class afcBambuAMS(afcUnit):
         :return bool: True if the hub reads clear (or has no reading); False if it still reads
         filament after HUB_UNLOAD_WAIT_S
         """
-        try:
-            slot = afcBambuAMS._slot_of(self, lane)
-            slots = getattr(self, "_slots", None) or []
-            if (slot is None
-                or not (0 <= slot < len(slots))):
-                return True
-            reactor = self.afc.reactor
-            end = reactor.monotonic() + getattr(self, "HUB_UNLOAD_WAIT_S",
-                                                afcBambuAMS.HUB_UNLOAD_WAIT_S)
-            while True:
-                seen = afcBambuAMS._hub_reads_filament(self, slots[slot])
-                if not seen:
-                    return True
-                if reactor.monotonic() >= end:
-                    break
-                reactor.pause(reactor.monotonic() + 0.1)
-            if quiet:
-                return False
-            raw = slots[slot].get("hub_raw")
-            self.logger.warning(f"{self.name}: {lane.name} unloaded but bay "
-                                f"{slot + 1}'s hub sensor still reads filament (0x{raw:02X}); "
-                                f"the hub shows occupied until it clears")
-            return False
-        except Exception:
+        slot = self._slot_of(lane)
+        if slot is None:
             return True
+        reactor = self.afc.reactor
+        end = reactor.monotonic() + self.HUB_UNLOAD_WAIT_S
+        while self._hub_reads_filament(self._slots[slot]):
+            if reactor.monotonic() >= end:
+                if not quiet:
+                    raw = self._slots[slot]["hub_raw"]
+                    self.logger.warning(f"{self.name}: {lane.name} unloaded but bay {slot + 1}'s "
+                                        f"hub sensor still reads filament (0x{raw:02X}); the hub "
+                                        f"shows occupied until it clears")
+                return False
+            reactor.pause(reactor.monotonic() + 0.1)
+        return True
 
     def _check_runout_drain(self, slot: int, info: dict) -> None:
         """
@@ -6581,63 +5910,56 @@ class afcBambuAMS(afcUnit):
         :param slot: 0-based AMS slot index on this unit
         :param info: the bay's normalized slot record
         """
-        try:
-            lane = getattr(self, "_runout_drain", None)
-            drain = (lane is not None
-                     and afcBambuAMS._slot_of(self, lane) == slot)
-            if not drain:
-                # A lane being unloaded empties its bay on purpose.
-                if getattr(self, "_unload_in_progress", False):
-                    return
-                lane = None
-                for name, s in (getattr(self, "_slot_map", None)
-                                or {}).items():
-                    cand = (getattr(self, "lanes", None) or {}).get(name)
-                    if (s == slot
-                        and cand is not None
-                        and afcBambuAMS._bay_ran_out(self, cand)):
-                        lane = cand
-                        break
-                if lane is None:
-                    return
-            raw = (info or {}).get("hub_raw")
-            if (raw is None
-                or raw > afcBambuAMS._hub_empty_max(self)):
-                self._runout_hub_clear_t = None
-                if (raw is not None
-                    and getattr(self, "_runout_cleared", None) is lane):
-                    self._runout_cleared = None
+        lane = self._runout_drain
+        drain = (lane is not None
+                 and self._slot_of(lane) == slot)
+        if not drain:
+            # A lane being unloaded empties its bay on purpose.
+            if self._unload_in_progress:
                 return
-            if (not drain
-                and getattr(self, "_runout_cleared", None) is lane):
+            lane = None
+            for name, s in self._slot_map.items():
+                cand = self.lanes.get(name)
+                if (s == slot
+                    and cand is not None
+                    and self._bay_ran_out(cand)):
+                    lane = cand
+                    break
+            if lane is None:
                 return
-            now = _mono(getattr(self, "afc", None))
-            t0 = getattr(self, "_runout_hub_clear_t", None)
-            if t0 is None:
-                self._runout_hub_clear_t = now
-                return
-            if now - t0 < getattr(self, "HUB_CLEAR_S", afcBambuAMS.HUB_CLEAR_S):
-                return
+        raw = info.get("hub_raw")
+        if (raw is None
+            or raw > self._hub_empty_max()):
             self._runout_hub_clear_t = None
-            if drain:
-                afcBambuAMS._end_runout_drain(self, f"the hub sensor reads it gone (0x{raw:02X})")
-                return
-            self._runout_cleared = lane
-            try:
-                self.set_feed_assist(lane, False)
-            except Exception:
-                pass
-            if lane.name in self._tails:
-                self.logger.info(f"{self.name}: {lane.name}'s tail has left the unit "
-                                 f"(0x{raw:02X}): stopped the follower, the extruder pulls "
-                                 f"the rest")
-                return
-            self.logger.info(f"{self.name}: {lane.name} ran out and its hub "
-                             f"sensor reads clear (0x{raw:02X}): stopped the follower. "
-                             f"AFC still records {lane.name} at the toolhead: unload it, "
-                             f"or run UNSET_LANE_LOADED if the toolhead is empty too.")
-        except Exception:
-            pass
+            if (raw is not None
+                and self._runout_cleared is lane):
+                self._runout_cleared = None
+            return
+        if (not drain
+            and self._runout_cleared is lane):
+            return
+        now = self.reactor.monotonic()
+        t0 = self._runout_hub_clear_t
+        if t0 is None:
+            self._runout_hub_clear_t = now
+            return
+        if now - t0 < self.HUB_CLEAR_S:
+            return
+        self._runout_hub_clear_t = None
+        if drain:
+            self._end_runout_drain(f"the hub sensor reads it gone (0x{raw:02X})")
+            return
+        self._runout_cleared = lane
+        self.set_feed_assist(lane, False)
+        if lane.name in self._tails:
+            self.logger.info(f"{self.name}: {lane.name}'s tail has left the unit "
+                             f"(0x{raw:02X}): stopped the follower, the extruder pulls "
+                             f"the rest")
+            return
+        self.logger.info(f"{self.name}: {lane.name} ran out and its hub "
+                         f"sensor reads clear (0x{raw:02X}): stopped the follower. "
+                         f"AFC still records {lane.name} at the toolhead: unload it, "
+                         f"or run UNSET_LANE_LOADED if the toolhead is empty too.")
 
     def _start_runout_drain(self, lane: Any) -> None:
         """
@@ -6655,20 +5977,14 @@ class afcBambuAMS(afcUnit):
         :param why: what ended it, for the log
         :param drop: send the assist-off; False when the caller takes the follower over itself
         """
-        lane = getattr(self, "_runout_drain", None)
+        lane = self._runout_drain
         if lane is None:
             return
         self._runout_drain = None
         if drop:
-            try:
-                self.set_feed_assist(lane, False)
-            except Exception:
-                pass
-        try:
-            routine_info(self.logger, f"{self.name}: stopped pushing {lane.name}'s "
-                                      f"leftover: {why}")
-        except Exception:
-            pass
+            self.set_feed_assist(lane, False)
+        routine_info(self.logger, f"{self.name}: stopped pushing {lane.name}'s "
+                                  f"leftover: {why}")
 
     def check_runout(self, lane: Any = None) -> bool:
         """
@@ -6679,22 +5995,11 @@ class afcBambuAMS(afcUnit):
         """
         if lane is None:
             return False
-        try:
-            if not self.afc.function.is_printing():
-                return False
-        except Exception:
-            return False
-        if getattr(self.afc, "error_state", False):
-            return False
-        if not getattr(lane, "tool_loaded", False):
-            return False
-        if getattr(lane, "tail_pending", False):
-            return False
-        ext = getattr(lane, "extruder_obj", None)
-        if (ext is not None
-            and getattr(ext, "lane_loaded", None) != lane.name):
-            return False
-        return True
+        return (self.afc.function.is_printing()
+                and not self.afc.error_state
+                and lane.tool_loaded
+                and not lane.tail_pending
+                and lane.extruder_obj.lane_loaded == lane.name)
 
     def _finishes_tail(self, lane: Any) -> bool:
         """
@@ -6706,7 +6011,7 @@ class afcBambuAMS(afcUnit):
         :param lane: the lane that ran out
         :return bool: True when the print goes on with the tail
         """
-        if not getattr(self, "finish_tail_on_runout", False):
+        if not self.finish_tail_on_runout:
             return False
         if self._tail_from_path:
             path = self._tail_path(lane)
@@ -6714,7 +6019,8 @@ class afcBambuAMS(afcUnit):
                 self.tail_size = (path or self.afc_bowden_length) + TAIL_SHORT_MM + STAGE_MM[0]
             else:
                 self.tail_size = 0.0 if path is None else max(path - TAIL_SHORT_MM, 0.0)
-        return self.tail_size > 0 or lane.tail_sensor_usable()
+        return (self.tail_size > 0
+                or lane.tail_sensor_usable())
 
     def _tail_path(self, lane: Any) -> Optional[float]:
         """
@@ -6772,7 +6078,8 @@ class afcBambuAMS(afcUnit):
         :param lane: a lane AFC records at the toolhead
         :return bool: True when the bay must not be fed
         """
-        return lane.name in self._tails and not afcBambuAMS._bay_ran_out(self, lane)
+        return (lane.name in self._tails
+                and not self._bay_ran_out(lane))
 
     def lane_unloading(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
@@ -6793,12 +6100,20 @@ class afcBambuAMS(afcUnit):
 
     def lane_tool_unloaded(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
-        Forget the tail of a lane that left the toolhead, then set its LEDs. A toolchanger calls
-        this for a lane that is still loaded too, whose tail stays.
+        Forget the tail of a lane that left the toolhead, and the temperature of one whose bay is
+        empty, then set its LEDs. A toolchanger calls this for a lane that is still loaded too,
+        whose tail stays.
 
         :param lane: the lane that is unloaded
         :param gcmd: command context the LED macro is run through, if any
         """
+        slot = self._slot_of(lane)
+        if (not lane.tool_loaded
+            and slot is not None
+            and self._presence_ok
+            and not self._prev_present[slot]):
+            # Kept past the removal of its spool for this unload.
+            lane.extruder_temp = None
         if (not lane.tool_loaded
             and lane.name in self._tails):
             del self._tails[lane.name]
@@ -6807,12 +6122,25 @@ class afcBambuAMS(afcUnit):
                     unit._tail_ends.add(lane.extruder_obj.name)
         super().lane_tool_unloaded(lane, gcmd=gcmd)
 
-    def _check_tail(self, eventtime: float) -> None:
+    def lane_unloaded(self, lane: Any, gcmd: AFCGcmd) -> None:
+        """
+        Have the tag of a spool that stays in its bay after an eject looked up in Spoolman again,
+        since AFC takes the spool off the lane then, and set the lane's LEDs.
+
+        :param lane: the lane that was ejected
+        :param gcmd: command context the LED macro is run through, if any
+        """
+        if not lane.spool_id:
+            self._spoolman_latched.discard(self._slot_of(lane))
+        super().lane_unloaded(lane, gcmd=gcmd)
+
+    def _check_tail(self, eventtime: float, gcmd: AFCGcmd) -> None:
         """
         Go on counting a tail that an earlier print left in the path, and end one whose toolhead
         sensor already reads empty. AFC itself acts only when that sensor changes.
 
         :param eventtime: reactor time
+        :param gcmd: command context the runout runs through
         """
         for name in list(self._tails):
             left = self.lanes.get(name)
@@ -6836,7 +6164,7 @@ class afcBambuAMS(afcUnit):
             self._tail_empty_at = None
             return
         if not lane.tail_pending:
-            self._go_on_with_tail(lane)
+            self._go_on_with_tail(lane, gcmd)
             return
         if (not lane.tail_sensor_usable()
             or lane.get_toolhead_pre_sensor_state()):
@@ -6851,11 +6179,12 @@ class afcBambuAMS(afcUnit):
             self._tail_empty_at = None
             self.afc.reactor.register_callback(lambda _et: lane._end_tail(gcmd="callback"))
 
-    def _go_on_with_tail(self, lane: Any) -> None:
+    def _go_on_with_tail(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
         Print the rest of a tail that was still in the path when the last print ended.
 
         :param lane: the lane whose tail it is
+        :param gcmd: command context the runout runs through
         """
         end = self._tails[lane.name]
         size = self.tail_size
@@ -6863,7 +6192,7 @@ class afcBambuAMS(afcUnit):
             used = self.afc.function.get_extruder_pos(extruder=lane.extruder_obj.toolhead_extruder)
             self.tail_size = max(end - used, 1.0)
         try:
-            lane._start_runout("callback")
+            lane._start_runout(gcmd)
         finally:
             self.tail_size = size
 
@@ -6876,19 +6205,16 @@ class afcBambuAMS(afcUnit):
         :return bool: True if handled here (paused), False to let AFC's infinite spool run
         """
         where = f"{self.name}"
-        slot = afcBambuAMS._slot_of(self, lane)
+        slot = self._slot_of(lane)
         if slot is not None:
             where += f" bay {slot + 1}"
-        if afcBambuAMS._finishes_tail(self, lane):
+        if self._finishes_tail(lane):
             self._runout_empty.add(lane.name)
             return False
-        target_name = getattr(lane, "runout_lane", None)
-        target = None
-        if target_name:
-            target = (getattr(self.afc, "lanes", None) or {}).get(target_name)
+        target_name = lane.runout_lane
+        target = self.afc.lanes.get(target_name)
         if (target is not None
-            and getattr(target, "extruder_obj", None) is not None
-            and target.extruder_obj is not getattr(lane, "extruder_obj", None)):
+            and target.extruder_obj is not lane.extruder_obj):
             self._runout_empty.add(lane.name)
             self.logger.info(f"{self.name}: {lane.name} ran out, switching to "
                              f"its runout lane {target_name} on another extruder (the AMS "
@@ -6903,10 +6229,7 @@ class afcBambuAMS(afcUnit):
                    f"and the leftover filament is in the way.")
         lane.status = AFCLaneState.NONE
         self._runout_empty.add(lane.name)
-        try:
-            self.lane_not_ready(lane, gcmd)
-        except Exception:
-            pass
+        self.lane_not_ready(lane, gcmd)
         self.afc.error.AFC_error(f"Runout on {lane.name} ({where}): the spool ran out, and the "
                                  f"leftover filament is past the AMS feeder, so it cannot be "
                                  f"pulled back. Paused without unloading, since {why}\n"
@@ -6915,52 +6238,35 @@ class afcBambuAMS(afcUnit):
                                  f"next spool, then resume.", pause=True, gcmd=gcmd)
         return True
 
-    def _arm_presence_runout(self, slot: int, inlet: bool = False, *, gcmd: AFCGcmd) -> None:
+    def _arm_presence_runout(self, slot: int, inlet: bool = False) -> None:
         """
         Start the confirm window for a bay that emptied under a printing lane.
 
         :param slot: 0-based AMS slot index on this unit
         :param inlet: True when armed by the inlet switch, not presence
-        :param gcmd: command context a runout confirmed without a reactor runs through
         """
-        try:
-            lane = afcBambuAMS._lane_for_slot(self, slot)
-            if (lane is None
-                or not afcBambuAMS.check_runout(self, lane)):
-                return
-        except Exception:
+        lane = self._lane_for_slot(slot)
+        if (lane is None
+            or slot in self._runout_pending
+            or not self.check_runout(lane)):
             return
-        pend = getattr(self, "_runout_pending", None)
-        if pend is None:
-            pend = self._runout_pending = {}
-        if slot in pend:
-            return
-        t0 = _mono(getattr(self, "afc", None))
-        pend[slot] = t0
-        wait = getattr(self, "RUNOUT_CONFIRM_S", afcBambuAMS.RUNOUT_CONFIRM_S)
-        what = ("the AMS says its inlet switch cleared" if inlet
-                else "went empty")
-        self.logger.debug(f"{self.name}: AMS bay {slot + 1} {what} under "
-                          f"{lane.name} while printing; runout if it stays empty for {wait:.1f}s")
-        reactor = getattr(getattr(self, "afc", None), "reactor", None)
-        register = getattr(reactor, "register_callback", None)
-        if not callable(register):
-            afcBambuAMS._confirm_presence_runout(self, slot, t0, gcmd)
-            return
+        what = ("the AMS says its inlet switch cleared" if inlet else "went empty")
+        self.logger.debug(f"{self.name}: AMS bay {slot + 1} {what} under {lane.name} while "
+                          f"printing; runout if it stays empty for {self.RUNOUT_CONFIRM_S:.1f}s")
+        self._confirm_runout_later(slot, self.reactor.monotonic())
 
-        def _fire(_et: float, _s: int = slot, _t: float = t0) -> None:
-            """
-            Reactor callback: confirm the runout once the wait has passed.
+    def _confirm_runout_later(self, slot: int, t0: float) -> None:
+        """
+        Look at a bay's runout again after RUNOUT_CONFIRM_S.
 
-            :param _et: reactor event time
-            :param _s: the slot, captured at arm time
-            :param _t: when the bay went empty, captured at arm time
-            """
-            afcBambuAMS._confirm_presence_runout(self, _s, _t, "callback")
-        try:
-            register(_fire, t0 + wait)
-        except Exception:
-            pend.pop(slot, None)
+        :param slot: 0-based AMS slot index on this unit
+        :param t0: when the bay emptied
+        """
+        self._runout_pending[slot] = t0
+        reactor = self.afc.reactor
+        reactor.register_callback(
+            lambda _et: self._confirm_presence_runout(slot, t0, "callback"),
+            reactor.monotonic() + self.RUNOUT_CONFIRM_S)
 
     def _confirm_presence_runout(self, slot: int, t0: float, gcmd: AFCGcmd) -> None:
         """
@@ -6970,53 +6276,49 @@ class afcBambuAMS(afcUnit):
         :param t0: the arm time, so a stale callback cannot fire a newer arm
         :param gcmd: command context the runout runs through
         """
-        pend = getattr(self, "_runout_pending", None) or {}
-        if pend.get(slot) != t0:
+        if self._runout_pending.get(slot) != t0:
             return
-        pend.pop(slot, None)
-        slots = getattr(self, "_slots", None) or []
-        info = slots[slot] if 0 <= slot < len(slots) else None
-        if ((info or {}).get("present")
-            and afcBambuAMS._inlet_ran_out_at(self, slot) is None):
+        del self._runout_pending[slot]
+        if ((self._slots[slot].get("present")
+             and self._inlet_ran_out_at(slot) is None)
+            or not self._scan_primed):
             return
-        if not getattr(self, "_scan_primed", True):
+        latest = self._bridge.latest_status() if self._bridge is not None else None
+        if (not self._unit_online(latest)
+            or not self._presence_known(latest)):
+            self.logger.warning(f"{self.name}: AMS bay {slot + 1} read empty mid-print, but the "
+                                f"BridgeBox cannot vouch for presence right now; not treating it "
+                                f"as a runout")
             return
-        bridge = getattr(self, "_bridge", None)
-        latest = bridge.latest_status() if bridge is not None else None
-        if (bridge is None
-            or not afcBambuAMS._unit_online(self, latest)
-            or not afcBambuAMS._presence_known(self, latest or {})):
-            self.logger.warning(f"{self.name}: AMS bay {slot + 1} read empty "
-                                f"mid-print, but the bridge cannot vouch for presence right "
-                                f"now; not treating it as a runout")
-            return
-        lane = afcBambuAMS._lane_for_slot(self, slot)
+        lane = self._lane_for_slot(slot)
         if (lane is None
-            or not afcBambuAMS.check_runout(self, lane)):
+            or not self.check_runout(lane)):
             return
-        self.logger.info(f"{self.name}: RUNOUT on {lane.name}: AMS bay "
-                         f"{slot + 1} stayed empty while printing")
-        afc = self.afc
+        if (self.afc.in_toolchange
+            or self.afc.current_state in self._AFC_CHANGE_STATES):
+            # AFC is still purging the lane in, or already takes it out.
+            self._confirm_runout_later(slot, t0)
+            return
+        self.logger.info(f"{self.name}: RUNOUT on {lane.name}: AMS bay {slot + 1} stayed empty "
+                         f"while printing")
         try:
-            if not afcBambuAMS.handle_runout(self, lane, gcmd):
-                if afcBambuAMS._finishes_tail(self, lane):
+            if not self.handle_runout(lane, gcmd):
+                if self._finishes_tail(lane):
                     lane._start_runout(gcmd)
                     if lane.tail_pending:
                         self._tails[lane.name] = lane.tail_end_pos
                 else:
                     lane._perform_runout(gcmd)
         except Exception as e:
-            self.logger.error(f"{self.name}: runout handling for {lane.name} failed: {e}")
+            self.logger.error(f"{self.name}: runout handling for {lane.name} failed: {e}",
+                              traceback=traceback.format_exc())
             try:
-                afc.error.AFC_error(f"Runout on {lane.name} (AMS bay {slot + 1}) could not be "
-                                    f"handled: {e}", pause=True, gcmd=gcmd)
+                self.afc.error.AFC_error(f"Runout on {lane.name} (AMS bay {slot + 1}) could not "
+                                         f"be handled: {e}", pause=True, gcmd=gcmd)
             except Exception:
-                pass
-        finally:
-            try:
-                afc.save_vars()
-            except Exception:
-                pass
+                self.logger.debug(f"{self.name}: could not pause the print",
+                                  traceback=traceback.format_exc())
+        self.afc.save_vars()
 
     def _lane_for_slot(self, slot: int) -> Optional[Any]:
         """
@@ -7025,10 +6327,9 @@ class afcBambuAMS(afcUnit):
         :param slot: 0-based AMS slot index on this unit
         :return Optional[Any]: the mapped lane, or None if the slot is unmapped
         """
-        smap = getattr(self, "_slot_map", None) or {}
-        lanes = getattr(self, "lanes", None) or {}
-        return next((lanes.get(n) for n, sl in smap.items()
-                     if sl == slot and n in lanes), None)
+        return next((self.lanes[name] for name, bay in self._slot_map.items()
+                     if (bay == slot
+                         and name in self.lanes)), None)
 
     # One profile per model.
     _PROFILES = {
@@ -7071,49 +6372,37 @@ class afcBambuAMS(afcUnit):
     @property
     def profile(self) -> dict:
         """
-        This unit's model profile, the single source of model behaviour.
+        This unit's model profile, the single source of model behavior.
 
-        :return dict: the profile for this unit's ams_model (ams2 when unknown)
+        :return dict: the profile for this unit's ams_model, the AMS 2's while it is unknown
         """
-        return self._PROFILES.get(getattr(self, "ams_model", "ams2"), self._PROFILES["ams2"])
+        return self._PROFILES.get(self.ams_model, self._PROFILES["ams2"])
 
     def _send_unit_model(self, bridge: Any) -> None:
         """
-        Tell the firmware which machine this unit is.
+        Tell the firmware which machine this unit is. An AMS Lite has no number there.
 
-        :param bridge: the BambuBridge to send on; ignored when None
+        :param bridge: the BambuBridge to send on
         """
-        if bridge is None:
-            return
-        # This send must never break a connect.
-        try:
-            prof = afcBambuAMS._PROFILES.get(getattr(self, "ams_model", "") or "ams2",
-                                             afcBambuAMS._PROFILES["ams2"])
-            bridge.send({"cmd": "model", "unit": int(getattr(self, "ams_index", 0) or 0),
-                         "m": int(prof["fw_model"])})
-        except Exception:
-            pass
+        model = self.profile["fw_model"]
+        if model is not None:
+            bridge.send({"cmd": "model", "unit": self.ams_index, "m": model})
 
     def _is_ht(self) -> bool:
         """
-        Whether this unit is an AMS HT (device 0x1800).
+        Whether this unit is an AMS HT.
 
         :return bool: True for an AMS HT
         """
-        # Test stand-ins carry only ams_model.
-        prof = afcBambuAMS._PROFILES.get(getattr(self, "ams_model", "") or "", None)
-        if prof is not None:
-            return prof["fw_model"] == 2
-        return (bool(getattr(self, "has_heater", False))
-                and getattr(self, "dry_dev_addr", 0) == 0x1800)
+        return self.ams_model in _HT_MODELS
 
     def _is_lite(self) -> bool:
         """
         Whether this unit is an AMS Lite.
 
-        :return bool: True for an AMS Lite. getattr, because test stand-ins carry only ams_model.
+        :return bool: True for an AMS Lite
         """
-        return getattr(self, "ams_model", "") in _LITE_MODELS
+        return self.ams_model in _LITE_MODELS
 
     def _check_lite_config(self, config: Any) -> None:
         """
@@ -7149,8 +6438,8 @@ class afcBambuAMS(afcUnit):
                 and m
                 and sec != me
                 and (_opt(sec, "serial_port") or "") == port):
-                problems.append(f"[{sec}] is on the same bridge ({port}). An AMS Lite is "
-                                f"the only device on its bus; give it a bridge of its own.")
+                problems.append(f"[{sec}] is on the same BridgeBox ({port}). An AMS Lite is "
+                                f"the only device on its bus; give it a BridgeBox of its own.")
         snapmaker = hasattr(self.printer, "get_snapmaker_config_dir")
         hubs: Dict[str, str] = {}
         exts: Dict[str, str] = {}
@@ -7213,53 +6502,32 @@ class afcBambuAMS(afcUnit):
         Tell the firmware whether this unit is an AMS HT, so it arms the RFID scan on the slot's
         insert edge (device 0x1800).
 
-        :param bridge: the BambuBridge to send on; ignored when None
+        :param bridge: the BambuBridge to send on
         :param persist: passed to _send_bindings; False leaves the binding table unsaved (a live
         change whose caller persists once)
         """
-        if bridge is None:
-            return
-        try:
-            is_ht = self._is_ht()
-        except Exception:
-            is_ht = False
-        uid = str(getattr(self, "unit_uid", None) or "").strip().upper()
-        capen = 1 if getattr(self, "measure_on_insert", False) else 0
-        # One at a time, so a write timeout does not cost the rest of the announce.
-        steps: List[Tuple[str, Callable[[], None]]] = [
-            ("htunit", lambda: bridge.send({"cmd": "htunit",
-                                            "unit": self.ams_index,
-                                            "on": 1 if is_ht else 0}))]
+        is_ht = self._is_ht()
+        uid = self.unit_uid or ""
+        bridge.send({"cmd": "htunit", "unit": self.ams_index, "on": 1 if is_ht else 0})
         if (is_ht
-            and getattr(self, "ht_0f_hold", True)):
-            steps.append(("ht0fhold", lambda: bridge.send({"cmd": "ht0fhold", "on": 1})))
+            and self.ht_0f_hold):
+            bridge.send({"cmd": "ht0fhold", "on": 1})
         # The firmware holds measure_on_insert, so it is re-sent at connect.
-        steps.append(("capen", lambda: bridge.send(
-            {"cmd": "capen", "unit": self.ams_index, "on": capen})))
+        bridge.send({"cmd": "capen", "unit": self.ams_index,
+                     "on": 1 if self.measure_on_insert else 0})
         # And whether a lane is in a toolhead, which holds every insert scan on the chain.
         pathload = 1 if _lane_in_toolhead(self) is not None else 0
         self._pathload_sent = pathload
-        steps.append(("pathload", lambda: bridge.send(
-            {"cmd": "pathload", "unit": self.ams_index, "on": pathload})))
+        bridge.send({"cmd": "pathload", "unit": self.ams_index, "on": pathload})
         # The firmware places HTs at 0x80-0x87 and boxed units at 0x00-0x03.
         if (is_ht
             and len(uid) == 24):
-            steps.append(("htuid", lambda: bridge.send({"cmd": "htuid", "uid": uid})))
+            bridge.send({"cmd": "htuid", "uid": uid})
         if self.bus_serial:
-            steps.append(("serial", lambda: bridge.send(
-                {"cmd": "serial", "s": self.bus_serial[:15]})))
-        steps.append(("bindings", lambda: self._send_bindings(
-            bridge, persist=persist and afcBambuAMS._may_save_ids(self))))
-        steps.append(("rc span", lambda: self._send_rc_span(bridge)))
-        failed = []
-        for what, step in steps:
-            try:
-                step()
-            except Exception as e:
-                failed.append(f"{what} ({e!r})")
-        if failed:
-            self.logger.debug(f"{self.name}: connect announce could not send "
-                              f"{', '.join(failed)}")
+            bridge.send({"cmd": "serial", "s": self.bus_serial[:15]})
+        self._send_bindings(bridge, persist=(persist
+                                             and self._may_save_ids()))
+        self._send_rc_span(bridge)
 
     def _may_save_ids(self) -> bool:
         """
@@ -7267,16 +6535,11 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True when the caller may follow its binds with a save
         """
-        hold = getattr(getattr(self, "_master", None), "hold_id_save", None)
-        if hold is None:
-            return True
-        try:
-            return not hold(self)
-        except Exception:
-            return True
+        return (self._master is None
+                or not self._master.hold_id_save(self))
 
     def _send_bindings(self, bridge: Any, only_uid: Optional[str] = None,
-                       persist: bool = True) -> None:
+                       persist: bool = True) -> bool:
         """
         Pin every configured unit's UID to a stable array index.
 
@@ -7284,42 +6547,28 @@ class afcBambuAMS(afcUnit):
         :param only_uid: send just this UID's bind, at its place in the same table (a live model
         change moves no other entry)
         :param persist: follow the binds with idsave
+        :return bool: True when the table was sent with an idsave
         """
-        if bridge is None:
-            return
-        try:
-            units = []
-            port = getattr(self, "serial_port", None)
-            for name, unit in self.printer.lookup_objects("AFC_BambuAMS"):
-                uid = (getattr(unit, "unit_uid", "") or "").strip().upper()
-                if (len(uid) != 24
-                    or getattr(unit, "serial_port", None) != port):
-                    continue
-                try:
-                    is_ht = bool(unit._is_ht())
-                except Exception:
-                    is_ht = False
-                try:
-                    model = int(unit.profile["fw_model"])
-                except Exception:
-                    model = 1
-                rank = int(getattr(unit, "_bind_rank", 0))
-                units.append((is_ht, rank, name, uid, model))
-            if not units:
-                return
-            # The firmware does class placement.
-            units.sort()  # boxed first, then ams_index (frozen at init), then name
-            only = (only_uid or "").strip().upper()
-            for i, (_, _, _, uid, model) in enumerate(units):
-                if (i < 12
-                    and (not only or uid == only)):
-                    # So the firmware restores the model from flash, not judging all as AMS 1.
-                    bridge.send({"cmd": "bind", "uid": uid, "idx": i, "m": model})
-            # The firmware compares before writing, so a matching record touches no flash.
-            if persist:
-                bridge.send({"cmd": "idsave"})
-        except Exception:
-            pass
+        units = []
+        for name, unit in self.printer.lookup_objects("AFC_BambuAMS"):
+            uid = unit.unit_uid or ""
+            if (len(uid) == 24
+                and unit.serial_port == self.serial_port):
+                units.append((unit._is_ht(), unit._bind_rank, name, uid, unit.profile["fw_model"]))
+        if not units:
+            return False
+        # The firmware does class placement.
+        units.sort()  # boxed first, then ams_index (frozen at init), then name
+        for i, (_, _, _, uid, model) in enumerate(units[:12]):
+            if only_uid in (None, uid):
+                # So the firmware restores the model from flash, not judging all as AMS 1. An
+                # AMS Lite has no number and binds as an AMS 2.
+                bridge.send({"cmd": "bind", "uid": uid, "idx": i,
+                             "m": 1 if model is None else model})
+        # The firmware compares before writing, so a matching record touches no flash.
+        if persist:
+            bridge.send({"cmd": "idsave"})
+        return persist
 
     def _send_rc_span(self, bridge: Any) -> None:
         """
@@ -7327,105 +6576,62 @@ class afcBambuAMS(afcUnit):
 
         :param bridge: the bridge to send on
         """
-        if bridge is None:
+        # Opt-in: the firmware defaults to all twelve ids.
+        if (self.rollcall_span_boxed is None
+            and self.rollcall_span_ht is None):
             return
-        try:
-            boxed = getattr(self, "rollcall_span_boxed", None)
-            ht = getattr(self, "rollcall_span_ht", None)
-            # Opt-in: the firmware defaults to all twelve ids.
-            if (boxed is None
-                and ht is None):
-                return
-            bridge.send({"cmd": "rcspan", "boxed": int(boxed or 0), "ht": int(ht or 0)})
-        except Exception:
-            pass
+        bridge.send({"cmd": "rcspan", "boxed": self.rollcall_span_boxed or 0,
+                     "ht": self.rollcall_span_ht or 0})
 
     def _send_mc_addr(self, bridge: Any) -> None:
         """
         Point this unit's MC poll set at its own device and id.
 
-        :param bridge: The bridge to notify
+        :param bridge: the bridge to send on
         """
-        if bridge is None:
-            return
         # As the firmware derives it (mc_id_for_index).
         pay = (self.mc_ams_id if self.mc_ams_id >= 0
                else (self.mc_id_base | mc_id_for_index(self.ams_index)))
-        try:
-            bridge.send({"cmd": "mcaddr", "unit": self.ams_index, "addr": int(self.mc_dev_addr),
-                         "pay": int(pay)})
-        except Exception:
-            pass
+        bridge.send({"cmd": "mcaddr", "unit": self.ams_index, "addr": self.mc_dev_addr,
+                     "pay": pay})
 
     def _reconcile_empty_bays(self) -> None:
         """
         Clear any lane whose bay the unit reports empty, once at startup.
         """
         cleared = False
-        try:
-            for slot in range(min(getattr(self, "unit_slots", 0), len(self._prev_present))):
-                info = (self._slots or [None] * self.SLOTS_PER_UNIT)[slot]
-                if (info
-                    and info.get("present")):
-                    continue
-                lane = self._lane_for_slot(slot)
-                if lane is None:
-                    continue
-                if (getattr(lane, "material", None)
-                    or getattr(lane, "spool_id", None) not in (None, "", 0)):
-                    self.logger.debug(f"{self.name}: bay {slot + 1} is empty but "
-                                      f"{lane.name} still held filament data -- clearing it")
-                    sid = getattr(lane, "spool_id", None)
-                    self._clear_lane_filament(lane)
-                    self._unbind_spool(lane)
-                    afcBambuAMS._forget_lane_extras(lane)
-                    afcBambuAMS._note_dropped_link(self, lane, sid, tagged=False)
-                    try:
-                        lane.send_lane_data()
-                    except Exception:
-                        pass
-                    cleared = True
-                # A different spool, or one since added to Spoolman, gets a fresh lookup.
-                self._forget_spoolman_miss(slot)
-        except Exception as e:
-            self.logger.debug(f"{self.name}: empty-bay reconcile skipped: {e}")
+        for slot in range(self.unit_slots):
+            if self._slots[slot].get("present"):
+                continue
+            lane = self._lane_for_slot(slot)
+            if lane is None:
+                continue
+            if (lane.material
+                or lane.spool_id not in (None, "", 0)):
+                self.logger.debug(f"{self.name}: bay {slot + 1} is empty but {lane.name} still "
+                                  f"held filament data -- clearing it")
+                sid = lane.spool_id
+                self._clear_lane_filament(lane)
+                self._unbind_spool(lane)
+                lane.td1_data, lane.need_purge = {}, False
+                self._note_dropped_link(lane, sid, tagged=False)
+                lane.send_lane_data()
+                cleared = True
+            # A different spool, or one since added to Spoolman, gets a fresh lookup.
+            self._measure.forget_misses()
         if cleared:
-            self._save_lane_vars()
+            self.afc.save_vars()
 
     def _scan_in_flight(self, slot: int) -> bool:
         """
-        Whether a scan is currently running for this slot.
+        Whether the unit is scanning a bay. Its spool turns until that is over, long after the tag
+        was read.
 
         :param slot: 0-based AMS slot index
-        :return bool: True while this slot's scan is still within its window
+        :return bool: True until the scan is over
         """
-        # Not _scan_t0, which clears on the read before the unit retracts off the bay switch.
-        t0s = getattr(self, "_scan_motion_t0", None)
-        if (not t0s
-            or not (0 <= slot < len(t0s))):
-            return False
-        started = t0s[slot]
-        if not started:
-            return False
-        # Every model announces its cycle end, so wait for that rather than a timer.
-        try:
-            getend = getattr(self._bridge, "last_scan_end", None)
-            ended = getend() if callable(getend) else None
-            if (ended is not None
-                and ended >= started):
-                t0s[slot] = None
-                return False
-        except Exception:
-            pass
-        # So a scan that dies mid-cycle cannot gate this bay forever.
-        try:
-            now = self.afc.reactor.monotonic()
-        except Exception:
-            return False
-        if (now - started) >= self.SCAN_MOTION_QUIET_S:
-            t0s[slot] = None
-            return False
-        return True
+        return (self._scan_cycle is not None
+                and self._scan_cycle.slot == slot)
 
     _AFC_BUSY_STATES = ("Tool Loading", "Tool Unloading", "HUB Loading", "Ejecting", "Calibrating",
                         "Infinite Runout")
@@ -7436,32 +6642,20 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True while any lane is loading, unloading or ejecting
         """
-        afc = getattr(self, "afc", None)
-        if afc is None:
-            return False
-        try:
-            # Core AFC leaves in_toolchange set after a failed load outside a print.
-            if (getattr(afc, "in_toolchange", False)
-                and afcBambuAMS._gcode_running(self)):
-                return True
-            for ln in (getattr(afc, "lanes", None) or {}).values():
-                # AFC stores the str enum, equal to its text.
-                if getattr(ln, "status", "") in self._AFC_BUSY_STATES:
-                    return True
-        except Exception:
+        # Core AFC leaves in_toolchange set after a failed load outside a print.
+        if (self.afc.in_toolchange
+            and self._gcode_running()):
             return True
-        return False
+        # AFC stores the str enum, equal to its text.
+        return any(lane.status in self._AFC_BUSY_STATES for lane in self.afc.lanes.values())
 
     def _gcode_running(self) -> bool:
         """
         Whether a G-code command is executing (the G-code mutex is held).
 
-        :return bool: True while a command runs, or when it cannot be told
+        :return bool: True while a command runs
         """
-        try:
-            return bool(self.gcode.get_mutex().test())
-        except Exception:
-            return True
+        return self.gcode.get_mutex().test()
 
     def _maybe_auto_scan(self, slot: int, present: bool, info: dict, gcmd: AFCGcmd) -> None:
         """
@@ -7472,361 +6666,279 @@ class afcBambuAMS(afcUnit):
         :param info: Normalized slot info (used to skip if already tagged)
         :param gcmd: command context a runout armed here runs through
         """
-        if not (0 <= slot < len(self._prev_present)):
-            return
         # A 1-slot HT can report garbage bits for bays it lacks.
-        if slot >= getattr(self, "unit_slots", len(self._prev_present)):
+        if slot >= self.unit_slots:
             return
-        seen_in = getattr(self, "_present_seen", None)
-        if seen_in is None:
-            seen_in = self._present_seen = set()
         if present:
-            seen_in.add(slot)
+            self._present_seen.add(slot)
             # A bay that fills again was not a runout.
-            if afcBambuAMS._inlet_ran_out_at(self, slot) is None:
-                (getattr(self, "_runout_pending", None) or {}).pop(slot, None)
+            if self._inlet_ran_out_at(slot) is None:
+                self._runout_pending.pop(slot, None)
             if slot in self._bmcu_held:
                 self._bmcu_held.discard(slot)
                 self._bmcu_unstaged.add(slot)
         else:
-            (getattr(self, "_lite_fresh", None) or set()).discard(slot)
-            (getattr(self, "_bmcu_parked", None) or {}).pop(slot, None)
-            (getattr(self, "_bmcu_unsure", None) or set()).discard(slot)
-            (getattr(self, "_bmcu_out", None) or {}).pop(slot, None)
-            gone = afcBambuAMS._lane_for_slot(self, slot)
+            # The bridge says so once more for the next spool.
+            self._insert_skipped.discard(slot)
+            self._lite_fresh.discard(slot)
+            self._bmcu_parked.pop(slot, None)
+            self._bmcu_unsure.discard(slot)
+            self._bmcu_out.pop(slot, None)
+            gone = self._lane_for_slot(slot)
             if (slot in self._bmcu_unstaged
                 or (gone is not None
                     and gone.tool_loaded)):
                 self._bmcu_unstaged.discard(slot)
                 self._bmcu_held.add(slot)
-        # A scan moves filament past the bay switch.
-        inflight = getattr(self, "_scan_in_flight", None)
-        if (callable(inflight)
-            and inflight(slot)):
-            self._prev_present[slot] = present
-            return
-        # The presence line flickers during an unload, and a scan mid-retract stalls Klipper.
-        if (getattr(self, "_unload_in_progress", False)
-            or getattr(self, "_load_in_progress", False)):
-            self._prev_present[slot] = present
-            return
+        if not self._hold_presence(slot, present, gcmd):
+            self._presence_edge(slot, present, info, gcmd)
+
+    def _hold_presence(self, slot: int, present: bool, gcmd: AFCGcmd) -> bool:
+        """
+        Whether a bay's presence has to wait before it is acted on. A load, an unload and the bay's
+        own scan move filament past its switch, so a bay that reads empty then has lost its spool
+        only once it read so for RUNOUT_CONFIRM_S, and is dealt with when the load or unload is
+        over. When it holds a spool again by then, that is another one: the removal is acted on
+        here, and the caller goes on with the insert.
+
+        :param slot: 0-based AMS slot index on this unit
+        :param present: Whether the AMS currently reports a spool in the slot
+        :param gcmd: command context a runout armed here runs through
+        :return bool: True while the bay's last known state stands
+        """
+        moving = self._load_in_progress or self._unload_in_progress
+        held = moving or self._scan_in_flight(slot)
+        empty = self._empty_in_move
+        if not self._prev_present[slot]:
+            empty.pop(slot, None)
+        elif (not present
+              and (held
+                   or slot in empty)):
+            now = self.reactor.monotonic()
+            empty[slot] = (empty.get(slot, (now, now))[0], now)
+        if slot not in empty:
+            return held
+        first, last = empty[slot]
+        if last - first < self.RUNOUT_CONFIRM_S:
+            if not present:
+                return True
+            # Only the switch moved.
+            del empty[slot]
+            return held
+        if moving:
+            return True
+        del empty[slot]
+        if present:
+            self._presence_edge(slot, False, {}, gcmd)
+        return False
+
+    def _presence_edge(self, slot: int, present: bool, info: dict, gcmd: AFCGcmd) -> None:
+        """
+        Act on a bay that filled or emptied: an insert is scanned, a removal clears the lane, and a
+        spool that ends in a print is a runout.
+
+        :param slot: 0-based AMS slot index on this unit
+        :param present: Whether the bay holds a spool
+        :param info: Normalized slot info, {} for a removal found out later
+        :param gcmd: command context the lane's defaults run through
+        """
         was_present = self._prev_present[slot]
         self._prev_present[slot] = present
         # So a reboot never re-reads what AFC restored at prep.
-        if not getattr(self, "_scan_primed", True):
-            if not present:
-                self._auto_scanned[slot] = False
+        if not self._scan_primed:
             return
-        if (present
-            and not was_present):
-            self.logger.debug(f"{self.name}: spool INSERTED in slot {slot} "
-                              f"(AMS bay {slot + 1})")
-            # Switch narration from before this spool is about the last one.
-            ins = getattr(self, "_inserted_at", None)
-            if ins is None:
-                ins = self._inserted_at = {}
-            ins[slot] = _mono(getattr(self, "afc", None))
-            # An AMS Lite pulls a new spool's tip to its outlet, so its first load runs the path.
-            if afcBambuAMS._is_lite(self):
-                fresh = getattr(self, "_lite_fresh", None)
-                if fresh is None:
-                    fresh = self._lite_fresh = set()
-                fresh.add(slot)
-            # A follower left pushing this bay would feed the new spool on.
-            _dr = getattr(self, "_runout_drain", None)
-            if (_dr is not None
-                and afcBambuAMS._slot_of(self, _dr) == slot):
-                afcBambuAMS._end_runout_drain(self, "a spool went into its bay")
-            _tail = afcBambuAMS._lane_for_slot(self, slot)
-            if (_tail is not None
-                and getattr(_tail, "tail_pending", False)):
-                self.set_feed_assist(_tail, False)
-            # Only selects the one-time "fresh insert" INFO line.
-            fi = getattr(self, "_fresh_insert", None)
-            if fi is None:
-                fi = self._fresh_insert = {}
-            fi[slot] = 1
-            afcBambuAMS._take_staged_spool(self, slot)
-            # Or a measurement lost mid-way silently skips the next spool.
-            if getattr(self, "_auto_cali_slot", None) == slot:
-                self._auto_cali_slot = None
-        elif (was_present
-              and not present):
-            self.logger.debug(f"{self.name}: spool REMOVED from slot {slot} "
-                              f"(AMS bay {slot + 1})")
-            # The spool's tail has passed the feeder's sensor.
-            afcBambuAMS._arm_presence_runout(self, slot, gcmd=gcmd)
-            afcBambuAMS._return_staged_spool(self, slot)
-        elif (present
-              and was_present):
-            # The AMS 2 still reads the bay present but said its inlet cleared.
-            t_in = afcBambuAMS._inlet_ran_out_at(self, slot)
-            done = getattr(self, "_inlet_runout_armed", None)
-            if done is None:
-                done = self._inlet_runout_armed = {}
-            if (t_in is not None
-                and done.get(slot) != t_in):
-                afcBambuAMS._arm_presence_runout(self, slot, inlet=True, gcmd=gcmd)
-                if slot in (getattr(self, "_runout_pending", None) or {}):
-                    done[slot] = t_in
         if not present:
-            # Removal: the HT never re-reads by itself, so the cached profile goes.
             if was_present:
-                # A removal seen here is recorded first, with its stamp, for a flap to return.
-                if slot in seen_in:
-                    try:
-                        rb = getattr(self, "_removed_bays", None)
-                        if rb is None:
-                            rb = self._removed_bays = set()
-                        rb.add(slot)
-                        cb = getattr(self, "_cleared_bays", None)
-                        if cb is None:
-                            cb = self._cleared_bays = set()
-                        cb.add(slot)
-                        # This frame's stamp, or the last pair seen if the percent is already gone.
-                        stamp = None
-                        if (info.get("meas_seq")
-                            and info.get("meas_pct") is not None):
-                            stamp = (info.get("meas_seq"), info.get("meas_pct"))
-                        if stamp is None:
-                            stamp = (getattr(self, "_meas_seen", None)
-                                     or {}).get(slot)
-                        dep = getattr(self, "_meas_departed", None)
-                        if dep is None:
-                            dep = self._meas_departed = {}
-                        if stamp is not None:
-                            dep[slot] = stamp
-                        else:
-                            dep.pop(slot, None)
-                    except Exception:
-                        pass
-                # Lookups, refusals and insert defaults waiting here were for the spool that left.
-                for _d in ("_lookup_retry", "_lookup_refused", "_defaults_due"):
-                    (getattr(self, _d, None) or {}).pop(slot, None)
-                (getattr(self, "_defaults_quiet", None) or set()).discard(slot)
-                try:
-                    for _o in afcBambuAMS._built_measure_objs(self):
-                        for _d in ("_measured_remain", "_meas_seq_seen", "_meas_seen", "_bind_owed",
-                                   "_convert_owed"):
-                            (getattr(_o, _d, None) or {}).pop(slot, None)
-                        (getattr(_o, "_meas_baselined", None)
-                         or set()).discard(slot)
-                except Exception:
-                    pass
-                lane = self._lane_for_slot(slot)
-                if lane is not None:
-                    # Even if Spoolman-bound: a binding to an empty bay blocks the next real tag.
-                    self._clear_lane_filament(lane)
-                    self._unbind_spool(lane)
-                (getattr(self, "_restored_bays", None) or set()).discard(slot)
-                for _o in afcBambuAMS._built_measure_objs(self):
-                    for _d in ("_pending_summary", "_bound_uid"):
-                        _memo = getattr(_o, _d, None)
-                        if isinstance(_memo, dict):
-                            _memo.pop(slot, None)
-                # So a spool added later can bind without a restart.
-                afcBambuAMS._forget_spoolman_miss(self, slot)
-                # The next spool in this bay gets its own single lookup, as OpenAMS does.
-                try:
-                    self._spoolman_latched.discard(slot)
-                    (getattr(self, "_match_only_bays", None)
-                     or set()).discard(slot)
-                except Exception:
-                    pass
-                # Or a restart before the next save restores the departed spool.
-                try:
-                    self._save_lane_vars()
-                except Exception:
-                    pass
-            self._auto_scanned[slot] = False
-            ra = getattr(self, "_untagged_rearmed", None)
-            if (ra is not None
-                and 0 <= slot < len(ra)):
-                ra[slot] = False
+                self._spool_taken_out(slot, info)
             self._scan_notag[slot] = False
-            defer = getattr(self, "_scan_defer", None)
-            if (defer is not None
-                and 0 <= slot < len(defer)):
-                defer[slot] = False
+            self._held_scans.pop(slot, None)
+            if self._scan_in_flight(slot):
+                # It goes on without its spool.
+                self._scan_cycle.slot = None
             self._release_scan_hold(slot)
             return
-        # Defaults for an insert that could not be scanned, once past a flap.
-        due = (getattr(self, "_defaults_due", None) or {}).get(slot)
-        if (due is not None
-            and _mono(getattr(self, "afc", None)) >= due):
-            self._defaults_due.pop(slot, None)
-            quiet = getattr(self, "_defaults_quiet", None) or set()
-            held = slot in quiet
-            quiet.discard(slot)
-            afcBambuAMS._defaults_until_read(self, slot, info, say=not held, blank_ok=True,
-                                             gcmd=gcmd)
-            if held:
-                try:
-                    self._save_lane_vars()
-                except Exception:
-                    pass
-        # A scan held for a loaded lane on this unit, or AFC busy.
-        defer = getattr(self, "_scan_defer", None)
-        if (defer is not None
-            and 0 <= slot < len(defer)
-            and defer[slot]):
-            if _unit_tool_loaded(self):
-                return
-            # Or the deferred scan would fire into the next load.
-            if afcBambuAMS._afc_motion_busy(self):
-                return
-            afc_d = getattr(self, "afc", None)
-            try:
-                if (afc_d is not None
-                    and afc_d.function.in_print()):
-                    return
-            except Exception:
-                pass
-            defer[slot] = False
-            self.logger.debug(f"{self.name}: unit is free -- scanning the spool in "
-                              f"slot {slot} that was held back")
-            afcBambuAMS._start_tag_scan(self, slot, info)
-            return
         if was_present:
-            return
-        scanned_once = getattr(self, "_auto_scanned", None) or []
-        if (0 <= slot < len(scanned_once)
-            and scanned_once[slot]):
-            return
-        afc = getattr(self, "afc", None)
-        try:
-            printing = afc is not None and afc.function.in_print()
-        except Exception:
-            printing = False
+            # The AMS 2 still reads the bay present but said its inlet cleared.
+            cleared = self._inlet_ran_out_at(slot)
+            if (cleared is not None
+                and self._inlet_runout_armed.get(slot) != cleared):
+                self._arm_presence_runout(slot, inlet=True)
+                if slot in self._runout_pending:
+                    self._inlet_runout_armed[slot] = cleared
+        else:
+            self._spool_put_in(slot)
+        # Defaults for an insert that could not be scanned, once past a flap.
+        due = self._defaults_due.get(slot)
+        if (due is not None
+            and self.reactor.monotonic() >= due):
+            del self._defaults_due[slot]
+            held = slot in self._defaults_quiet
+            self._defaults_quiet.discard(slot)
+            self._defaults_until_read(slot, info, say=not held, blank_ok=True, gcmd=gcmd)
+            if held:
+                self.afc.save_vars()
+        if slot in self._held_scans:
+            self._start_held_scan(slot)
+        elif not was_present:
+            self._scan_new_spool(slot)
+
+    def _spool_put_in(self, slot: int) -> None:
+        """
+        Get a bay ready for the spool that was just put into it.
+
+        :param slot: 0-based AMS slot index on this unit
+        """
+        self.logger.debug(f"{self.name}: spool INSERTED in slot {slot} (AMS bay {slot + 1})")
+        # Switch narration from before this spool is about the last one.
+        self._inserted_at[slot] = self.reactor.monotonic()
+        if self._is_lite():
+            # It pulls a new spool's tip to its outlet, so the first load runs the path.
+            self._lite_fresh.add(slot)
+        # A follower left pushing this bay would feed the new spool on.
+        if (self._runout_drain is not None
+            and self._slot_of(self._runout_drain) == slot):
+            self._end_runout_drain("a spool went into its bay")
+        lane = self._lane_for_slot(slot)
+        if (lane is not None
+            and lane.tail_pending):
+            self.set_feed_assist(lane, False)
+        self._take_staged_spool(slot)
+
+    def _spool_taken_out(self, slot: int, info: dict) -> None:
+        """
+        Forget the spool that left a bay, and clear its lane.
+
+        :param slot: 0-based AMS slot index on this unit
+        :param info: the bay's record, {} for a removal found out later
+        """
+        self.logger.debug(f"{self.name}: spool REMOVED from slot {slot} (AMS bay {slot + 1})")
+        # The spool's tail has passed the feeder's sensor.
+        self._arm_presence_runout(slot)
+        self._return_staged_spool(slot)
+        if slot in self._present_seen:
+            self._removed_bays.add(slot)
+            self._cleared_bays.add(slot)
+            # Its stamp, for a bay that only read empty for a moment: this frame's, or the last pair
+            # seen if the percent is already gone.
+            stamp = self._meas_seen.get(slot)
+            if (info.get("meas_seq")
+                and info.get("meas_pct") is not None):
+                stamp = (info["meas_seq"], info["meas_pct"])
+            self._meas_departed.pop(slot, None)
+            if stamp is not None:
+                self._meas_departed[slot] = stamp
+        self._meas_seen.pop(slot, None)
+        self._meas_baselined.discard(slot)
+        # Lookups, refusals and insert defaults waiting here were for the spool that left.
+        self._lookup_retry.pop(slot, None)
+        self._lookup_refused.pop(slot, None)
+        self._defaults_due.pop(slot, None)
+        self._defaults_quiet.discard(slot)
+        self._restored_bays.discard(slot)
+        # The next spool gets its own lookup, and one since added to Spoolman is found.
+        self._spoolman_latched.discard(slot)
+        self._match_only_bays.discard(slot)
+        self._measure.forget_spool(slot)
+        lane = self._lane_for_slot(slot)
+        if lane is not None:
+            # Even if Spoolman-bound: a binding to an empty bay blocks the next real tag.
+            self._clear_lane_filament(lane)
+            self._unbind_spool(lane)
+            lane.td1_data, lane.need_purge = {}, False
+        # Or a restart before the next save restores the departed spool.
+        self.afc.save_vars()
+
+    def _scan_new_spool(self, slot: int) -> None:
+        """
+        Have a spool that was just put in read and measured, or its lane put on defaults when
+        nothing will read it.
+
+        :param slot: 0-based AMS slot index on this unit
+        """
+        printing = self._print_running()
         if (self._is_bmcu()
             and (printing
                  or not self.auto_scan)):
-            # Nothing on a BMCU will read the spool, so the lane goes on defaults.
-            self._defaults_due[slot] = _mono(afc) + self.DEFAULTS_SETTLE_S
+            # Nothing on a BMCU will read the spool.
+            self._defaults_due[slot] = self.reactor.monotonic() + self.DEFAULTS_SETTLE_S
             self._defaults_quiet.add(slot)
             return
         if printing:
             # Never move filament mid-print.
-            due = getattr(self, "_defaults_due", None)
-            if due is None:
-                due = self._defaults_due = {}
-            due[slot] = _mono(afc) + getattr(self, "DEFAULTS_SETTLE_S",
-                                             afcBambuAMS.DEFAULTS_SETTLE_S)
+            self._defaults_due[slot] = self.reactor.monotonic() + self.DEFAULTS_SETTLE_S
             return
         if (not self.auto_scan
             or self._bridge is None):
             return
         # The scan feeds the new spool out of its bay, into the path of a lane another unit on this
         # chain has in a toolhead.
-        busy = afcBambuAMS._chain_lane_in_toolhead(self)
+        name = self._bay_name(slot)
+        busy = self._chain_lane_in_toolhead()
         if busy is not None:
-            self._auto_scanned[slot] = True
-            self._finalize_scan(slot, scanned=False, gcmd=gcmd)
-            due = getattr(self, "_defaults_due", None)
-            if due is None:
-                due = self._defaults_due = {}
-            due[slot] = _mono(afc) + getattr(self, "DEFAULTS_SETTLE_S",
-                                             afcBambuAMS.DEFAULTS_SETTLE_S)
-            quiet = getattr(self, "_defaults_quiet", None)
-            if quiet is None:
-                quiet = self._defaults_quiet = set()
-            quiet.add(slot)
-            _ln = self._lane_for_slot(slot)
-            _ln = getattr(_ln, "name", None) or "<lane>"
-            self.logger.info(f"{self.name}: {_ln} was not scanned or measured, because "
+            self._defaults_due[slot] = self.reactor.monotonic() + self.DEFAULTS_SETTLE_S
+            self._defaults_quiet.add(slot)
+            self.logger.info(f"{self.name}: {name} was not scanned or measured, because "
                              f"{busy.name} is in a toolhead on this chain and the scan would "
-                             f"feed into its path. {_ln} is on lane defaults; run "
-                             f"AFC_BAMBU_SCAN LANE={_ln} once {busy.name} is unloaded")
+                             f"feed into its path. {name} is on lane defaults; run "
+                             f"AFC_BAMBU_SCAN LANE={name} once {busy.name} is unloaded")
             return
-        # A tag read pulses the unit's follower, so a loaded lane holds the scan.
-        if (not self._is_ht()
-            and not self._is_lite()
-            and _unit_tool_loaded(self)):
-            self._auto_scanned[slot] = True
-            defer = getattr(self, "_scan_defer", None)
-            if (defer is not None
-                and 0 <= slot < len(defer)):
-                defer[slot] = True
-            # The lane goes on defaults once the bay settles.
-            self._finalize_scan(slot, scanned=False, gcmd=gcmd)
-            due = getattr(self, "_defaults_due", None)
-            if due is None:
-                due = self._defaults_due = {}
-            due[slot] = _mono(afc) + getattr(self, "DEFAULTS_SETTLE_S",
-                                             afcBambuAMS.DEFAULTS_SETTLE_S)
-            quiet = getattr(self, "_defaults_quiet", None)
-            if quiet is None:
-                quiet = self._defaults_quiet = set()
-            quiet.add(slot)
-            _ln = self._lane_for_slot(slot)
-            _ln = getattr(_ln, "name", None) or "<lane>"
-            routine_info(self.logger, f"{self.name}: spool in slot {slot} -- {_ln} goes on "
-                                      f"lane defaults until it is read, and the SCAN is held: "
-                                      f"a lane on this unit is loaded to the toolhead and a scan "
-                                      f"would move filament on it. It scans itself when that lane "
-                                      f"comes out, or run AFC_BAMBU_SCAN LANE={_ln} whenever "
-                                      f"you like")
+        if self._is_ht():
+            # It scans the spool by itself, whatever else goes on.
+            self._start_tag_scan(slot, SCAN_INSERT)
+            return
+        loaded = self._scan_blocked_by(self._lane_for_slot(slot))
+        if loaded is not None:
+            self._put_scan_off(slot)
+            routine_info(self.logger, f"{self.name}: {name} goes on lane defaults until its new "
+                                      f"spool is read, because {loaded.name} is in a toolhead and "
+                                      f"a scan would feed into its path. It is scanned by itself "
+                                      f"once {loaded.name} is unloaded")
             # Pull the new spool in the way a real printer does.
             self._maybe_insert_pullin(slot)
             return
-        # Arming even an HT's scan takes the bus.
-        if afcBambuAMS._afc_motion_busy(self):
-            self._auto_scanned[slot] = True
-            defer = getattr(self, "_scan_defer", None)
-            if (defer is not None
-                and 0 <= slot < len(defer)):
-                defer[slot] = True
-            self.logger.debug(f"{self.name}: spool in slot {slot} will be scanned "
-                              f"when AFC is idle -- a lane is loading or unloading and a "
-                              f"scan now would take the bus out from under it")
-            return
-        afcBambuAMS._start_tag_scan(self, slot, info)
+        self._held_scans[slot] = SCAN_INSERT
+        waits_for = self._start_held_scan(slot)
+        if waits_for is not None:
+            routine_info(self.logger, f"{self.name}: {name} is scanned once {waits_for}")
+
+    #: When the running insert pull-in is over at the latest; 0.0 when none runs.
+    _pullin_until: float = 0.0
 
     def _maybe_insert_pullin(self, slot: int) -> None:
         """
-        Motion-only pull-in of a bay inserted while a lane is loaded (idle only).
+        Motion-only pull-in of a bay inserted while a lane is loaded (idle only). It ends early
+        when a load, an unload or a print starts.
 
         :param slot: 0-based AMS slot index that was just inserted
         """
-        if (not getattr(self, "insert_pullin", True)
-            or self._bridge is None):
+        bridge = self._bridge
+        if (not self.insert_pullin
+            or bridge is None):
             return
         if self._is_ht():
             return
-        own = afcBambuAMS._lane_for_slot(self, slot)
+        own = self._lane_for_slot(slot)
         if (own is not None
             and own.name in self._tails):
             # It would be pushed up behind the tail.
             return
         # The loaded lane must keep its follower.
-        afc = getattr(self, "afc", None)
-        try:
-            if (afc is not None
-                and afc.function.in_print()):
-                return
-        except Exception:
-            pass
-        try:
-            if afcBambuAMS._afc_motion_busy(self):
-                return
-        except Exception:
-            pass
-        loaded = [ln for ln in self.lanes.values()
-                  if bool(getattr(ln, "tool_loaded", False))]
+        if (self._print_running()
+            or self._afc_motion_busy()):
+            return
+        loaded = [ln for ln in self.lanes.values() if bool(ln.tool_loaded)]
         if not loaded:
             return
         r = self.afc.reactor
         now = r.monotonic()
         # One sequence at a time, so a re-engage cannot land in the next prime.
-        if now < getattr(self, "_pullin_until", 0.0):
+        if now < self._pullin_until:
             return
-        self._pullin_until = now + 6.8
+        until = self._pullin_until = now + 6.8
+        followed = self._following_lane
         # 1) drop the follower so the unit leaves state:4
         for ln in loaded:
-            try:
-                self.set_feed_assist(ln, False)
-            except Exception:
-                pass
+            self.set_feed_assist(ln, False)
 
         # 2) prime the new bay to the hub at +1.5 s (a prime does nothing in state:4) and +3.5 s
         def _prime(_et: float) -> None:
@@ -7835,28 +6947,38 @@ class afcBambuAMS(afcUnit):
 
             :param _et: reactor event time
             """
-            try:
-                self._bridge.send({"cmd": "prime", "unit": self.ams_index, "slot": slot})
-            except Exception:
-                pass
+            if self._pullin_until != until:
+                return
+            if (self._follower_owned()
+                or self._afc_motion_busy()
+                or self._print_running()):
+                # They need the path to the hub, and a print its follower.
+                _reengage(_et)
+                return
+            bridge.send({"cmd": "prime", "unit": self.ams_index, "slot": slot})
         r.register_callback(_prime, now + 1.5)
         r.register_callback(_prime, now + 3.5)
 
         # 3) re-engage once the prime has settled
         def _reengage(_et: float) -> None:
             """
-            Reactor callback: re-engage the follower on every loaded lane.
+            Reactor callback: end the pull-in and give the lane that was followed its follower back.
 
             :param _et: reactor event time
             """
-            for ln in loaded:
-                if afcBambuAMS._refilled_behind_tail(self, ln):
-                    continue
-                try:
-                    self._engage_follower(ln, "callback")
-                except Exception:
-                    pass
+            if self._pullin_until != until:
+                return
             self._pullin_until = 0.0
+            if (followed is None
+                or not followed.tool_loaded
+                or self._follower_owned()
+                or not self._may_follow(followed)):
+                return
+            try:
+                self._engage_follower(followed, "callback")
+            except Exception:
+                self.logger.debug(f"{self.name}: could not switch the follower of "
+                                  f"{followed.name} on again", traceback=traceback.format_exc())
         r.register_callback(_reengage, now + 6.0)
 
         routine_info(self.logger, f"{self.name}: slot {slot} inserted while a lane is loaded "
@@ -7864,110 +6986,57 @@ class afcBambuAMS(afcUnit):
                                   f"(motion only, no scan/measure), then re-engaging the loaded "
                                   f"lane. Scan deferred.")
 
-    def _start_tag_scan(self, slot: int, info: dict) -> None:
+    def _start_tag_scan(self, slot: int, kind: str) -> None:
         """
-        Begin a tag read for a slot, and arm the defaults fallback behind it.
+        Scan a bay. Its tag then decides what the lane holds, or that it goes on defaults, unless
+        the scan is only for the measurement.
 
         :param slot: 0-based AMS slot index on this unit
-        :param info: Normalized slot info as of the insert
+        :param kind: why the bay is scanned, one of the SCAN_ kinds
         """
-        # A genuine insert reads the tag even over existing material.
-        lane = self._lane_for_slot(slot)
-        if (lane is not None
-            and getattr(lane, "spool_id", None) in (None, "", 0)):
-            self._clear_lane_filament(lane)
-        self._auto_scanned[slot] = True
-        self._open_scan(slot)
-        mt = getattr(self, "_scan_motion_t0", None)
-        if (mt is not None
-            and 0 <= slot < len(mt)):
-            try:
-                mt[slot] = self.afc.reactor.monotonic()
-            except Exception:
-                mt[slot] = None
-        # The HT scans its own tag on its preload switch.
-        if self._is_ht():
-            # An unmarked measurement is discarded.
-            afcBambuAMS._cap_open_pending(self, slot)
-            self.logger.debug(f"{self.name}: new spool in slot {slot}; HT scans and "
-                              f"measures it on insert (firmware-driven at 0x1800)")
-        else:
-            self.logger.debug(f"{self.name}: new spool detected in slot {slot}, "
-                              f"scanning tag")
-            # The measurement rides the insert's preload, gated by measure_on_insert.
-            _cal = bool(getattr(self, "calibrate_on_insert", False))
-            if afcBambuAMS._start_capscan(self, slot, cali=_cal, insert=True):
-                getattr(self, "_scan_claim_tries", {}).pop(slot, None)
-            else:
-                # Two units scanning at once can take Klipper down.
-                if not afcBambuAMS._defer_scan_retry(self, slot, info, "bus busy"):
-                    # Fall back to the burst rather than never scanning.
-                    getattr(self, "_scan_claim_tries", {}).pop(slot, None)
-                    self.scan(slot)
+        if kind in (SCAN_INSERT, SCAN_LATE):
+            # A genuine insert reads the tag even over existing material.
+            lane = self._lane_for_slot(slot)
+            if (lane is not None
+                and lane.spool_id in (None, "", 0)):
+                self._clear_lane_filament(lane)
+        if kind not in (SCAN_MEASURE, SCAN_AGAIN):
+            self._defaults_due.pop(slot, None)
+            self._defaults_quiet.discard(slot)
+            self._open_scan(slot)
+        self._send_scan(slot, kind)
 
-    def _defer_scan_retry(self, slot: int, info: dict, why: str) -> bool:
+    def _put_scan_off(self, slot: int) -> None:
         """
-        Re-run this slot's insert scan in 5 s; True if the retry was armed.
+        Hold a new spool's scan until nothing is in its way, with the lane on defaults until then.
 
         :param slot: 0-based AMS slot index on this unit
-        :param info: Normalized slot info captured at the insert edge
-        :param why: For the debug log
-        :return bool: True when the retry was scheduled
         """
-        tries = getattr(self, "_scan_claim_tries", None)
-        if tries is None:
-            tries = self._scan_claim_tries = {}
-        n = tries.get(slot, 0) + 1
-        tries[slot] = n
-        if n > 24:  # ~2 minutes of retry
-            return False
-        try:
-            self.afc.reactor.register_callback(
-                lambda et, s=slot, i=dict(info):
-                    afcBambuAMS._retry_claimed_scan(self, s, i),
-                self.afc.reactor.monotonic() + 5.0)
-            self.logger.debug(f"{self.name}: {why}, deferring slot {slot} "
-                              f"tag scan (try {n})")
-            return True
-        except Exception:
-            return False
-
-    def _retry_claimed_scan(self, slot: int, info: dict) -> None:
-        """
-        Re-run a deferred insert scan once the bus should be free.
-
-        :param slot: 0-based AMS slot index on this unit
-        :param info: Normalized slot info captured at the insert edge
-        """
-        try:
-            cur = (self._slots[slot]
-                   if 0 <= slot < len(getattr(self, "_slots", []) or [])
-                   else None) or {}
-            if not cur.get("present"):
-                getattr(self, "_scan_claim_tries", {}).pop(slot, None)
-                return
-            afcBambuAMS._start_tag_scan(self, slot, info)
-        except Exception as e:
-            self.logger.debug(f"{self.name}: deferred scan retry failed: {e}")
+        self.logger.debug(f"{self.name}: the scan of {self._bay_name(slot)} waits until the "
+                          f"chain is free and no print runs")
+        self._release_scan_hold(slot)
+        self._held_scans[slot] = SCAN_LATE
+        self._defaults_due[slot] = self.reactor.monotonic() + self.DEFAULTS_SETTLE_S
+        self._defaults_quiet.add(slot)
 
     def _clear_lane_filament(self, lane: Any) -> None:
         """
         Blank a lane's filament profile so a previous spool's data doesn't linger in the UI until a
-        fresh tag reads or defaults are applied.
+        fresh tag reads or defaults are applied. A lane in the toolhead keeps its nozzle
+        temperature, since what is still in there is unloaded at it.
 
         :param lane: The AFC lane object
         """
-        for attr, val in (("material", ""), ("color", ""), ("multi_color", []), ("color_mode", ""),
-                          ("weight", 0), ("filament_name", ""), ("sub_type", ""),
-                          ("spool_vendor", ""), ("filament_id", "")):
-            try:
-                setattr(lane, attr, val)
-            except Exception:
-                pass
+        blank: List[Tuple[str, Any]] = [
+            ("material", ""), ("color", ""), ("multi_color", []), ("color_mode", ""), ("weight", 0),
+            ("filament_name", ""), ("sub_type", ""), ("spool_vendor", ""), ("filament_id", ""),
+            ("bed_temp", None)]
+        if not lane.tool_loaded:
+            blank.append(("extruder_temp", None))
+        for attr, val in blank:
+            setattr(lane, attr, val)
         # The tare came from the departed spool too.
-        restore = getattr(self, "_restore_config_tare", None)
-        if restore is not None:
-            restore(lane)
+        self._restore_config_tare(lane)
 
     def _finalize_scan(self, slot: int, scanned: bool = True, no_record: bool = False, *,
                        gcmd: AFCGcmd) -> None:
@@ -7980,13 +7049,9 @@ class afcBambuAMS(afcUnit):
         unit tag are all empty, so defaults are applied even without a scan
         :param gcmd: command context the spool assignment is run through
         """
-
-        if not (0 <= slot < len(self._slots)):
-            return
         info = self._slots[slot]
-        if (not info
-            or not info.get("present")):
-            afcBambuAMS._return_staged_spool(self, slot)
+        if not info.get("present"):
+            self._return_staged_spool(slot)
             self._release_scan_hold(slot)
             return
         # A link or material on the lane describes the previous spool.
@@ -8003,80 +7068,47 @@ class afcBambuAMS(afcUnit):
         # The status loop may have re-armed it.
         if scanned:
             # A failed read says nothing about the filament, so a measured weight is kept.
-            _held = None
-            try:
-                for _o in afcBambuAMS._built_measure_objs(self):
-                    _held = (getattr(_o, "_measured_remain", None) or {}).get(slot)
-                    if _held is not None:
-                        break
-            except Exception:
-                _held = None
-            _keep_w = getattr(lane, "weight", None) if _held is not None else None
+            held = self._held_measurements().get(slot)
+            weight = lane.weight if held is not None else None
             self._clear_lane_filament(lane)
-            if _keep_w:
-                try:
-                    lane.weight = _keep_w
-                    self.logger.debug(f"{self.name}: {lane.name} -- kept the "
-                                      f"measured {_keep_w} g through a no-tag scan "
-                                      f"({_held}% held, no removal since)")
-                except Exception:
-                    pass
+            if weight:
+                lane.weight = weight
+                self.logger.debug(f"{self.name}: {lane.name} -- kept the measured {weight} g "
+                                  f"through a no-tag scan ({held}% held, no removal since)")
             self._unbind_spool(lane, "the scan read no tag, so this link is the previous spool's")
         try:
-            afcBambuAMS._apply_lane_defaults(self, lane, info)
-            if afcBambuAMS._give_staged_spool(self, lane, slot, gcmd):
+            self._apply_lane_defaults(lane, info)
+            if self._give_staged_spool(lane, slot, gcmd):
                 return
             # The chip UID usually reads when the profile does not.
-            _uid = None
-            try:
-                for _sl in (self._slots or []):
-                    if _sl.get("index") == slot:
-                        _uid = _sl.get("rfid_uid")
-                        break
-            except Exception:
-                _uid = None
-            # For a chip it cannot authenticate the unit narrates.
-            _foreign = False
-            try:
-                t0 = getattr(self, "_scan_t0", None)
-                if (self._bridge is not None
-                    and t0 is not None):
-                    _foreign = self._bridge.rfid_foreign_tag_since(
-                        t0[slot], addr=getattr(self, "dry_dev_addr", 0) or None)
-            except Exception:
-                _foreign = False
-            if _uid:
-                _why = (f" -- the tag's UID is {str(_uid).upper()}, bind it to "
-                        f"a spool in Spoolman to track this reel")
-                # The delegate no-ops without Spoolman.
-                try:
-                    self._bind_by_uid_bg(lane, slot, str(_uid), " on a read-less scan")
-                except Exception:
-                    pass
-            elif _foreign:
-                _why = (" -- the bay HAS a tag, but its keys are not Bambu's "
-                        "so the unit could not read the profile "
-                        "(auth failed). A third-party spool: set the material "
-                        "on the lane, or bind it in Spoolman by hand")
+            uid = info.get("rfid_uid")
+            if uid:
+                why = (f"the tag's UID is {str(uid).upper()}, bind it to a spool in Spoolman to "
+                       f"track this reel")
+                self._bind_by_uid_bg(lane, slot, str(uid), " on a read-less scan")
+            elif (self._bridge is not None
+                  and self._bridge.rfid_foreign_tag_since(self._scan_t0[slot],
+                                                          addr=self.dry_dev_addr)):
+                # It narrates a chip it cannot authenticate.
+                why = ("the bay HAS a tag, but its keys are not Bambu's so the unit could not "
+                       "read the profile (auth failed). A third-party spool: set the material on "
+                       "the lane, or bind it in Spoolman by hand")
             elif scanned:
-                # A UID is reported only for a tag the unit can authenticate.
-                _why = (" -- the unit read no tag here. That is an empty bay, "
-                        "or a chip whose keys are not Bambu's: an AMS reports a "
-                        "UID only for tags it can authenticate, so no UID does not mean no chip")
+                why = ("the unit read no tag here. That is an empty bay, or a chip whose keys "
+                       "are not Bambu's: an AMS reports a UID only for tags it can "
+                       "authenticate, so no UID does not mean no chip")
             else:
-                _why = (" -- nothing has read this bay yet. No scan was "
-                        "attempted, so this says nothing about the reader or "
-                        f"the spool; reseat it, or run AFC_BAMBU_SCAN LANE={lane.name}")
-            routine_info(self.logger,
-                f"{self.name}: "
-                + (f"no readable tag profile in slot {slot}" if scanned
-                   else f"no tag on record for slot {slot}")
-                + f"; applied lane defaults to {lane.name}" + _why)
+                why = (f"nothing has read this bay yet. No scan was attempted, so this says "
+                       f"nothing about the reader or the spool; reseat it, or run "
+                       f"AFC_BAMBU_SCAN LANE={lane.name}")
+            what = "no readable tag profile in" if scanned else "no tag on record for"
+            routine_info(self.logger, f"{self.name}: {what} slot {slot}; applied lane defaults to "
+                                      f"{lane.name} -- {why}")
             # Saved on the boot path, defaults would replace a record still in flight.
             if scanned:
-                self._save_lane_vars()
+                self.afc.save_vars()
         except Exception as e:
-            self.logger.warning(f"{self.name}: default apply for slot {slot} failed: {e}")
+            self._log_fault(f"giving {lane.name} its defaults", e)
 
     def _take_staged_spool(self, slot: int) -> None:
         """
@@ -8085,20 +7117,17 @@ class afcBambuAMS(afcUnit):
 
         :param slot: 0-based AMS slot index the spool went into
         """
-        afc = getattr(self, "afc", None)
-        spool = getattr(afc, "spool", None)
-        spool_id = getattr(spool, "next_spool_id", None)
+        afc = self.afc
+        spool = afc.spool
+        spool_id = spool.next_spool_id
         if (spool_id is None
-            or getattr(afc, "spoolman", None) is None):
+            or afc.spoolman is None):
             return
         lane = self._lane_for_slot(slot)
         if lane is None:
             return
         spool.next_spool_id = None
-        staged = getattr(self, "_staged_spool", None)
-        if staged is None:
-            staged = self._staged_spool = {}
-        staged[slot] = spool_id
+        self._staged_spool[slot] = spool_id
         self.logger.debug(f"{self.name}: {lane.name} gets spool #{spool_id}, set for the next "
                           f"load, once its bay is read")
 
@@ -8111,15 +7140,10 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the spool assignment is run through
         :return bool: True when a kept spool was linked
         """
-        spool_id = (getattr(self, "_staged_spool", None) or {}).pop(slot, None)
+        spool_id = self._staged_spool.pop(slot, None)
         if spool_id is None:
             return False
-        try:
-            self.afc.spool.set_spoolID(lane, spool_id, on_done=self._save_lane_vars, gcmd=gcmd)
-        except Exception as e:
-            self.logger.warning(f"{self.name}: could not link {lane.name} to spool "
-                                f"#{spool_id}: {e}")
-            return False
+        self.afc.spool.set_spoolID(lane, spool_id, on_done=self.afc.save_vars, gcmd=gcmd)
         self.logger.info(f"{self.name}: {lane.name} is spool #{spool_id}, set for the next load")
         return True
 
@@ -8129,11 +7153,10 @@ class afcBambuAMS(afcUnit):
 
         :param slot: 0-based AMS slot index
         """
-        spool_id = (getattr(self, "_staged_spool", None) or {}).pop(slot, None)
-        spool = getattr(getattr(self, "afc", None), "spool", None)
+        spool_id = self._staged_spool.pop(slot, None)
+        spool = self.afc.spool
         if (spool_id is None
-            or spool is None
-            or getattr(spool, "next_spool_id", None) is not None):
+            or spool.next_spool_id is not None):
             return
         spool.next_spool_id = spool_id
         self.logger.info(f"{self.name}: the spool came out of slot {slot} before it was read, "
@@ -8146,7 +7169,7 @@ class afcBambuAMS(afcUnit):
         :param lane: the lane to fill
         :param info: the bay's normalized record
         """
-        afc = getattr(self, "afc", None)
+        afc = self.afc
         info = {k: v for k, v in (info or {}).items()
                 if k not in ("material", "sku", "variant_id", "color", "color_hex",
                              "temp_min", "temp_max", "weight",
@@ -8154,8 +7177,7 @@ class afcBambuAMS(afcUnit):
         apply_filament_defaults(
             lane, info,
             afc_defaults={
-                "default_material_type": getattr(
-                    afc, "default_material_type", None),
+                "default_material_type": afc.default_material_type,
                 "default_color": getattr(afc, "default_color", None),
             })
 
@@ -8171,11 +7193,8 @@ class afcBambuAMS(afcUnit):
         :return tuple: (True, message, 0)
         """
         # CALIBRATE_AFC's BOWDEN path ignores calibration_lane_message().
-        try:
-            self.gcode.respond_info("Bambu AMS measures its own lane automatically -- bowden "
-                                    "calibration is not necessary.")
-        except Exception:
-            pass
+        self.gcode.respond_info("Bambu AMS measures its own lane automatically -- bowden "
+                                "calibration is not necessary.")
         return (True, "calibration_lane", 0)
 
     def calibrate_lane(self, cur_lane: Any, tol: float,
@@ -8201,10 +7220,7 @@ class afcBambuAMS(afcUnit):
         """
         msg = ("Bambu AMS has no physical hub (internal multiplexing) -- "
                "hub calibration is not needed.")
-        try:
-            self.gcode.respond_info(msg)
-        except Exception:
-            pass
+        self.gcode.respond_info(msg)
         return (True, msg, 0)
 
     def calibration_lane_message(self) -> str:
@@ -8224,90 +7240,47 @@ class afcBambuAMS(afcUnit):
         :param info: normalized bridge slot info
         :param force: log even when the readout matches the last one printed
         """
-        try:
-            mat = info.get("material")
-            if not mat:
-                return
-            # Once per distinct answer.
-            slot_i = info.get("index")
-            key = (info.get("rfid_uid"), mat, info.get("meas_seq"))
-            seen = getattr(self, "_readout_last", None)
-            if seen is None:
-                seen = self._readout_last = {}
-            if (not force
-                and seen.get(slot_i) == key):
-                return
-            seen[slot_i] = key
-            colour = info.get("color") or ""
-            colour = ("#" + colour.lstrip("#")) if colour else "?"
-            meas = info.get("meas_pct")
-            try:
-                nominal = int(info.get("weight") or 1000)
-            except (TypeError, ValueError):
-                nominal = 1000
+        mat = info.get("material")
+        if not mat:
+            return
+        # Once per distinct answer.
+        slot, uid = info["index"], info.get("rfid_uid") or ""
+        key = (uid, mat, info.get("meas_seq"))
+        if (not force
+            and self._readout_last.get(slot) == key):
+            return
+        self._readout_last[slot] = key
+        color = info.get("color")
+        meas = info.get("meas_pct")
+        nominal = info.get("weight") or 1000
+        if not meas:
+            # The tag's remain field is no quantity: a sealed 1 kg spool ships with 0.8 in it.
+            left = "no measurement yet"
+        elif (slot in self._meas_baselined
+              and self._meas_seen.get(slot, (None, None))[1] == meas
+              and self._held_measurements().get(slot) != meas):
             # A stamp found at connect is not this session's measurement.
-            stale = False
-            if meas:
-                try:
-                    _seen = (getattr(self, "_meas_seen", None)
-                             or {}).get(slot_i)
-                    _held = afcBambuAMS._held_measurements(self).get(slot_i)
-                    stale = (slot_i in (getattr(self, "_meas_baselined", None)
-                                        or ())
-                             and _seen is not None
-                             and _seen[1] == meas
-                             and _held != meas)
-                except Exception:
-                    stale = False
-            if stale:
-                rtxt = f"{meas}% stamped before this connection, not applied"
-            elif meas:
-                # Same grams the lane gets.
-                def _linear() -> int:
-                    """
-                    Remaining grams by plain proportion of the nominal weight.
-
-                    :return int: grams, at least 1
-                    """
-                    return max(1, (int(nominal) * min(int(eff), 100)) // 100)
-                eff = int(meas)
-                # The lane's grams come from the measurement delegate with or without Spoolman.
-                try:
-                    _fl = getattr(afcBambuAMS._measure_of(self), "_remain_floor_pct", None)
-                    if _fl is not None:
-                        eff = int(_fl(info.get("rfid_uid") or "", int(meas)))
-                except Exception:
-                    eff = int(meas)
-                try:
-                    _gf = getattr(afcBambuAMS._measure_of(self), "_grams_for", None)
-                    grams_est = (_gf(slot_i, lane, eff, nominal)
-                                 if _gf is not None else _linear())
-                except Exception:
-                    grams_est = _linear()
-                rtxt = f"{meas}% MEASURED"
-                if eff != int(meas):
-                    rtxt += f", held at {eff}%"
-                rtxt += f" (~{grams_est} g"
-                rtxt += (
-                    " -- a full reel reads proud of the reference radius)" if eff > 100 else ")")
-            else:
-                # The tag's remain field is no quantity: a sealed 1 kg spool ships with 0.8 in it.
-                rtxt = "no measurement yet"
-            # _say_spool_summary is the operator's line.
-            self.logger.debug(
-                f"{self.name}: {lane.name} tag -- {mat}"
-                f"{(' ' + str(info.get('sku'))) if info.get('sku') else ''}"
-                f" | color {colour}"
-                f" | uid {str(info.get('rfid_uid') or '?').upper()}"
-                f" | remaining {rtxt}"
-                f" | nominal {nominal} g"
-                f" | nozzle {info.get('temp_min') or '?'}"
-                f"-{info.get('temp_max') or '?'}C"
-                # Most Bambu tags leave it blank, and the figure is then the material table's.
-                f" | bed {info.get('bed_temp') or '?'}C"
-                f" ({info.get('bed_temp_source') or 'unknown'})")
-        except Exception:
-            pass
+            left = f"{meas}% stamped before this connection, not applied"
+        else:
+            # Same grams the lane gets.
+            pct = self._measure._remain_floor_pct(uid, meas)
+            held = f", held at {pct}%" if pct != meas else ""
+            full = " -- a full reel reads proud of the reference radius" if pct > 100 else ""
+            left = (f"{meas}% MEASURED{held} "
+                    f"(~{self._measure._grams_for(slot, lane, pct, nominal)} g{full})")
+        # _say_spool_summary is the operator's line.
+        self.logger.debug(
+            f"{self.name}: {lane.name} tag -- {mat}"
+            f"{' ' + str(info['sku']) if info.get('sku') else ''}"
+            f" | color {'#' + color.lstrip('#') if color else '?'}"
+            f" | uid {uid.upper() or '?'}"
+            f" | remaining {left}"
+            f" | nominal {nominal} g"
+            f" | nozzle {info.get('temp_min') or '?'}"
+            f"-{info.get('temp_max') or '?'}C"
+            # Most Bambu tags leave it blank, and the figure is then the material table's.
+            f" | bed {info.get('bed_temp') or '?'}C"
+            f" ({info.get('bed_temp_source') or 'unknown'})")
 
     def _boot_hold(self, lane: Any, info: dict) -> bool:
         """
@@ -8317,20 +7290,17 @@ class afcBambuAMS(afcUnit):
         :param info: Normalized slot info for this bay
         :return bool: True to leave the lane alone
         """
-        try:
-            slot = info.get("index")
-            if slot in (getattr(self, "_scanned_bays", None) or set()):
-                return False
-            # A bay whose removal cleared the lane in this process holds nothing AFC restored.
-            if slot in (getattr(self, "_cleared_bays", None) or set()):
-                return False
-            # Nor do defaults this connection applied: a tag after them is a read.
-            if slot in (getattr(self, "_defaulted_bays", None) or set()):
-                return False
-            return (getattr(lane, "spool_id", None) not in (None, "", 0)
-                    or getattr(lane, "material", None) not in (None, ""))
-        except Exception:
+        slot = info.get("index")
+        if slot in self._scanned_bays:
             return False
+        # A bay whose removal cleared the lane in this process holds nothing AFC restored.
+        if slot in self._cleared_bays:
+            return False
+        # Nor do defaults this connection applied: a tag after them is a read.
+        if slot in self._defaulted_bays:
+            return False
+        return (lane.spool_id not in (None, "", 0)
+                or lane.material not in (None, ""))
 
     def _unbound_lookup_state(self, lane: Any, info: dict) -> str:
         """
@@ -8341,64 +7311,46 @@ class afcBambuAMS(afcUnit):
         :return str: "due": ask now; "wait": it will be asked once the bay is quiet; "stale": the
         record does not describe the lane; "no": nothing to ask for this bay
         """
-        try:
-            if (getattr(self, "pool", False)
-                or lane is None
-                or not info):
-                return "no"
-            slot = info.get("index")
-            uid = info.get("rfid_uid")
-            if (not info.get("present")
-                or not uid
-                or slot is None):
-                return "no"
-            if getattr(lane, "spool_id", None) not in (None, "", 0):
-                return "no"
-            if slot in (getattr(self, "_spoolman_latched", None) or ()):
-                return "no"
-            lane_mat = str(getattr(lane, "material", "") or "").strip().lower()
-            # A lane on defaults has nothing to test a record against.
-            if (not lane_mat
-                or not (_colour_key(getattr(lane, "color", "")) or getattr(lane, "sub_type", ""))):
-                return "no"
-            claimed = getattr(self, "_uid_claimed_elsewhere", None)
-            if (callable(claimed)
-                and claimed(uid)):
-                return "stale"
-            busy = bool(info.get("reread_pending"))
-            t0 = getattr(self, "_scan_t0", None) or []
-            if (0 <= slot < len(t0)
-                and t0[slot] is not None):
-                busy = True
-            moving = getattr(self, "_scan_in_flight", None)
-            if (callable(moving)
-                and moving(slot)):
-                busy = True
-            # Closed by the narration, or marked _cap_answered by the adopt block.
-            try:
-                live = slot in afcBambuAMS._cap_live_pending(self)
-            except Exception:
-                live = slot in (getattr(self, "_cap_pending", None) or {})
-            if (live
-                and slot not in (getattr(self, "_cap_answered", None) or ())):
-                busy = True
-            tag = info.get("material")
-            if (not tag
-                or str(tag).lower() == "unknown"):
-                return "wait" if (busy or live) else "no"
-            material, _sub = _split_bambu_material(tag)
-            if (material.strip().lower() != lane_mat
-                or not _lane_colour_is_records(lane, info)):
-                return "stale"
-            if busy:
-                return "wait"
-            due = (getattr(self, "_lookup_retry", None) or {}).get(slot)
-            if (due is not None
-                and _mono(getattr(self, "afc", None)) < due):
-                return "wait"
-            return "due"
-        except Exception:
+        if (self.pool
+            or lane is None
+            or not info):
             return "no"
+        slot = info.get("index")
+        uid = info.get("rfid_uid")
+        if (not info.get("present")
+            or not uid
+            or slot is None):
+            return "no"
+        if lane.spool_id not in (None, "", 0):
+            return "no"
+        if slot in self._spoolman_latched:
+            return "no"
+        lane_mat = str(lane.material or "").strip().lower()
+        # A lane on defaults has nothing to test a record against.
+        if (not lane_mat
+            or not (_color_key(lane.color)
+                    or lane.sub_type)):
+            return "no"
+        if self._uid_claimed_elsewhere(uid):
+            return "stale"
+        busy = (info.get("reread_pending")
+                or self._scan_t0[slot] is not None
+                or self._scan_in_flight(slot))
+        tag = info.get("material")
+        if (not tag
+            or str(tag).lower() == "unknown"):
+            return "wait" if busy else "no"
+        material, _sub = _split_bambu_material(tag)
+        if (material.strip().lower() != lane_mat
+            or not _lane_color_is_records(lane, info)):
+            return "stale"
+        if busy:
+            return "wait"
+        due = self._lookup_retry.get(slot)
+        if (due is not None
+            and self.reactor.monotonic() < due):
+            return "wait"
+        return "due"
 
     def _lookup_unbound(self, lane: Any, info: dict, gcmd: AFCGcmd) -> None:
         """
@@ -8408,29 +7360,20 @@ class afcBambuAMS(afcUnit):
         :param info: the bay's normalized slot record
         :param gcmd: command context the Spoolman bind runs through
         """
-        try:
-            if afcBambuAMS._unbound_lookup_state(self, lane, info) != "due":
-                return
-            # This builds the delegate.
-            if getattr(self, "_spool", None) is None:
-                return
-            slot = info.get("index")
-            latch = getattr(self, "_spoolman_latched", None)
-            if latch is None:
-                latch = self._spoolman_latched = set()
-            latch.add(slot)
-            (getattr(self, "_lookup_retry", None) or {}).pop(slot, None)
-            self.logger.debug(f"{self.name}: {lane.name} has no Spoolman spool and "
-                              f"its bay's tag {str(info.get('rfid_uid')).upper()} "
-                              f"({info.get('material')}) matches the lane -- looking the "
-                              f"tag up in Spoolman; the lane is left as AFC restored it")
-            self._spoolman_sync(lane, info, restored=True, gcmd=gcmd)
-        except Exception:
-            try:
-                self.logger.debug(f"{self.name}: lookup for an unbound lane failed",
-                                  traceback=traceback.format_exc())
-            except Exception:
-                pass
+        if self._unbound_lookup_state(lane, info) != "due":
+            return
+        # This builds the delegate.
+        if self._spool is None:
+            return
+        slot = info.get("index")
+        latch = self._spoolman_latched
+        latch.add(slot)
+        self._lookup_retry.pop(slot, None)
+        self.logger.debug(f"{self.name}: {lane.name} has no Spoolman spool and "
+                          f"its bay's tag {str(info.get('rfid_uid')).upper()} "
+                          f"({info.get('material')}) matches the lane -- looking the "
+                          f"tag up in Spoolman; the lane is left as AFC restored it")
+        self._spoolman_sync(lane, info, restored=True, gcmd=gcmd)
 
     def _lookup_coming(self, slot: Optional[int], info: dict) -> bool:
         """
@@ -8440,18 +7383,15 @@ class afcBambuAMS(afcUnit):
         :param info: that bay's normalized slot record
         :return bool: True while a lookup for this bay is still to be sent
         """
-        try:
-            if (slot is None
-                or not info):
-                return False
-            afc = getattr(self, "afc", None)
-            if (afc is None
-                or getattr(afc, "spoolman", None) is None):
-                return False
-            lane = afcBambuAMS._lane_for_slot(self, slot)
-            return afcBambuAMS._unbound_lookup_state(self, lane, info) in ("due", "wait")
-        except Exception:
+        if (slot is None
+            or not info):
             return False
+        afc = self.afc
+        if (afc is None
+            or afc.spoolman is None):
+            return False
+        lane = self._lane_for_slot(slot)
+        return self._unbound_lookup_state(lane, info) in ("due", "wait")
 
     def _defaults_until_read(self, slot: int, info: dict, say: bool = True,
                              blank_ok: bool = False, *, gcmd: AFCGcmd) -> None:
@@ -8464,56 +7404,41 @@ class afcBambuAMS(afcUnit):
         back on defaults it was already given)
         :param blank_ok: a lane with no material and no spool also counts as cleared, for an insert
         edge into a bay that has been empty since before this connection (nothing on the lane to
-        lose), but only from a firmware that publishes preslen, whose frames say whether the unit
-        has answered
+        lose)
         :param gcmd: command context the spool assignment is run through
         """
-        try:
-            if slot not in (getattr(self, "_removed_bays", None) or ()):
-                if not (blank_ok
-                        and getattr(self, "_presence_answered", False)):
-                    return
-                _bl = self._lane_for_slot(slot)
-                if (_bl is None
-                    or getattr(_bl, "material", None)
-                    or getattr(_bl, "spool_id", None) not in (None, "", 0)):
-                    return
-            named = info.get("rfid_uid") or info.get("material")
-            if (named
-                and not info.get("reread_pending")):
+        if slot not in self._removed_bays:
+            if not blank_ok:
                 return
-            lane = self._lane_for_slot(slot)
-            if lane is None:
+            _bl = self._lane_for_slot(slot)
+            if (_bl is None
+                or _bl.material
+                or _bl.spool_id not in (None, "", 0)):
                 return
-            if getattr(lane, "spool_id", None) not in (None, "", 0):
-                self._clear_lane_filament(lane)
-                self._unbind_spool(lane, "nothing has read the spool in the bay, so this "
-                                   "link is the previous spool's")
-            afcBambuAMS._apply_lane_defaults(self, lane, info)
-            # A held scan links it when it reads the bay.
-            defer = getattr(self, "_scan_defer", None)
-            if (not (defer is not None
-                     and 0 <= slot < len(defer)
-                     and defer[slot])
-                and afcBambuAMS._give_staged_spool(self, lane, slot, gcmd)):
-                return
-            if not say:
-                return
-            routine_info(self.logger, f"{self.name}: spool INSERTED in slot {slot} during "
-                                      f"a print, and nothing has read it -- {lane.name} is on lane "
-                                      f"defaults and linked to no spool until it is read. The unit "
-                                      f"may read it on its own; to read it yourself, run "
-                                      f"AFC_BAMBU_SCAN LANE={lane.name} once the print is done")
-            try:
-                self._save_lane_vars()
-            except Exception:
-                pass
-        except Exception:
-            try:
-                self.logger.debug(f"{self.name}: lane defaults for the slot {slot} "
-                                  f"insert failed", traceback=traceback.format_exc())
-            except Exception:
-                pass
+        named = info.get("rfid_uid") or info.get("material")
+        if (named
+            and not info.get("reread_pending")):
+            return
+        lane = self._lane_for_slot(slot)
+        if lane is None:
+            return
+        if lane.spool_id not in (None, "", 0):
+            self._clear_lane_filament(lane)
+            self._unbind_spool(lane, "nothing has read the spool in the bay, so this "
+                                     "link is the previous spool's")
+        self._apply_lane_defaults(lane, info)
+        # A held scan links it when it reads the bay.
+        if (slot not in self._held_scans
+            and self._give_staged_spool(lane, slot, gcmd)):
+            return
+        if not say:
+            return
+        routine_info(self.logger, f"{self.name}: spool INSERTED in slot {slot} during "
+                                  f"a print, and nothing has read it -- {lane.name} is on lane "
+                                  f"defaults and linked to no spool until it is read. The unit "
+                                  f"may read it on its own; to read it yourself, run "
+                                  f"AFC_BAMBU_SCAN LANE={lane.name} once the print is done")
+        self.afc.save_vars()
 
     def _surface_slot_info(self, lane: Any, info: dict, gcmd: AFCGcmd) -> None:
         """
@@ -8529,40 +7454,33 @@ class afcBambuAMS(afcUnit):
             tag_material = None
 
         # An empty bay's record is the departed spool's, and a re-read owed is not current yet.
-        if (("present" in info and not info.get("present"))
+        if (("present" in info
+             and not info.get("present"))
             or info.get("reread_pending")):
-            _arw = getattr(self, "_apply_remain_weight", None)
-            if (info.get("present")
-                and callable(_arw)):
-                _arw(lane, info)
+            if info.get("present"):
+                self._apply_remain_weight(lane, info["index"])
             return
 
         # The AMS re-reports its cached record every frame, so until a bay is scanned on this
         # connection it may only fill a blank lane.
-        _settle = getattr(self, "_settle_restored_bay", None)
-        if _settle is not None:
-            _settle(lane, info)
-        _hold = getattr(self, "_boot_hold", None)
-        if (_hold is not None
-            and _hold(lane, info)):
+        self._settle_restored_bay(lane, info)
+        if self._boot_hold(lane, info):
             # A restored lane with no spool still has its tag looked up.
-            _lookup = getattr(self, "_lookup_unbound", None)
-            if _lookup is not None:
-                _lookup(lane, info, gcmd)
-                self._apply_remain_weight(lane, info)
+            self._lookup_unbound(lane, info, gcmd)
+            self._apply_remain_weight(lane, info["index"])
             return
 
         # The tag is the bay.
         if tag_material:
             # The tag overwrites any AFC default.
             color = info.get("color")
-            color_hex = (color if color.startswith("#") else "#" + color) \
-                if color else None
+            color_hex = f"#{color}" if color else None
             tmin = info.get("temp_min")
             material, sub_type = _split_bambu_material(tag_material)
-            changed = (getattr(lane, "material", None) != material
-                       or getattr(lane, "sub_type", None) != sub_type
-                       or (color_hex and getattr(lane, "color", None) != color_hex))
+            changed = (lane.material != material
+                       or lane.sub_type != sub_type
+                       or (color_hex
+                           and lane.color != color_hex))
             lane.material = material
             # So every surface that shows a spool has them.
             lane.sub_type = sub_type
@@ -8575,56 +7493,40 @@ class afcBambuAMS(afcUnit):
             entry = bambu_multi_color(info)
             if (entry
                 and entry[1]
-                and not getattr(lane, "multi_color", None)):
+                and not lane.multi_color):
                 lane.multi_color = list(entry[1])
                 lane.color_mode = "coaxial" if entry[0] == "coaxial" else "gradient"
                 changed = True
             if tmin is not None:
-                try:
-                    lane.extruder_temp = float(tmin)
-                except (TypeError, ValueError):
-                    pass
+                lane.extruder_temp = float(tmin)
             # Most tags leave bed temp blank.
             bed = info.get("bed_temp")
             if (bed is not None
                 and (info.get("bed_temp_source") == "tag"
-                     or getattr(lane, "bed_temp", None) is None)):
-                try:
-                    lane.bed_temp = float(bed)
-                except (TypeError, ValueError):
-                    pass
-            # A 0 g spool renders as empty, so seed the nominal weight when unset or still nominal.
-            # remain 0 means "not measured".
-            tag_w = info.get("weight")
-            try:
-                nominal = int(tag_w) if tag_w else 1000
-            except (TypeError, ValueError):
-                nominal = 1000
-            # The tag's remain is not a measurement.
-            w = nominal
-            # Extrusion and restores own the weight once it is set.
-            cur_w = getattr(lane, "weight", 0)
-            if (not cur_w
-                or int(cur_w) == nominal):
-                lane.weight = w
+                     or lane.bed_temp is None)):
+                lane.bed_temp = float(bed)
+            # A 0 g spool renders as empty, so an unset weight starts at the nominal one: the tag's
+            # remain is not a measurement. Extrusion and restores own the weight once it is set.
+            nominal = info.get("weight") or 1000
+            if (not lane.weight
+                or int(lane.weight) == nominal):
+                lane.weight = nominal
             if changed:
                 routine_info(self.logger,
-                    f"{self.name}: applied tag to {lane.name}: "
-                    f"{getattr(lane, 'filament_name', '') or tag_material} "
-                    f"{color_hex or ''}".rstrip())
+                             f"{self.name}: applied tag to {lane.name}: "
+                             f"{lane.filament_name or tag_material} "
+                             f"{color_hex or ''}".rstrip())
                 # Change-only.
-                self._save_lane_vars()
+                self.afc.save_vars()
                 # A fill with no scan window (verdict "none") logs the tag that changed the lane.
-                afcBambuAMS._log_tag_readout(self, lane, info)
+                self._log_tag_readout(lane, info)
             # Match-only for a bay whose held record had a link (_note_dropped_link).
             slot_i = info.get("index")
-            latch = getattr(self, "_spoolman_latched", None)
-            if latch is None:
-                latch = self._spoolman_latched = set()
+            latch = self._spoolman_latched
             if slot_i not in latch:
                 latch.add(slot_i)
-                if not afcBambuAMS._give_staged_spool(self, lane, slot_i, gcmd):
-                    if slot_i in (getattr(self, "_match_only_bays", None) or ()):
+                if not self._give_staged_spool(lane, slot_i, gcmd):
+                    if slot_i in self._match_only_bays:
                         self._spoolman_sync(lane, info, restored=True, gcmd=gcmd)
                     else:
                         self._spoolman_sync(lane, info, gcmd=gcmd)
@@ -8632,16 +7534,14 @@ class afcBambuAMS(afcUnit):
         elif info.get("rfid_uid"):
             # Only once the unit has answered, since a bay's UID outlives its cleared profile.
             slot_i = info.get("index")
-            latch = getattr(self, "_spoolman_latched", None)
-            if latch is None:
-                latch = self._spoolman_latched = set()
+            latch = self._spoolman_latched
             if slot_i not in latch:
                 latch.add(slot_i)
-                if not afcBambuAMS._give_staged_spool(self, lane, slot_i, gcmd):
+                if not self._give_staged_spool(lane, slot_i, gcmd):
                     self._spoolman_sync(lane, info, gcmd=gcmd)
 
         # Nothing else touches the weight.
-        self._apply_remain_weight(lane, info)
+        self._apply_remain_weight(lane, info["index"])
 
     def _record_fresh(self, rec: dict) -> bool:
         """
@@ -8650,9 +7550,7 @@ class afcBambuAMS(afcUnit):
         :param rec: a record from _chamber_record()
         :return bool: True while it is under 120s old
         """
-        mono = getattr(self.reactor, "monotonic", None)
-        nowm = mono() if callable(mono) else 0.0
-        return (not nowm) or (nowm - rec.get("seen", 0.0) < 120.0)
+        return self.reactor.monotonic() - rec["seen"] < 120.0
 
     def _chamber_record(self) -> Optional[dict]:
         """
@@ -8662,12 +7560,10 @@ class afcBambuAMS(afcUnit):
         narrated chamber telemetry
         """
         # An unclaimed spare at index 0 would adopt the first real unit's.
-        if getattr(self, "pool", False):
+        if (self.pool
+            or self._bridge is None):
             return None
-        by_unit = getattr(self._bridge, "_chmb_by_unit", None)
-        if not by_unit:
-            return None
-        return by_unit.get(int(self.ams_index))
+        return self._bridge._chmb_by_unit.get(self.ams_index)
 
     def _chamber_live(self) -> tuple:
         """
@@ -8676,26 +7572,26 @@ class afcBambuAMS(afcUnit):
 
         :return tuple: (live, attributable, seen_time)
         """
-        rec = self._chamber_record() if self._bridge is not None else None
-        if rec is not None:
-            return self._record_fresh(rec), True, rec.get("seen", 0.0)
-        return False, False, 0.0
+        rec = self._chamber_record()
+        if rec is None:
+            return False, False, 0.0
+        return self._record_fresh(rec), True, rec["seen"]
 
     def _drop_silent_dry(self, refused_now: Any, started: Any) -> None:
         """
         Clear a dry cycle the unit silently ignored.
 
         :param refused_now: The unit's refusal on record for this attempt, if any
-        :param started: When this cycle was commanded (_mono clock), or None
+        :param started: When this cycle was commanded (reactor clock), or None
         """
         # An HT narrates no chamber lines while it heats, so its running countdown is its answer.
         if (not self._drying
             or refused_now
             or self.ams_model not in _HT_MODELS
             or started is None
-            or getattr(self, "_dry_seen_live", False)
-            or getattr(self, "_dryrem_ticked_at", 0.0) > started
-            or (_mono(self) - started) <= DRY_SILENT_GRACE):
+            or self._dry_seen_live
+            or self._dryrem_ticked_at > started
+            or (self.reactor.monotonic() - started) <= DRY_SILENT_GRACE):
             return
         self._drying = False
         self._dry_host_refusal = (f"{self.name} never started the cycle -- the dry command drew no "
@@ -8709,7 +7605,7 @@ class afcBambuAMS(afcUnit):
         """
         Clear a commanded dry cycle whose time has run out.
 
-        :param started: When this cycle was commanded (_mono clock), or None
+        :param started: When this cycle was commanded (reactor clock), or None
         :param minutes: The commanded length in minutes, 0 when unknown
         :param live: Whether chamber telemetry is fresh for this cycle
         """
@@ -8717,38 +7613,22 @@ class afcBambuAMS(afcUnit):
             or started is None
             or not minutes
             or live
-            or (_mono(self) - started) <= minutes * 60 + DRY_FINISH_GRACE):
+            or (self.reactor.monotonic() - started) <= minutes * 60 + DRY_FINISH_GRACE):
             return
-        self._drying = False
-        self._dry_started_at = None
-        self._dry_minutes = 0
-        self._dry_rotate = 0
-        self._dry_adopt_after = _mono(self) + DRY_STOP_GRACE
-        self._dry_seen_live = False
-        self._dryrem_at_stop = None
-        try:
-            u = afcBambuAMS._unit_entry(self, self._bridge.latest_status() or {})
-            if (u is not None
-                and u.get("dryrem") is not None):
-                self._dryrem_at_stop = int(u["dryrem"])
-        except Exception:
-            pass
+        self._forget_dry()
         self.logger.info(f"{self.name}: drying finished (the {minutes} min cycle "
                          f"ran out)")
 
-    def _follow_arm_acked(self, latest: Any) -> Any:
+    def _follow_arm_acked(self, latest: Optional[dict]) -> Optional[bool]:
         """
         Whether the bridge has seen this unit acknowledge its follower arm.
 
         :param latest: The most recent bridge status frame, or None
-        :return bool: True/False when known, None when the firmware does not report
+        :return Optional[bool]: whether it did, or None without a frame
         """
         if not latest:
             return None
-        mask = latest.get("armack")
-        if not isinstance(mask, int):
-            return None
-        return bool(mask & (1 << self.ams_index))
+        return bool(latest["armack"] & (1 << self.ams_index))
 
     def _dryrem_says_drying(self, dr: int) -> bool:
         """
@@ -8757,8 +7637,8 @@ class afcBambuAMS(afcUnit):
         :param dr: the firmware's dry-remaining seconds, already > 0
         :return bool: True when the countdown counts as a running dry
         """
-        prev = getattr(self, "_dryrem_seen", None)
-        now = _mono(self)
+        prev = self._dryrem_seen
+        now = self.reactor.monotonic()
         self._dryrem_seen = (int(dr), now)
         # Falling by at most elapsed plus DRYREM_TICK_SLACK_S.
         ticked = False
@@ -8770,9 +7650,9 @@ class afcBambuAMS(afcUnit):
             self._dryrem_ticked_at = now
         if self._drying:
             return True
-        if _mono(self) < getattr(self, "_dry_adopt_after", 0.0):
+        if self.reactor.monotonic() < self._dry_adopt_after:
             return False
-        stamped = getattr(self, "_dryrem_at_stop", None)
+        stamped = self._dryrem_at_stop
         if (stamped is not None
             and int(dr) == int(stamped)):
             return False
@@ -8786,12 +7666,9 @@ class afcBambuAMS(afcUnit):
         # The unit is drying after all, so an earlier "never answered" no longer holds.
         self._dry_host_refusal = ""
         # So a load refused for drying can be traced.
-        try:
-            routine_info(self.logger, f"{self.name}: adopting the unit's own dry cycle -- "
-                                      f"its countdown moved {was}s -> {int(dr)}s, so a cycle this "
-                                      f"host did not start is running ({int(dr)}s left)")
-        except Exception:
-            pass
+        routine_info(self.logger, f"{self.name}: adopting the unit's own dry cycle -- "
+                                  f"its countdown moved {was}s -> {int(dr)}s, so a cycle this "
+                                  f"host did not start is running ({int(dr)}s left)")
         return True
 
     def _bridge_identity(self) -> dict:
@@ -8803,19 +7680,16 @@ class afcBambuAMS(afcUnit):
         bridge says it is, such as ESP32S3, so a firmware image can be picked for it) and
         bridge_port, which on serial_port: auto is the board the chain found, once it has found one
         """
-        bridge = getattr(self, "_bridge", None)
-        try:
-            fw = (bridge.chain_diag()[1] if bridge is not None else "") or None
-            info = getattr(bridge, "_info", None) if bridge is not None else None
-            wifi = (info.get("link") == "wifi") if info else None
-            chip = str(info["chip"]) if info and info.get("chip") else None
-        except Exception:
-            fw, wifi, chip = None, None, None
-        try:
-            link = bridge.link() if bridge is not None else None
-        except Exception:
-            link = None
-        port = getattr(self, "serial_port", None) or None
+        bridge = self._port_bridge()
+        fw = wifi = chip = link = None
+        if bridge is not None:
+            fw = bridge.chain_diag()[1] or None
+            link = bridge.link()
+            info = bridge._info
+            if info:
+                wifi = info.get("link") == "wifi"
+                chip = bridge.chip()
+        port = self.serial_port or None
         finder = _bridge_mod._AUTO_FINDERS.get(port)
         if finder is not None:
             # False: a status read never opens a port to look for one.
@@ -8831,57 +7705,45 @@ class afcBambuAMS(afcUnit):
         :return dict: unit status including bridge online flag and slots
         """
         status = super().get_status(eventtime)
-        latest = self._bridge.latest_status() if self._bridge else None
-        # At index 0 an unclaimed bay would publish the first real unit's dry state.
-        if (latest
-            and getattr(self, "pool", False)):
-            latest = {k: v for k, v in latest.items() if k != "units"}
+        # A bay without an AMS has no place in the chain: at its index 0 it would publish the first
+        # real unit's state.
+        bridge = None if self.pool else self._bridge
+        latest = bridge.latest_status() if bridge is not None else None
         status["bridge_online"] = self._unit_online(latest)
         # bridge_online goes stale, not false.
-        try:
-            status["bridge_connected"] = (self._bridge.is_connected()
-                                          if self._bridge else False)
-            _dt = self._bridge.down_since() if self._bridge else None
-            status["bridge_down_for"] = (round(time.monotonic() - _dt, 1)
-                                         if _dt is not None else None)
-        except Exception:
-            status["bridge_connected"] = False
-            status["bridge_down_for"] = None
+        board = self._port_bridge()
+        status["bridge_connected"] = board.is_connected() if board is not None else False
+        down = board.down_since() if board is not None else None
+        status["bridge_down_for"] = round(time.monotonic() - down, 1) if down is not None else None
+        status["bridge_held"] = board.held() if board is not None else False
         status["ams_index"] = self.ams_index
         # op-04 byte[19]: 04 healthy, 07 stalled, None unreported.
         status["unit_state"] = self._unit_state(latest)
         humidity, temperature = unit_env(latest, self.ams_index)
         status["humidity"] = humidity  # %RH, or None
         # Streamed only while drying.
-        rec = self._chamber_record() if self._bridge is not None else None
+        rec = self._chamber_record() or {}
         # Resolved once so every derived field reads the same record.
         live, attributable, seen_t = self._chamber_live()
         # Or a stop would be undone by the next poll.
         fresh_for_this_cycle = (live
-                                and seen_t > getattr(self, "_dry_adopt_after", 0.0))
+                                and seen_t > self._dry_adopt_after)
         if (temperature is None
-            and fresh_for_this_cycle
-            and rec is not None):
+            and fresh_for_this_cycle):
             temperature = rec.get("temp")
         status["temperature"] = temperature  # °C, or None when not drying
         # The arrays stay SLOTS_PER_UNIT wide so a stray slot 3 cannot fault.
         status["slots"] = self._published_slots()
         self._status_apply_measurements(status)
         # Like an FPS buffer (buff 0..100, 100 = compressed).
-        mine = (self._following_lane is not None) or _unit_tool_loaded(self)
+        mine = (self._following_lane is not None
+                or _unit_tool_loaded(self))
         latest_own = latest if mine else None
-        buff = latest_own.get("buff") if latest_own else None
+        buff_src = self._buffer_frame(latest_own) if latest_own else None
+        buff = buff_src.get("buff") if buff_src else None
         # From the 0x03 motion reply.
-        odom = None
-        try:
-            u = afcBambuAMS._unit_entry(self, latest)
-            v = u.get("odom") if u is not None else None
-            if (v is not None
-                and int(v) != -1):
-                odom = int(v) / 1000.0  # mm -> meters
-        except Exception:
-            odom = None
-        status["odom_m"] = odom
+        odom = self._odom_now_mm() if bridge is not None else None
+        status["odom_m"] = odom / 1000.0 if odom is not None else None
         status["follow_buff"] = buff
         status["buffer"] = buff  # FPS-style alias
         status["buffer_state"] = _buffer_state(buff)
@@ -8890,7 +7752,7 @@ class afcBambuAMS(afcUnit):
         # A length <= 26 carries no buffer.
         status["follow_buff_replylen"] = latest_own.get("bufflen") if latest_own else None
         # follow_buff's mapping is wrong on an AMS HT.
-        status["follow_buff_raw"] = latest_own.get("buffraw") if latest_own else None
+        status["follow_buff_raw"] = buff_src.get("buffraw") if buff_src else None
         status["follow_state"] = latest_own.get("fstate") if latest_own else None
         # 0 means follow_state is the firmware's seed (4), not a confirmation.
         status["follow_state_reads"] = latest_own.get("fstaten") if latest_own else None
@@ -8903,7 +7765,7 @@ class afcBambuAMS(afcUnit):
         status["poll_nexp"] = latest.get("nexp") if latest else None
         status["ht_mask"] = latest.get("htmask") if latest else None
         # The accepted reply length and raw byte[9], splitting "empty" from "wrong offset".
-        _u = afcBambuAMS._unit_entry(self, latest) if latest else None
+        _u = self._unit_entry(latest)
         status["pres_len"] = _u.get("preslen") if _u else None
         status["pres_byte"] = _u.get("presbyte") if _u else None
         status["pres_ok"] = latest.get("presok") if latest else None
@@ -8920,17 +7782,16 @@ class afcBambuAMS(afcUnit):
             6: "hold 07/7F", 7: "release 07/00", 8: "done 09/3F",
             9: "error 0F/00",
         }.get(_ph)
-        status["follow_manual_off"] = bool(getattr(self, "_follow_manual_off", False))
-        status["follow_when_loaded"] = bool(getattr(self, "follow_when_loaded", False))
+        status["follow_manual_off"] = bool(self._follow_manual_off)
+        status["follow_when_loaded"] = bool(self.follow_when_loaded)
         status.update(self._bridge_identity())
         status["fw_version"] = self.fw_version
         status["fw_model"] = self.fw_model
         status["pull_back_mm"] = self.set_pull_back_mm()
-        status["bridge_held"] = self._bridge_call("held") is True
         # Surfaced so a fault is inspectable after the pause.
-        if self._bridge is not None:
+        if bridge is not None:
             # Both boxed units share 0x0700, so the index separates a chain-mate's stall.
-            _seq, ftext, famps = self._bridge.last_fault(unit=getattr(self, "ams_index", None))
+            _seq, ftext, famps = bridge.last_fault(unit=self.ams_index)
             status["ams_fault"] = ftext or None
             status["ams_motor_amps"] = famps or None
         status["follow_fault_hold"] = self._follow_fault_hold
@@ -8952,27 +7813,31 @@ class afcBambuAMS(afcUnit):
             self._drying = True  # adopt it, so a panel STOP is armed
         elif (self._drying
               and attributable
-              and getattr(self, "_dry_seen_live", False)
+              and self._dry_seen_live
               and not live):
-            # Silent past the staleness window: the cycle finished or was stopped at the unit.
+            # Silent past the staleness window: the cycle finished or was stopped at the unit. One
+            # started there later is a new cycle with its own time.
             self._drying = False
+            self._dry_started_at = None
+            self._dry_minutes = 0
+            self._dry_rotate = 0
             self._dry_seen_live = False
             self.logger.info(f"{self.name}: drying finished (the unit stopped "
                              f"reporting chamber telemetry)")
         # An "[AMS_CHMB]err" for this attempt clears _drying unless the unit already reported live.
-        started = getattr(self, "_dry_started_at", None)
-        minutes = getattr(self, "_dry_minutes", 0) or 0
+        started = self._dry_started_at
+        minutes = self._dry_minutes
 
-        refused_now = self._bridge_call_arg("last_dry_error", self.ams_index)
+        refused_now = bridge.last_dry_error(self.ams_index) if bridge is not None else None
         settled = (started is not None
-                   and (_mono(self) - started) > DRY_REFUSE_GRACE)
+                   and (self.reactor.monotonic() - started) > DRY_REFUSE_GRACE)
         if (self._drying
             and refused_now
             and settled
-            and not getattr(self, "_dry_seen_live", False)):
+            and not self._dry_seen_live):
             self._drying = False
             # Kept: a late start re-adopts, and dry_rotate needs the command (echo says rotate:0).
-            if not getattr(self, "_dry_refusal_logged", False):
+            if not self._dry_refusal_logged:
                 self._dry_refusal_logged = True
                 self.logger.info(f"{self.name}: not drying -- the unit refused: "
                                  f"{refused_now}")
@@ -8980,63 +7845,55 @@ class afcBambuAMS(afcUnit):
             self._dry_refusal_logged = False
         self._drop_silent_dry(refused_now, started)
         self._finish_timed_dry(started, minutes, fresh_for_this_cycle)
-        started = getattr(self, "_dry_started_at", None)
-        minutes = getattr(self, "_dry_minutes", 0) or 0
+        started = self._dry_started_at
+        minutes = self._dry_minutes
         status["drying"] = bool(self._drying)
         # So a panel can show "starting" during the self-check.
-        status["dry_confirmed"] = bool(getattr(self, "_dry_seen_live", False))
+        status["dry_confirmed"] = bool(self._dry_seen_live)
         # None for an adopted cycle: 0 would render as "finishing now".
         remaining = None
         if (self._drying
             and started is not None
             and minutes):
-            remaining = max(0, int(minutes * 60 - (_mono(self) - started)))
+            remaining = max(0, int(minutes * 60 - (self.reactor.monotonic() - started)))
         status["dry_remaining"] = remaining
         status["dry_minutes"] = minutes or None
         # The unit's [AMS_CHMB] echo survives a restart and covers cycles this host did not start.
-        cfg = None
-        try:
-            cfg = self._bridge_call_arg("last_dry_cfg", self.ams_index)
-        except Exception:
-            cfg = None
+        cfg = bridge.last_dry_cfg(self.ams_index) if bridge is not None else None
         if (cfg
             and cfg.get("dur")):
             status["dry_minutes"] = int(cfg["dur"])
-            if (not remaining
+            if (self._drying
+                and not remaining
                 and started is not None):
-                status["dry_remaining"] = max(0, int(cfg["dur"] * 60 - (_mono(self) - started)))
+                ran = self.reactor.monotonic() - started
+                status["dry_remaining"] = max(0, int(cfg["dur"] * 60 - ran))
         # The 0x3C "dryrem" countdown survives restarts but freezes when 0x3C stops decoding.
-        try:
-            u = afcBambuAMS._unit_entry(self, latest)
-            dr = u.get("dryrem") if u is not None else None
-            if (dr is not None
-                and int(dr) > 0
-                and self._dryrem_says_drying(int(dr))):
-                status["dry_remaining"] = int(dr)
-                status["drying"] = True
-        except Exception:
-            pass
+        u = self._unit_entry(latest)
+        dr = u.get("dryrem") if u is not None else None
+        if (dr is not None
+            and int(dr) > 0
+            and self._dryrem_says_drying(int(dr))):
+            status["dry_remaining"] = int(dr)
+            status["drying"] = True
         # A first-gen AMS never answers 0x3C, so its humidity comes from the 0x04 reply.
-        try:
-            u = afcBambuAMS._unit_entry(self, latest) or {}
-            et, eh = u.get("envt"), u.get("envh")
-            if (et is not None
-                and int(et) > 0):
-                status["temperature"] = float(int(et))
-            # Likely different sensors, so fill-in only.
-            if (status.get("humidity") is None
-                and eh is not None
-                and 0 <= int(eh) <= 100):
-                status["humidity"] = int(eh)
-        except Exception:
-            pass
+        u = self._unit_entry(latest) or {}
+        et, eh = u.get("envt"), u.get("envh")
+        if (et is not None
+            and int(et) > 0):
+            status["temperature"] = float(int(et))
+        # Likely different sensors, so fill-in only.
+        if (status.get("humidity") is None
+            and eh is not None
+            and 0 <= int(eh) <= 100):
+            status["humidity"] = int(eh)
         if not self.has_humidity:
             status["humidity"] = None
 
         # The unit echoes rotate:0,0 even for ROTATE=1, so the command wins for our own cycles.
         if (self._drying
             and started is not None):
-            status["dry_rotate"] = 1 if getattr(self, "_dry_rotate", 0) else 0
+            status["dry_rotate"] = 1 if self._dry_rotate else 0
         elif cfg:
             status["dry_rotate"] = 1 if cfg.get("rotate") else 0
         else:
@@ -9047,8 +7904,7 @@ class afcBambuAMS(afcUnit):
         status["dry_max_temp"] = self.dry_max_temp
         dry_target = None
         dry_state = None
-        if (fresh_for_this_cycle
-            and rec is not None):
+        if fresh_for_this_cycle:
             dry_target = rec.get("target")
             dry_state = rec.get("state")
         if (dry_target is None
@@ -9057,243 +7913,50 @@ class afcBambuAMS(afcUnit):
             if (cfg
                 and cfg.get("tmpr")):
                 dry_target = cfg.get("tmpr")
-            elif getattr(self, "_dry_temp", None):
+            elif self._dry_temp:
                 dry_target = self._dry_temp
         status["dry_target"] = dry_target  # °C the AMS is driving to
         status["dry_state"] = dry_state
         # The external 24 V jack (~24 with adapter, ~0.5 without), only while the chamber streams.
-        _ad = (rec or {}).get("ad_v") if isinstance(rec, dict) else None
-        status["ext_supply_v"] = _ad
-        status["ext_supply_seen"] = (rec or {}).get("seen") \
-            if isinstance(rec, dict) else None
-        # The same string AFC_BAMBU_HEATER_START would answer with, so a Dry button can grey out.
-        try:
-            status["dry_blocked"] = (self._bus_supply_conflict()
-                                     if not self._drying else "") or None
-        except Exception:
-            status["dry_blocked"] = None
+        status["ext_supply_v"] = rec.get("ad_v")
+        status["ext_supply_seen"] = rec.get("seen")
+        # The same string AFC_BAMBU_HEATER_START would answer with, so a Dry button can gray out.
+        status["dry_blocked"] = (self._bus_supply_conflict() if not self._drying else "") or None
         # Not gated on self._drying (host intent).
-        status["dry_error"] = (self._bridge_call_arg("last_dry_error",
-                                                     self.ams_index)
-                               or getattr(self, "_dry_host_refusal", "")
-                               or None)
+        status["dry_error"] = refused_now or self._dry_host_refusal or None
         # The HT narrates warnings on the same err channel, so mid-cycle it goes to dry_note.
         status["dry_note"] = ""
         if (status.get("dry_error")
             and status.get("drying")
-            and (dry_state == 2 or status.get("dry_remaining"))):
+            and (dry_state == 2
+                 or status.get("dry_remaining"))):
             status["dry_note"] = status["dry_error"]
             status["dry_error"] = ""
         return status
 
-    # Transport primitives
-
     def _status_apply_measurements(self, status: dict) -> None:
         """
-        Apply a narrated capacity measurement to the slot that asked for it.
+        Put each bay's remaining percent into its slot record.
 
         :param status: the status dict get_status is building
         """
-        # A boxed unit narrates the percent but does not persist it to the slot.
         try:
-            # A bay that measured nothing would otherwise wait forever.
-            afcBambuAMS._cap_live_pending(self)
-            pend = getattr(self, "_cap_pending_slot", None)
-            # Once, only with no bay waiting, never on a pool spare (spares share bus addresses).
-            try:
-                _m = self._bridge.last_cap_measure(
-                    getattr(self, "dry_dev_addr", 0)) if self._bridge else None
-                if (_m
-                    and _m.get("t") is not None
-                    and not getattr(self, "pool", False)
-                    and not afcBambuAMS._cap_live_pending(self)
-                    and _m.get("t") != getattr(self, "_cap_adopted_t", None)
-                    and _m.get("t") != getattr(self, "_cap_orphan_t", None)):
-                    self._cap_orphan_t = _m.get("t")
-                    self.logger.debug(f"{self.name}: unclaimed {_m.get('pct_raw')}% "
-                                      f"reading (t={_m.get('t')}, restored={_m.get('restored')}"
-                                      f", pend={pend}, t0={getattr(self, '_cap_pending_t0', 0.0)}"
-                                      f", adopted_t={getattr(self, '_cap_adopted_t', None)})")
-            except Exception:
-                pass
-            # "Calibration rst:0" = done.
-            if (pend is not None
-                and self._bridge is not None):
-                getc = getattr(self._bridge, "last_ht_cali", None)
-                cali = (getc(self.ams_index) if callable(getc) else None)
-                if (cali
-                    and cali.get("t", 0) > getattr(self, "_cap_pending_t0", 0.0)):
-                    if cali.get("t", 0) != getattr(self, "_cap_cali_seen_t", None):
-                        self._cap_cali_seen_t = cali.get("t", 0)
-                        rst = cali.get("rst")
-                        # The measurement lands after the tag read. rst:0 only ends the cycle, so
-                        # the percent decides.
-                        measured = None
-                        try:
-                            measured = self._bridge.last_cap_measure(
-                                getattr(self, "dry_dev_addr", 0))
-                        except Exception:
-                            measured = None
-                        did_measure = bool(
-                            measured
-                            and measured.get("t", 0)
-                               > getattr(self, "_cap_pending_t0", 0.0))
-                        if (rst == 0
-                            and did_measure):
-                            try:
-                                self._bridge.send({"cmd": "reread", "unit": self.ams_index,
-                                                   "slot": pend})
-                            except Exception:
-                                pass
-                        if (rst == 0
-                            and not did_measure):
-                            lane = self._lane_for_slot(pend)
-                            # An insert measure may see only the tag's first pass (rst:0, no %).
-                            retried = False
-                            said = False
-                            if (getattr(self, "measure_on_insert", False)
-                                and str(getattr(self, "ams_model", "")
-                                        ).lower() in _RETRY_MEASURE_MODELS
-                                and lane is not None
-                                and getattr(self, "_auto_cali_slot",
-                                            None) != pend
-                                and not getattr(self, "_drying", False)
-                                and getattr(self, "_cali_epoch", None)
-                                    != getattr(self, "_cap_pending_t0",
-                                               0.0)):
-                                self._auto_cali_slot = pend
-                                why = afcBambuAMS._run_calibrate(self, lane, pend)
-                                if why is None:
-                                    retried = True
-                                    self.logger.debug(f"{self.name}: slot {pend} "
-                                                      f"one-edged its insert measurement "
-                                                      f"(rst:0, no percent narrated) -- "
-                                                      f"measure_on_insert is retrying it once")
-                                else:
-                                    said = True
-                                    self.logger.debug(f"{self.name}: slot {pend} "
-                                                      f"one-edged its insert measurement "
-                                                      f"and the retry could not start "
-                                                      f"({why}) -- AFC_BAMBU_CAPSCAN "
-                                                      f"UNIT={self.name} LANE={lane.name} "
-                                                      f"runs it by hand")
-                            if retried:
-                                said = True
-                            elif (not said
-                                  and getattr(self, "measure_on_insert", False)
-                                  and (str(getattr(self, "ams_model", "")).lower()
-                                       in _HT_MODELS)
-                                  and getattr(self, "_auto_cali_slot", None) == pend):
-                                said = True
-                                routine_info(self.logger,
-                                    f"{self.name}: slot {pend} "
-                                    f"one-edged again on the retry -- giving "
-                                    f"up for this insert. AFC_BAMBU_CAPSCAN "
-                                    f"UNIT={self.name}"
-                                    + (f" LANE={lane.name}"
-                                       if lane is not None else "")
-                                    + " runs it by hand")
-                            if not said:
-                                self.logger.debug(f"{self.name}: slot {pend} "
-                                                  f"finished its cycle but "
-                                                  f"never narrated a percent (rst:0) -- it "
-                                                  f"took only ONE pull, so there was no "
-                                                  f"second edge to measure from. That is "
-                                                  f"geometric and it follows the SPOOL, not "
-                                                  f"the bay: the second edge needs a full "
-                                                  f"revolution of filament past the reader, "
-                                                  f"so a large or full reel can come up "
-                                                  f"short. Running it again often lands it.")
-                        else:
-                            self.logger.debug(
-                                f"{self.name}: slot {pend} calibration "
-                                + ({0: "completed (rst:0) -- re-reading the bay "
-                                       "to collect the measured percent",
-                                    1: "refused (rst:1) -- capacity not enabled "
-                                       "for this tray",
-                                    4: "aborted (rst:4) -- stalled during "
-                                       "calibration"
-                                    }.get(rst, f"returned rst:{rst}")))
-            if (pend is not None
-                and self._bridge is not None):
-                meas = None
-                try:
-                    meas = self._bridge.last_cap_measure(getattr(self, "dry_dev_addr", 0))
-                except Exception:
-                    meas = None
-                # Why a measurement was not taken up, once per reading.
-                owner = (afcBambuAMS._cap_owner_of(self, meas)
-                         if meas else None)
-                own_t0 = getattr(self, "_cap_pending_t0", 0.0)
-                if owner is not None:
-                    own_t0 = afcBambuAMS._cap_live_pending(self).get(owner, own_t0)
-                # The bridge keeps the last reading per address.
-                if (meas
-                    and not (meas.get("t", 0) > own_t0)
-                    and meas.get("t") != getattr(self, "_cap_adopted_t", None)):
-                    if getattr(self, "_cap_stale_t", None) != meas.get("t"):
-                        self._cap_stale_t = meas.get("t")
-                        _pct = meas.get("pct_raw")
-                        _tray = meas.get("save_tray")
-                        if _tray is None:
-                            _tray = meas.get("tray")
-                        if (owner is not None
-                            and _tray in (None, owner)):
-                            _what = f"slot {owner} has a {_pct}% reading but it is"
-                        elif _tray is not None:
-                            _what = f"tray {_tray}'s {_pct}% reading is"
-                        else:
-                            _what = f"the last {_pct}% reading (no tray named) is"
-                        self.logger.debug(f"{self.name}: {_what} not newer than "
-                                          f"this capscan (meas t={meas.get('t')}, "
-                                          f"window t0={own_t0}) -- not adopted")
-                if (meas
-                    and meas.get("t", 0) > own_t0):
-                    # Fresh spools measure over 100 %.
-                    if meas.get("restored"):
-                        if getattr(self, "_cap_restore_t", None) != meas.get("t"):
-                            self._cap_restore_t = meas.get("t")
-                            self.logger.debug(f"{self.name}: slot {pend} reported a "
-                                              f"flash-restored {meas.get('pct_raw')}% -- that "
-                                              f"is the previous spool's figure for this bay, "
-                                              f"not this spool's; waiting for the live measurement")
-                    elif owner is None:
-                        # Not attributable by narration.
-                        if getattr(self, "_cap_unattr_t", None) != meas.get("t"):
-                            self._cap_unattr_t = meas.get("t")
-                            _p = sorted(afcBambuAMS._cap_live_pending(self))
-                            self.logger.debug(f"{self.name}: a "
-                                              f"{meas.get('pct_raw')}% reading names tray "
-                                              f"{meas.get('save_tray')} and the bays waiting "
-                                              f"are {_p} -- not attributing it by narration; "
-                                              f"the firmware's per-bay stamp decides")
-                    else:
-                        pct = int(meas.get("pct_raw") or meas.get("pct") or 0)
-                        # meas["t"] is the sequence identity, compared only for equality.
-                        self._adopt_measured_remain(owner, pct, "capscan", seq=meas.get("t"))
-                        afcBambuAMS._cap_close_pending(self, owner)
-                        self._cap_adopted_t = meas.get("t")
-                        # The claim also lapses on cycle-end: a failed measure cannot wedge the bus.
-                        rel = getattr(self._bridge, "release_bus", None)
-                        if callable(rel):
-                            rel(self.name)
-            if pend is None:
-                self._auto_cali_slot = None
             # Worked back from the lane's grams, which stay current and survive a restart.
-            held_pct = afcBambuAMS._held_measurements(self)
+            held_pct = self._held_measurements()
             targets = list(self._slots or []) + list(status.get("slots") or [])
             for sl in targets:
                 idx = sl.get("index")
                 if (idx is None
                     or not sl.get("present")):
                     continue
-                pct = afcBambuAMS._lane_remain_pct(self, idx, sl)
+                pct = self._lane_remain_pct(idx, sl)
                 if pct is not None:
                     sl["remain_pct"] = pct
                 elif idx in held_pct:
-                    sl["remain_pct"] = afcBambuAMS._shown_remain_pct(self, idx, held_pct[idx])
+                    sl["remain_pct"] = self._shown_remain_pct(idx, held_pct[idx])
         except Exception as e:
-            self.logger.debug(f"{self.name}: capscan/calibrate/follower status: {e}")
+            self._log_fault("the remaining percent of the bays", e)
+
     def _slot_of(self, lane: Any) -> Optional[int]:
         """
         Return the 0-based AMS slot for a lane, or None if unmapped.
@@ -9301,8 +7964,48 @@ class afcBambuAMS(afcUnit):
         :param lane: The AFC lane object
         :return Optional[int]: the slot index, or None
         """
-        return (getattr(self, "_slot_map", None)
-                or {}).get(getattr(lane, "name", None))
+        return self._slot_map.get(lane.name)
+
+    def _buffer_frame(self, latest: dict) -> Optional[dict]:
+        """
+        Where a status frame holds this unit's buffer reading (`buff`, `buffraw`). A unit reports
+        the buffer on its own cable, so a bridge that sends a reading per unit puts it in the
+        unit's entry. Otherwise it is the frame's own, the last unit heard.
+
+        :param latest: a bridge status frame
+        :return Optional[dict]: the dict to read, or None when the bridge sends a reading per unit
+        and has none for this one
+        """
+        own = None
+        per_unit = False
+        for u in latest.get("units") or []:
+            if (not isinstance(u, dict)
+                or "buff" not in u):
+                continue
+            per_unit = True
+            if u.get("n") == self.ams_index:
+                own = u
+        if not per_unit:
+            return latest
+        # An idle spare or an unresolved UID sits at an index that is another unit's.
+        if (self.pool
+            or (self.unit_uid
+                and not self._id_resolved)):
+            return None
+        return own
+
+    def buffer_reading_live(self) -> bool:
+        """
+        Whether the bridge's last motion report was for this unit, which makes its buffer reading
+        the newest of the units behind that buffer.
+
+        :return bool: True while this unit is the one reported moving
+        """
+        if (self._bridge is None
+            or self.pool):
+            return False
+        return (self._bridge is not None
+                and self._bridge.motion_unit() == self.ams_index)
 
     def fps_buffer_value(self) -> Optional[float]:
         """
@@ -9313,7 +8016,10 @@ class afcBambuAMS(afcUnit):
         latest = self._bridge.latest_status() if self._bridge else None
         if not latest:
             return None
-        b = latest.get("buff")
+        src = self._buffer_frame(latest)
+        if src is None:
+            return None
+        b = src.get("buff")
         if b is None:
             return None
         # The firmware seeds the field at 100.
@@ -9322,44 +8028,42 @@ class afcBambuAMS(afcUnit):
         v = b / 100.0  # compressed (100) -> 1.0, empty (0) -> 0.0
         return 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
 
+    def _in_idle_toolhead(self, lane: Any) -> bool:
+        """
+        Whether a lane's toolhead is known not to be the active one.
+
+        :param lane: The lane to judge
+        :return bool: True only when AFC names an active extruder and it is not the lane's
+        """
+        current = self.afc.function.get_current_extruder()
+        return (bool(current)
+                and lane.extruder_obj.th_extruder_name != current)
+
     def _tool_loaded_lane(self) -> Optional[Any]:
         """
-        Return a lane on this unit threaded to the toolhead and belonging to the active extruder, or
-        None.
+        Return a lane on this unit threaded to a toolhead, the active extruder's first, or None.
 
-        :return Optional[Any]: a tool-loaded, slot-mapped, active lane, or None
+        :return Optional[Any]: a tool-loaded, slot-mapped lane, or None
         """
         # AFC's threaded lane survives a G28 and a Klipper restart.
-        try:
-            # get_status publishes afc.current as "current_load".
-            named = getattr(self.afc, "current", None)
-            if (named
-                and named in self.lanes
-                and self._slot_of(self.lanes[named]) is not None):
-                return self.lanes[named]
-        except Exception:
-            pass
-        current = None
-        try:
-            current = self.afc.function.get_current_extruder()
-        except Exception:
-            current = None
+        # get_status publishes afc.current as "current_load".
+        named = self.afc.current
+        if (named
+            and named in self.lanes
+            and self._slot_of(self.lanes[named]) is not None):
+            return self.lanes[named]
+        idle = None
         for lane in self.lanes.values():
-            if not getattr(lane, "tool_loaded", False):
+            if not lane.tool_loaded:
                 continue
             if self._slot_of(lane) is None:
                 continue
-            ext = getattr(lane, "extruder_obj", None)
-            if (ext is not None
-                and current):
-                name = (getattr(ext, "th_extruder_name", None)
-                        or getattr(ext, "name", None))
-                if (name
-                    and name != current):
-                    continue
             # No on_shuttle() check: a docked toolhead answers False after a G28.
-            return lane
-        return None
+            if not self._in_idle_toolhead(lane):
+                return lane
+            if idle is None:
+                idle = lane
+        return idle
 
     def _printing_lane(self) -> Optional[Any]:
         """
@@ -9367,24 +8071,18 @@ class afcBambuAMS(afcUnit):
 
         :return Optional[Any]: the slot-mapped lane in the active extruder, or None
         """
-        try:
-            current = self.afc.function.get_current_extruder()
-            named = getattr(self.afc, "current", None)
-        except Exception:
-            return None
+        current = self.afc.function.get_current_extruder()
         if not current:
             return None
-        if named:
-            lane = self.lanes.get(named)
+        if self.afc.current:
+            lane = self.lanes.get(self.afc.current)
             if (lane is None
                 or self._slot_of(lane) is None):
                 return None
             return lane
         for lane in self.lanes.values():
-            ext = getattr(lane, "extruder_obj", None)
-            name = getattr(ext, "th_extruder_name", None) or getattr(ext, "name", None)
-            if (getattr(lane, "tool_loaded", False)
-                and name == current
+            if (lane.tool_loaded
+                and lane.extruder_obj.th_extruder_name == current
                 and self._slot_of(lane) is not None):
                 return lane
         return None
@@ -9397,8 +8095,8 @@ class afcBambuAMS(afcUnit):
         """
         out = []
         for lane in self.lanes.values():
-            if (getattr(lane, "tool_loaded", False)
-                or getattr(lane, "loaded_to_hub", False)):
+            if (lane.tool_loaded
+                or lane.loaded_to_hub):
                 out.append(lane)
         return out
 
@@ -9487,7 +8185,8 @@ class afcBambuAMS(afcUnit):
         slot = self._slot_of(lane)
         lanes = self._ask_bmcu(lane_status_frame(unit_id),
                                lambda rx: lane_status_answer(rx, unit_id), 0.2)
-        return None if lanes is None or slot is None else lanes[slot]
+        return None if (lanes is None
+                        or slot is None) else lanes[slot]
 
     def _bmcu_buffer(self, lane: Any) -> Optional[int]:
         """
@@ -9725,7 +8424,9 @@ class afcBambuAMS(afcUnit):
                 if began is None:
                     began = now_at.mm
                 # A short pull back can be over between two answers.
-                started = started or now_at.busy or now_at.mm <= began - BMCU_PULLED_MM
+                started = (started
+                           or now_at.busy
+                           or now_at.mm <= began - BMCU_PULLED_MM)
                 if (not started
                     and now - sent >= BMCU_PULL_AGAIN_S):
                     # The select is one frame. Lost on the bus, the BMCU ignores the pull back.
@@ -9734,7 +8435,8 @@ class afcBambuAMS(afcUnit):
                     self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
                     self.retract(lane, want)
                     sent = now
-                let_go = let_go or not now_at.staged
+                let_go = (let_go
+                          or not now_at.staged)
                 # It is idle for a moment between the pull back and the staging.
                 still = 0 if now_at.busy else still + 1
                 if (started
@@ -9845,13 +8547,19 @@ class afcBambuAMS(afcUnit):
         :return bool: True when no switch sees the filament, False when the unload failed
         """
         slot = self._slot_of(lane)
-        clear_mm = getattr(getattr(lane, "hub_obj", None), "hub_clear_move_dis", HUB_CLEAR_MM)
+        clear_mm = getattr(lane.hub_obj, "hub_clear_move_dis", HUB_CLEAR_MM)
 
         def select() -> None:
-            # Selected again, a BMCU feeds forward until it is told to pull, so not any sooner.
+            """
+            Select the lane again. A BMCU then feeds forward until it is told to pull, so not any
+            sooner.
+            """
             self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
 
         def select_and_turn() -> None:
+            """
+            Turn the extruder back, then select the lane again.
+            """
             extruder_back()
             select()
 
@@ -9861,7 +8569,8 @@ class afcBambuAMS(afcUnit):
                 break
             where = self._splitter_holds(lane)
             at = self._bmcu_ended
-            clear_at = at if where or self._bmcu_clear_at is None else self._bmcu_clear_at
+            clear_at = at if (where
+                              or self._bmcu_clear_at is None) else self._bmcu_clear_at
             more = clear_mm - (clear_at - at)
             if more < PULL_BACK_MM[0]:
                 break
@@ -10017,7 +8726,7 @@ class afcBambuAMS(afcUnit):
 
     def _check_link_loss(self, gcmd: AFCGcmd) -> None:
         """
-        Pause the print when the bridge has gone silent.
+        Pause the print when the bridge has gone silent, or only warn with `fault_pause` off.
 
         :param gcmd: command context the pause runs through
         """
@@ -10033,23 +8742,23 @@ class afcBambuAMS(afcUnit):
         if self._link_loss_paused:
             return
         # No toolhead is printing mid tool change.
-        if (getattr(self.afc, "in_toolchange", False)
-            and afcBambuAMS._gcode_running(self)):
+        if (self.afc.in_toolchange
+            and self._gcode_running()):
             return
         lane = self._printing_lane()
-        if lane is None:
-            return
-        try:
-            if not self.afc.function.in_print():
-                return
-        except Exception:
+        if (lane is None
+            or not self.afc.function.in_print()):
             return
         self._link_loss_paused = True
-        self._raise_ams_fault(lane, f"{self.name}: the bridge has sent nothing for "
-                              f"{quiet:.0f}s while printing. Pausing: the extruder would go on "
-                              f"pulling against an AMS that is no longer being driven. The link "
-                              f"reconnects by itself -- resume once it is back.", recover=False,
-                              gcmd=gcmd)
+        if self.fault_pause:
+            then = ("Pausing: the extruder would go on pulling against an AMS that is no longer "
+                    "being driven. The link reconnects by itself -- resume once it is back.")
+        else:
+            then = ("The print goes on, so the extruder pulls against an AMS that is no longer "
+                    "being driven. The link reconnects by itself -- pause the print if it stays "
+                    "away.")
+        self._raise_ams_fault(lane, f"{self.name}: the BridgeBox has sent nothing for "
+                              f"{quiet:.0f}s while printing. {then}", recover=False, gcmd=gcmd)
 
     def _fault_quiet(self) -> bool:
         """
@@ -10057,8 +8766,7 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True while the follow-up reports of that stall arrive
         """
-        until = getattr(self, "_fault_quiet_until", 0.0)
-        return time.monotonic() < until
+        return time.monotonic() < self._fault_quiet_until
 
     def _take_overfeed(self, lane: Any) -> bool:
         """
@@ -10067,14 +8775,8 @@ class afcBambuAMS(afcUnit):
         :param lane: The lane currently followed
         :return bool: True if the stall was an overfeed and has been handled
         """
-        getf = getattr(self._bridge, "last_fault", None)
-        if not callable(getf):
-            return False
-        try:
-            seq, text, _amps = getf(unit=getattr(self, "ams_index", None))
-        except Exception:
-            return False
-        if seq == getattr(self, "_fault_seen", 0):
+        seq, text, _amps = self._bridge.last_fault(self.ams_index)
+        if seq == self._fault_seen:
             return False
         pos = _overfeed_stall(text)
         if pos is None:
@@ -10089,9 +8791,9 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True within ASSIST_TIMEOUT_LATCH_S of the timeout
         """
-        if getattr(self, "_overfeed_lane", None) is None:
+        if self._overfeed_lane is None:
             return False
-        return time.monotonic() < getattr(self, "_overfeed_until", 0.0)
+        return time.monotonic() < self._overfeed_until
 
     def _note_overfeed(self, lane: Any, start: float, end: float) -> None:
         """
@@ -10117,7 +8819,8 @@ class afcBambuAMS(afcUnit):
 
         :param lane: The lane that stalled
         :param msg: Operator-facing description of the fault
-        :param recover: Whether a mid-print pause may run auto error recovery
+        :param recover: Whether there is something to clear, so a mid-print pause asks for that and
+        may run auto error recovery
         :param gcmd: command context the pause runs through
         """
         self._fault_quiet_until = time.monotonic() + self.FAULT_QUIET_S
@@ -10134,21 +8837,20 @@ class afcBambuAMS(afcUnit):
         # The odometer range locates the jam.
         self._odom_lo = None
         self._odom_hi = None
-        try:
-            self.set_feed_assist(lane, False)
-        except Exception as e:
-            self.logger.debug(f"{self.name}: could not drop assist on stall: {e}")
+        self.set_feed_assist(lane, False)
+        printing = self._print_running()
+        if (printing
+            and recover):
+            msg += "\nOnce cleared, click resume to continue printing"
         # PAUSE moves Z, which raises outside a print or unhomed, and an escape from the follower
         # timer shuts Klipper down.
-        try:
-            printing = bool(self.afc.function.in_print())
-        except Exception:
-            printing = False
         try:
             self.afc.error.AFC_error(msg, pause=printing, gcmd=gcmd)
         except Exception as e:
             self.logger.warning(f"{self.name}: stall fault reported but the pause "
                                 f"could not run ({e}); left the follower held. Original: {msg}")
+            self.logger.debug(f"{self.name}: the pause for a stall",
+                              traceback=traceback.format_exc())
         # RESUME alone would print air.
         if printing:
             self._resume_needs_reload = True
@@ -10161,44 +8863,16 @@ class afcBambuAMS(afcUnit):
 
         :param lane: The lane that stalled
         """
-        if not getattr(self, "auto_error_recovery", False):
+        if not self.auto_error_recovery:
             return
-        if getattr(self, "_auto_recover_armed", False):
+        if self._auto_recover_armed:
             return
         self._auto_recover_armed = True
         self._in_auto_recover = True
-        name = getattr(lane, "name", None)
-        if not name:
-            # _run is never scheduled, so _done never clears these.
-            self._in_auto_recover = False
-            self._auto_recover_armed = False
-            return
-        self.logger.info(f"{self.name}: auto error recovery for {name} -- "
+        self.logger.info(f"{self.name}: auto error recovery for {lane.name} -- "
                          f"unloading (cut, retract, unload) and reloading the same spool, "
                          f"then resuming the print if the reload takes. "
                          f"Disable with auto_error_recovery: False.")
-
-        def _declared() -> bool:
-            """
-            Whether the unit has declared it gave up at any point since this fault.
-
-            :return bool: True once the unit has given up
-            """
-            return bool(getattr(self, "_declared_since_fault", False))
-
-        def _paused() -> bool:
-            """
-            Whether the print is paused, by either authority that knows.
-
-            :return bool: True while paused
-            """
-            try:
-                return bool(self.afc.function.is_paused())
-            except Exception:
-                try:
-                    return bool(self.printer.lookup_object("pause_resume").is_paused)
-                except Exception:
-                    return False
 
         def _done(rv: float) -> float:
             """
@@ -10210,19 +8884,19 @@ class afcBambuAMS(afcUnit):
             self._in_auto_recover = False
             return rv
 
-        def _run(eventtime: float, _n: str = name) -> float:
+        def _run(eventtime: float) -> float:
             """
             Reactor callback: queue the recovery unload+reload g-code.
 
             :param eventtime: reactor time of this firing
-            :param _n: the lane name, captured at arm time
             :return float: reactor.NEVER on every exit
             """
+            _n = lane.name
             # AFC's own macros own the cutter and the toolhead.
             try:
                 # UNSET_LANE_LOADED moves nothing and would leave the cut strand in the path.
                 self.afc.run_script(f"TOOL_UNLOAD LANE={_n}", "callback")
-                unloaded = not getattr(self.lanes.get(_n), "tool_loaded", False)
+                unloaded = not lane.tool_loaded
                 # CHANGE_TOOL on a lane still loaded does nothing, and the resume below would then
                 # continue a print nothing was done for.
                 if unloaded:
@@ -10231,6 +8905,8 @@ class afcBambuAMS(afcUnit):
                 self.logger.warning(f"{self.name}: auto error recovery for {_n} "
                                     f"could not run ({e}); the lane is still paused and held. "
                                     f"Recover it by hand.")
+                self.logger.debug(f"{self.name}: the auto error recovery of {_n}",
+                                  traceback=traceback.format_exc())
                 return _done(self.afc.reactor.NEVER)
             if not unloaded:
                 self.logger.warning(f"{self.name}: auto error recovery for {_n} "
@@ -10239,35 +8915,33 @@ class afcBambuAMS(afcUnit):
                                     f"toolhead, then resume.")
                 return _done(self.afc.reactor.NEVER)
             # The AMS retries by itself, and unit_load_lane's reload already retries twice.
-            if _declared():
+            if self._declared_since_fault:
                 self.logger.warning(
                     f"{self.name}: {_n} -- the unit has given up "
                     f"(state 7). Parked; the print stays PAUSED. Clear the jam "
                     f"and resume. {self._jam_location()}".rstrip())
                 return _done(self.afc.reactor.NEVER)
             # The RESUME wrap refuses to continue into an empty toolhead.
-            ln = self.lanes.get(_n)
-            loaded = bool(getattr(ln, "tool_loaded", False)) if ln else False
-            if not loaded:
+            if not lane.tool_loaded:
                 # The unit already retried and is held in error.
                 self.logger.warning(
                     f"{self.name}: {_n} did NOT reload -- the AMS is "
                     f"HELD IN ERROR and will not try again on its own. Clear "
                     f"the jam, then press resume: that is what tells it to load."
                     + (f" {self._jam_location()}" if self._jam_location() else "")
-                    + ("" if _paused() else
+                    + ("" if self.afc.function.is_paused() else
                        " NOTE: the print is no longer paused and the toolhead "
                        "is empty."))
                 return _done(self.afc.reactor.NEVER)
             # This fault is dealt with.
             self._resume_needs_reload = False
             self._auto_recover_armed = False
-            if not _paused():
+            if not self.afc.function.is_paused():
                 self.logger.info(f"{self.name}: {_n} is reloaded and ready; the "
                                  f"print was not paused, so there is nothing to resume.")
                 return _done(self.afc.reactor.NEVER)
-            limit = getattr(self, "auto_error_recovery_limit", 0)
-            resumed = getattr(self, "_auto_resume_count", 0)
+            limit = self.auto_error_recovery_limit
+            resumed = self._auto_resume_count
             if resumed >= limit:
                 self.logger.warning(f"{self.name}: {_n} is reloaded and ready, but "
                                     f"this print has already been resumed automatically "
@@ -10284,6 +8958,8 @@ class afcBambuAMS(afcUnit):
                 self.logger.warning(f"{self.name}: {_n} is reloaded but the resume "
                                     f"failed ({e}); the print stays PAUSED. Press resume when "
                                     f"you are ready.")
+                self.logger.debug(f"{self.name}: the resume after the recovery of {_n}",
+                                  traceback=traceback.format_exc())
                 return _done(self.afc.reactor.NEVER)
             self.logger.info(f"{self.name}: {_n} is reloaded and the print has "
                              f"been RESUMED automatically "
@@ -10291,11 +8967,7 @@ class afcBambuAMS(afcUnit):
                              f"with auto_error_recovery_limit: 0.")
             return _done(self.afc.reactor.NEVER)
 
-        try:
-            self.afc.reactor.register_callback(_run, self.afc.reactor.monotonic() + 1.0)
-        except Exception:
-            self._auto_recover_armed = False
-            self._in_auto_recover = False
+        self.afc.reactor.register_callback(_run, self.afc.reactor.monotonic() + 1.0)
 
     #: Seconds a UID may stay unresolved before warning.
     CHAIN_RESOLVE_WARN_S = 30.0
@@ -10309,19 +8981,17 @@ class afcBambuAMS(afcUnit):
         if (not self._announce_deferred
             or self._id_resolved):
             return
-        t0 = getattr(self, "_announce_defer_t0", 0.0)
+        t0 = self._announce_defer_t0
         if (not t0
             or eventtime - t0 < self.CHAIN_RESOLVE_WARN_S):
             return
-        if getattr(self, "_announce_defer_warned", False):
+        if self._announce_defer_warned:
             return
         self._announce_defer_warned = True
         self.logger.warning(f"{self.name}: UID {self.unit_uid} still has no chain "
                             f"index after {self.CHAIN_RESOLVE_WARN_S:.0f}s -- this unit is not "
                             f"answering the bus, so its registrations have not been sent. "
                             f"Check it is powered and chained; AFC_BAMBU_UIDS shows the map.")
-
-    # Cleared by the unit leaving its fault or a resume, not the buffer, which lifts during the cut.
 
     def _fault_hold_active(self) -> bool:
         """
@@ -10331,25 +9001,17 @@ class afcBambuAMS(afcUnit):
         """
         if not self._follow_fault_hold:
             return False
-        try:
-            paused = bool(self.afc.function.is_paused())
-        except Exception:
-            paused = False
-        if paused:
+        if self.afc.function.is_paused():
             self._follow_fault_saw_pause = True
             return True
-        if not self._follow_fault_saw_pause:
-            # Outside a print no pause will come, so release rather than hold the follower off.
-            try:
-                printing = bool(self.afc.function.in_print())
-            except Exception:
-                printing = True  # unknown: stay held
-            if printing:
-                return True
+        # Outside a print no pause will come, so release rather than hold the follower off.
+        if (not self._follow_fault_saw_pause
+            and self.afc.function.in_print()):
+            return True
         was_printing = self._follow_fault_saw_pause
         self._follow_fault_hold = False
         # One attempt per fault, not per print.
-        if not getattr(self, "_in_auto_recover", False):
+        if not self._in_auto_recover:
             self._auto_recover_armed = False
         self._follow_fault_saw_pause = False
         self.logger.debug(
@@ -10367,22 +9029,19 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the pause runs through
         """
         # This runs inside the follower's timer, which a fault reporter must never stop.
-        if (not getattr(self, "fault_detect", False)
+        if (not self.fault_detect
             or self._bridge is None):
             return
-        getf = getattr(self._bridge, "last_fault", None)
-        if not callable(getf):
-            return
         # Boxed units share 0x0700, so a bridge-wide read would report a chain-mate's stall.
-        seq, text, amps = getf(unit=getattr(self, "ams_index", None))
-        if seq == getattr(self, "_fault_seen", 0):
+        seq, text, amps = self._bridge.last_fault(self.ams_index)
+        if seq == self._fault_seen:
             return
         # Marked seen before the unload and drying skips, or a fault from then raises at the first
         # check after (a bridge reboot's "state:6" mid-dry paused the next print once the dry
         # ended).
         self._fault_seen = seq
-        if (getattr(self, "_unload_in_progress", False)
-            or getattr(self, "_drying", False)):
+        if (self._unload_in_progress
+            or self._drying):
             return
         if not text:
             return
@@ -10407,26 +9066,12 @@ class afcBambuAMS(afcUnit):
             return
         current = f", motor {amps:.2f}A" if amps else ""
         # "err_code: 0 -> 23" on HT, "err_code:0x00->0x80" on AMS 2.
-        code = None
-        try:
-            getec = getattr(self._bridge, "last_err_code", None)
-            if callable(getec):
-                code, _ = getec(unit=getattr(self, "ams_index", None))
-        except Exception:
-            code = None
+        code, _ = self._bridge.last_err_code(self.ams_index)
         err = f", err_code {code}" if code else ""
         msg = (f"{self.name}: AMS reported a stall on {lane.name}"
                f"{current}{err} -- the spool is likely tangled or the path "
-               f"jammed. Clear the snag, then resume.\nAMS said: {_fault_reason(text)}")
-        # The unit cannot leave its error until the filament moves.
-        try:
-            if self.afc.function.in_print():
-                msg += "\nOnce cleared, click resume to continue printing"
-        except Exception:
-            pass
+               f"jammed. Clear the snag.\nAMS said: {_fault_reason(text)}")
         self._raise_ams_fault(lane, msg, gcmd=gcmd)
-
-    # No buffer-starvation detector.
 
     def _run_stall_checks(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
@@ -10435,29 +9080,15 @@ class afcBambuAMS(afcUnit):
         :param lane: The lane threaded to the toolhead from this unit
         :param gcmd: command context a pause runs through
         """
-        if getattr(self, "_load_in_progress", False):
+        if self._load_in_progress:
             return
         # The unit stalls once a run-out leftover leaves its feeder.
-        if (afcBambuAMS._bay_ran_out(self, lane)
-            or afcBambuAMS._refilled_behind_tail(self, lane)):
-            try:
-                seq, _t, _a = self._bridge.last_fault(unit=getattr(self, "ams_index", None))
-                self._fault_seen = seq
-                if (self._unit_state(self._bridge.latest_status())
-                        == self.AMS_STATE_STALLED):
-                    self._stalled_seen = True
-            except Exception:
-                pass
-            return
-        if getattr(self, "_follow_fault_hold", False):
-            try:
-                seq, _t, _a = self._bridge.last_fault(unit=getattr(self, "ams_index", None))
-                self._fault_seen = seq
-                if (self._unit_state(self._bridge.latest_status())
-                        == self.AMS_STATE_STALLED):
-                    self._stalled_seen = True
-            except Exception:
-                pass
+        if (self._follow_fault_hold
+            or self._bay_ran_out(lane)
+            or self._refilled_behind_tail(lane)):
+            self._fault_seen = self._bridge.last_fault(unit=self.ams_index)[0]
+            if self._unit_state(self._bridge.latest_status()) == self.AMS_STATE_STALLED:
+                self._stalled_seen = True
             return
         if self._check_unit_stalled(lane, gcmd):
             return
@@ -10475,23 +9106,18 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the pause runs through
         :return bool: True if a fault was raised
         """
-        if (not getattr(self, "fault_detect", False)
-            or not afcBambuAMS._is_lite(self)):
+        if (not self.fault_detect
+            or not self._is_lite()):
             return False
-        now = _mono(getattr(self, "afc", None))
-        last_t = getattr(self, "_clog_t", None)
+        now = self.reactor.monotonic()
+        last_t = self._clog_t
         self._clog_t = now
         pos = e = None
-        try:
-            ext = getattr(lane, "extruder_obj", None)
-            if (self.afc.function.in_print()
-                and (self.afc.function.get_current_extruder()
-                     == getattr(ext, "th_extruder_name", None))):
-                e = float(self.afc.toolhead.get_position()[3])
-                pos = self._feed_odom_mm(lane)
-        except Exception:
-            pos = None
-        base = getattr(self, "_clog_base", None)
+        if (self.afc.function.in_print()
+            and self.afc.function.get_current_extruder() == lane.extruder_obj.th_extruder_name):
+            e = self.afc.toolhead.get_position()[3]
+            pos = self._feed_odom_mm(lane)
+        base = self._clog_base
         if (pos is None
             or base is None
             or last_t is None
@@ -10506,7 +9132,7 @@ class afcBambuAMS(afcUnit):
         msg = (f"{self.name}: {lane.name} has stopped moving: the "
                f"extruder pushed {pushed:.0f}mm, but the AMS Lite's odometer "
                f"saw no filament leave the tray. The nozzle may be clogged, "
-               f"the extruder gears slipping, or the spool snagged. Clear it, then resume.")
+               f"the extruder gears slipping, or the spool snagged. Clear it.")
         self._raise_ams_fault(lane, msg, gcmd=gcmd)
         return True
 
@@ -10518,40 +9144,34 @@ class afcBambuAMS(afcUnit):
         :param gcmd: command context the pause runs through
         :return bool: True if a fault was raised
         """
-        if (not getattr(self, "fault_detect", False)
-            or afcBambuAMS._is_lite(self)):
+        if (not self.fault_detect
+            or self._is_lite()):
             return False
-        now = _mono(getattr(self, "afc", None))
-        last_t = getattr(self, "_feed_stop_t", None)
+        now = self.reactor.monotonic()
+        last_t = self._feed_stop_t
         self._feed_stop_t = now
         e = fps = odom = None
-        try:
-            ext = getattr(lane, "extruder_obj", None)
-            if (getattr(self, "_following_lane", None) is lane
-                and self.afc.function.is_printing()
-                and not self.afc.function.is_paused()
-                and (self.afc.function.get_current_extruder()
-                     == getattr(ext, "th_extruder_name", None))):
-                fps = self.fps_buffer_value()
-                odom = self._odom_now_mm()
-                e = float(self.afc.toolhead.get_position()[3])
-        except Exception:
-            fps = None
-        base = getattr(self, "_feed_stop_base", None)
+        if (self._following_lane is lane
+            and self.afc.function.is_printing()
+            and not self.afc.function.is_paused()
+            and self.afc.function.get_current_extruder() == lane.extruder_obj.th_extruder_name):
+            fps = self.fps_buffer_value()
+            odom = self._odom_now_mm()
+            e = self.afc.toolhead.get_position()[3]
+        base = self._feed_stop_base
         if (fps is None
-            or e is None
             or base is None
             or base[0] is not lane
             or last_t is None
             or now - last_t > LITE_CLOG_GAP_S):
-            self._feed_stop_base = ((lane, e, fps, fps, odom)
-                                    if fps is not None and e is not None
-                                    else None)
+            self._feed_stop_base = (lane, e, fps, fps, odom) if fps is not None else None
             return False
         _lane, e0, lo, hi, odom0 = base
         lo, hi = min(lo, fps), max(hi, fps)
         if (hi - lo >= FEED_STOP_SWING
-            or (odom is not None and odom0 is not None and abs(odom - odom0) >= LITE_ODOM_STEP_MM)):
+            or (odom is not None
+                and odom0 is not None
+                and abs(odom - odom0) >= LITE_ODOM_STEP_MM)):
             self._feed_stop_base = (lane, e, fps, fps, odom)
             return False
         self._feed_stop_base = (lane, e0, lo, hi, odom0)
@@ -10563,9 +9183,26 @@ class afcBambuAMS(afcUnit):
                f"extruder pushed {pushed:.0f}mm, but the AMS buffer never "
                f"moved (a printing extruder drains it every ~20mm). The "
                f"filament may not have reached the extruder gears, the gears "
-               f"may be slipping, or the nozzle may be clogged. Clear it, then resume.")
+               f"may be slipping, or the nozzle may be clogged. Clear it.")
         self._raise_ams_fault(lane, msg, gcmd=gcmd)
         return True
+
+    def _may_follow(self, lane: Any) -> bool:
+        """
+        Whether the assist may push the filament of a lane in a toolhead.
+
+        :param lane: the lane, loaded from this unit
+        :return bool: False for a lane in error, one that ran out and has nothing left to push, and
+        one with a new spool behind its tail
+        """
+        if (lane.status == AFCLaneState.ERROR
+            and not (lane.name in self._tails
+                     and self._bay_ran_out(lane))):
+            # The assist would push half-retracted filament forward again. A tail that was not
+            # purged is pushed on, or its end stays held in the feeder.
+            return False
+        return (lane is not self._runout_cleared
+                and not self._refilled_behind_tail(lane))
 
     def _auto_arm(self, eventtime: float, lane: Any, gcmd: AFCGcmd) -> Any:
         """
@@ -10578,53 +9215,45 @@ class afcBambuAMS(afcUnit):
         """
         # Never short-circuited: this call also releases the hold once the print resumes.
         fault_hold = self._fault_hold_active()
+        if eventtime < self._pullin_until:
+            # The pull-in took the unit out of mode:4 and puts it back itself.
+            return lane
         # Engaged while a lane on this unit is threaded.
         if (self.follow_when_loaded
             and not fault_hold
-            and not getattr(self, '_follow_manual_off', False)
-            and not getattr(self, '_unload_in_progress', False)):
+            and not self._follow_manual_off
+            and not self._unload_in_progress):
             loaded = self._tool_loaded_lane()
+            cleared = self._runout_cleared
+            if (cleared is not None
+                and not self._bay_ran_out(cleared)):
+                self._runout_cleared = None
             if (loaded is not None
-                and getattr(loaded, "status", "") == AFCLaneState.ERROR
-                and not (loaded.name in self._tails
-                         and afcBambuAMS._bay_ran_out(self, loaded))):
-                # A re-armed assist would push half-retracted filament forward again. A tail that
-                # was not purged is pushed on, or its end stays held in the feeder.
-                loaded = None
-            cleared = getattr(self, "_runout_cleared", None)
-            if cleared is not None:
-                if not afcBambuAMS._bay_ran_out(self, cleared):
-                    self._runout_cleared = None
-                elif loaded is cleared:
-                    # Ran out and its hub reads clear: nothing left to push.
-                    loaded = None
-            if (loaded is not None
-                and afcBambuAMS._refilled_behind_tail(self, loaded)):
+                and not self._may_follow(loaded)):
                 loaded = None
             if loaded is not None:
                 if lane is not loaded:
                     self._engage_follower(loaded, gcmd)  # (re)engage mode:4.
                     lane = self._following_lane
+                elif self._in_idle_toolhead(loaded):
+                    # Held as it is: the extruder position read below is the active toolhead's.
+                    self._follow_last_e = None
                 else:
                     # Re-assert mode:4 if the AMS dropped to 0, only when the extruder asked for
                     # filament within follow_rearm_window.
-                    try:
-                        e_now = self.afc.toolhead.get_position()[3]
-                        if self._follow_last_e is None:
-                            self._follow_last_e = e_now
-                        elif e_now - self._follow_last_e >= self.follow_min_extrude:
-                            self._follow_last_demand = eventtime
-                            self._follow_last_e = e_now
-                        elif e_now < self._follow_last_e:
-                            self._follow_last_e = e_now  # retract or reset
-                    except Exception:
-                        # No toolhead to read: treat as demand.
+                    e_now = self.afc.toolhead.get_position()[3]
+                    if self._follow_last_e is None:
+                        self._follow_last_e = e_now
+                    elif e_now - self._follow_last_e >= self.follow_min_extrude:
                         self._follow_last_demand = eventtime
+                        self._follow_last_e = e_now
+                    elif e_now < self._follow_last_e:
+                        self._follow_last_e = e_now  # retract or reset
                     st = self._bridge.latest_status()
                     fstate = st.get("fstate") if st is not None else None
                     wants = (eventtime - self._follow_last_demand
                              <= self.follow_rearm_window)
-                    overfed = getattr(self, "_overfeed_lane", None) is loaded
+                    overfed = self._overfeed_lane is loaded
                     if (overfed
                         and self._overfeed_active()):
                         pass  # parked; ignores commands until then
@@ -10638,27 +9267,20 @@ class afcBambuAMS(afcUnit):
                         self._engage_follower(loaded, gcmd)
                     elif (fstate == AMS_MODE_IDLE
                           and wants
-                          and eventtime - getattr(self, "_follow_reassert_last", 0.0) >= 2.0):
+                          and eventtime - self._follow_reassert_last >= 2.0):
                         self._follow_reassert_last = eventtime
                         self.set_feed_assist(loaded, True)
             elif (lane is not None
-                  and lane is getattr(self, "_runout_drain", None)):
+                  and lane is self._runout_drain):
                 pass  # pushing a leftover out
             elif lane is not None:
                 # Logged at most every 5 s, as a flickering _tool_loaded_lane() cycles here.
-                if (eventtime - getattr(self, "_follow_standdown_log", 0.0)
-                        >= 5.0):
+                if (eventtime - self._follow_standdown_log >= 5.0):
                     self._follow_standdown_log = eventtime
-                    try:
-                        cur_ext = self.afc.function.get_current_extruder()
-                    except Exception:
-                        cur_ext = "?"
                     self.logger.debug(f"{self.name}: standing the follower down "
-                                      f"for {getattr(lane, 'name', '?')} -- no tool-loaded "
-                                      f"lane on this unit (afc.current="
-                                      f"{getattr(self.afc, 'current', None)}, active "
-                                      f"extruder={cur_ext}). If this repeats at a lane that "
-                                      f"IS loaded, the active-extruder gate is the flap.")
+                                      f"for {lane.name}: no lane of this unit "
+                                      f"is in a toolhead (afc.current="
+                                      f"{self.afc.current}).")
                 self.set_feed_assist(lane, False)
                 lane = self._following_lane
         return lane
@@ -10673,34 +9295,19 @@ class afcBambuAMS(afcUnit):
         if (self._bridge is None
             or self.pool):
             return eventtime + self.follow_poll_interval
-        try:
-            self._check_link_loss("callback")
-        except Exception as e:
-            self.logger.warning(f"{self.name}: link-loss check raised {e!r}; "
-                                f"detector tick continuing.")
-        self._check_staging(eventtime)
-        try:
-            self._check_tail(eventtime)
-        except Exception as e:
-            self.logger.warning(f"{self.name}: tail check raised {e!r}; tick continuing.")
+        self._guarded("the link check", self._check_link_loss, "callback")
+        self._guarded("the staging check", self._check_staging, eventtime)
+        self._guarded("the tail check", self._check_tail, eventtime, "callback")
         # It also releases the hold on resume.
-        try:
-            if (getattr(self, "_loaded_restore_done", False)
-                and getattr(self, "_id_resolved", True)):
-                self._auto_arm(eventtime, self._following_lane, "callback")
-            else:
-                self._fault_hold_active()
-        except Exception as e:
-            self.logger.warning(f"{self.name}: follower auto-arm raised {e!r}; "
-                                f"detector tick continuing.")
-        try:
-            watch = self._tool_loaded_lane()
-            if (watch is not None
-                and self._bridge is not None):
-                self._run_stall_checks(watch, "callback")
-        except Exception as e:
-            self.logger.warning(f"{self.name}: fault check raised {e!r}; "
-                                f"detector tick continuing.")
+        if (self._loaded_restore_done
+            and self._id_resolved):
+            self._guarded("following the loaded lane", self._auto_arm, eventtime,
+                          self._following_lane, "callback")
+        else:
+            self._guarded("the fault hold", self._fault_hold_active)
+        watch = self._tool_loaded_lane()
+        if watch is not None:
+            self._guarded("the stall check", self._run_stall_checks, watch, "callback")
         return eventtime + self.follow_poll_interval
 
     def _follow_tick(self, eventtime: float) -> float:
@@ -10712,57 +9319,27 @@ class afcBambuAMS(afcUnit):
         """
         if self._bridge is None:
             return eventtime + self.follow_poll_interval
-        # A load starting during a dry needs the follower, and the firmware does not hold it off.
-        lane = self._following_lane
-        # An escaped exception in a reactor timer takes Klipper down.
-        try:
-            chk = getattr(self, "_check_chain_resolve", None)
-            if callable(chk):
-                chk(eventtime)
-        except Exception as e:
-            log = getattr(self, "logger", None)
-            if log:
-                log.warning(f"{self.name}: fault auto-reset raised {e!r}; "
-                            f"follower tick continuing.")
+        self._guarded("the chain index check", self._check_chain_resolve, eventtime)
         # With frames stopped, the extruder pulls against an undriven AMS and grinds the filament.
-        try:
-            self._check_link_loss("callback")
-        except Exception as e:
-            log = getattr(self, "logger", None)
-            if log:
-                log.warning(f"{self.name}: link-loss check raised {e!r}; "
-                            f"follower tick continuing.")
-        self._check_staging(eventtime)
-        try:
-            self._check_tail(eventtime)
-        except Exception as e:
-            self.logger.warning(f"{self.name}: tail check raised {e!r}; tick continuing.")
-        lane = self._auto_arm(eventtime, lane, "callback")
+        self._guarded("the link check", self._check_link_loss, "callback")
+        self._guarded("the staging check", self._check_staging, eventtime)
+        self._guarded("the tail check", self._check_tail, eventtime, "callback")
+        # A load starting during a dry needs the follower, and the firmware does not hold it off.
+        lane = self._guarded("following the loaded lane", self._auto_arm, eventtime,
+                             self._following_lane, "callback")
         # ENABLE=0 clears _following_lane, and running without assist is when the buffer starves.
-        watch = lane
-        if watch is None:
-            try:
-                watch = self._tool_loaded_lane()
-            except Exception:
-                watch = None
-        if (watch is not None
-            and self._bridge is not None):
-            try:
-                self._run_stall_checks(watch, "callback")
-            except Exception as e:
-                self.logger.warning(f"{self.name}: fault check raised {e!r}; "
-                                    f"follower tick continuing.")
-        if (lane is not None
-            and self._bridge is not None):
+        watch = lane if lane is not None else self._tool_loaded_lane()
+        if watch is not None:
+            self._guarded("the stall check", self._run_stall_checks, watch, "callback")
+        if lane is not None:
             # Off by default; emitted only when buff/fstate/online change.
-            dbg = getattr(self, "follow_debug_interval", 0.0)
+            dbg = self.follow_debug_interval
             if (dbg > 0.0
-                and eventtime - getattr(self, "_follow_last_log", 0.0) >= dbg):
-                getst = getattr(self._bridge, "latest_status", None)
-                st = getst() if callable(getst) else None
+                and eventtime - self._follow_last_log >= dbg):
+                st = self._bridge.latest_status()
                 if st is not None:
                     vals = (st.get("buff"), st.get("fstate"), st.get("online"))
-                    if vals != getattr(self, "_follow_last_dbg", None):
+                    if vals != self._follow_last_dbg:
                         self._follow_last_log = eventtime
                         self._follow_last_dbg = vals
                         self.logger.debug(f"{self.name}: follow {lane.name} "
@@ -10788,18 +9365,13 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True if the command was issued
         """
-        if self._bridge is None:
+        # Its own name, as the unit can be released before the callback runs.
+        bridge = self._bridge
+        if bridge is None:
             return False
-        self._bridge.send({"cmd": "relink"})
-        try:
-            reactor = self.afc.reactor
-            reactor.register_callback(lambda et: self._bridge.replay_reconnect_listeners(),
-                                      reactor.monotonic() + RELINK_SETTLE_S)
-        except Exception:
-            try:
-                self._bridge.replay_reconnect_listeners()
-            except Exception:
-                pass
+        bridge.send({"cmd": "relink"})
+        self.afc.reactor.register_callback(lambda et: bridge.replay_reconnect_listeners(),
+                                           self.afc.reactor.monotonic() + RELINK_SETTLE_S)
         return True
 
     def _lite_release(self) -> bool:
@@ -10837,8 +9409,7 @@ class afcBambuAMS(afcUnit):
         if self._bridge is None:
             return False
         # The AMS HT's filament-info read must target 0x1800.
-        cmd: Dict[str, Any] = {"cmd": "scan", "unit": self.ams_index,
-                               "addr": getattr(self, "dry_dev_addr", 0)}
+        cmd: Dict[str, Any] = {"cmd": "scan", "unit": self.ams_index, "addr": self.dry_dev_addr}
         slot: Optional[int]
         if isinstance(lane_or_slot, int):
             slot = lane_or_slot
@@ -10892,7 +9463,7 @@ class afcBambuAMS(afcUnit):
         if self._is_lite():
             # The AMS Lite's finish is the hold the sensor stop already left it in.
             return True
-        if getattr(self, "_arrival_driving", False):
+        if self._arrival_driving:
             # The bridge's own arrival window sends the printer's 09 -> 07 handoff.
             return True
         slot = self._slot_of(lane) if lane is not None else None
@@ -10925,15 +9496,39 @@ class afcBambuAMS(afcUnit):
             and self._is_bmcu()):
             self._send_motions(slot, self._END_FEED_STEPS)
 
+    def _feed_must_end(self, lane: Any) -> bool:
+        """
+        Whether a feed that is running can reach nothing any more: the printer has shut down, or
+        the link to the BridgeBox has been down for more than `LINK_DOWN_GRACE_S`, which drops
+        whatever it is sent. Warns when one has.
+
+        :param lane: the lane being fed
+        :return bool: True when the feed has to end
+        """
+        if self.printer.is_shutdown():
+            self.logger.warning(f"{self.name}: the printer has shut down, so {lane.name} is not "
+                                f"fed any further. Restart Klipper before the next try.")
+            return True
+        since = self._bridge.down_since() if self._bridge is not None else None
+        if since is None:
+            return False
+        down = time.monotonic() - since
+        if down <= LINK_DOWN_GRACE_S:
+            return False
+        self.logger.warning(f"{self.name}: the BridgeBox has been out of reach for {down:.0f}s, "
+                            f"so {lane.name} is not fed any further. Check its power, and its "
+                            f"cable or WiFi, before the next try.")
+        return True
+
     def _reel_back_bmcu(self, lane: Any, gcmd: AFCGcmd) -> bool:
         """
-        Pull a BMCU's lane back as far as its failed load fed it, so it is staged where the load
-        found it. The pull back also puts the BMCU back to idle: once its feed has ended it holds
-        the lane as loaded, and feeds whatever is put in.
+        Pull a BMCU's lane back as far as its failed load or another feed took it, so it is staged
+        where that found it. The pull back also puts the BMCU back to idle: once its feed has ended
+        it holds the lane as loaded, and feeds whatever is put in.
 
-        :param lane: the lane whose load failed
+        :param lane: the lane that was fed
         :param gcmd: command context the lane select runs through
-        :return bool: True when the filament is back where the load started
+        :return bool: True when the filament is back where the feed started
         """
         self._bmcu_reeled = True
         if self._bridge is None:
@@ -10955,39 +9550,91 @@ class afcBambuAMS(afcUnit):
             self.retract(lane, want)
             back = self._wait_bmcu_pull_back(lane, pulled / PULL_BACK_MMPS + PULL_BACK_MARGIN_S)
         self.stop()
-        return back is not None and back >= BMCU_PULL_SHARE * want
-
-    def bridge_unload(self, lane: Any) -> bool:
-        """
-        Run the AMS's multi-stage unload motion (hub retract -> feeder retract) via the bridge
-        'unload' command.
-
-        :param lane: The lane to unload
-        :return bool: True if the command was issued
-        """
-        slot = self._slot_of(lane)
-        if (slot is None
-            or self._bridge is None):
-            return False
-        self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
-        self._bridge.send({"cmd": "unload", "unit": self.ams_index, "slot": slot})
-        return True
+        return (back is not None
+                and back >= BMCU_PULL_SHARE * want)
 
     # Stepperless drive (AFC_lane.move_to)
 
     def lane_move(self, lane: Any, distance: float, speed_mode: Any = None) -> bool:
         """
-        Firmware-driven lane move for a stepperless lane.
+        Firmware-driven lane move for a stepperless lane. Returns once a forward one was stopped.
 
         :param lane: The lane to move
-        :param distance: Signed distance in mm (>=0 feed, <0 retract)
+        :param distance: Signed distance in mm (>0 feed, <0 retract)
         :param speed_mode: AFC SpeedMode (unused; the AMS uses its own rate)
         :return bool: True if the command was issued
         """
-        if distance >= 0:
-            return self.feed(lane, distance)
-        self._set_pull_back(abs(distance))
-        return self.retract(lane, abs(distance))
+        slot = self._slot_of(lane)
+        if (slot is None
+            or self._bridge is None
+            or not distance):
+            return False
+        # The BridgeBox takes whole mm, and a move of none runs until it is stopped.
+        mm = max(abs(distance), 1.0)
+        sure = slot not in self._bmcu_unsure
+        if self._is_bmcu():
+            # Until it is known how far it went, which a move back does not say.
+            self._bmcu_unsure.add(slot)
+        if distance < 0:
+            self._set_pull_back(mm)
+            return self.retract(lane, mm)
+        fed = self._feed_mm(lane, mm)
+        if (self._is_bmcu()
+            and sure
+            and fed is not None):
+            self._bmcu_moved(slot, fed)
+            self._bmcu_unsure.discard(slot)
+        return True
+
+    #: The longest the BridgeBox keeps one feed up, and how long a unit gets to report its odometer
+    #: before a move goes by time instead, in seconds.
+    FEED_MAX_S = 60.0
+    FEED_ODOM_WAIT_S = 1.0
+
+    def _feed_mm(self, lane: Any, mm: float) -> Optional[float]:
+        """
+        Feed a lane a length and stop it there, by its unit's odometer, or by time when the unit
+        reports none. The BridgeBox itself ends a feed only some seconds after its length.
+
+        :param lane: the lane to feed
+        :param mm: the length in mm, 1 or more
+        :return Optional[float]: how far the odometer counted it in mm, None when it reads none
+        """
+        reactor = self.afc.reactor
+        held = self._feed_odom_mm(lane)
+        start: Optional[float] = None
+        fed: Optional[float] = None
+        by_time = max(mm / (LITE_MMPS if self._is_lite() else DEADLINE_MMPS),
+                      self.FEED_ODOM_WAIT_S)
+        longest = min(2 * mm / NOMINAL_MMPS + 5.0, self.FEED_MAX_S)
+        self._load_in_progress = True
+        try:
+            self.feed(lane, mm)
+            began = now = reactor.monotonic()
+            while (now - began < longest
+                   and not self._feed_must_end(lane)):
+                reactor.pause(now + 0.05)
+                now = reactor.monotonic()
+                pos = self._feed_odom_mm(lane)
+                if pos is None:
+                    if now - began >= by_time:
+                        break
+                elif (start is not None
+                      or pos != held):
+                    # Until the unit answers this feed, the reading is of the lane it moved last.
+                    start = pos if start is None else min(start, pos)
+                    fed = pos - start
+                    if fed >= mm:
+                        break
+        finally:
+            try:
+                self._stop_feed(lane)
+            finally:
+                self._load_in_progress = False
+        counted = "no move" if fed is None else f"{fed:.0f}mm"
+        self.logger.debug(f"{self.name}: {lane.name} fed for {now - began:.1f}s to move "
+                          f"{mm:.0f}mm; its odometer showed {counted}")
+        return fed
 
     def _wait_move(self, mm: float, mmps: Optional[float] = None, fault_mark: Optional[int] = None,
                    accept_switch_finish: bool = False,
@@ -11001,96 +9648,137 @@ class afcBambuAMS(afcUnit):
         :param fault_mark: A sequence from _ams_fault_seq taken before the move
         :param accept_switch_finish: Also end the wait on the unit's state-switch report (a
         retract's own completion) made after the wait began
-        :param accept_tray_release: The AMS slot this move is retracting
+        :param accept_tray_release: The AMS slot this move is retracting. The unit letting go of
+        that tray ends the wait, as narrated or, from a unit that does not narrate it, as its status
+        frame shows it: no tray selected, the bay still and its hub clear
         :param max_s: the longest the wait may run, in seconds
         :return bool: True if the AMS reported a successful completion; False if it reported a stall
         or nothing arrived before the timeout
         """
-        # nm is resolved once, since test shims have no .name.
-        nm = getattr(self, "name", "?")
-
-        def _say(msg: str) -> None:
-            """
-            Debug-log a diagnostic line without ever raising from a missing logger.
-
-            :param msg: line to log
-            """
-            try:
-                self.logger.debug(msg)
-            except Exception:
-                pass
-
         speed = DEADLINE_MMPS if mmps is None else clamp_speed(mmps, MAX_MMPS)
         duration = (abs(mm) / speed) if speed > 0 else 0.0
         # The estimate is a lower bound on how long the AMS may take.
         deadline_s = min(duration * 2.0 + 5.0, max_s)
         bridge = self._bridge
-        start_seq = bridge.last_finish()[0] if bridge is not None else 0
+        start_seq = bridge.last_finish(self.ams_index)[0] if bridge is not None else 0
         # So a previous load's switch cannot end this wait.
         start_switch = 0
         if (accept_switch_finish
             and bridge is not None):
-            try:
-                start_switch = bridge.last_switch_finish()[0]
-            except (AttributeError, TypeError):
-                accept_switch_finish = False  # older bridge
+            start_switch = bridge.last_switch_finish(self.ams_index)[0]
         # With the tray-index check, an operator handling spools cannot end an unload.
         start_tray = 0
         if (accept_tray_release is not None
             and bridge is not None):
-            try:
-                start_tray = bridge.last_tray_release(unit=getattr(self, "ams_index", None))[0]
-            except (AttributeError, TypeError):
-                accept_tray_release = None  # older bridge
+            start_tray = bridge.last_tray_release(self.ams_index)[0]
         reactor = self.afc.reactor
+        # A unit that does not narrate its tray reports the release in its status frame. Armed once
+        # that frame shows the bay's hub holding the filament this move reels back.
+        status_armed = False
+        began = reactor.monotonic()
         # Narration alone reports success.
         try:
-            end = reactor.monotonic() + deadline_s
-            while reactor.monotonic() < end:
+            while reactor.monotonic() < began + deadline_s:
                 if bridge is not None:
-                    seq, ok, _text = bridge.last_finish()
-                    if seq != start_seq:
+                    seq, ok, text = bridge.last_finish(self.ams_index)
+                    if seq > start_seq:
                         # Which signal ended the wait.
-                        _say(f"{nm}: move ended on NARRATION "
-                             f"after {reactor.monotonic() - (end - deadline_s):.1f}s "
-                             f"(ok={ok}): {str(_text)[:70]}")
+                        self.logger.debug(f"{self.name}: move ended on NARRATION after "
+                                          f"{reactor.monotonic() - began:.1f}s (ok={ok}): "
+                                          f"{text[:70]}")
                         return ok
                     # A latched unit reports no completion, so this ends the wait.
                     if (fault_mark is not None
                         and self._ams_fault_since(fault_mark, consume=False)):
-                        _say(f"{nm}: move ended on a FAULT "
-                             f"after {reactor.monotonic() - (end - deadline_s):.1f}s")
+                        self.logger.debug(f"{self.name}: move ended on a FAULT after "
+                                          f"{reactor.monotonic() - began:.1f}s")
                         return False
                 if (accept_switch_finish
                     and bridge is not None):
-                    try:
-                        sw_seq, sw_text = bridge.last_switch_finish()
-                    except (AttributeError, TypeError):
-                        sw_seq, sw_text = start_switch, ""
+                    sw_seq, sw_text = bridge.last_switch_finish(self.ams_index)
                     if sw_seq > start_switch:
-                        _say(f"{nm}: move ended on the STATE SWITCH "
-                             f"after {reactor.monotonic() - (end - deadline_s):.1f}s "
-                             f"-- {sw_text.strip()[:80]}")
+                        self.logger.debug(f"{self.name}: move ended on the STATE SWITCH after "
+                                          f"{reactor.monotonic() - began:.1f}s -- "
+                                          f"{sw_text.strip()[:80]}")
                         return True
                 if (accept_tray_release is not None
                     and bridge is not None):
-                    try:
-                        tr_seq, tr_from = bridge.last_tray_release(
-                            unit=getattr(self, "ams_index", None))
-                    except (AttributeError, TypeError):
-                        tr_seq, tr_from = start_tray, None
+                    tr_seq, tr_from = bridge.last_tray_release(self.ams_index)
                     # A release of another tray is the operator, not this reel.
                     if (tr_seq > start_tray
                         and tr_from == accept_tray_release):
-                        _say(f"{nm}: move ended on the TRAY RELEASE "
-                             f"after {reactor.monotonic() - (end - deadline_s):.1f}s "
-                             f"-- tray {tr_from} -> none")
+                        self.logger.debug(f"{self.name}: move ended on the TRAY RELEASE after "
+                                          f"{reactor.monotonic() - began:.1f}s -- tray "
+                                          f"{tr_from} -> none")
+                        return True
+                if (accept_tray_release is not None
+                    and bridge is not None
+                    and not bridge.narrates_tray(self.ams_index)):
+                    sel, state, hub = self._status_bay(accept_tray_release)
+                    if hub is None:
+                        pass  # no reading of the bay yet
+                    elif hub > self._hub_empty_max():
+                        status_armed = True
+                    elif (status_armed
+                          and sel == TRAY_NONE
+                          and state != "feeding"):
+                        self.logger.debug(f"{self.name}: move ended on the STATUS FRAME after "
+                                          f"{reactor.monotonic() - began:.1f}s -- tray "
+                                          f"{accept_tray_release} -> none, bay {state}, hub clear")
                         return True
                 reactor.pause(reactor.monotonic() + 0.1)
-        except Exception:
-            pass
-        _say(f"{nm}: move ended on the DEADLINE ({deadline_s:.0f}s) -- no signal arrived")
+        except Exception as e:
+            self.logger.error(f"{self.name}: waiting for the move to end failed: {e!r}",
+                              traceback=traceback.format_exc())
+            return False
+        self.logger.debug(f"{self.name}: move ended on the DEADLINE ({deadline_s:.0f}s) -- no "
+                          f"signal arrived")
+        if accept_tray_release is not None:
+            detail = self._deadline_detail(accept_tray_release, began)
+            if detail:
+                self.logger.debug(f"{self.name}: {detail}")
         return False
+
+    def _status_bay(self, slot: int) -> Tuple[Optional[int], Optional[str], Optional[int]]:
+        """
+        What the unit's latest status frame says about a bay it is retracting.
+
+        :param slot: the 0-based AMS slot
+        :return tuple: (the unit's selected tray, the bay's state, the bay's raw hub reading), each
+        None when the frame does not carry it
+        """
+        latest = (self._bridge.latest_status() if self._bridge else None) or {}
+        unit = self._unit_entry(latest)
+        sel = unit.get("seltray") if unit is not None else None
+        for entry in latest.get("slots") or []:
+            if (entry.get("unit", 0) == self.ams_index
+                and entry.get("i") == slot):
+                info = bridge_slot_to_info(entry)
+                return sel, info.get("state"), info.get("hub_raw")
+        return sel, None, None
+
+    def _deadline_detail(self, slot: int, since: float) -> str:
+        """
+        What the unit reported around a retract wait that ran out, for the log.
+
+        :param slot: the 0-based AMS slot that was retracting
+        :param since: the reactor time the wait began
+        :return str: its status frame's reading and the lines it narrated, or "" with neither
+        """
+        parts: List[str] = []
+        sel, state, hub = self._status_bay(slot)
+        if (sel is not None
+            or state is not None):
+            hub_txt = "?" if hub is None else f"0x{hub:02X}"
+            parts.append(f"its status frame shows tray {sel}, bay {state}, hub {hub_txt}")
+        said = self._bridge.said_since(since - DEADLINE_REPORT_BACK_S, self.ams_index)
+        lines = []
+        for text, count in said[-DEADLINE_REPORT_LINES:]:
+            repeat = f" (x{count})" if count > 1 else ""
+            lines.append(f"{text[:DEADLINE_REPORT_CHARS]}{repeat}")
+        if lines:
+            parts.append("it said: " + " | ".join(lines))
+        return "; ".join(parts)
 
     def _toolhead_sensor_triggered(self, cur_lane: Any) -> bool:
         """
@@ -11099,21 +9787,7 @@ class afcBambuAMS(afcUnit):
         :param cur_lane: The lane whose toolhead sensor to read
         :return bool: True when filament is detected at the toolhead
         """
-        try:
-            ext = getattr(cur_lane, "extruder_obj", None)
-            sw = getattr(ext, "fila_tool_start", None)
-            if (sw is not None
-                and hasattr(sw, "runout_buttun_state")):
-                return bool(sw.runout_buttun_state)
-            helper = getattr(sw, "runout_helper", None)
-            if helper is not None:
-                return bool(helper.filament_present)
-        except Exception:
-            pass
-        try:
-            return bool(cur_lane.get_toolhead_pre_sensor_state())
-        except Exception:
-            return False
+        return bool(cur_lane.get_toolhead_pre_sensor_state())
 
     def _buffer_gate_reading(self, cur_lane: Any) -> Optional[dict]:
         """
@@ -11121,19 +9795,17 @@ class afcBambuAMS(afcUnit):
 
         :param cur_lane: The lane being loaded
         :return dict: fps, smoothed, need and (bambu only) still, or None when the lane's extruder
-        has a real toolhead sensor
+        has a real toolhead sensor or its buffer gives no level
         """
-        try:
-            if getattr(cur_lane.extruder_obj, "tool_start", None) != "buffer":
-                return None
-            buf = cur_lane.buffer_obj
-            reading = {"fps": float(buf.fps_value), "smoothed": float(buf.smoothed_fps),
-                       "need": float(buf._homing_high_point)}
-            if hasattr(buf, "_odom_still_for"):
-                reading["still"] = float(buf._odom_still_for())
-            return reading
-        except Exception:
-            return None  # a log line must never break a load
+        buf = cur_lane.buffer_obj
+        if (cur_lane.extruder_obj.tool_start != "buffer"
+            or not hasattr(buf, "smoothed_fps")):
+            return None
+        reading = {"fps": buf.fps_value, "smoothed": buf.smoothed_fps,
+                   "need": buf._homing_high_point}
+        if hasattr(buf, "_odom_still_for"):
+            reading["still"] = buf._odom_still_for()
+        return reading
 
     @staticmethod
     def _describe_gate(reading: dict, peak: Optional[float] = None) -> str:
@@ -11142,7 +9814,7 @@ class afcBambuAMS(afcUnit):
 
         :param reading: from _buffer_gate_reading
         :param peak: highest smoothed fps this attempt, when tracked
-        :return str: e.g.
+        :return str: e.g. ``buffer fps 0.62 (smoothed 0.58, peak 0.60, needs 0.90)``
         """
         peak_s = f", peak {peak:.2f}" if peak is not None else ""
         text = (f"buffer fps {reading['fps']:.2f} (smoothed "
@@ -11160,8 +9832,7 @@ class afcBambuAMS(afcUnit):
         :param cur_lane: the lane whose extruder to ask
         :return bool: True for a buffer in place of a toolhead switch
         """
-        ext = getattr(cur_lane, "extruder_obj", None)
-        return getattr(ext, "tool_start", None) == "buffer"
+        return cur_lane.extruder_obj.tool_start == "buffer"
 
     def _unload_left_filament(self, cur_lane: Any) -> bool:
         """
@@ -11172,13 +9843,14 @@ class afcBambuAMS(afcUnit):
         """
         by_buffer = afcBambuAMS._buffer_is_toolhead_sensor(cur_lane)
         # A BMCU's buffer reads full through a pull back, whatever is in the path.
-        fixed = by_buffer and self._is_bmcu()
+        fixed = (by_buffer
+                 and self._is_bmcu())
         if (not fixed
             and self._toolhead_sensor_triggered(cur_lane)):
             return True
         if not by_buffer:
             return False
-        return not afcBambuAMS._wait_hub_clear(self, cur_lane, quiet=True)
+        return not self._wait_hub_clear(cur_lane, quiet=True)
 
     def _left_filament_at(self, cur_lane: Any) -> str:
         """
@@ -11191,20 +9863,6 @@ class afcBambuAMS(afcUnit):
             return "bay's hub sensor"
         return "toolhead sensor"
 
-    @staticmethod
-    def _has_toolhead_sensor(cur_lane: Any) -> bool:
-        """
-        Whether the lane's extruder has a toolhead sensor to end a load at.
-
-        :param cur_lane: the lane whose extruder to ask
-        :return bool: True unless the extruder says it has none
-        """
-        ext = getattr(cur_lane, "extruder_obj", None)
-        try:
-            return bool(getattr(ext, "has_toolhead_sensor", True))
-        except Exception:
-            return True
-
     def _load_ends_at_sensor(self, cur_lane: Any) -> bool:
         """
         Whether a sensor says a load has arrived, or the unit's odometer does by standing still. A
@@ -11214,9 +9872,10 @@ class afcBambuAMS(afcUnit):
         :return bool: True when a sensor ends the load
         """
         if self._is_bmcu():
-            return (self._has_toolhead_sensor(cur_lane)
+            return (cur_lane.extruder_obj.has_toolhead_sensor
                     and not afcBambuAMS._buffer_is_toolhead_sensor(cur_lane))
-        return not self._is_lite() or self._has_toolhead_sensor(cur_lane)
+        return (not self._is_lite()
+                or cur_lane.extruder_obj.has_toolhead_sensor)
 
     def _odom_unit_word(self) -> str:
         """
@@ -11244,17 +9903,12 @@ class afcBambuAMS(afcUnit):
         :return tuple: the error bytes, (0, 0) when only the flag says so, or None while it reports
         none
         """
-        try:
-            latest = self._bridge.latest_status() if self._bridge else None
-            u = afcBambuAMS._unit_entry(self, latest or {}) or {}
-            raw = u.get("lerr") or (0, 0)
-            err = (int(raw[0]), int(raw[1]))
-            if err != (0, 0):
-                return err
-            if self._unit_state(latest) == afcBambuAMS.AMS_STATE_STALLED:
-                return (0, 0)
-        except Exception:
-            pass  # a torn frame is not a fault
+        latest = self._bridge.latest_status() if self._bridge else None
+        err = (self._unit_entry(latest) or {}).get("lerr") or (0, 0)
+        if (err[0]
+            or err[1]
+            or self._unit_state(latest) == self.AMS_STATE_STALLED):
+            return (err[0], err[1])
         return None
 
     @staticmethod
@@ -11263,7 +9917,7 @@ class afcBambuAMS(afcUnit):
         An AMS Lite fault in words, with its bytes.
 
         :param err: the error bytes from _lite_fault
-        :return str: e.g.
+        :return str: e.g. ``its feed stalled (error 02 01)``
         """
         what = _LITE_ERRORS.get(tuple(err), "it stopped with a fault")
         if tuple(err) == (0, 0):
@@ -11313,16 +9967,13 @@ class afcBambuAMS(afcUnit):
         :param before: the odometer before the advance (_grip_odom_mm)
         :return str: the failure, or None when it gripped or cannot be told
         """
-        stn = float(getattr(cur_extruder, "tool_stn", 0) or 0)
+        stn = cur_extruder.tool_stn
         if (before is None
             or stn < LITE_GRIP_MIN_STN_MM):
             return None
         need = max(2 * LITE_ODOM_STEP_MM, LITE_GRIP_SHARE * stn)
         reactor = self.afc.reactor
-        try:
-            self.afc.toolhead.wait_moves()
-        except Exception:
-            pass
+        self.afc.toolhead.wait_moves()
         missed = self._splitter_misses(cur_lane) if self._is_bmcu() else ""
         if missed:
             return (f"The BMCU stopped feeding {cur_lane.name}, but {missed} never saw it, so the "
@@ -11362,7 +10013,7 @@ class afcBambuAMS(afcUnit):
 
         :return tuple: (buffer reading, refill count), each None if unknown
         """
-        return (self.fps_buffer_value(), self._bridge_call("buff_refill_seq"))
+        return (self.fps_buffer_value(), self._bridge.buff_refill_seq())
 
     def _boxed_grip_check(self, cur_lane: Any, cur_extruder: Any,
                           mark: Tuple[Optional[float], Optional[int]]) -> Optional[str]:
@@ -11374,24 +10025,23 @@ class afcBambuAMS(afcUnit):
         :param mark: _grip_mark from before the advance
         :return str: the failure, or None when it gripped or cannot be told
         """
-        stn = float(getattr(cur_extruder, "tool_stn", 0) or 0)
+        stn = cur_extruder.tool_stn
         fps0, seq0 = mark
-        if (not getattr(self, "fault_detect", False)
+        if (not self.fault_detect
             or fps0 is None
             or stn < LITE_GRIP_MIN_STN_MM):
             return None
-        speed = float(getattr(cur_extruder, "tool_load_speed", 0) or 0)
         reactor = self.afc.reactor
         t0 = reactor.monotonic()
-        deadline = t0 + (stn / speed if speed > 0 else 0.0) + GRIP_WAIT_S
+        deadline = t0 + stn / cur_extruder.tool_load_speed + GRIP_WAIT_S
         peak = fps0
         drop = 0.0
         while True:
-            seq = self._bridge_call("buff_refill_seq")
+            seq = self._bridge.buff_refill_seq()
             if (seq0 is not None
                 and seq is not None
                 and seq != seq0):
-                refill = self._bridge_call("last_buff_refill") or ()
+                refill = self._bridge.last_buff_refill() or ()
                 det = refill[2] if len(refill) > 2 else None
                 self.logger.debug(f"{self.name}: the extruder took "
                                   f"{cur_lane.name}: the AMS refilled its buffer"
@@ -11411,13 +10061,9 @@ class afcBambuAMS(afcUnit):
             if now >= deadline:
                 break
             reactor.pause(min(now + 0.05, deadline))
-        try:
-            linked = self._bridge is not None and self._bridge.is_connected()
-        except Exception:
-            linked = False
-        if not linked:
+        if not self._bridge.is_connected():
             self.logger.debug(f"{self.name}: no grip check for {cur_lane.name}: "
-                              f"the link to the bridge is down")
+                              f"the link to the BridgeBox is down")
             return None
         return (f"The extruder did not take {cur_lane.name}: it pushed "
                 f"{stn:.0f}mm, but the AMS buffer never dropped (it stayed "
@@ -11443,8 +10089,8 @@ class afcBambuAMS(afcUnit):
         self._set_pull_back(GRIP_BACK_MM)
         start = self._feed_odom_mm(cur_lane)
         # Queued first so the two overlap.
-        speed = float(getattr(cur_extruder, "tool_unload_speed", 0) or 0)
-        afc.move_e_pos(-GRIP_BACK_MM, speed or NOMINAL_MMPS, "grip back off", wait_tool=False)
+        afc.move_e_pos(-GRIP_BACK_MM, cur_extruder.tool_unload_speed, "grip back off",
+                       wait_tool=False)
         self.select_lane(cur_lane, gcmd=gcmd)
         self.retract(cur_lane, GRIP_BACK_MM)
         deadline = reactor.monotonic() + 2 * GRIP_BACK_MM / NOMINAL_MMPS
@@ -11452,14 +10098,13 @@ class afcBambuAMS(afcUnit):
             now = reactor.monotonic()
             pos = self._feed_odom_mm(cur_lane)
             if (now >= deadline
-                or (start is not None and pos is not None and abs(pos - start) >= GRIP_BACK_MM)):
+                or (start is not None
+                    and pos is not None
+                    and abs(pos - start) >= GRIP_BACK_MM)):
                 break
             reactor.pause(min(now + 0.05, deadline))
         self.stop()
-        try:
-            afc.toolhead.wait_moves()
-        except Exception:
-            pass
+        afc.toolhead.wait_moves()
 
     def _grip_reel_back(self, cur_lane: Any, cur_extruder: Any, gcmd: AFCGcmd) -> bool:
         """
@@ -11476,8 +10121,7 @@ class afcBambuAMS(afcUnit):
             # A BMCU still in its feed ignores a pull back.
             self._stop_feed(cur_lane)
         self._clear_latched_error(cur_lane, "the reel-back")
-        speed = float(getattr(cur_extruder, "tool_unload_speed", 0) or 0)
-        self.afc.move_e_pos(-GRIP_BACK_MM, speed or NOMINAL_MMPS, "grip back off",
+        self.afc.move_e_pos(-GRIP_BACK_MM, cur_extruder.tool_unload_speed, "grip back off",
                             wait_tool=False)
         try:
             if self._is_bmcu():
@@ -11486,12 +10130,11 @@ class afcBambuAMS(afcUnit):
         except Exception as e:
             self.logger.warning(f"{self.name}: reel-back of {cur_lane.name} did not "
                                 f"complete: {e}")
+            self.logger.debug(f"{self.name}: the reel-back of {cur_lane.name}",
+                              traceback=traceback.format_exc())
             return False
         finally:
-            try:
-                self.afc.toolhead.wait_moves()
-            except Exception:
-                pass
+            self.afc.toolhead.wait_moves()
 
     def _grip_refeed(self, cur_lane: Any, cur_extruder: Any, feed_dist: float,
                      timeout: float, gcmd: AFCGcmd,
@@ -11522,36 +10165,21 @@ class afcBambuAMS(afcUnit):
         self._advance_into_extruder(cur_lane, cur_extruder)
         return mark
 
-    # The printer's op-03 motion byte here faults the unit (TIMEOUT 2/3).
-
     def _ams_fault_seq(self) -> int:
         """
         This unit's current fault sequence, without consuming it.
 
-        :return int: the current sequence, or 0 when unavailable
+        :return int: the current sequence, or 0 with no bridge
         """
-        getf = getattr(self._bridge, "last_fault", None) if self._bridge else None
-        if not callable(getf):
-            return 0
-        try:
-            return int(getf(unit=getattr(self, "ams_index", None))[0] or 0)
-        except Exception:
-            return 0
+        return self._bridge.last_fault(self.ams_index)[0] if self._bridge is not None else 0
 
     def _tray_release_seq(self) -> int:
         """
         This unit's tray-release sequence, to mark before a retract.
 
-        :return int: the current sequence, or 0 when unavailable
+        :return int: the current sequence, or 0 with no bridge
         """
-        getr = (getattr(self._bridge, "last_tray_release", None)
-                if self._bridge else None)
-        if not callable(getr):
-            return 0
-        try:
-            return int(getr(unit=getattr(self, "ams_index", None))[0] or 0)
-        except Exception:
-            return 0
+        return self._bridge.last_tray_release(self.ams_index)[0] if self._bridge is not None else 0
 
     def _tray_released_since(self, mark: int, lane: Any) -> bool:
         """
@@ -11561,16 +10189,13 @@ class afcBambuAMS(afcUnit):
         :param lane: the lane whose tray was retracting
         :return bool: True if that tray was released after the mark
         """
-        getr = (getattr(self._bridge, "last_tray_release", None)
-                if self._bridge else None)
-        if not callable(getr):
+        if self._bridge is None:
             return False
-        try:
-            seq, tray = getr(unit=getattr(self, "ams_index", None))
-        except Exception:
-            return False
+        seq, tray = self._bridge.last_tray_release(self.ams_index)
         slot = self._slot_of(lane)
-        return slot is not None and int(seq or 0) > mark and tray == slot
+        return (slot is not None
+                and seq > mark
+                and tray == slot)
 
     def _ams_fault_since(self, mark: int, consume: bool = True) -> Optional[str]:
         """
@@ -11580,13 +10205,9 @@ class afcBambuAMS(afcUnit):
         :param consume: Whether to mark the fault seen (default True)
         :return str: the unit's own text, or None if nothing real is new
         """
-        getf = getattr(self._bridge, "last_fault", None) if self._bridge else None
-        if not callable(getf):
+        if self._bridge is None:
             return None
-        try:
-            seq, text, _amps = getf(unit=getattr(self, "ams_index", None))
-        except Exception:
-            return None
+        seq, text, _amps = self._bridge.last_fault(self.ams_index)
         if (not seq
             or seq == mark
             or not text):
@@ -11605,7 +10226,7 @@ class afcBambuAMS(afcUnit):
 
         :return bool: True on a fault not yet seen
         """
-        text = self._ams_fault_since(getattr(self, "_fault_seen", 0))
+        text = self._ams_fault_since(self._fault_seen)
         if text is None:
             return False
         self._declared_fault_text = text
@@ -11620,7 +10241,7 @@ class afcBambuAMS(afcUnit):
         :param cur_lane: The lane being loaded
         :param timeout: Seconds to keep trying (default ``load_retry_timeout``)
         :param limit_mm: Stop once the unit's odometer shows the load has fed this far (sets
-        ``_load_overfed``); None for no limit
+        ``_load_overfed``); None for no limit but a boxed unit's (see `_fed_out_mm`)
         :param expect_mm: How far an AMS Lite or BMCU lane should feed before it arrives, when that
         is known; None for no jam call
         :return bool: True once the sensor triggers (AMS stopped), else False
@@ -11651,7 +10272,8 @@ class afcBambuAMS(afcUnit):
         lite_clear = False
         gate_peak: Optional[float] = None
         # A BMCU that tells its real buffer level, and when it was last asked.
-        asks_buffer = not sensor and self._tells_lanes()
+        asks_buffer = (not sensor
+                       and self._tells_lanes())
         asked_t = attempt_t0
         levels: List[str] = []
 
@@ -11682,31 +10304,8 @@ class afcBambuAMS(afcUnit):
         self._fault_said_this_load = False  # once per load, not per kick
         while self.afc.reactor.monotonic() < deadline:
             now = self.afc.reactor.monotonic()
-            # A shut-down printer has no toolhead to feed and the bridge MCU won't notice: time out.
-            try:
-                _down = self.printer.is_shutdown()
-            except Exception:
-                _down = False
-            if _down:
-                self.logger.warning(f"{self.name}: {cur_lane.name} -- the printer "
-                                    f"has shut down, so this load stops feeding. Nothing can "
-                                    f"reach the toolhead until Klipper is restarted.")
+            if self._feed_must_end(cur_lane):
                 break
-            # A down link drops every kick.
-            try:
-                _link_down_t = (self._bridge.down_since()
-                                if self._bridge is not None else None)
-            except Exception:
-                _link_down_t = None
-            if _link_down_t is not None:
-                _for = time.monotonic() - _link_down_t
-                if _for > LINK_DOWN_GRACE_S:
-                    self.logger.warning(f"{self.name}: {cur_lane.name} -- the link "
-                                        f"to the bridge has been down {_for:.0f}s, so every "
-                                        f"command this load sends is being dropped. Stopping "
-                                        f"rather than feeding a bus we cannot reach. "
-                                        f"{_RETRY_HINT}.")
-                    break
             # A kick would clear its fault and feed again, a retry its user never asked for.
             lf = self._lite_fault() if lite else None
             gate = self._buffer_gate_reading(cur_lane) if sensor else None
@@ -11723,23 +10322,14 @@ class afcBambuAMS(afcUnit):
                 self.feed(cur_lane, self.load_retry_pulse)
             # The AMS recovers under a continued request, except "state_switch finish, fail,
             # retry:5" (AMS 2 and HT).
-            try:
-                # Per attempt: the re-home between attempts can unlatch a stuck unit.
-                _gave_up = (self._bridge is not None
-                            and self._bridge.gave_up_since(
-                                attempt_t0, addr=getattr(self, "dry_dev_addr", None)))
-            except Exception:
-                _gave_up = False
-            if _gave_up:
+            # Per attempt: the re-home between attempts can unlatch a stuck unit.
+            if self._bridge.gave_up_since(attempt_t0, addr=self.dry_dev_addr):
                 self.logger.warning(f"{self.name}: {cur_lane.name} -- the AMS says "
                                     f"it has STOPPED retrying, so this load stops asking. "
                                     f"Clear the path at the unit. {_RETRY_HINT}.")
                 break
             # The AMS 1's give-up: ustate latched at 7 past STALL_LATCH_S (a retrying unit reads 2).
-            try:
-                _ustate = self._unit_state(self._bridge.latest_status() if self._bridge else None)
-            except Exception:
-                _ustate = None
+            _ustate = self._unit_state(self._bridge.latest_status())
             _hold = afcBambuAMS.STALL_LATCH_S
             if lite:
                 pass
@@ -11755,19 +10345,13 @@ class afcBambuAMS(afcUnit):
             else:
                 latched_since = None  # working again
             if (self._ams_declared_fault()
-                and not getattr(self, "_fault_said_this_load", False)):
+                and not self._fault_said_this_load):
                 self._fault_said_this_load = True
                 # The unit recovers itself and the load carries on.
                 self.logger.debug(f"{self.name}: {cur_lane.name} -- the AMS "
                                   f"reported a fault during the load; still feeding, the "
                                   f"unit runs its own recovery while the request continues")
-            if (getattr(self, "_load_odom_start", None) is None
-                and self._is_bmcu()):
-                # A BMCU reads its odometer once it selects the lane and answers this load, so the
-                # load starts at its first reading other than the one held at the start.
-                pos = self._feed_odom_mm(cur_lane)
-                if pos != getattr(self, "_load_odom_held", None):
-                    self._load_odom_start = pos
+            self._take_odom_start(cur_lane)
             if (not lite
                 and self._printer_arrival(cur_lane, gate)):
                 return True
@@ -11804,6 +10388,10 @@ class afcBambuAMS(afcUnit):
                         self.logger.debug(f"{self.name}: {cur_lane.name} pressed its buffer to "
                                           f"{level}%")
                         return _at_gears(pos, fed)
+            fed_out = self._fed_out_mm()
+            if fed_out is not None:
+                self._load_overfed = fed_out
+                break
             if limit_mm is not None:
                 fed = self._load_fed_mm(cur_lane)
                 if (fed is not None
@@ -11853,10 +10441,7 @@ class afcBambuAMS(afcUnit):
                     and not short):
                     return _at_gears(pos, fed)
             # With a sensor, the end of the tube is not the toolhead when the path binds.
-            try:
-                self.afc.reactor.pause(now + 0.05)
-            except Exception:
-                break
+            self.afc.reactor.pause(now + 0.05)
         self._stop_feed(cur_lane)
         if levels:
             self.logger.debug(f"{self.name}: {cur_lane.name} never filled its buffer; "
@@ -11870,20 +10455,15 @@ class afcBambuAMS(afcUnit):
 
     def _log_delta(self, msg: str, debug: bool = True) -> None:
         """
-        Call AFC's delta-time logger defensively.
+        Log a stage with AFC's delta-time logger, starting its clock when nothing has.
 
         :param msg: the stage name to record
         :param debug: log at debug level
         """
-        dt = getattr(self.afc, "afcDeltaTime", None)
-        if dt is None:
-            return
-        try:
-            if getattr(dt, "start_time", None) is None:
-                dt.set_start_time()
-            dt.log_with_time(msg, debug=debug)
-        except Exception:
-            pass
+        dt = self.afc.afcDeltaTime
+        if dt.start_time is None:
+            dt.set_start_time()
+        dt.log_with_time(msg, debug=debug)
 
     def _settle_seqs(self) -> Optional[tuple]:
         """
@@ -11891,13 +10471,11 @@ class afcBambuAMS(afcUnit):
 
         :return tuple: (finish, switch, assist) sequences, or None with no bridge
         """
-        b = getattr(self, "_bridge", None)
+        b = self._bridge
         if b is None:
             return None
-        try:
-            return (b.last_finish()[0], b.last_switch_finish()[0], b.last_assist_done())
-        except Exception:
-            return None
+        return (b.last_finish(self.ams_index)[0], b.last_switch_finish(self.ams_index)[0],
+                b.last_assist_done(self.ams_index))
 
     def _wait_arrival_settle(self) -> float:
         """
@@ -11909,17 +10487,11 @@ class afcBambuAMS(afcUnit):
         if cap <= 0:
             return 0.0
         reactor = self.afc.reactor
-        try:
-            t0 = reactor.monotonic()
-        except Exception:
-            return 0.0
+        t0 = reactor.monotonic()
         base = self._settle_seqs()
         deadline = t0 + cap
         while True:
-            try:
-                now = reactor.monotonic()
-            except Exception:
-                return 0.0
+            now = reactor.monotonic()
             if now >= deadline:
                 return now - t0
             if base is not None:
@@ -11927,10 +10499,7 @@ class afcBambuAMS(afcUnit):
                 if (cur is not None
                     and cur != base):
                     return now - t0
-            try:
-                reactor.pause(min(now + 0.05, deadline))
-            except Exception:
-                return now - t0
+            reactor.pause(min(now + 0.05, deadline))
 
     def _printer_arrival(self, cur_lane: Any, gate: Optional[dict]) -> bool:
         """
@@ -11952,7 +10521,7 @@ class afcBambuAMS(afcUnit):
         pos = self._feed_odom_mm(cur_lane)
         if (pos is None
             or pos < path - ARRIVAL_PATH_MARGIN_MM):
-            if not getattr(self, "_arrival_short_said", False):
+            if not self._arrival_short_said:
                 self._arrival_short_said = True
                 where = "unknown" if pos is None else f"{pos:.0f}mm"
                 self.logger.debug(f"{self.name}: {cur_lane.name} buffer at "
@@ -11962,10 +10531,7 @@ class afcBambuAMS(afcUnit):
         slot = self._slot_of(cur_lane)
         if slot is None:
             return False
-        try:
-            self._arrival_mark = self._bridge.last_finish()[0]
-        except Exception:
-            self._arrival_mark = None
+        self._arrival_mark = self._bridge.last_finish(self.ams_index)[0]
         self._arrival_t = self.afc.reactor.monotonic()
         self._bridge.send({"cmd": "arrived", "unit": self.ams_index, "slot": slot})
         self.feed(cur_lane, ARRIVAL_DRIVE_MM)
@@ -11983,20 +10549,16 @@ class afcBambuAMS(afcUnit):
         :return float: seconds since the arrival
         """
         reactor = self.afc.reactor
-        t0 = getattr(self, "_arrival_t", None) or reactor.monotonic()
-        mark = getattr(self, "_arrival_mark", None)
+        t0 = self._arrival_t or reactor.monotonic()
+        mark = self._arrival_mark
         cap = max(self.arrival_assist_delay_s, ARRIVAL_MIN_S)
         said = ""
         while True:
             now = reactor.monotonic()
             if now - t0 >= cap:
                 break
-            try:
-                seq, _ok, text = self._bridge.last_finish()
-            except Exception:
-                seq, text = None, ""
+            seq, _ok, text = self._bridge.last_finish(self.ams_index)
             if (mark is not None
-                and seq is not None
                 and seq != mark):
                 said = text
                 if now - t0 >= ARRIVAL_MIN_S:
@@ -12017,10 +10579,8 @@ class afcBambuAMS(afcUnit):
         :param load_to_gears: leave the filament where it arrived, with no extruder move
         """
         afc = self.afc
-        tool_stn = getattr(cur_extruder, "tool_stn", 0) or 0
-        if load_to_gears:
-            tool_stn = 0
-        speed = getattr(cur_extruder, "tool_load_speed", 0) or 0
+        tool_stn = 0 if load_to_gears else cur_extruder.tool_stn
+        speed = cur_extruder.tool_load_speed
         cur_lane.activate_toolhead_extruder()
         bite = min(self.tool_bite_mm, tool_stn) if tool_stn > 0 else 0.0
         if bite > 0:
@@ -12063,7 +10623,7 @@ class afcBambuAMS(afcUnit):
         if self._runout_empty:
             # A unit stalls once a run-out tail leaves its feeder.
             self._clear_latched_error(cur_lane, "the load")
-        self._runout_empty.discard(getattr(cur_lane, "name", None))
+        self._runout_empty.discard(cur_lane.name)
         self._tails.pop(cur_lane.name, None)
         before = self._following_lane
         if (before is not None
@@ -12072,10 +10632,10 @@ class afcBambuAMS(afcUnit):
             # A printed tail ends without an unload, so its lane's assist can still be on.
             self.set_feed_assist(before, False)
         # A fresh load puts filament back on the AMS side.
-        if getattr(self, "_reeled_home_lane", None) == getattr(cur_lane, "name", None):
+        if self._reeled_home_lane == cur_lane.name:
             self._reeled_home_lane = None
-        if getattr(self, "_runout_drain", None) is not None:
-            afcBambuAMS._end_runout_drain(self, f"{getattr(cur_lane, 'name', 'a lane')} is loading")
+        if self._runout_drain is not None:
+            self._end_runout_drain(f"{cur_lane.name} is loading")
         try:
             loaded = self._unit_load_lane(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
             if (not loaded
@@ -12107,59 +10667,60 @@ class afcBambuAMS(afcUnit):
         # So a forgotten ENABLE=0 cannot leave the next print without assist.
         self._follow_manual_off = False
         self._follow_fault_hold = False
+        # A fault from before the load is not its own.
+        self._ack_faults()
         self._declared_fault_text = None
         self._lite_fault_err = None
         self._lite_stall_mm = None
-        # The odometer range places a failure upstream or downstream of the AMS.
+        # The odometer range places a failure upstream or downstream of the AMS. An AMS Lite's and a
+        # BMCU's odometer is the one of the lane they have selected.
         self._load_odom_lo = None
         self._load_odom_hi = None
+        self._load_odom_slot = (self._slot_of(cur_lane)
+                                if (self._is_lite()
+                                    or self._is_bmcu()) else None)
         # Not from inside the recovery: its CHANGE_TOOL lands here and would retrigger itself.
-        if not getattr(self, "_in_auto_recover", False):
+        if not self._in_auto_recover:
             self._auto_recover_armed = False
         self._follow_fault_saw_pause = False
         if cur_extruder is None:
-            cur_extruder = getattr(cur_lane, "extruder_obj", None)
+            cur_extruder = cur_lane.extruder_obj
         if self._bridge is None:
-            self.logger.warning(f"{self.name}: bridge not connected, cannot load "
-                                f"{cur_lane.name}")
-            return False
+            return self._load_failed(cur_lane, f"Load failed: {self.name} is not connected to a "
+                                     f"BridgeBox. Check serial_port in its section, then restart "
+                                     f"Klipper.", gcmd)
+        # Never push into an occupied toolhead.
+        sensor = self._load_ends_at_sensor(cur_lane)
+        if (sensor
+            and self._toolhead_sensor_triggered(cur_lane)):
+            return self._load_failed(cur_lane, f"Toolhead sensor already detects filament before "
+                                     f"loading {cur_lane.name}.\nClear the toolhead before "
+                                     f"loading (manually retract or run AFC_RESET for "
+                                     f"{cur_lane.name}).", gcmd)
 
         self._stage_again(cur_lane, gcmd)
         self._wait_staged(cur_lane)
         # tube_len is narrated by the feeding unit.
-        try:
-            self._bridge.set_active_unit(self.ams_index)
-        except Exception:
-            pass
+        self._bridge.set_active_unit(self.ams_index)
         ok, _slot = self.select_lane(cur_lane, gcmd=gcmd)
         if not ok:
-            self.logger.warning(f"{self.name}: lane {cur_lane.name} is not mapped to "
-                                f"an AMS slot")
-            return False
+            return self._load_failed(cur_lane, f"Load failed: it is not mapped to a slot of "
+                                     f"{self.name}. Check its unit setting, then restart Klipper.",
+                                     gcmd)
 
         # DEFAULT_BOWDEN_MM is long enough for the first load to finish so the AMS can measure.
         self._adopt_measured_path()
-        if getattr(cur_lane, "loaded_to_hub", False):
+        if cur_lane.loaded_to_hub:
             feed_dist = self.afc_bowden_length
         else:
             feed_dist = self.afc_bowden_length + DIST_HUB_MM
         # Only a full-path load with no re-home may change an adopted path length.
-        self._load_full_path = not getattr(cur_lane, "loaded_to_hub", False)
+        self._load_full_path = not cur_lane.loaded_to_hub
         self._load_retried = False
 
         lite = self._is_lite()
-        sensor = self._load_ends_at_sensor(cur_lane)
-        by_odom = self._is_bmcu() and not sensor
-        # Never push into an occupied toolhead.
-        if (sensor
-            and self._toolhead_sensor_triggered(cur_lane)):
-            afc.error.handle_lane_failure(
-                cur_lane, f"Toolhead sensor already detects filament before loading "
-                f"{cur_lane.name}.\nClear the toolhead before loading (manually "
-                f"retract or run AFC_RESET for {cur_lane.name}).", pause=afc.function.in_print(),
-                gcmd=gcmd)
-            return False
-
+        by_odom = (self._is_bmcu()
+                   and not sensor)
         # The deadline covers the whole retry cycle.
         speed = LITE_MMPS if self._is_lite() else DEADLINE_MMPS
         bulk_time = (feed_dist / speed) if speed > 0 else 0.0
@@ -12181,13 +10742,14 @@ class afcBambuAMS(afcUnit):
             timeout = min(limit_mm / PULL_BACK_MMPS + self.load_retry_timeout, LOAD_SENSOR_MAX_S)
         # Only a spool inserted this session has a known travel.
         slot = self._slot_of(cur_lane)
-        fresh = getattr(self, "_lite_fresh", None) or set()
+        fresh = self._lite_fresh
         expect_mm = (self.afc_bowden_length
                      if (lite
                          and slot in fresh
                          and path_known)
                      else None)
-        self._bmcu_from_home = slot not in self._bmcu_parked and slot not in self._bmcu_unsure
+        self._bmcu_from_home = (slot not in self._bmcu_parked
+                                and slot not in self._bmcu_unsure)
         out = self._staged_out(slot)
         self._bmcu_out.pop(slot, None)
         # One staged before this start is likely staged as far, but the path is not measured by it.
@@ -12196,7 +10758,8 @@ class afcBambuAMS(afcUnit):
             self._bmcu_load_out = 0.0
         elif (pulls_home(self.fw_version, self.fw_model)
               and (slot not in self._bmcu_stage
-                   or (out and slot in self._bmcu_unsure))):
+                   or (out
+                       and slot in self._bmcu_unsure))):
             self._bmcu_load_out = None
         if by_odom:
             expect_mm = self.afc_bowden_length if path_known else self.ODOM_PATH_MIN_MM
@@ -12204,10 +10767,11 @@ class afcBambuAMS(afcUnit):
                 expect_mm = min(expect_mm, self._bmcu_parked.pop(slot))
             elif path_known:
                 expect_mm = max(expect_mm - out, self.ODOM_PATH_MIN_MM)
-            if (slot is not None
-                and not takes_pull_back(self.fw_version, self.fw_model)):
-                # Until its unload says where the tip is again.
-                self._bmcu_unsure.add(slot)
+        if (slot is not None
+            and self._is_bmcu()
+            and not takes_pull_back(self.fw_version, self.fw_model)):
+            # Until its unload says where the tip is again.
+            self._bmcu_unsure.add(slot)
         self._load_overfed = None
         self._hold_odom_start(cur_lane)
         self._load_odom_at_sensor = None
@@ -12215,11 +10779,7 @@ class afcBambuAMS(afcUnit):
         self._load_t0 = afc.reactor.monotonic()
         # A busy unit skips its preload, and mode 03 cannot move filament the feeder has not brought
         # up.
-        _dry_now = False
-        try:
-            _dry_now = self._heating_now()
-        except Exception:
-            _dry_now = False
+        _dry_now = self._heating_now()
         if _dry_now:
             self.logger.debug(f"{self.name}: skipping the pre-load prime -- the "
                               f"chamber is drying and mode 09/7F arms the follower before "
@@ -12229,14 +10789,7 @@ class afcBambuAMS(afcUnit):
             and not self._is_lite()
             and not self._is_bmcu()
             and not _dry_now):
-            try:
-                slot = self._slot_of(cur_lane)
-                if slot is not None:
-                    self._bridge.send({"cmd": "prime", "unit": self.ams_index, "slot": slot})
-            except Exception:
-                # So a failed prime can be told from a skipped one.
-                self.logger.debug(f"{self.name}: pre-load prime failed",
-                                  traceback=traceback.format_exc())
+            self._bridge.send({"cmd": "prime", "unit": self.ams_index, "slot": slot})
         self.feed(cur_lane, feed_dist)
         loaded = self._feed_until_sensor(cur_lane, timeout, limit_mm, expect_mm)
         # Printer "Retry": re-home (0F/0E) and feed again.
@@ -12248,12 +10801,12 @@ class afcBambuAMS(afcUnit):
             routine_info(self.logger, f"{self.name}: {cur_lane.name} -- the AMS declared a "
                                       f"fault after its own retries, so there is no re-home retry; "
                                       f"reporting the failure now.")
-        # A retry would feed past the path again, and the A1 leaves its own stall to its user.
-        # One with no sensor on a BMCU would push blind at whatever stopped it.
-        if (self._load_overfed is not None
-            or by_odom
-            or getattr(self, "_lite_fault_err", None) is not None):
+        # The A1 leaves its own stall to its user, and a retry with no sensor on a BMCU would push
+        # blind at whatever stopped it.
+        if (by_odom
+            or self._lite_fault_err is not None):
             attempts = 0
+
         # A unit that dropped its tray selection is not listening.
         def _not_listening() -> str:
             """
@@ -12261,28 +10814,26 @@ class afcBambuAMS(afcUnit):
 
             :return str: the description
             """
-            try:
-                _addr = getattr(self, "dry_dev_addr", None)
-                _br = self._bridge
-                if _br is None:
-                    return ""
-                # The give-up test relies on what the unit said, so rounds would run in full.
-                if not _br.is_connected():
-                    return "the link to it is down"
-                if not _br.gave_up_since(self._load_t0, addr=_addr):
-                    return ""
-                _no_tray = _br.no_tray_since(self._load_t0, addr=_addr)
-                _dropped = _br.writes_dropped_since(self._load_t0)
-            except Exception:
+            _addr = self.dry_dev_addr
+            _br = self._bridge
+            # The give-up test relies on what the unit said, so rounds would run in full.
+            if not _br.is_connected():
+                return "the link to it is down"
+            if not _br.gave_up_since(self._load_t0, addr=_addr):
                 return ""
+            _no_tray = _br.no_tray_since(self._load_t0, addr=_addr)
+            _dropped = _br.writes_dropped_since(self._load_t0)
             return " and ".join(
                 w for w, on in (
                     ("it is rejecting moves with no tray selected", _no_tray),
-                    ("the bridge is dropping commands to it", _dropped))
+                    ("the BridgeBox is dropping commands to it", _dropped))
                 if on)
         recover = 0
+        # A load that fed past its path would only do so again.
         while (not loaded
-               and recover < attempts):
+               and recover < attempts
+               and self._load_overfed is None
+               and not self.printer.is_shutdown()):
             why = _not_listening()
             if why:
                 routine_info(self.logger, f"{self.name}: {cur_lane.name} -- the AMS gave "
@@ -12293,11 +10844,7 @@ class afcBambuAMS(afcUnit):
             recover += 1
             # A re-home unstages the bay and a drying unit holds its preload, so every retry would
             # feed an "empty" bay.
-            _hot = False
-            try:
-                _hot = self._heating_now()
-            except Exception:
-                _hot = False
+            _hot = self._heating_now()
             _how = ("retrying without the re-home -- the chamber is drying "
                     "and a park would unstage the bay" if _hot
                     else "re-homing AMS and retrying")
@@ -12315,10 +10862,10 @@ class afcBambuAMS(afcUnit):
         fresh.discard(slot)
         if not loaded:
             # Before any reel back, which moves the odometer too.
-            try:
-                span = self._load_odom_span_mm()
-            except Exception:
-                span = None
+            span = self._load_odom_span_mm()
+            # Only a boxed unit has no limit_mm and can still feed too far.
+            fed_out = (self._load_overfed is not None
+                       and limit_mm is None)
             # The AMS retries loads itself, so a miss stays staged unless reel_back_on_load_fail is
             # set.
             reeled = False
@@ -12326,41 +10873,38 @@ class afcBambuAMS(afcUnit):
                 reeled = self._reel_back_bmcu(cur_lane, gcmd)
                 tail = ("pulled it back to the BMCU" if reeled
                         else "could not pull it all the way back -- check it at the BMCU")
-            elif self._declared_fault_text:
+            elif (self._declared_fault_text
+                  or fed_out
+                  or self.reel_back_on_load_fail):
                 try:
-                    reeled = self.eject_lane(cur_lane, gcmd)
+                    reeled = self._reel_back_fed(cur_lane, gcmd)
                 except Exception as e:
                     self.logger.warning(f"{self.name}: reel-back after failed load "
                                         f"of {cur_lane.name} did not complete: {e}")
+                    self.logger.debug(f"{self.name}: the reel-back of {cur_lane.name}",
+                                      traceback=traceback.format_exc())
                 tail = ("reeled it back to the bay" if reeled
                         else "could not reel it back -- clear the path manually")
-            elif self.reel_back_on_load_fail:
-                self.stop()
-                try:
-                    self._set_pull_back(feed_dist)
-                    self.retract(cur_lane, feed_dist)
-                    self._wait_move(feed_dist)
-                    self.bridge_unload(cur_lane)  # multi-stage unwind to bay
-                    cur_lane.loaded_to_hub = False
-                    reeled = True
-                except Exception as e:
-                    self.logger.warning(f"{self.name}: unload-back after failed load "
-                                        f"of {cur_lane.name} did not complete: {e}")
-                finally:
-                    self.stop()
-                tail = ("reeled it back to the bay" if reeled
-                        else "could not reel it back -- clear the path manually")
+                if (reeled
+                    and lite):
+                    # It only lets the tray go.
+                    tail = "released it -- pull the filament out at the AMS Lite"
             else:
                 tail = ("left it staged -- the AMS keeps retrying; clear "
                         "the path manually if it can't finish")
             # Quote the unit when it gave up, since that differs from running out of time.
-            lite_err = getattr(self, "_lite_fault_err", None)
+            lite_err = self._lite_fault_err
             if lite_err is not None:
                 cause = self._lite_stall_cause(cur_lane, lite_err,
-                                               getattr(self, "_lite_stall_mm", None),
+                                               self._lite_stall_mm,
                                                expect_mm, sensor)
             elif self._bmcu_stop_mm is not None:
                 cause = self._bmcu_stop_cause(cur_lane)
+            elif fed_out:
+                cause = (f"The AMS fed {cur_lane.name} {self._load_overfed:.0f}mm and it never "
+                         f"reached the toolhead sensor, so the feed was stopped; {tail}.\n"
+                         f"Check that the tube from the AMS to the toolhead is connected and "
+                         f"clear, and that the toolhead sensor is reading. {_RETRY_HINT}.")
             elif self._declared_fault_text:
                 cause = (f"The AMS declared a fault during the load and stopped "
                          f"trying; {tail}.\nAMS said: {_fault_reason(self._declared_fault_text)}\n"
@@ -12381,7 +10925,7 @@ class afcBambuAMS(afcUnit):
                 cause = (f"The {self._odom_unit_word()} never showed where {cur_lane.name} "
                          f"stopped within {timeout:.0f}s; {tail}.\n"
                          f"With no toolhead sensor its odometer ends the "
-                         f"load, so check that the bridge is reporting it. {_RETRY_HINT}.")
+                         f"load, so check that the BridgeBox is reporting it. {_RETRY_HINT}.")
             else:
                 cause = (f"Filament did not reach the toolhead sensor for "
                          f"{cur_lane.name} within {timeout:.0f}s; {tail}.\n"
@@ -12389,23 +10933,14 @@ class afcBambuAMS(afcUnit):
                          f"that the toolhead sensor is reading. The AMS meters "
                          f"this feed itself, so the distance is not a setting "
                          f"to tune.\n{_RETRY_HINT}.")
-            # The odometer span places a blockage upstream or downstream of the AMS.
-            try:
-                where = "" if self._bmcu_stop_mm is not None else self._jam_location(span)
-            except Exception:
-                where = ""
-            if (where
+            # The odometer span places a blockage upstream or downstream of the AMS, where the unit
+            # did not end the load itself.
+            if (span is not None
+                and lite_err is None
+                and self._bmcu_stop_mm is None
                 and self._load_overfed is None):
-                cause = f"{cause}\n{where}"
-            # The mid-print stall detector never runs for it.
-            if afc.function.in_print():
-                self._fault_lane = cur_lane
-                self._resume_needs_reload = True
-            else:
-                self._failed_load_lane = cur_lane
-            afc.error.handle_lane_failure(cur_lane, cause, pause=afc.function.in_print(),
-                                          gcmd=gcmd)
-            return False
+                cause = f"{cause}\n{self._jam_location(span)}"
+            return self._load_failed(cur_lane, cause, gcmd)
 
         # The bowden feed is the biggest and most variable part (it includes AMS retries).
         self._log_delta("Bambu: fed to toolhead sensor")
@@ -12414,7 +10949,7 @@ class afcBambuAMS(afcUnit):
         if not self._is_bmcu():
             self.bridge_finish(cur_lane)
         if (lite
-            and getattr(self, "_lite_fault_err", None) is not None):
+            and self._lite_fault_err is not None):
             # A sensorless AMS Lite flagged a stall at the gears: clear it, hold the tray.
             routine_info(self.logger, f"{self.name}: the AMS Lite stopped {cur_lane.name} "
                                       f"itself ({self._lite_fault_words(self._lite_fault_err)}); "
@@ -12435,35 +10970,26 @@ class afcBambuAMS(afcUnit):
         except Exception as e:
             self.logger.warning(f"{self.name}: tool_stn advance failed for "
                                 f"{cur_lane.name}: {e}")
+            self.logger.debug(f"{self.name}: the tool_stn advance of {cur_lane.name}",
+                              traceback=traceback.format_exc())
             self._stop_feed(cur_lane)
 
         # The filament can fall back after the trigger, such as a dead link dropping the assist.
         if (sensor
             and not self._toolhead_sensor_triggered(cur_lane)):
             dropped = ""
-            try:
-                if (self._bridge is not None
-                    and not self._bridge.is_connected()):
-                    dropped = (" The link to the bridge is down, so the assist "
-                               "that holds the filament through the advance was "
-                               "dropped -- restore it before retrying.")
-            except Exception:
-                pass
+            if not self._bridge.is_connected():
+                dropped = (" The link to the BridgeBox is down, so the assist "
+                           "that holds the filament through the advance was "
+                           "dropped -- restore it before retrying.")
             cause = (f"reached the toolhead sensor and then "
-                     f"LOST it during the {getattr(cur_extruder, 'tool_stn', 0)}"
+                     f"LOST it during the {cur_extruder.tool_stn}"
                      f"mm advance, so the filament is not at the toolhead. It "
                      f"was not loaded, whatever the feed reported.{dropped}\n"
                      f"Check the path at the extruder and that the AMS still "
                      f"has the filament. {_RETRY_HINT}.")
             self._stop_feed(cur_lane)
-            if afc.function.in_print():
-                self._fault_lane = cur_lane
-                self._resume_needs_reload = True
-            else:
-                self._failed_load_lane = cur_lane
-            afc.error.handle_lane_failure(cur_lane, cause, pause=afc.function.in_print(),
-                                          gcmd=gcmd)
-            return False
+            return self._load_failed(cur_lane, cause, gcmd)
         if load_to_gears:
             # The extruder pulled nothing, so there is no grip to check.
             cause = None
@@ -12518,20 +11044,10 @@ class afcBambuAMS(afcUnit):
                          f"the extruder gears and that they turn. {_RETRY_HINT}.")
         if cause is not None:
             self._stop_feed(cur_lane)
-            if afc.function.in_print():
-                self._fault_lane = cur_lane
-                self._resume_needs_reload = True
-            else:
-                self._failed_load_lane = cur_lane
-            afc.error.handle_lane_failure(cur_lane, cause, pause=afc.function.in_print(),
-                                          gcmd=gcmd)
-            return False
+            return self._load_failed(cur_lane, cause, gcmd)
         if self._is_bmcu():
             # The extruder has it now, so the BMCU leaves its feed for the follow.
-            try:
-                afc.toolhead.wait_moves()
-            except Exception:
-                pass
+            afc.toolhead.wait_moves()
             if by_odom:
                 # A feed that ran on for the grip check would undo the finish.
                 self.stop()
@@ -12555,23 +11071,34 @@ class afcBambuAMS(afcUnit):
         afc.save_vars()
         return True
 
-    def _published_slots(self) -> list:
+    def _load_failed(self, lane: Any, cause: str, gcmd: AFCGcmd) -> bool:
+        """
+        Report a failed load, and pause a print for it.
+
+        :param lane: the lane that did not load
+        :param cause: what went wrong and what to do about it
+        :param gcmd: command context the pause runs through
+        :return bool: False, for the load to return
+        """
+        printing = self.afc.function.in_print()
+        if printing:
+            # The mid-print stall detector never runs for it.
+            self._fault_lane = lane
+            self._resume_needs_reload = True
+        else:
+            self._failed_load_lane = lane
+        self.afc.error.handle_lane_failure(lane, cause, pause=printing, gcmd=gcmd)
+        return False
+
+    def _published_slots(self) -> List[Dict[str, Any]]:
         """
         The slots this unit reports, trimmed to the bays it actually has.
 
-        :return list: the slot records for bays this unit has
+        :return list: a copy of the record of each bay, with ``scanning`` in it, so a consumer can
+        tell "not yet" from "no tag"
         """
-        # So a consumer can tell "not yet" from "no tag".
-        out = []
-        for i, info in enumerate(self._slots[:self.unit_slots]):
-            rec = dict(info) if isinstance(info, dict) else info
-            try:
-                if isinstance(rec, dict):
-                    rec["scanning"] = bool(self._scan_in_flight(i))
-            except Exception:
-                pass  # must never break the status frame
-            out.append(rec)
-        return out
+        return [{**info, "scanning": self._scan_in_flight(slot)}
+                for slot, info in enumerate(self._slots[:self.unit_slots])]
 
     def _uid_claimed_elsewhere(self, uid: Optional[str]) -> bool:
         """
@@ -12583,17 +11110,12 @@ class afcBambuAMS(afcUnit):
         uid = (uid or "").strip().lower()
         if not uid:
             return False
-        try:
-            units = (getattr(self.afc, "units", None) or {}).values()
-        except Exception:
-            return False
-        for unit in units:
+        for unit in self.afc.units.values():
             if (unit is self
                 or not isinstance(unit, afcBambuAMS)):
                 continue
-            for other in (getattr(unit, "_slots", None) or []):
-                if (not other
-                    or not other.get("present")):
+            for other in unit._slots:
+                if not other.get("present"):
                     continue
                 if (other.get("rfid_uid") or "").strip().lower() == uid:
                     return True
@@ -12606,159 +11128,69 @@ class afcBambuAMS(afcUnit):
         :param lane: The lane to unbind
         :param reason: why the link is being dropped, for the log
         """
-        try:
-            if getattr(lane, "spool_id", None) in (None, "", 0):
-                return
-            self.logger.debug(f"{self.name}: unbinding {lane.name} from spool "
-                              f"{lane.spool_id} -- {reason}")
-            lane.spool_id = ''
-            restore = getattr(self, "_restore_config_tare", None)
-            if restore is not None:
-                restore(lane)
-        except Exception as e:
-            self.logger.debug(f"{self.name}: could not unbind {lane}: {e}")
+        if lane.spool_id in (None, "", 0):
+            return
+        self.logger.debug(f"{self.name}: unbinding {lane.name} from spool "
+                          f"{lane.spool_id} -- {reason}")
+        lane.spool_id = ''
+        self._restore_config_tare(lane)
 
-    def _restore_config_tare(self, lane: Any) -> None:
+    @staticmethod
+    def _restore_config_tare(lane: Any) -> None:
         """
         Give an unbound lane its configured empty-spool weight back.
 
         :param lane: the lane whose Spoolman link has just been dropped
         """
-        try:
-            cfg = getattr(lane, "_config", None)
-            if cfg is None:
-                return
-            lane.empty_spool_weight = cfg.getfloat("empty_spool_weight", 190, minval=1)
-        except Exception:
-            pass
-    # Spoolman shims, forwarded to AFC_BambuAMS_rfid when its section exists
-
-    #: Class attributes, so an object that skipped __init__ still reads as "no Spoolman".
-    _spool_obj: Any = None
-    _spool_looked_up: bool = False
+        lane.empty_spool_weight = lane._config.getfloat("empty_spool_weight", 190, minval=1)
 
     @property
-    def _spool(self) -> Any:
+    def _spool(self) -> Optional["BambuSpoolman"]:
         """
-        The Spoolman delegate for this unit, or None when not enabled.
+        The Spoolman delegate for this unit, or None without [AFC_BambuAMS_rfid].
 
-        :return Any: a BambuSpoolman, or None
+        :return Optional[BambuSpoolman]: the delegate
         """
-        if not self._spool_looked_up:
-            self._spool_looked_up = True
-            try:
-                rfid = self.printer.lookup_object('AFC_BambuAMS_rfid', None)
-                if rfid is not None:
-                    self._spool_obj = rfid.for_unit(self)
-            except Exception:
-                self.logger.debug(f"{self.name}: could not attach the Spoolman module",
-                                  traceback=traceback.format_exc())
-                self._spool_obj = None
+        if self._spool_obj is None:
+            section = self.printer.lookup_object('AFC_BambuAMS_rfid', None)
+            if section is not None:
+                self._spool_obj = section.for_unit(self)
         return self._spool_obj
 
-    # The measurement's owner: the delegate, or a Spoolman-off BambuSpoolman
-
-    #: Built on first use when no Spoolman delegate exists.
-    _meas_obj: Any = None
-    _meas_looked_up: bool = False
-
     @property
-    def _measure(self) -> Any:
+    def _measure(self) -> "BambuSpoolman":
         """
-        The object that owns this unit's measurement state.
+        What keeps this unit's measurements, with or without Spoolman.
 
-        :return Any: a BambuSpoolman, or None if not even the measurement-only one could be built
+        :return BambuSpoolman: the Spoolman delegate, or one that never talks to Spoolman
         """
-        sp = self._spool
-        if sp is not None:
-            return sp
-        if not self._meas_looked_up:
-            self._meas_looked_up = True
-            try:
-                from extras.AFC_BambuAMS_rfid import measurement_only
-                self._meas_obj = measurement_only(self)
-            except Exception:
-                self.logger.debug(f"{self.name}: could not build the measurement "
-                                  f"delegate -- measurements will not reach the lanes",
-                                  traceback=traceback.format_exc())
-                self._meas_obj = None
+        if self._spool is not None:
+            return self._spool
+        if self._meas_obj is None:
+            from extras.AFC_BambuAMS_rfid import measurement_only
+            self._meas_obj = measurement_only(self)
         return self._meas_obj
 
-    def _measure_of(self) -> Any:
+    def _held_measurements(self) -> Dict[int, int]:
         """
-        _measure, callable unbound on the duck-typed stand-ins as well.
+        The percent each bay measured, as the AMS read it.
 
-        :return Any: the measurement delegate, or None
+        :return Dict[int, int]: slot to percent, a new dict
         """
-        try:
-            if isinstance(self, afcBambuAMS):
-                return self._measure
-            return getattr(self, "_spool", None)
-        except Exception:
-            return None
+        return {} if self.pool else dict(self._measure._measured_remain)
 
-    def _built_measure_objs(self) -> list:
-        """
-        Every object that may hold this unit's measurement memos, building none.
-
-        :return list: the objects, the unit first
-        """
-        if isinstance(self, afcBambuAMS):
-            objs = [self, self._spool_obj, self._meas_obj]
-        else:
-            objs = [self, getattr(self, "_spool", None)]
-        out: List[Any] = []
-        for o in objs:
-            if (o is not None
-                and all(o is not x for x in out)):
-                out.append(o)
-        return out
-
-    def _held_measurements(self) -> dict:
-        """
-        slot -> the measured percent (RAW) this unit is holding, wherever the memo lives.
-
-        :return dict: a new dict; changing it changes nothing held
-        """
-        if getattr(self, "pool", False):
-            return {}
-        held: dict = {}
-        try:
-            # So a delegate's live figure wins a clash.
-            for o in afcBambuAMS._built_measure_objs(self):
-                held.update(getattr(o, "_measured_remain", None) or {})
-        except Exception:
-            pass
-        return held
-
-    def _shown_remain_pct(self, slot: int, pct: Any) -> Any:
+    def _shown_remain_pct(self, slot: int, pct: int) -> int:
         """
         The remain_pct to publish for a held measurement, on a bay whose lane cannot answer for
         itself (see _lane_remain_pct: no tag nominal (a tagless bay, or one whose profile would not
         decode) or no lane).
 
         :param slot: 0-based AMS slot index
-        :param pct: the held RAW percent
-        :return Any: the percent to publish, 0..100; pct itself if it is not a number
+        :param pct: the held percent, as the AMS read it
+        :return int: the percent to publish, 0..100
         """
-        try:
-            shown = int(pct)
-        except (TypeError, ValueError):
-            return pct
-        try:
-            uid = ""
-            for sl in (getattr(self, "_slots", None) or []):
-                if sl.get("index") == slot:
-                    uid = str(sl.get("rfid_uid") or "")
-                    break
-            for o in afcBambuAMS._built_measure_objs(self):
-                fl = getattr(o, "_remain_floor_pct", None)
-                if callable(fl):
-                    shown = int(fl(uid, shown))
-                    break
-        except Exception:
-            pass
-        return 0 if shown < 0 else (100 if shown > 100 else shown)
+        uid = str(self._slots[slot].get("rfid_uid") or "")
+        return max(0, min(100, self._measure._remain_floor_pct(uid, pct)))
 
     def _lane_remain_pct(self, slot: Optional[int], sl: dict) -> Optional[int]:
         """
@@ -12769,38 +11201,15 @@ class afcBambuAMS(afcUnit):
         :param sl: the bay's published slot dict (its weight is the nominal)
         :return Optional[int]: 0..100, or None when the lane cannot say
         """
-        if (getattr(self, "pool", False)
-            or slot is None):
+        lane = None if (self.pool
+                        or slot is None) else self._lane_for_slot(slot)
+        nominal = sl.get("weight") or 0
+        if (lane is None
+            or nominal <= 0):
             return None
-        try:
-            nominal = float(sl.get("weight") or 0)
-            if nominal <= 0:
-                return None
-            lane = self._lane_for_slot(slot)
-            if lane is None:
-                return None
-            grams = float(getattr(lane, "weight", 0) or 0)
-            if grams <= 0:
-                return 0
-            pct = None
-            inv = getattr(afcBambuAMS._measure_of(self), "_pct_for", None)
-            if callable(inv):
-                pct = inv(slot, lane, grams, nominal)
-            if pct is None:
-                pct = grams * 100.0 / nominal
-            shown = int(round(float(pct)))
-        except Exception:
-            return None
-        return 0 if shown < 0 else (100 if shown > 100 else shown)
-
-    def _forget_spoolman_miss(self, slot: int) -> None:
-        """
-        Delegate to the Spoolman helper when [AFC_BambuAMS_rfid] is enabled.
-
-        :param slot: slot index
-        """
-        sp = getattr(self, "_spool", None)
-        if sp: sp._forget_spoolman_miss(slot)
+        if (lane.weight or 0) <= 0:
+            return 0
+        return max(0, min(100, round(self._measure._pct_for(slot, lane, lane.weight, nominal))))
 
     def _bind_by_uid_bg(self, *args: Any, **kwargs: Any) -> None:
         """
@@ -12809,101 +11218,75 @@ class afcBambuAMS(afcUnit):
         :param args: forwarded to the helper
         :param kwargs: forwarded to the helper
         """
-        sp = getattr(self, "_spool", None)
-        if sp: sp._bind_by_uid_bg(*args, **kwargs)
+        if self._spool is not None:
+            self._spool._bind_by_uid_bg(*args, **kwargs)
 
     def _spoolman_sync(self, *args: Any, **kwargs: Any) -> None:
         """
-        Delegate to the Spoolman helper when [AFC_BambuAMS_rfid] is enabled, with the reel's answer
-        to its check of a bound lane (_answer_binding_check).
-
-        :param args: forwarded to the helper: the lane, the bay's record
-        :param kwargs: forwarded to the helper
-        """
-        sp = getattr(self, "_spool", None)
-        if not sp:
-            return
-        if (len(args) >= 2
-            and isinstance(args[1], dict)):
-            afcBambuAMS._answer_binding_check(self, sp, args[0], args[1])
-        sp._spoolman_sync(*args, **kwargs)
-
-    def _apply_remain_weight(self, *args: Any, **kwargs: Any) -> None:
-        """
-        Settle what a measurement still owes this bay, on whichever delegate adopted it, with or
-        without Spoolman.
+        Delegate to the Spoolman helper when [AFC_BambuAMS_rfid] is enabled.
 
         :param args: forwarded to the helper
         :param kwargs: forwarded to the helper
         """
+        if self._spool is not None:
+            self._spool._spoolman_sync(*args, **kwargs)
+
+    def _apply_remain_weight(self, lane: Any, slot: int) -> None:
+        """
+        Settle what a measurement still owes this bay.
+
+        :param lane: the lane mapped to the bay
+        :param slot: 0-based AMS slot index
+        """
         try:
-            for o in afcBambuAMS._built_measure_objs(self):
-                fn = getattr(o, "_apply_remain_weight", None)
-                if (o is not self
-                    and callable(fn)):
-                    fn(*args, **kwargs)
+            self._measure._apply_remain_weight(lane, slot)
         except Exception:
-            try:
-                self.logger.debug(f"{self.name}: owed measurement follow-up failed",
-                                  traceback=traceback.format_exc())
-            except Exception:
-                pass
+            self.logger.debug(f"{self.name}: owed measurement follow-up failed",
+                              traceback=traceback.format_exc())
 
-    def _adopt_measured_remain(self, *args: Any, **kwargs: Any) -> bool:
+    def _adopt_measured_remain(self, slot: int, pct: int, source: str, seq: Any) -> bool:
         """
-        Delegate a measurement to _measure, with or without Spoolman.
+        Give a bay's lane what the AMS measured.
 
-        :param args: forwarded to the helper
-        :param kwargs: forwarded to the helper
-        :return bool: the helper's verdict; False without a helper, or when it failed
+        :param slot: 0-based AMS slot index
+        :param pct: the percent, as the AMS read it
+        :param source: what produced it, for the log line
+        :param seq: what tells this measurement from the one before it
+        :return bool: True when it was taken, now or before
         """
         try:
-            sp = self._measure
-            return bool(sp._adopt_measured_remain(*args, **kwargs)) if sp else False
+            return self._measure._adopt_measured_remain(slot, pct, source, seq=seq)
         except Exception as e:
-            try:
-                # The raise can come after the lane was written.
-                self.logger.warning(f"{self.name}: could not apply a measurement "
-                                    f"({e}); the log has where it failed")
-                self.logger.debug(f"{self.name}: measurement apply failed",
-                                  traceback=traceback.format_exc())
-            except Exception:
-                pass
+            # The raise can come after the lane was written.
+            self.logger.warning(f"{self.name}: could not apply a measurement ({e}); the log has "
+                                f"where it failed")
+            self.logger.debug(f"{self.name}: measurement apply failed",
+                              traceback=traceback.format_exc())
             return False
 
-    def _drain_spool_summary(self, *args: Any, **kwargs: Any) -> None:
+    def _drain_spool_summary(self, slot: int) -> None:
         """
-        Delegate a held operator summary to _measure, which queued it.
+        Say a bay's held summary once it can be told.
 
-        :param args: forwarded to the helper
-        :param kwargs: forwarded to the helper
+        :param slot: 0-based AMS slot index
         """
         try:
-            sp = self._measure
-            if sp: sp._drain_spool_summary(*args, **kwargs)
+            self._measure._drain_spool_summary(slot)
         except Exception:
-            try:
-                self.logger.debug(f"{self.name}: spool summary failed",
-                                  traceback=traceback.format_exc())
-            except Exception:
-                pass
+            self.logger.debug(f"{self.name}: spool summary failed",
+                              traceback=traceback.format_exc())
 
     def _ack_faults(self) -> None:
         """
         Mark every fault the AMS has reported so far as already handled, so a later check cannot
         re-raise it.
-
-        :return None:
         """
-        getf = getattr(self._bridge, "last_fault", None) if self._bridge else None
-        if callable(getf):
-            try:
-                self._fault_seen = getf(unit=getattr(self, "ams_index", None))[0]
-            except Exception:
-                pass
+        if self._bridge is not None:
+            self._fault_seen = self._bridge.last_fault(self.ams_index)[0]
 
-    #: The 0F/0E motion is ~3 s.
-    REHOME_SETTLE_S = 3.5
+    #: The longest a re-home gets to end the error state, in seconds. Its 0F/0E motion is ~3 s, and
+    #: the bridge reports a new state once the unit has given it three times.
+    REHOME_MAX_S = 8.0
 
     def _clear_latched_error(self, lane: Any, what: str) -> bool:
         """
@@ -12917,24 +11300,20 @@ class afcBambuAMS(afcUnit):
         """
         if self._bridge is None:
             return True
-        try:
-            before = self._unit_state(self._bridge.latest_status())
-        except Exception:
-            return True
+        before = self._unit_state(self._bridge.latest_status())
         if before != self.AMS_STATE_STALLED:
             return True
 
         self.logger.debug(f"{self.name}: unit is latched in error (state "
                           f"{before}) before {what} for {lane.name}, re-homing to clear it first")
-        try:
-            self.rehome()
-            self.afc.reactor.pause(self.afc.reactor.monotonic() + self.REHOME_SETTLE_S)
+        self.rehome()
+        reactor = self.afc.reactor
+        deadline = reactor.monotonic() + self.REHOME_MAX_S
+        after: Optional[int] = before
+        while (after == self.AMS_STATE_STALLED
+               and reactor.monotonic() < deadline):
+            reactor.pause(reactor.monotonic() + 0.1)
             after = self._unit_state(self._bridge.latest_status())
-        except Exception:
-            self.logger.debug(f"{self.name}: re-home for {lane.name} raised",
-                              traceback=traceback.format_exc())
-            return True
-
         if after == self.AMS_STATE_STALLED:
             self.logger.warning(f"{self.name}: {lane.name}, the unit would not "
                                 f"leave its error state after a re-home, so it is jammed "
@@ -12976,13 +11355,15 @@ class afcBambuAMS(afcUnit):
                                 f"reads it gone, a spool goes into its bay, a lane on "
                                 f"{self.name} loads, or AFC_BAMBU_FOLLOWER "
                                 f"LANE={cur_lane.name} ENABLE=0.")
+        if afc.post_unload_macro is not None:
+            afc.run_script(afc.post_unload_macro, gcmd)
         cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
         cur_lane.status = AFCLaneState.NONE
         cur_lane.loaded_to_hub = False
         if self._is_virtual_hub(cur_lane):
             cur_lane._load_state = False
         if not refilled:
-            afcBambuAMS._start_runout_drain(self, cur_lane)
+            self._start_runout_drain(cur_lane)
         afc.save_vars()
         return True
 
@@ -13004,6 +11385,9 @@ class afcBambuAMS(afcUnit):
         levels: List[str] = []
 
         def note() -> None:
+            """
+            Keep the lane's odometer and buffer as the BMCU reads them now.
+            """
             lanes = self._ask_bmcu(frame, lambda rx: lane_status_answer(rx, unit_id), 0.2)
             if (lanes is not None
                 and slot is not None):
@@ -13034,14 +11418,10 @@ class afcBambuAMS(afcUnit):
         if cur_extruder.tool_stn_unload <= 0:
             return
         # move_e_pos ignores its log_string.
-        try:
-            _e0 = afc.gcode_move.last_position[3]
-        except Exception:
-            _e0 = None
         self.logger.debug(f"{self.name}: toolhead retract issued for "
                           f"{cur_lane.name}: {cur_extruder.tool_stn_unload:.0f}mm at "
                           f"{cur_extruder.tool_unload_speed:.0f}mm/s from E="
-                          f"{'?' if _e0 is None else format(_e0, '.1f')} "
+                          f"{afc.gcode_move.last_position[3]:.1f} "
                           f"(queued, overlaps the AMS reel)")
         afc.move_e_pos(cur_extruder.tool_stn_unload * -1, cur_extruder.tool_unload_speed,
                        "STN unload (concurrent with AMS reel)", wait_tool=False)
@@ -13057,9 +11437,9 @@ class afcBambuAMS(afcUnit):
         """
         afc = self.afc
         if cur_extruder is None:
-            cur_extruder = getattr(cur_lane, "extruder_obj", None)
+            cur_extruder = cur_lane.extruder_obj
         # An earlier unload reeled this lane home and only the toolhead held on: the sensor decides.
-        if getattr(self, "_reeled_home_lane", None) == cur_lane.name:
+        if self._reeled_home_lane == cur_lane.name:
             sensor = self._left_filament_at(cur_lane)
             if self._unload_left_filament(cur_lane):
                 in_print = afc.function.in_print()
@@ -13073,13 +11453,15 @@ class afcBambuAMS(afcUnit):
                               f"AMS already reeled {cur_lane.name} home, so it is unloaded")
             return self._finish_unload(cur_lane, gcmd)
         if self._bridge is None:
-            self.logger.warning(f"{self.name}: bridge not connected, cannot unload "
-                                f"{cur_lane.name}")
+            afc.error.handle_lane_failure(
+                cur_lane, f"Unload failed: {self.name} is not connected to a BridgeBox. Check "
+                f"serial_port in its section, then restart Klipper.",
+                pause=afc.function.in_print(), gcmd=gcmd)
             return False
 
         # The AMS cannot reel back a run-out lane or one whose bay reads empty after a restart.
         runout_empty = (cur_lane.name in self._runout_empty
-                        or afcBambuAMS._bay_ran_out(self, cur_lane))
+                        or self._bay_ran_out(cur_lane))
         refilled = self.lane_refilled(cur_lane)
         self._runout_empty.discard(cur_lane.name)
         cur_lane.status = AFCLaneState.TOOL_UNLOADING
@@ -13098,7 +11480,7 @@ class afcBambuAMS(afcUnit):
             afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd=gcmd)
 
             if runout_empty:
-                return afcBambuAMS._unload_ran_out(self, cur_lane, cur_extruder, refilled, gcmd)
+                return self._unload_ran_out(cur_lane, cur_extruder, refilled, gcmd)
 
             # A unit still streaming mode 03 swallows the retract. A BMCU's motor holds still once
             # its assist is off, so its assist stays on until the gears have let go.
@@ -13153,6 +11535,9 @@ class afcBambuAMS(afcUnit):
                 return self._finish_unload(cur_lane, gcmd)
 
             def extruder_back() -> None:
+                """
+                End the assist, then turn the extruder back while the unit reels.
+                """
                 self.set_feed_assist(cur_lane, False)
                 self.stop()
                 self._start_toolhead_retract(cur_lane, cur_extruder)
@@ -13175,7 +11560,8 @@ class afcBambuAMS(afcUnit):
             if bmcu:
                 extruder_back()
             # A BMCU is followed by its odometer.
-            own_length = bmcu and pulled is None
+            own_length = (bmcu
+                          and pulled is None)
             odom0 = self._feed_odom_mm(cur_lane) if bmcu else None
             # A BMCU pulls back slower than the usual ceiling allows, and kicking it mid pull back
             # sends the filament forward again.
@@ -13188,8 +11574,9 @@ class afcBambuAMS(afcUnit):
                 self.select_lane(cur_lane, gcmd=gcmd)
             self.retract(cur_lane, retract_dist)
             # The sensor check below decides whether the filament is home.
-            if (own_length
-                or odom0 is not None):
+            by_odom = (own_length
+                       or odom0 is not None)
+            if by_odom:
                 back = self._wait_bmcu_pull_back(cur_lane, wait_max)
                 if (own_length
                     and back is not None
@@ -13212,56 +11599,40 @@ class afcBambuAMS(afcUnit):
                 self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
                                 accept_tray_release=self._slot_of(cur_lane), max_s=wait_max)
 
-            # Three checks, two re-kicks.
-            RETRIES = 2
-            cleared = False
             latched = None
             sensor = self._left_filament_at(cur_lane)
-            for attempt in range(RETRIES + 1):
-                try:
-                    still_loaded = bool(self._unload_left_filament(cur_lane))
-                except Exception:
-                    still_loaded = False
-                if not still_loaded:
-                    cleared = True
-                    break
-                if attempt == RETRIES:
+            cleared = not self._unload_left_filament(cur_lane)
+            for attempt in range(1, UNLOAD_KICKS + 1):
+                if cleared:
                     break
                 # Only once the sensor says something is wrong: a lone stall mid-reel is ordinary.
                 latched = self._ams_fault_since(fault0)
                 if latched:
                     break
                 # "retracting" = reeling.
-                try:
-                    slot = self._slot_of(cur_lane)
-                    info = (self._slots[slot]
-                            if slot is not None and 0 <= slot < len(self._slots)
-                            else {})
-                    ams_state = (info or {}).get("state", "?")
-                except Exception:
-                    ams_state = "?"
+                ams_state = self._slots[self._slot_of(cur_lane)].get("state", "?")
                 self.logger.debug(f"{self.name}: {sensor} still sees "
                                   f"filament after retract for {cur_lane.name} (AMS slot "
                                   f"state: {ams_state}), re-kicking (stop/select/retract, "
-                                  f"attempt {attempt + 1})")
+                                  f"attempt {attempt})")
                 self.stop()
                 # Each command to a latched unit would wait out its deadline.
-                if not self._clear_latched_error(cur_lane, f"re-kick {attempt + 1}"):
+                if not self._clear_latched_error(cur_lane, f"re-kick {attempt}"):
                     break
                 self.select_lane(cur_lane, gcmd=gcmd)
                 self.retract(cur_lane, retract_dist)
-                self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
-                                max_s=wait_max)
+                if by_odom:
+                    self._wait_bmcu_pull_back(cur_lane, wait_max)
+                else:
+                    self._wait_move(retract_dist, fault_mark=fault0, accept_switch_finish=True,
+                                    accept_tray_release=self._slot_of(cur_lane), max_s=wait_max)
+                cleared = not self._unload_left_filament(cur_lane)
             if not cleared:
                 if latched:
                     # A latched unit polls a retract it will never finish.
                     self.stop()
                     # "Gripped at the toolhead" and "stalled reeling home" need different fixes.
-                    try:
-                        still_gripped = bool(self._unload_left_filament(cur_lane))
-                    except Exception:
-                        still_gripped = True
-                    if still_gripped:
+                    if self._unload_left_filament(cur_lane):
                         msg = (f"Unload failed: the AMS gave up reeling it "
                                f"back and latched, the filament is still "
                                f"gripped at the toolhead. Free it by hand "
@@ -13297,7 +11668,8 @@ class afcBambuAMS(afcUnit):
                     msg = (f"Unload failed: "
                            f"filament still at the {sensor} after "
                            f"retract retries, and the AMS did not report "
-                           f"reeling it home; run LANE_UNLOAD (eject) or check the unit")
+                           f"reeling it home. Check that nothing holds it at the toolhead, then "
+                           f"run {self.get_lane_reset_command(cur_lane, 0.0)}.")
                 afc.error.handle_lane_failure(cur_lane, msg, pause=afc.function.in_print(),
                                               gcmd=gcmd)
                 return False
@@ -13311,6 +11683,8 @@ class afcBambuAMS(afcUnit):
                 return False
             return self._finish_unload(cur_lane, gcmd)
         except Exception as e:
+            self.logger.debug(f"{self.name}: the unload of {cur_lane.name}",
+                              traceback=traceback.format_exc())
             afc.error.handle_lane_failure(cur_lane,
                                           f"Unload failed: {e}",
                                           pause=afc.function.in_print(),
@@ -13343,14 +11717,14 @@ class afcBambuAMS(afcUnit):
         if afc.post_unload_macro is not None:
             afc.run_script(afc.post_unload_macro, gcmd)
 
-        if getattr(self, "_reeled_home_lane", None) == cur_lane.name:
+        if self._reeled_home_lane == cur_lane.name:
             self._reeled_home_lane = None
         cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
         cur_lane.status = AFCLaneState.NONE
         cur_lane.loaded_to_hub = True
         # So a toolchange does not bail "hub not clear" before the next poll.
         if self._is_virtual_hub(cur_lane):
-            cur_lane._load_state = not afcBambuAMS._wait_hub_clear(self, cur_lane)
+            cur_lane._load_state = not self._wait_hub_clear(cur_lane)
         afc.save_vars()
         return True
 
@@ -13367,7 +11741,7 @@ class afcBambuAMS(afcUnit):
         # The size only bounds the bridge's runaway guard.
         self.retract(cur_lane, LITE_UNLOAD_GUARD_MM)
         deadline = reactor.monotonic() + LITE_UNLOAD_MAX_S
-        sensor = afcBambuAMS._has_toolhead_sensor(cur_lane)
+        sensor = cur_lane.extruder_obj.has_toolhead_sensor
         at_head = sensor
         clear_t: Optional[float] = None
         clear_odom: Optional[float] = None
@@ -13383,7 +11757,8 @@ class afcBambuAMS(afcUnit):
                                               f"cleared the toolhead sensor; on to the "
                                               f"splitter switch {splitter.name}")
                     if (not at_head
-                        and (splitter is None or not splitter.state)):
+                        and (splitter is None
+                             or not splitter.state)):
                         clear_t = now
                         clear_odom = self._odom_now_mm()
                         if splitter is not None:
@@ -13419,8 +11794,6 @@ class afcBambuAMS(afcUnit):
         finally:
             self.stop()
 
-    # PREP and eject helpers
-
     def prep_load(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
         No-op: the AMS drives filament to its bay itself; presence is read from the bridge status
@@ -13443,7 +11816,7 @@ class afcBambuAMS(afcUnit):
         info = self._slots[slot] if slot is not None else {}
         if info.get("present"):
             lane.loaded_to_hub = True
-        if (getattr(lane, "tool_loaded", False)
+        if (lane.tool_loaded
             and self._bridge is not None
             and slot is not None):
             self.logger.debug(f"{self.name}: {lane.name} tool-loaded at prep, "
@@ -13470,17 +11843,9 @@ class afcBambuAMS(afcUnit):
 
         :return float: position in mm, or None if the unit has not reported one
         """
-        try:
-            latest = self._bridge.latest_status() if self._bridge else None
-            u = afcBambuAMS._unit_entry(self, latest or {})
-            v = u.get("odom") if u is not None else None
-            if (v is None
-                or int(v) == -1):
-                return None
-            return float(v)
-        except Exception:
-            pass
-        return None
+        latest = self._bridge.latest_status() if self._bridge else None
+        odom = (self._unit_entry(latest) or {}).get("odom")
+        return None if odom in (None, -1) else float(odom)
 
     def _feed_odom_mm(self, lane: Any) -> Optional[float]:
         """
@@ -13496,12 +11861,11 @@ class afcBambuAMS(afcUnit):
             or not (bmcu
                     or self._is_lite())):
             return odom
-        try:
-            u = afcBambuAMS._unit_entry(self, self._bridge.latest_status() or {})
-            if int(u.get("seltray")) != self._slot_of(lane):
-                return None
-        except Exception:
-            return None  # no tray selected yet, or a torn frame
+        slot = self._slot_of(lane)
+        unit = self._unit_entry(self._bridge.latest_status()) or {}
+        if (slot is None
+            or unit.get("seltray") != slot):
+            return None
         return odom if bmcu else -odom
 
     def _wait_pull_back_step(self, lane: Any, max_s: float = BMCU_STEP_MAX_S,
@@ -13529,7 +11893,8 @@ class afcBambuAMS(afcUnit):
             if pos is None:
                 continue
             if (top is None
-                or (not moved and pos > top)):
+                or (not moved
+                    and pos > top)):
                 top = ref = low = pos
             last, low = pos, min(low, pos)
             if last - low > BMCU_STEP_FORWARD_MM:
@@ -13586,7 +11951,7 @@ class afcBambuAMS(afcUnit):
         self._bmcu_set_pull = mm
         self.logger.info(f"{self.name}: this BMCU pulls back {mm:.0f}mm on an unload, as its "
                          f"firmware sets")
-        master = getattr(self, "_master", None)
+        master = self._master
         if master is not None:
             master.save_pull_back(self, round(mm, 1))
         where = self._splitter_holds(lane)
@@ -13609,6 +11974,10 @@ class afcBambuAMS(afcUnit):
         got, ignored = 0.0, False
         start = back = self._feed_odom_mm(lane)
         for step in range(1, BMCU_STEPS_MAX + 1):
+            if step > 1:
+                self.logger.debug(f"{self.name}: {lane.name} pulled back {got:.0f} of "
+                                  f"{want:.0f}mm; asking the BMCU for the rest (pull back "
+                                  f"{step})")
             # It ignores a pull back of a lane it does not hold selected.
             self.select_lane(lane, gcmd=gcmd)
             self.retract(lane, want - got)
@@ -13633,8 +12002,8 @@ class afcBambuAMS(afcUnit):
             got = start - back
             if last - low > BMCU_STEP_FORWARD_MM:
                 self.logger.warning(f"{self.name}: the BMCU fed {lane.name} forward again after "
-                                    f"pulling it back {got:.0f}mm. Bridge firmware AFC-3.05 or "
-                                    f"later stops that.")
+                                    f"pulling it back {got:.0f}mm. BridgeBox firmware AFC-3.05 "
+                                    f"or later stops that.")
                 return got
             if got + max(BMCU_STEP_MIN_MM, gained) > want:
                 # One more would pull back past the length, and past home it lets the filament go.
@@ -13646,10 +12015,6 @@ class afcBambuAMS(afcUnit):
                     return got
                 # Its select or its pull back can be lost on the bus, which looks the same.
             ignored = gained < BMCU_STEP_MIN_MM
-            if step == BMCU_STEPS_MAX:
-                break
-            self.logger.debug(f"{self.name}: {lane.name} pulled back {got:.0f} of {want:.0f}mm; "
-                              f"asking the BMCU for the rest (pull back {step + 1})")
         self.logger.debug(f"{self.name}: {lane.name} pulled back {got:.0f} of {want:.0f}mm in "
                           f"{step} pull back(s)")
         return got
@@ -13703,6 +12068,20 @@ class afcBambuAMS(afcUnit):
         else:
             self._load_odom_held, self._load_odom_start = None, pos
 
+    def _take_odom_start(self, lane: Any) -> None:
+        """
+        Take the odometer a BMCU's feed starts from, once: it reads its odometer when it selects
+        the lane and answers this feed, so that is its first reading other than the one held at
+        the start.
+
+        :param lane: the lane being fed
+        """
+        if (self._load_odom_start is None
+            and self._is_bmcu()):
+            pos = self._feed_odom_mm(lane)
+            if pos != self._load_odom_held:
+                self._load_odom_start = pos
+
     def _load_fed_mm(self, lane: Any) -> Optional[float]:
         """
         How far the current load has fed a lane so far, in mm.
@@ -13711,7 +12090,7 @@ class afcBambuAMS(afcUnit):
         :return float: the distance, or None while either end is unknown
         """
         now = self._feed_odom_mm(lane)
-        if getattr(self, "_load_odom_start", None) is None:
+        if self._load_odom_start is None:
             if not self._is_bmcu():
                 # The feed loop takes a BMCU's (see _hold_odom_start).
                 self._load_odom_start = now
@@ -13726,10 +12105,9 @@ class afcBambuAMS(afcUnit):
 
         :return str: "3661mm n=2", or "None" if it has never said one
         """
-        try:
-            mm, n, _addr = self._bridge.dw_len(self.ams_index)
-        except Exception:
+        if self._bridge is None:
             return "None"
+        mm, n, _addr = self._bridge.dw_len(self.ams_index)
         return f"{mm:.0f}mm n={n}" if mm else "None"
 
     def _dw_len_mm(self) -> Optional[float]:
@@ -13738,16 +12116,13 @@ class afcBambuAMS(afcUnit):
 
         :return float: path length in mm, or None
         """
-        try:
-            mm, _n, addr = self._bridge.dw_len(self.ams_index)
-        except Exception:
+        if self._bridge is None:
             return None
-        if not mm:
-            return None
-        mine = int(getattr(self, "dry_dev_addr", 0) or 0)
-        if (addr
-            and mine
-            and int(addr) != mine):
+        mm, _n, addr = self._bridge.dw_len(self.ams_index)
+        if (not mm
+            or (addr
+                and self.dry_dev_addr
+                and addr != self.dry_dev_addr)):
             return None
         if not (self.ODOM_PATH_MIN_MM <= mm <= self.ODOM_PATH_MAX_MM):
             return None
@@ -13779,23 +12154,18 @@ class afcBambuAMS(afcUnit):
         br = self._bridge
         if br is None:
             return None
-        try:
-            # By unit first: an AMS 1 and AMS 2 Pro share 0x0700.
-            return br.tube_len(getattr(self, "dry_dev_addr", None), unit=self.ams_index)
-        except TypeError:
-            return br.tube_len(getattr(self, "dry_dev_addr", None))
-        except Exception:
-            return None
+        # By unit first: an AMS 1 and AMS 2 Pro share 0x0700.
+        return br.tube_len(self.dry_dev_addr, unit=self.ams_index)
 
     def _measure_path_from_odom(self) -> Optional[float]:
         """
-        The bay-to-toolhead-sensor distance this load just travelled, in mm.
+        The bay-to-toolhead-sensor distance this load just traveled, in mm.
 
         :return float: the measured distance in mm, or None if either end of the delta is missing or
         the result is outside ODOM_PATH_MIN/MAX_MM
         """
-        a = getattr(self, "_load_odom_start", None)
-        b = getattr(self, "_load_odom_at_sensor", None)
+        a = self._load_odom_start
+        b = self._load_odom_at_sensor
         if (a is None
             or b is None):
             return None
@@ -13806,7 +12176,8 @@ class afcBambuAMS(afcUnit):
             and (b >= BMCU_ODOM_TRUST_MM
                  or self._bmcu_load_out is None)):
             return None
-        span = b - a if (lite or bmcu) else b
+        span = b - a if (lite
+                         or bmcu) else b
         if bmcu:
             # The path is the whole way from its home.
             span += self._bmcu_load_out or 0.0
@@ -13827,12 +12198,13 @@ class afcBambuAMS(afcUnit):
         :param update: True at the end of a completed load: look again even after a figure was
         adopted this claim
         """
-        if getattr(self, "_path_adopted", False):
+        if self._path_adopted:
             if (not update
-                or not (getattr(self, "_load_full_path", False) or self._is_bmcu())):
+                or not (self._load_full_path
+                        or self._is_bmcu())):
                 return
         if (measured is None
-            and getattr(self, "_path_wait_load", False)):
+            and self._path_wait_load):
             return
         if measured is None:
             measured, source = self._path_measurement()
@@ -13864,29 +12236,16 @@ class afcBambuAMS(afcUnit):
             self.afc_unload_bowden_length = measured
         # Through the master, never ConfigRewrite.
         saved = False
-        master = getattr(self, "_master", None)
+        master = self._master
         if master is not None:
-            try:
-                saved = master.persist_learned(self.name, "afc_bowden_length", round(measured, 1))
-                if follow_unload:
-                    master.persist_learned(self.name, "afc_unload_bowden_length",
-                                           round(measured, 1))
-            except Exception:
-                saved = False
+            saved = master.persist_learned(self.name, "afc_bowden_length", round(measured, 1))
+            if follow_unload:
+                master.persist_learned(self.name, "afc_unload_bowden_length", round(measured, 1))
         routine_info(self.logger, f"{self.name}: the AMS measured its own filament path at "
                                   f"{measured:.0f}mm (was {old:.0f}mm)"
                                   f"{' via ' + source if source else ''}. Adopting it"
                                   f"{' and saving it' if saved else ' for this session'} -- this "
                                   f"sizes the load give-up deadline.")
-
-    def _ready_to_follow(self, lane: Any = None) -> bool:
-        """
-        Always True: a loaded tray is always followed.
-
-        :param lane: unused; kept for call-site compatibility
-        :return bool: True
-        """
-        return True
 
     def _eject_distance(self) -> float:
         """
@@ -13913,7 +12272,7 @@ class afcBambuAMS(afcUnit):
         """
         slot = self._slot_of(lane)
         if (slot is None
-            or not self._prev_present[slot]):
+            or not (self._slots[slot] or {}).get("present")):
             # Its spool is out. Until a pull back it holds the lane, and takes no new spool in.
             self.select_lane(lane, gcmd=gcmd)
             self.retract(lane, dist)
@@ -13923,7 +12282,13 @@ class afcBambuAMS(afcUnit):
         parked = 0.0 if lane.tool_loaded else self._bmcu_parked.get(slot)
         if (parked is None
             and slot not in self._bmcu_unsure):
-            return True  # staged, and never moved
+            # Staged, and since then moved only as far as this.
+            out = self._staged_out(slot)
+            if out < max(self._bmcu_set_pull or 0.0, BMCU_STEP_MIN_MM):
+                return True
+            got = self._pull_back_in_steps(lane, out, gcmd)
+            self._bmcu_out[slot] = max(0.0, out - got)
+            return got > 0
         known = path != DEFAULT_BOWDEN_MM
         if known:
             dist = path - (parked or 0.0)
@@ -13944,14 +12309,14 @@ class afcBambuAMS(afcUnit):
         :return bool: True if the AMS reported the reel-back complete
         """
         if self._bridge is None:
-            self.logger.warning(f"{self.name}: bridge not connected, cannot eject "
+            self.logger.warning(f"{self.name}: BridgeBox not connected, cannot eject "
                                 f"{lane.name}")
             return False
         if self._is_lite():
             # Its spring-loaded holder cannot take the tube back, so the filament comes out by hand.
             self._lite_release()
             self.logger.info(f"{self.name}: an AMS Lite cannot reel "
-                             f"{getattr(lane, 'name', 'a lane')} back to its spool. It is "
+                             f"{lane.name} back to its spool. It is "
                              f"released: pull the filament out at the AMS Lite.")
             lane.loaded_to_hub = False
             if self._is_virtual_hub(lane):
@@ -13969,10 +12334,16 @@ class afcBambuAMS(afcUnit):
         self._unload_in_progress = True
         try:
             self.stop()
-            set_pull = self._is_bmcu() and not takes_pull_back(self.fw_version, self.fw_model)
+            set_pull = (self._is_bmcu()
+                        and not takes_pull_back(self.fw_version, self.fw_model))
             if not set_pull:
                 self.select_lane(lane, gcmd=gcmd)
             dist = self._eject_distance()
+            # A failed load can have fed more than the path is long. After a print a boxed unit's
+            # odometer also holds what the extruder drew.
+            out = 0.0 if self._is_bmcu() else min(self._odom_now_mm() or 0.0, BOXED_FEED_MAX_MM)
+            wait_max = RETRACT_MAX_S if out > dist else MOVE_DEADLINE_MAX_S
+            dist = max(dist, out)
             # A BMCU pulls back that far or until its own lane switch clears.
             fault0 = self._ams_fault_seq()
             home = self._pull_home(lane, take_out=True)
@@ -13980,7 +12351,8 @@ class afcBambuAMS(afcUnit):
             if (home is None
                 and not set_pull):
                 pulled = self._set_pull_back(dist)
-                set_pull = self._is_bmcu() and pulled is None
+                set_pull = (self._is_bmcu()
+                            and pulled is None)
                 if not set_pull:
                     odom0 = self._feed_odom_mm(lane) if self._is_bmcu() else None
                     self.retract(lane, dist)
@@ -13993,13 +12365,20 @@ class afcBambuAMS(afcUnit):
                 self._wait_bmcu_pull_back(lane, pulled / PULL_BACK_MMPS + PULL_BACK_MARGIN_S)
                 finished = True
             else:
-                finished = self._wait_move(dist, fault_mark=fault0)
+                # A unit that narrates no end of its reel shows it in its status frame, as an
+                # unload reads it. Pulled on past that end it faults, and the next unit's feed is
+                # refused.
+                slot: Optional[int] = None
+                if not self._bridge.narrates_tray(self.ams_index):
+                    slot = self._slot_of(lane)
+                finished = self._wait_move(dist, fault_mark=fault0, accept_tray_release=slot,
+                                           max_s=wait_max)
             self.stop()
             # The follower tick's fault check is muted while _unload_in_progress.
             latched = self._ams_fault_since(fault0)
             if latched:
                 self.logger.warning(f"{self.name}: "
-                                    f"{getattr(lane, 'name', 'lane')} could not be reeled back "
+                                    f"{lane.name} could not be reeled back "
                                     f"-- the AMS gave up and latched. The filament is still "
                                     f"out of the bay; free it by hand before loading this lane "
                                     f"again.\nAMS said: {_fault_reason(latched)}")
@@ -14007,7 +12386,7 @@ class afcBambuAMS(afcUnit):
                   and not ran_out):
                 # _wait_move may return on its deadline short of the bay.
                 self.logger.warning(f"{self.name}: "
-                                    f"{getattr(lane, 'name', 'lane')} eject stopped on a "
+                                    f"{lane.name} eject stopped on a "
                                     f"timeout, not on the AMS's own completion report -- the "
                                     f"filament may not be fully back in the bay. Check the "
                                     f"bay before loading it again.")
@@ -14020,6 +12399,83 @@ class afcBambuAMS(afcUnit):
         if self._is_virtual_hub(lane):
             lane._load_state = False
         return done
+
+    def _reel_back_fed(self, lane: Any, gcmd: AFCGcmd) -> bool:
+        """
+        Reel a lane back to its bay right after its feed was stopped. A unit that is still ending
+        that feed, or latched in its error state by it, ignores a pull back.
+
+        :param lane: the lane that was fed
+        :param gcmd: command context the lane select runs through
+        :return bool: True if the AMS reported the reel-back complete
+        """
+        if not self._is_lite():
+            self._wait_feed_stopped()
+            if not self._clear_latched_error(lane, "the reel-back"):
+                return False
+        return self.eject_lane(lane, gcmd)
+
+    def _bmcu_moved(self, slot: int, mm: float) -> None:
+        """
+        Keep where a BMCU's lane is after a move that is neither a load nor an unload.
+
+        :param slot: the lane's slot, 0-based
+        :param mm: how far it moved toward the toolhead, less than 0 for back
+        """
+        if slot in self._bmcu_parked:
+            # Kept as how far back from the toolhead it is.
+            self._bmcu_parked[slot] = max(0.0, self._bmcu_parked[slot] - mm)
+        else:
+            self._bmcu_out[slot] = max(0.0, self._staged_out(slot) + mm)
+
+    def _tag_read(self, slot: int) -> bool:
+        """
+        Whether the unit read the tag of a bay since its scan was opened.
+
+        :param slot: 0-based AMS slot index on this unit
+        :return bool: True once it did
+        """
+        info = self._slots[slot] or {}
+        seq = info.get("scan_seq")
+        return (seq is not None
+                and seq != self._scan_seq0.get(slot)
+                and info.get("scan_res") == 1)
+
+    def _report_seqs(self) -> Tuple[Optional[tuple], int]:
+        """
+        The counters the unit's reports of a move count on.
+
+        :return tuple: (the `_settle_seqs` counters, the tray releases)
+        """
+        return self._settle_seqs(), self._tray_release_seq()
+
+    def _wait_feed_stopped(self) -> float:
+        """
+        Wait until the unit's reports of a feed that was just stopped have come in and gone
+        quiet. One that comes in after the next move was sent ends that move's wait, and the
+        stop that follows a wait cuts the move short.
+
+        :return float: seconds waited
+        """
+        reactor = self.afc.reactor
+        began = reactor.monotonic()
+        now = began
+        last = self._report_seqs()
+        heard: Optional[float] = None
+        while now - began < FEED_STOP_MAX_S:
+            reactor.pause(now + 0.05)
+            now = reactor.monotonic()
+            seqs = self._report_seqs()
+            if seqs != last:
+                last = seqs
+                heard = now
+            elif (heard is not None
+                  and now - heard >= FEED_STOP_QUIET_S):
+                break
+        said = "" if heard is not None else ", and it reported nothing"
+        self.logger.debug(f"{self.name}: waited {now - began:.1f}s for the stopped feed to "
+                          f"settle{said}")
+        return now - began
 
 
 def load_config_prefix(config: Any) -> afcBambuAMS:

@@ -14,9 +14,11 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
+from typing import List, Optional
 
 import pytest
 
+from extras import AFC_rfid_readers as readers_mod
 from extras.AFC_RFID import map_tag_to_slot_info
 from extras.AFC_rfid_readers import (
     NTAG_MAX_BYTES,
@@ -92,207 +94,567 @@ def _openspool(**fields) -> bytes:
                                json.dumps(data).encode()))
 
 
-# The recorded tags, through read_tag and the simulated reader
+class _FakeNtag:
+    """A MifareClassic whose read_ntag hands back the given pages."""
 
-def test_openspool_generic_magenta():
-    res = read_tag(RfidSimLink(_ntag(_dump("openspool_generic_pla_magenta.bin"))))
-    fil = res["filament"]
-    assert fil == {
-        "manufacturer": "Generic", "type": "PLA", "detailed": "",
-        "color_argb": 0xFFF330F9, "diameter_mm": 1.75,
-        "hotend_min_c": 180, "hotend_max_c": 210,
-        # Not on this tag. OpenRFID fills weight 1000 g, bed 60 C and drying
-        # 50 C / 8 h from its defaults; AFC leaves them unset, as the U1's own
-        # OpenSpool reader does for weight.
-        "weight_g": None, "bed_temp_c": None,
-    }
+    def __init__(self, more: Optional[bytes]) -> None:
+        """:param more: what read_ntag returns"""
+        self.more = more
+        self.calls: List[tuple] = []
+
+    def read_ntag(self, nbytes: int, start_page: int = 0) -> Optional[bytes]:
+        """:return Optional[bytes]: the scripted pages"""
+        self.calls.append((nbytes, start_page))
+        return self.more
 
 
-def test_openspool_spoolpainter():
-    fil = read_tag(RfidSimLink(_ntag(_dump("openspool_elegoo_pla_grey.bin"))))["filament"]
-    assert (fil["manufacturer"], fil["type"], fil["color_argb"]) == (
-        "Elegoo", "PLA", 0xFFA5A5A5)
-    assert (fil["hotend_min_c"], fil["hotend_max_c"]) == (200, 230)
+class TestReadTag:
+    """read_tag on tags recorded by OpenRFID, through the simulated reader."""
+
+    def test_openspool_generic_magenta(self):
+        res = read_tag(RfidSimLink(_ntag(_dump("openspool_generic_pla_magenta.bin"))))
+        fil = res["filament"]
+        assert fil == {
+            "manufacturer": "Generic", "type": "PLA", "detailed": "",
+            "color_argb": 0xFFF330F9, "diameter_mm": 1.75,
+            "hotend_min_c": 180, "hotend_max_c": 210,
+            # Not on this tag. OpenRFID fills weight 1000 g, bed 60 C and drying
+            # 50 C / 8 h from its defaults; AFC leaves them unset, as the U1's own
+            # OpenSpool reader does for weight.
+            "weight_g": None, "bed_temp_c": None,
+        }
+
+    def test_openspool_spoolpainter(self):
+        fil = read_tag(RfidSimLink(_ntag(_dump("openspool_elegoo_pla_grey.bin"))))["filament"]
+        assert (fil["manufacturer"], fil["type"], fil["color_argb"]) == (
+            "Elegoo", "PLA", 0xFFA5A5A5)
+        assert (fil["hotend_min_c"], fil["hotend_max_c"]) == (200, 230)
+
+    def test_tigertag_elegoo_grey(self):
+        fil = read_tag(RfidSimLink(_ntag(_dump("tigertag_elegoo_pla_grey.bin"))))["filament"]
+        assert (fil["manufacturer"], fil["type"], fil["detailed"]) == (
+            "ELEGOO", "PLA", "Basic")
+        assert fil["color_argb"] == 0xFFBCBCBC
+        assert fil["weight_g"] == 1000 and fil["diameter_mm"] == 1.75
+        assert (fil["hotend_min_c"], fil["hotend_max_c"]) == (190, 240)
+        assert (fil["drying_temp_c"], fil["drying_time_h"]) == (50, 8)
+        assert fil["production"] == "2026-04-03"
+
+    def test_opentag3d_polar_light_blue(self):
+        fil = read_tag(RfidSimLink(_ntag(_dump("opentag3d_polar_pla_light_blue.bin"))))["filament"]
+        assert (fil["manufacturer"], fil["type"], fil["detailed"]) == (
+            "Polar Filament", "PLA", "Pure")
+        assert fil["weight_g"] == 1000
+        assert (fil["hotend_min_c"], fil["hotend_max_c"], fil["bed_temp_c"]) == (
+            205, 245, 60)
+        assert fil["drying_temp_c"] == 65
+        assert fil["production"] == "2026-04-03"
+
+    def test_spoolease_esun_multicolor(self):
+        res = read_tag(RfidSimLink(_ntag(_dump("spoolease_esun_pla_plus_multi.bin"))))
+        info = map_tag_to_slot_info(res)
+        assert (info["brand"], info["material"], info["sub_type"]) == (
+            "eSUN", "PLA", "Plus")
+        assert info["multi_color"] == ["b87333", "50c878", "d4af37"]
+        assert info["color_count"] == 3
+        assert (info["extruder_temp_min"], info["extruder_temp_max"]) == (190, 240)
+
+    def test_qidi_petg_red(self):
+        image = _dump("qidi_petg_red.bin")
+        link = RfidSimLink(RfidSimTag(image[:4], image))
+        fil = read_tag(link)["filament"]
+        assert fil == {"manufacturer": "QIDI", "type": "PETG", "detailed": "",
+                       # QIDI's table is bare RRGGBB; read as opaque.
+                       "color_argb": 0xFFFF362D, "diameter_mm": 1.75}
+        # Snapmaker is turned away at sector 0. BTT shares the default key, so it
+        # reads its blocks through 20 before its fingerprint says no. QIDI then
+        # reads its one sector.
+        assert [e for e in link.trace if e.startswith("AUTH")] == [
+            "AUTH 0", "AUTH 0", "AUTH 4", "AUTH 8", "AUTH 16", "AUTH 20", "AUTH 4"]
+
+    def test_a_long_ndef_message_is_read_to_its_end_and_no_further(self):
+        image = _dump("openspool_generic_pla_magenta.bin")
+        assert ndef_bytes_needed(image) == 161          # past the 128-byte first read
+        link = RfidSimLink(_ntag(image))
+        assert read_tag(link)["filament"]["manufacturer"] == "Generic"
+        # Pages 0-31 (the first read), then 32-40 for the rest of the message.
+        # The AFC block (pages 32-39) comes out of those bytes, not a second read.
+        assert [e for e in link.trace if e.startswith("READ")] == [
+            f"READ {p}" for p in range(0, 44, 4)]
+
+    def test_a_short_tag_reads_no_further_than_before(self):
+        link = RfidSimLink(_ntag(_dump("tigertag_elegoo_pla_grey.bin")))
+        read_tag(link)
+        # The 128-byte read and the AFC block probe, as for any NTAG.
+        assert [e for e in link.trace if e.startswith("READ")] == [
+            f"READ {p}" for p in range(0, 32, 4)] + ["READ 32", "READ 36"]
+
+    def test_an_afc_written_tag_still_reads_as_before(self):
+        image = bytes(16) + encode_tag_payload(
+            weight_g=750, ftype="PETG", manufacturer="Anycubic",
+            color_argb=0xFF00FF00)
+        tag = RfidSimTag(bytes.fromhex("04112233445566"), image, ntag=True, pages=135)
+        fil = read_tag(RfidSimLink(tag))["filament"]
+        assert (fil["manufacturer"], fil["type"], fil["weight_g"]) == (
+            "Anycubic", "PETG", 750)
+
+    def test_a_blank_classic_tag_decodes_as_nothing(self):
+        fil = read_tag(RfidSimLink(RfidSimTag(bytes.fromhex("01020304"))))["filament"]
+        assert fil is None
 
 
-def test_tigertag_elegoo_grey():
-    fil = read_tag(RfidSimLink(_ntag(_dump("tigertag_elegoo_pla_grey.bin"))))["filament"]
-    assert (fil["manufacturer"], fil["type"], fil["detailed"]) == (
-        "ELEGOO", "PLA", "Basic")
-    assert fil["color_argb"] == 0xFFBCBCBC
-    assert fil["weight_g"] == 1000 and fil["diameter_mm"] == 1.75
-    assert (fil["hotend_min_c"], fil["hotend_max_c"]) == (190, 240)
-    assert (fil["drying_temp_c"], fil["drying_time_h"]) == (50, 8)
-    assert fil["production"] == "2026-04-03"
+class TestNdefBytesNeeded:
+    @pytest.mark.parametrize("tlvs, needed", [
+        (b"\x03\x10", 16 + 2 + 0x10),                      # short length
+        (b"\x00\x00\x03\x05", 16 + 4 + 5),                 # NULL TLVs skipped
+        (b"\x01\x03\xa0\x0c\x34\x03\x08", 16 + 5 + 2 + 8),  # lock TLV stepped over
+        (b"\x03\xff\x01\x00", 16 + 4 + 0x100),             # three-byte length
+        (b"\x03\xff\x7f\xff", NTAG_MAX_BYTES),             # capped at NTAG216
+        (b"\xfe", None),                                   # terminator first
+        (b"\x7b\x00\x65\x00", None),                       # not NDEF (Anycubic)
+    ])
+    def test_ndef_bytes_needed(self, tlvs, needed):
+        assert ndef_bytes_needed(bytes(16) + tlvs + bytes(16)) == needed
 
 
-def test_opentag3d_polar_light_blue():
-    fil = read_tag(RfidSimLink(_ntag(_dump("opentag3d_polar_pla_light_blue.bin"))))["filament"]
-    assert (fil["manufacturer"], fil["type"], fil["detailed"]) == (
-        "Polar Filament", "PLA", "Pure")
-    assert fil["weight_g"] == 1000
-    assert (fil["hotend_min_c"], fil["hotend_max_c"], fil["bed_temp_c"]) == (
-        205, 245, 60)
-    assert fil["drying_temp_c"] == 65
-    assert fil["production"] == "2026-04-03"
+class TestDecodeNdef:
+    def test_the_first_read_alone_would_have_cut_the_message_short(self):
+        image = _dump("openspool_generic_pla_magenta.bin")
+        assert decode_ndef(image[:128]) is None
+        assert decode_ndef(image[:161]) is not None
+
+    def test_openspool_u1_extended_fields(self):
+        fil = decode_ndef(_openspool(
+            brand="Elegoo", type="petg", subtype="Rapid", color_hex="#AFAFAF",
+            alpha="80", additional_color_hexes=["EEFFEE", "nope", "FF00FF"],
+            min_temp="230", max_temp="260", bed_min_temp=0, bed_max_temp=80,
+            weight=750, diameter="2.85"))
+        assert fil == {
+            "manufacturer": "Elegoo", "type": "PETG", "detailed": "Rapid",
+            "color_argb": 0x80AFAFAF, "diameter_mm": 2.85, "weight_g": 750,
+            "hotend_min_c": 230, "hotend_max_c": 260, "bed_temp_c": 80,
+            "color_count": 3, "colors_argb": [0x80AFAFAF, 0xFFEEFFEE, 0xFFFF00FF],
+        }
+
+    def test_ndef_finds_a_format_in_any_record(self):
+        other = _record(0x01, b"U", b"\x04example.com", last=False)
+        spool = _record(0x02, b"application/json",
+                        b'{"protocol": "openspool", "type": "abs", "color_hex": "112233"}')
+        fil = decode_ndef(_ndef_image(other, spool))
+        assert (fil["type"], fil["color_argb"]) == ("ABS", 0xFF112233)
+
+    def test_no_records_is_none(self):
+        assert decode_ndef(bytes(64)) is None
+
+    def test_opentag3d_when_no_openspool(self):
+        p = bytearray(0xE0)
+        struct.pack_into(">H", p, 0, 2000)
+        p[2:5] = b"ASA"
+        fil = decode_ndef(_ndef_image(_record(0x02, b"application/opentag3d", bytes(p))))
+        assert fil["type"] == "ASA"
+
+    def test_spoolease_when_neither_other(self):
+        fil = decode_ndef(_ndef_image(_record(0x01, b"U", b"\x04tag.spoolease.io/S1?M=PA-S")))
+        assert fil["type"] == "PA"
+
+    def test_records_no_format_knows_are_none(self):
+        assert decode_ndef(_ndef_image(_record(0x01, b"T", b"hello"))) is None
 
 
-def test_spoolease_esun_multicolor():
-    res = read_tag(RfidSimLink(_ntag(_dump("spoolease_esun_pla_plus_multi.bin"))))
-    info = map_tag_to_slot_info(res)
-    assert (info["brand"], info["material"], info["sub_type"]) == (
-        "eSUN", "PLA", "Plus")
-    assert info["multi_color"] == ["b87333", "50c878", "d4af37"]
-    assert info["color_count"] == 3
-    assert (info["extruder_temp_min"], info["extruder_temp_max"]) == (190, 240)
+class TestDecodeOpenspool:
+    def test_openspool_needs_its_protocol_field(self):
+        records = ndef_records(_ndef_image(_record(
+            0x02, b"application/json", b'{"protocol": "other", "type": "PLA"}')))
+        assert decode_openspool(records) is None
+
+    @staticmethod
+    def _records(**fields: object) -> list:
+        return ndef_records(_openspool(**fields))
+
+    def test_the_defaults_for_a_bare_record(self):
+        assert decode_openspool(self._records()) == {
+            "manufacturer": "Generic", "type": "PLA", "detailed": "",
+            "color_argb": 0xFFFFFFFF, "diameter_mm": 1.75, "weight_g": None,
+            "hotend_min_c": None, "hotend_max_c": None, "bed_temp_c": None}
+
+    def test_alpha_as_a_number_is_clamped(self):
+        assert decode_openspool(self._records(alpha=300))["color_argb"] == 0xFFFFFFFF
+        assert decode_openspool(self._records(alpha=-4))["color_argb"] == 0x00FFFFFF
+        assert decode_openspool(self._records(alpha=16))["color_argb"] == 0x10FFFFFF
+
+    def test_bad_alpha_is_opaque(self):
+        assert decode_openspool(self._records(alpha="zz"))["color_argb"] == 0xFFFFFFFF
+        assert decode_openspool(self._records(alpha=None))["color_argb"] == 0xFFFFFFFF
+
+    def test_at_most_four_extra_colors(self):
+        fil = decode_openspool(self._records(
+            color_hex="000001", additional_color_hexes=["000002", "000003", "000004",
+                                                        "000005", "000006"]))
+        assert fil["colors_argb"] == [0xFF000001, 0xFF000002, 0xFF000003, 0xFF000004,
+                                      0xFF000005]
+        assert fil["color_count"] == 5
+
+    def test_a_bad_or_zero_diameter_is_the_default(self):
+        assert decode_openspool(self._records(diameter="wide"))["diameter_mm"] == 1.75
+        assert decode_openspool(self._records(diameter=0))["diameter_mm"] == 1.75
+
+    def test_the_bed_minimum_wins_over_its_maximum(self):
+        fil = decode_openspool(self._records(bed_min_temp=55, bed_max_temp=70))
+        assert fil["bed_temp_c"] == 55
+
+    def test_other_records_are_skipped(self):
+        records = ndef_records(_ndef_image(
+            _record(0x01, b"application/json", b"{}", last=False),
+            _record(0x02, b"text/plain", b"{}", last=False),
+            _record(0x02, b"application/json", b"\xff\xfe", last=False),
+            _record(0x02, b"application/json", b"not json", last=False),
+            _record(0x02, b"application/json", b"[1, 2]", last=False),
+            _record(0x02, b"application/json",
+                    b'{"protocol": "openspool", "type": "petg"}')))
+        assert decode_openspool(records)["type"] == "PETG"
+
+    def test_no_openspool_record_is_none(self):
+        assert decode_openspool([]) is None
 
 
-def test_qidi_petg_red():
-    image = _dump("qidi_petg_red.bin")
-    link = RfidSimLink(RfidSimTag(image[:4], image))
-    fil = read_tag(link)["filament"]
-    assert fil == {"manufacturer": "QIDI", "type": "PETG", "detailed": "",
-                   # QIDI's table is bare RRGGBB; read as opaque.
-                   "color_argb": 0xFFFF362D, "diameter_mm": 1.75}
-    # Snapmaker is turned away at sector 0. BTT shares the default key, so it
-    # reads its blocks through 20 before its fingerprint says no. QIDI then
-    # reads its one sector.
-    assert [e for e in link.trace if e.startswith("AUTH")] == [
-        "AUTH 0", "AUTH 0", "AUTH 4", "AUTH 8", "AUTH 16", "AUTH 20", "AUTH 4"]
+class TestDecodeSpoolease:
+    def test_spoolease_url_with_rgba_colors(self):
+        url = b"tag.spoolease.io/S1?M=PLA-S&MS=Matte&B=Acme&CC=FF000080;00FF00&NN=190&NX=220&WL=500"
+        fil = decode_spoolease(ndef_records(_ndef_image(_record(0x01, b"U", b"\x04" + url))))
+        assert fil["type"] == "PLA"                        # PLA-S is PLA
+        assert fil["colors_argb"] == [0x80FF0000, 0xFF00FF00]
+        assert (fil["hotend_min_c"], fil["hotend_max_c"], fil["weight_g"]) == (190, 220, 500)
+
+    def test_spoolease_ignores_other_urls(self):
+        rec = _record(0x01, b"U", b"\x04example.com/S1?M=PLA")
+        assert decode_spoolease(ndef_records(_ndef_image(rec))) is None
+
+    @staticmethod
+    def _records(query: bytes, prefix: int = 0x04, host: bytes = b"tag.spoolease.io/S1?"
+                 ) -> list:
+        return ndef_records(_ndef_image(_record(0x01, b"U", bytes([prefix]) + host + query)))
+
+    def test_the_defaults_for_a_bare_url(self):
+        assert decode_spoolease(self._records(b"")) == {
+            "manufacturer": "Generic", "type": "PLA", "detailed": "",
+            "color_argb": 0xFFFFFFFF, "diameter_mm": 1.75, "weight_g": None,
+            "hotend_min_c": None, "hotend_max_c": None}
+
+    def test_one_color_has_no_color_list(self):
+        fil = decode_spoolease(self._records(b"M=petg&CC=%23112233"))
+        assert (fil["type"], fil["color_argb"]) == ("PETG", 0xFF112233)
+        assert "color_count" not in fil
+
+    def test_bad_and_odd_length_colors_are_skipped(self):
+        fil = decode_spoolease(self._records(b"CC=ZZZZZZ;12345;AABBCC;112233"))
+        assert fil["colors_argb"] == [0xFFAABBCC, 0xFF112233]
+
+    def test_an_unknown_prefix_byte_reads_as_no_prefix(self):
+        fil = decode_spoolease(self._records(b"M=ABS-S", prefix=0x7F,
+                                             host=b"https://TAG.spoolease.io/S1?"))
+        assert fil["type"] == "ABS"
+
+    def test_another_path_is_skipped(self):
+        assert decode_spoolease(self._records(b"M=PLA", host=b"tag.spoolease.io/S2?")) is None
+
+    def test_other_records_are_skipped(self):
+        records = ndef_records(_ndef_image(
+            _record(0x02, b"U", b"\x04tag.spoolease.io/S1?M=ABS", last=False),
+            _record(0x01, b"T", b"\x04tag.spoolease.io/S1?M=ABS", last=False),
+            _record(0x01, b"U", b"", last=False),
+            _record(0x01, b"U", b"\x04tag.spoolease.io/S1?M=TPU-AMS")))
+        assert decode_spoolease(records)["type"] == "TPU"
 
 
-# Reading only as far as the message goes
+class TestDecodeOpentag3d:
+    def test_opentag3d_v1_is_not_read_with_the_v2_map(self):
+        payload = struct.pack(">H", 1000) + b"PLA"
+        rec = _record(0x02, b"application/opentag3d", payload)
+        assert decode_opentag3d(ndef_records(_ndef_image(rec))) is None
 
-def test_a_long_ndef_message_is_read_to_its_end_and_no_further():
-    image = _dump("openspool_generic_pla_magenta.bin")
-    assert ndef_bytes_needed(image) == 161          # past the 128-byte first read
-    link = RfidSimLink(_ntag(image))
-    assert read_tag(link)["filament"]["manufacturer"] == "Generic"
-    # Pages 0-31 (the first read), then 32-40 for the rest of the message.
-    # The AFC block (pages 32-39) comes out of those bytes, not a second read.
-    assert [e for e in link.trace if e.startswith("READ")] == [
-        f"READ {p}" for p in range(0, 44, 4)]
+    @staticmethod
+    def _payload(**fields: bytes) -> bytearray:
+        p = bytearray(0xE0)
+        struct.pack_into(">H", p, 0, 2000)
+        for off, raw in fields.items():
+            start = int(off[1:], 16)
+            p[start:start + len(raw)] = raw
+        return p
 
+    def test_every_field(self):
+        p = self._payload(
+            x02=b"PETG", x07=b"HF", x0C=b"Acme", x4C=b"SN1", x6C=b"SKU9",
+            x84=struct.pack(">H", 2025) + b"\x07\x09", x8C=struct.pack(">H", 2850),
+            x91=bytes([42]), x92=bytes([50]), x94=bytes([16]), x9A=bytes([13]),
+            x9B=bytes([6]), x9C=struct.pack(">H", 1270), x9E=struct.pack(">H", 750),
+            xA7=bytes([35]), x3C=b"\x11\x22\x33\xff", x44=b"\x00\x00\x01\x00")
+        rec = _record(0x02, b"application/opentag3d", bytes(p))
+        assert decode_opentag3d(ndef_records(_ndef_image(rec))) == {
+            "manufacturer": "Acme", "type": "PETG", "detailed": "HF",
+            "color_argb": 0xFF112233, "diameter_mm": 2.85, "density": 1.27,
+            "weight_g": 750, "hotend_min_c": 210, "hotend_max_c": 250, "bed_temp_c": 80,
+            "drying_temp_c": 65, "drying_time_h": 6, "serial": "SN1", "sku": "SKU9",
+            "production": "2025-07-09", "td": 3.5, "color_count": 2,
+            "colors_argb": [0xFF112233, 0x00000001]}
 
-def test_the_first_read_alone_would_have_cut_the_message_short():
-    image = _dump("openspool_generic_pla_magenta.bin")
-    assert decode_ndef(image[:128]) is None
-    assert decode_ndef(image[:161]) is not None
+    def test_a_short_payload_reads_its_one_temperature_and_defaults(self):
+        p = self._payload(x02=b"PLA", x90=bytes([40]))[:0x91]
+        rec = _record(0x02, b"application/opentag3d", bytes(p))
+        assert decode_opentag3d(ndef_records(_ndef_image(rec))) == {
+            "manufacturer": "", "type": "PLA", "detailed": "", "color_argb": 0,
+            "diameter_mm": 1.75, "density": None, "weight_g": None,
+            "hotend_min_c": 200, "hotend_max_c": 200, "bed_temp_c": None,
+            "drying_temp_c": None, "drying_time_h": None, "serial": "", "sku": "",
+            "production": "", "td": None}
 
+    def test_a_date_missing_its_day_is_blank(self):
+        p = self._payload(x84=struct.pack(">H", 2025) + b"\x07\x00")
+        rec = _record(0x02, b"application/opentag3d", bytes(p))
+        assert decode_opentag3d(ndef_records(_ndef_image(rec)))["production"] == ""
 
-def test_a_short_tag_reads_no_further_than_before():
-    link = RfidSimLink(_ntag(_dump("tigertag_elegoo_pla_grey.bin")))
-    read_tag(link)
-    # The 128-byte read and the AFC block probe, as for any NTAG.
-    assert [e for e in link.trace if e.startswith("READ")] == [
-        f"READ {p}" for p in range(0, 32, 4)] + ["READ 32", "READ 36"]
-
-
-@pytest.mark.parametrize("tlvs, needed", [
-    (b"\x03\x10", 16 + 2 + 0x10),                      # short length
-    (b"\x00\x00\x03\x05", 16 + 4 + 5),                 # NULL TLVs skipped
-    (b"\x01\x03\xa0\x0c\x34\x03\x08", 16 + 5 + 2 + 8),  # lock TLV stepped over
-    (b"\x03\xff\x01\x00", 16 + 4 + 0x100),             # three-byte length
-    (b"\x03\xff\x7f\xff", NTAG_MAX_BYTES),             # capped at NTAG216
-    (b"\xfe", None),                                   # terminator first
-    (b"\x7b\x00\x65\x00", None),                       # not NDEF (Anycubic)
-])
-def test_ndef_bytes_needed(tlvs, needed):
-    assert ndef_bytes_needed(bytes(16) + tlvs + bytes(16)) == needed
-
-
-# Existing formats keep their tags
-
-def test_an_afc_written_tag_still_reads_as_before():
-    image = bytes(16) + encode_tag_payload(
-        weight_g=750, ftype="PETG", manufacturer="Anycubic",
-        color_argb=0xFF00FF00)
-    tag = RfidSimTag(bytes.fromhex("04112233445566"), image, ntag=True, pages=135)
-    fil = read_tag(RfidSimLink(tag))["filament"]
-    assert (fil["manufacturer"], fil["type"], fil["weight_g"]) == (
-        "Anycubic", "PETG", 750)
-
-
-def test_a_blank_classic_tag_decodes_as_nothing():
-    fil = read_tag(RfidSimLink(RfidSimTag(bytes.fromhex("01020304"))))["filament"]
-    assert fil is None
-
-
-# The decoders on their own
-
-def test_openspool_u1_extended_fields():
-    fil = decode_ndef(_openspool(
-        brand="Elegoo", type="petg", subtype="Rapid", color_hex="#AFAFAF",
-        alpha="80", additional_color_hexes=["EEFFEE", "nope", "FF00FF"],
-        min_temp="230", max_temp="260", bed_min_temp=0, bed_max_temp=80,
-        weight=750, diameter="2.85"))
-    assert fil == {
-        "manufacturer": "Elegoo", "type": "PETG", "detailed": "Rapid",
-        "color_argb": 0x80AFAFAF, "diameter_mm": 2.85, "weight_g": 750,
-        "hotend_min_c": 230, "hotend_max_c": 260, "bed_temp_c": 80,
-        "color_count": 3, "colors_argb": [0x80AFAFAF, 0xFFEEFFEE, 0xFFFF00FF],
-    }
+    def test_other_records_are_skipped(self):
+        good = bytes(self._payload(x02=b"ASA"))
+        records = ndef_records(_ndef_image(
+            _record(0x01, b"application/opentag3d", good, last=False),
+            _record(0x02, b"application/json", good, last=False),
+            _record(0x02, b"application/opentag3d", b"\x07", last=False),
+            _record(0x02, b"application/opentag3d", good)))
+        assert decode_opentag3d(records)["type"] == "ASA"
 
 
-def test_openspool_needs_its_protocol_field():
-    records = ndef_records(_ndef_image(_record(
-        0x02, b"application/json", b'{"protocol": "other", "type": "PLA"}')))
-    assert decode_openspool(records) is None
+class TestDecodeQidi:
+    def test_qidi_needs_known_codes_and_a_clean_sector(self):
+        image = bytearray(1024)
+        image[64:67] = bytes([0x29, 0x12, 0x01])
+        assert decode_qidi(bytes(image))["type"] == "PETG"
+        image[70] = 1                                       # trailing data: not QIDI
+        assert decode_qidi(bytes(image)) is None
+        image[70] = 0
+        image[64] = 0x7F                                    # unknown material
+        assert decode_qidi(bytes(image)) is None
+
+    def test_a_known_tag_decodes(self):
+        image = bytearray(112)
+        image[64:67] = bytes([0x02, 0x01, 0x01])
+        assert decode_qidi(bytes(image)) == {
+            "manufacturer": "QIDI", "type": "PLA", "detailed": "Matte",
+            "color_argb": 0xFFFAFAFA, "diameter_mm": 1.75}
+
+    def test_too_short_is_none(self):
+        image = bytearray(111)
+        image[64:67] = bytes([0x02, 0x01, 0x01])
+        assert decode_qidi(bytes(image)) is None
+
+    def test_each_code_must_be_set(self):
+        for blank in (0, 1, 2):
+            codes = [0x02, 0x01, 0x01]
+            codes[blank] = 0
+            image = bytearray(112)
+            image[64:67] = bytes(codes)
+            assert decode_qidi(bytes(image)) is None
+
+    def test_an_unknown_color_is_none(self):
+        image = bytearray(112)
+        image[64:67] = bytes([0x02, 0xFE, 0x01])
+        assert decode_qidi(bytes(image)) is None
 
 
-def test_spoolease_url_with_rgba_colours():
-    url = b"tag.spoolease.io/S1?M=PLA-S&MS=Matte&B=Acme&CC=FF000080;00FF00&NN=190&NX=220&WL=500"
-    fil = decode_spoolease(ndef_records(_ndef_image(_record(0x01, b"U", b"\x04" + url))))
-    assert fil["type"] == "PLA"                        # PLA-S is PLA
-    assert fil["colors_argb"] == [0x80FF0000, 0xFF00FF00]
-    assert (fil["hotend_min_c"], fil["hotend_max_c"], fil["weight_g"]) == (190, 220, 500)
+class TestDecodeTigertag:
+    def test_tigertag_unknown_ids_still_decode(self):
+        u = bytearray(48)
+        struct.pack_into(">I", u, 0, 0x5BF59264)
+        struct.pack_into(">H", u, 8, 9999)                 # material not in table
+        struct.pack_into(">H", u, 14, 9999)                # brand not in table
+        u[20:24] = bytes([0, 1, 0, 35])                    # 1 kg
+        fil = decode_tigertag(bytes(16) + bytes(u))
+        assert (fil["manufacturer"], fil["type"], fil["weight_g"]) == (
+            "Unknown(9999)", "Unknown(9999)", 256000)
+
+    def test_tigertag_needs_its_id(self):
+        assert decode_tigertag(bytes(16) + bytes(48)) is None
+
+    @staticmethod
+    def _user(**fields: int) -> bytearray:
+        """:return bytearray: TigerTag user memory (from page 4), 48 bytes"""
+        u = bytearray(48)
+        struct.pack_into(">I", u, 0, 0xBC0FCB97)
+        for off, value in fields.items():
+            u[int(off[1:])] = value
+        return u
+
+    def test_every_field(self):
+        u = self._user()
+        struct.pack_into(">H", u, 8, 3368)                 # PC / PC-ABS
+        u[10], u[11] = 64, 99                              # Glitter, unknown aspect
+        u[13] = 221                                        # 2.85 mm
+        struct.pack_into(">H", u, 14, 1068)                # SainSmart
+        u[16:20] = bytes([0x11, 0x22, 0x33, 0x80])         # R G B A
+        u[20:24] = bytes([0, 0, 2, 2])                     # 2 kg
+        struct.pack_into(">H", u, 24, 250)
+        struct.pack_into(">H", u, 26, 270)
+        u[28], u[29], u[30], u[31] = 70, 6, 0, 90          # bed from its max
+        struct.pack_into(">I", u, 32, 86400)               # 2000-01-02
+        struct.pack_into(">H", u, 44, 42)                  # td 4.2
+        assert decode_tigertag(bytes(16) + bytes(u)) == {
+            "manufacturer": "SainSmart", "type": "PC", "detailed": "PC-ABS Glitter",
+            "color_argb": 0x80112233, "weight_g": 2000, "diameter_mm": 2.85,
+            "density": 1.19, "hotend_min_c": 250, "hotend_max_c": 270,
+            "drying_temp_c": 70, "drying_time_h": 6, "bed_temp_c": 90,
+            "production": "2000-01-02", "td": 4.2}
+
+    def test_unset_fields_are_none(self):
+        u = self._user()
+        struct.pack_into(">H", u, 8, 425)                  # ABS-CF, name same as type
+        u[30] = 80
+        fil = decode_tigertag(bytes(16) + bytes(u[:36]))
+        assert fil == {
+            "manufacturer": "Unknown(0)", "type": "ABS-CF", "detailed": "",
+            "color_argb": 0, "weight_g": None, "diameter_mm": 1.75, "density": 1.04,
+            "hotend_min_c": None, "hotend_max_c": None, "drying_temp_c": None,
+            "drying_time_h": None, "bed_temp_c": 80, "production": "", "td": None}
+
+    def test_an_unknown_unit_counts_grams(self):
+        u = self._user()
+        u[20:24] = bytes([0, 1, 0, 77])
+        assert decode_tigertag(bytes(16) + bytes(u))["weight_g"] == 256
+
+    def test_too_short_is_none(self):
+        u = self._user()
+        assert decode_tigertag(bytes(16) + bytes(u[:35])) is None
+
+    def test_a_date_the_clock_cannot_hold_is_blank(self, monkeypatch):
+        class _Clock:
+            @staticmethod
+            def fromtimestamp(stamp: float, tz: object = None) -> None:
+                raise OverflowError("year out of range")
+
+        monkeypatch.setattr(readers_mod, "datetime", _Clock)
+        u = self._user()
+        struct.pack_into(">I", u, 32, 86400)
+        assert decode_tigertag(bytes(16) + bytes(u))["production"] == ""
 
 
-def test_spoolease_ignores_other_urls():
-    rec = _record(0x01, b"U", b"\x04example.com/S1?M=PLA")
-    assert decode_spoolease(ndef_records(_ndef_image(rec))) is None
+class TestU16be:
+    def test_big_endian(self):
+        assert readers_mod._u16be(b"\x00\x12\x34", 1) == 0x1234
 
 
-def test_opentag3d_v1_is_not_read_with_the_v2_map():
-    payload = struct.pack(">H", 1000) + b"PLA"
-    rec = _record(0x02, b"application/opentag3d", payload)
-    assert decode_opentag3d(ndef_records(_ndef_image(rec))) is None
+class TestNdefTlv:
+    def test_finds_the_message_after_null_and_lock_tlvs(self):
+        image = bytes(16) + b"\x00\x01\x03\xa0\x0c\x34\x03\x05" + bytes(8)
+        assert readers_mod._ndef_tlv(image) == (24, 5)
+
+    def test_a_three_byte_length(self):
+        assert readers_mod._ndef_tlv(bytes(16) + b"\x03\xff\x01\x00") == (20, 0x100)
+
+    def test_a_truncated_three_byte_length_is_none(self):
+        assert readers_mod._ndef_tlv(bytes(16) + b"\x03\xff\x01") is None
+
+    def test_a_terminator_is_none(self):
+        assert readers_mod._ndef_tlv(bytes(16) + b"\xfe\x03\x05") is None
+
+    def test_a_tlv_without_its_length_is_none(self):
+        assert readers_mod._ndef_tlv(bytes(16) + b"\x00\x03") is None
+
+    def test_running_off_the_end_is_none(self):
+        assert readers_mod._ndef_tlv(bytes(16) + b"\x01\x08\x00") is None
+        assert readers_mod._ndef_tlv(bytes(16)) is None
 
 
-def test_ndef_finds_a_format_in_any_record():
-    other = _record(0x01, b"U", b"\x04example.com", last=False)
-    spool = _record(0x02, b"application/json",
-                    b'{"protocol": "openspool", "type": "abs", "color_hex": "112233"}')
-    fil = decode_ndef(_ndef_image(other, spool))
-    assert (fil["type"], fil["color_argb"]) == ("ABS", 0xFF112233)
+class TestNdefRecords:
+    def test_reads_each_record_to_the_message_end(self):
+        image = _ndef_image(_record(0x01, b"U", b"\x04a", last=False),
+                            _record(0x02, b"x/y", b"{}"),
+                            _record(0x01, b"T", b"never"))
+        assert ndef_records(image) == [(0x01, "U", b"\x04a"), (0x02, "x/y", b"{}")]
+
+    def test_a_long_record_and_an_id(self):
+        payload = bytes(range(256)) + b"!"
+        rec = bytes([0x02 | 0x40 | 0x08, 1]) + struct.pack(">I", len(payload)) + b"\x03" \
+            + b"T" + b"abc" + payload
+        assert ndef_records(_ndef_image(rec)) == [(0x02, "T", payload)]
+
+    def test_records_without_a_message_end_run_to_the_last_one(self):
+        image = _ndef_image(_record(0x01, b"U", b"a", last=False),
+                            _record(0x01, b"U", b"b", last=False))
+        assert ndef_records(image) == [(0x01, "U", b"a"), (0x01, "U", b"b")]
+
+    def test_a_truncated_long_header_ends_the_list(self):
+        image = _ndef_image(_record(0x01, b"U", b"a", last=False), b"\x02\x01\x00\x00")
+        assert ndef_records(image) == [(0x01, "U", b"a")]
+
+    def test_a_truncated_payload_ends_the_list(self):
+        assert ndef_records(_ndef_image(b"\xd1\x01\x09U\x04ab")) == []
+
+    def test_a_message_too_short_for_a_record_is_empty(self):
+        assert ndef_records(_ndef_image(b"\xd1\x01")) == []
+
+    def test_no_message_is_empty(self):
+        assert ndef_records(bytes(32)) == []
 
 
-def test_qidi_needs_known_codes_and_a_clean_sector():
-    image = bytearray(1024)
-    image[64:67] = bytes([0x29, 0x12, 0x01])
-    assert decode_qidi(bytes(image))["type"] == "PETG"
-    image[70] = 1                                       # trailing data: not QIDI
-    assert decode_qidi(bytes(image)) is None
-    image[70] = 0
-    image[64] = 0x7F                                    # unknown material
-    assert decode_qidi(bytes(image)) is None
+class TestIntOr:
+    def test_numbers_and_numeric_strings(self):
+        assert readers_mod._int_or("230") == 230
+        assert readers_mod._int_or("2.9") == 2
+        assert readers_mod._int_or(7.5) == 7
+
+    def test_anything_else_is_the_default(self):
+        assert readers_mod._int_or(None) is None
+        assert readers_mod._int_or("hot", 0) == 0
+        assert readers_mod._int_or([1], 5) == 5
 
 
-def test_tigertag_unknown_ids_still_decode():
-    u = bytearray(48)
-    struct.pack_into(">I", u, 0, 0x5BF59264)
-    struct.pack_into(">H", u, 8, 9999)                 # material not in table
-    struct.pack_into(">H", u, 14, 9999)                # brand not in table
-    u[20:24] = bytes([0, 1, 0, 35])                    # 1 kg
-    fil = decode_tigertag(bytes(16) + bytes(u))
-    assert (fil["manufacturer"], fil["type"], fil["weight_g"]) == (
-        "Unknown(9999)", "Unknown(9999)", 256000)
+class TestHexRgb:
+    def test_six_hex_digits_with_or_without_a_hash(self):
+        assert readers_mod._hex_rgb("#A1b2C3") == 0xA1B2C3
+        assert readers_mod._hex_rgb(" 00ff00 ") == 0x00FF00
+
+    def test_the_wrong_length_is_none(self):
+        assert readers_mod._hex_rgb("FFF") is None
+        assert readers_mod._hex_rgb("FF00FF80") is None
+        assert readers_mod._hex_rgb(None) is None
+
+    def test_non_hex_is_none(self):
+        assert readers_mod._hex_rgb("GG0000") is None
 
 
-def test_tigertag_needs_its_id():
-    assert decode_tigertag(bytes(16) + bytes(48)) is None
+class TestNtagNdef:
+    #: An OpenSpool record that runs past the first 128-byte read.
+    LONG = dict(type="abs", color_hex="112233", brand="B" * 150)
+
+    def test_reads_on_to_the_end_of_the_message(self):
+        image = _openspool(**self.LONG)
+        need = ndef_bytes_needed(image)
+        mc = _FakeNtag(image[128:need])
+        fil, data = readers_mod._ntag_ndef(mc, image[:128])
+        assert (fil["type"], fil["color_argb"]) == ("ABS", 0xFF112233)
+        assert data == image[:need]
+        assert mc.calls == [(need - 128, 32)]
+
+    def test_a_message_already_read_reads_nothing_more(self):
+        image = _openspool(type="abs")
+        mc = _FakeNtag(None)
+        fil, data = readers_mod._ntag_ndef(mc, image)
+        assert fil["type"] == "ABS"
+        assert data == image
+        assert mc.calls == []
+
+    def test_a_failed_read_on_is_none_with_what_was_read(self):
+        image = _openspool(**self.LONG)
+        mc = _FakeNtag(None)
+        assert readers_mod._ntag_ndef(mc, image[:128]) == (None, image[:128])
+        assert len(mc.calls) == 1
+
+    def test_no_message_decodes_nothing(self):
+        mc = _FakeNtag(None)
+        assert readers_mod._ntag_ndef(mc, bytes(64)) == (None, bytes(64))
+        assert mc.calls == []
 
 
-def test_td_reaches_slot_info():
-    info = map_tag_to_slot_info({"uid": "01", "filament": {"type": "PLA", "td": 4.2}})
-    assert info["td"] == 4.2
+class TestMapTagToSlotInfo:
+    """map_tag_to_slot_info (extras/AFC_RFID.py) on a decoded tag."""
+
+    def test_td_reaches_slot_info(self):
+        info = map_tag_to_slot_info({"uid": "01", "filament": {"type": "PLA", "td": 4.2}})
+        assert info["td"] == 4.2

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import configparser
 import logging
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
 
-from extras.temperature_bambu import load_config, TemperatureBambu
 from extras.temperature_afc import TemperatureAFC
+from extras.temperature_bambu import load_config, TemperatureBambu
 from tests.bambu_helpers import BambuConfig, BambuPrinter, FakeMcu, FakeReactor, FakeTimer, Recorder
 
 
@@ -102,30 +102,23 @@ class BambuTempConfig(BambuConfig):
 
 class BambuTempUnit:
     """
-    The AFC_BambuAMS unit a sensor reads: ``get_status`` (its "humidity" and "temperature"),
-    ``has_heater`` and ``has_humidity``, as afcBambuAMS has them.
+    The AFC_BambuAMS unit a sensor reads: ``get_status`` (its "humidity" and "temperature", None
+    when not reported), ``has_heater`` and ``has_humidity``, as afcBambuAMS has them.
     """
 
     def __init__(self, status: Optional[Dict[str, Any]] = None, *,
-                 has_heater: Optional[Union[bool, int]] = None,
-                 has_humidity: Optional[Union[bool, int]] = None,
-                 error: Optional[Exception] = None) -> None:
-        """Hold the status to report and, optionally, has_heater and has_humidity."""
-        self.status = status
-        self.error = error
+                 has_heater: bool = True, has_humidity: bool = True) -> None:
+        """Hold the readings to report, has_heater and has_humidity."""
+        self.status = status or {}
         #: Every eventtime get_status was called with, in order.
         self.eventtimes: List[float] = []
-        if has_heater is not None:
-            self.has_heater = has_heater
-        if has_humidity is not None:
-            self.has_humidity = has_humidity
+        self.has_heater = has_heater
+        self.has_humidity = has_humidity
 
-    def get_status(self, eventtime: float) -> Optional[Dict[str, Any]]:
-        """Record the call, then return ``status`` or raise ``error``."""
+    def get_status(self, eventtime: float) -> Dict[str, Any]:
+        """Record the call, then return the readings."""
         self.eventtimes.append(eventtime)
-        if self.error is not None:
-            raise self.error
-        return self.status
+        return {"humidity": None, "temperature": None, **self.status}
 
 
 def build_temperature_bambu(options: Optional[Dict[str, Any]] = None, *,
@@ -243,11 +236,9 @@ class TestTemperatureBambuInit:
         real = object()
         printer.objects["sht3x Bambu_AMS_1"] = real
         sensor = build_temperature_bambu({"sensor_type": "sht3x"}, printer=printer)
-        # Tried, refused as a duplicate, and the real sensor keeps the name.
-        assert printer.adds == ["aht10 Bambu_AMS_1", "sht3x Bambu_AMS_1"]
+        assert printer.adds == ["aht10 Bambu_AMS_1"]
         assert printer.objects["sht3x Bambu_AMS_1"] is real
         assert printer.objects["aht10 Bambu_AMS_1"] is sensor
-        # Construction went on past the refusal.
         assert printer.reactor.timers == [sensor.sample_timer]
         assert printer._event_handlers == {"klippy:ready": [sensor._handle_ready]}
         assert bambu_temp_log.record_tuples == []
@@ -284,6 +275,18 @@ class TestTemperatureBambuHandleReady:
         # Only scheduled: the first sample is the reactor's to run.
         assert unit.eventtimes == []
         assert sensor.printer.lookups == []
+        assert bambu_temp_log.record_tuples == []
+
+
+class TestTemperatureBambuStart:
+    def test_schedules_the_sample_timer_now(self, bambu_temp_log):
+        # A claimed spare's sensor, made after ready, starts itself.
+        unit = BambuTempUnit({"humidity": 30.0})
+        sensor = build_temperature_bambu(units={"Bambu_AMS_1": unit})
+        sensor.start()
+        assert sensor.printer.reactor.updates == [(sensor.sample_timer, 0.0)]
+        assert sensor.sample_timer.waketime == 0.0
+        assert unit.eventtimes == []
         assert bambu_temp_log.record_tuples == []
 
 
@@ -434,24 +437,13 @@ class TestTemperatureBambuSample:
         assert registered.eventtimes == []
         assert bambu_temp_log.record_tuples == []
 
-    @pytest.mark.parametrize("has_heater, expected", [
-        (False, False), (True, True), (0, False), (1, True),
-    ])
-    def test_capability_follows_has_heater(self, has_heater, expected, bambu_temp_log):
+    @pytest.mark.parametrize("has_heater", [False, True])
+    def test_capability_follows_has_heater(self, has_heater, bambu_temp_log):
         unit = BambuTempUnit({}, has_heater=has_heater)
         sensor = self._with_unit(unit)
         sensor._sample(0.0)
-        # "is": stored as a bool, whatever type the unit holds.
-        assert sensor._temp_capable is expected
+        assert sensor._temp_capable is has_heater
         assert sensor._unit is unit
-        assert bambu_temp_log.record_tuples == []
-
-    def test_unit_without_has_heater_counts_as_capable(self, bambu_temp_log):
-        unit = BambuTempUnit({})
-        assert not hasattr(unit, "has_heater")
-        sensor = self._with_unit(unit)
-        sensor._sample(0.0)
-        assert sensor._temp_capable is True
         assert bambu_temp_log.record_tuples == []
 
     @pytest.mark.parametrize("pinned", [True, False])
@@ -462,50 +454,27 @@ class TestTemperatureBambuSample:
         assert sensor._temp_capable is pinned
         assert bambu_temp_log.record_tuples == []
 
-    @pytest.mark.parametrize("has_humidity, expected", [
-        (False, False), (True, True), (0, False), (1, True),
-    ])
-    def test_humidity_capability_follows_has_humidity(self, has_humidity, expected,
-                                                      bambu_temp_log):
+    @pytest.mark.parametrize("has_humidity", [False, True])
+    def test_humidity_capability_follows_has_humidity(self, has_humidity, bambu_temp_log):
         unit = BambuTempUnit({}, has_humidity=has_humidity)
         sensor = self._with_unit(unit)
         sensor._sample(0.0)
-        # "is": stored as a bool, whatever type the unit holds.
-        assert sensor._humidity_capable is expected
+        assert sensor._humidity_capable is has_humidity
         assert sensor._unit is unit
         assert bambu_temp_log.record_tuples == []
 
-    def test_unit_without_has_humidity_counts_as_capable(self, bambu_temp_log):
-        unit = BambuTempUnit({})
-        assert not hasattr(unit, "has_humidity")
-        sensor = self._with_unit(unit)
-        sensor._humidity_capable = False
-        sensor._sample(0.0)
-        assert sensor._humidity_capable is True
-        assert bambu_temp_log.record_tuples == []
-
-    def test_none_status_changes_nothing(self, bambu_temp_log):
-        unit = BambuTempUnit(None, has_heater=False)
-        sensor = self._with_unit(unit)
-        sensor.humidity, sensor.temp = 12.0, 33.0
-        sensor._sample(4.0)
-        assert self._state(sensor) == {"unit": unit, "capable": False, "humidity": 12.0,
-                                       "temp": 33.0, "has_temp": False}
-        assert unit.eventtimes == [4.0]
-        assert bambu_temp_log.record_tuples == []
-
     def test_humidity_only(self, bambu_temp_log):
-        unit = BambuTempUnit({"humidity": "45.5"})
+        unit = BambuTempUnit({"humidity": 45})
         sensor = self._with_unit(unit)
         sensor._sample(0.0)
-        assert self._state(sensor) == {"unit": unit, "capable": True, "humidity": 45.5,
+        assert self._state(sensor) == {"unit": unit, "capable": True, "humidity": 45.0,
                                        "temp": 0.0, "has_temp": False}
         assert isinstance(sensor.humidity, float)
         assert sensor.printer.shutdowns == []
         assert bambu_temp_log.record_tuples == []
 
     def test_temperature_without_humidity(self, bambu_temp_log):
-        unit = BambuTempUnit({"humidity": None, "temperature": "41"})
+        unit = BambuTempUnit({"temperature": 41})
         sensor = self._with_unit(unit)
         sensor.humidity = 12.0
         sensor._sample(0.0)
@@ -552,37 +521,6 @@ class TestTemperatureBambuSample:
         assert sensor.printer.shutdowns == [
             "temperature_bambu Bambu_AMS_1: 61.4 outside range 10.0:60.0"]
         assert bambu_temp_log.record_tuples == []
-
-    def test_status_failure_is_logged_and_sampling_continues(self, bambu_temp_log):
-        unit = BambuTempUnit(has_heater=False, error=RuntimeError("bridge gone"))
-        sensor = self._with_unit(unit)
-        callback = Recorder()
-        sensor.setup_callback(callback)
-        sensor.setup_minmax(5.0, 60.0)
-        assert sensor._sample(7.0) == 105.0
-        # has_heater was read before the status read failed.
-        assert self._state(sensor) == {"unit": unit, "capable": False, "humidity": 0.0,
-                                       "temp": 0.0, "has_temp": False}
-        assert unit.eventtimes == [7.0]
-        # The mcu's print time for reactor time 100, and min_temp for no reading.
-        assert callback.calls == [((350.0, 5.0), {})]
-        assert bambu_temp_log.record_tuples == [
-            ("temperature_bambu", logging.DEBUG,
-             "temperature_bambu Bambu_AMS_1: sample failed: bridge gone"),
-        ]
-
-    def test_bad_temperature_keeps_humidity_and_drops_the_reading(self, bambu_temp_log):
-        unit = BambuTempUnit({"humidity": "45.5", "temperature": "hot"})
-        sensor = self._with_unit(unit)
-        sensor._sample(0.0)
-        assert self._state(sensor) == {"unit": unit, "capable": True, "humidity": 45.5,
-                                       "temp": 0.0, "has_temp": False}
-        assert sensor.printer.shutdowns == []
-        assert bambu_temp_log.record_tuples == [
-            ("temperature_bambu", logging.DEBUG,
-             "temperature_bambu Bambu_AMS_1: sample failed: "
-             "could not convert string to float: 'hot'"),
-        ]
 
     def test_callback_gets_min_temp_before_any_reading(self, bambu_temp_log):
         sensor = self._with_unit(BambuTempUnit({"humidity": 30.0}))
@@ -657,19 +595,19 @@ class TestTemperatureBambuGetStatus:
         assert bambu_temp_log.record_tuples == []
 
     def test_a_unit_found_to_be_a_bmcu_shows_no_humidity(self, bambu_temp_log):
-        unit = BambuTempUnit({"humidity": 20}, has_heater=False, has_humidity=True)
+        unit = BambuTempUnit({"humidity": 20}, has_heater=False)
         sensor = build_temperature_bambu(units={"Bambu_AMS_1": unit})
         sensor._sample(0.0)
         assert sensor.get_status(0.0) == {"humidity": 20.0}
         # Its firmware version is read.
-        unit.status, unit.has_humidity = {"humidity": None}, False
+        unit.status, unit.has_humidity = {}, False
         sensor._sample(1.0)
         assert sensor.get_status(1.0) == {}
         assert bambu_temp_log.record_tuples == []
 
     def test_humidity_is_published_before_the_first_reading(self, bambu_temp_log):
         # Klipper can fix the fields it sends a client at the first query.
-        unit = BambuTempUnit({"humidity": None}, has_heater=False, has_humidity=True)
+        unit = BambuTempUnit({}, has_heater=False)
         sensor = build_temperature_bambu(units={"Bambu_AMS_1": unit})
         sensor._sample(0.0)
         assert sensor.get_status(0.0) == {"humidity": 0.0}

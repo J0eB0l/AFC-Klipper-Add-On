@@ -9,8 +9,10 @@ import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import pytest
+from types import SimpleNamespace
 
-from extras import AFC_RFID as afc_rfid_mod, AFC_Vivid_rfid as vivid_mod
+from extras import AFC_Vivid_rfid as vivid_mod
+from extras import AFC_RFID as afc_rfid_mod
 import extras
 from extras.AFC_Vivid_rfid import (
     _VividSpiRegLink,
@@ -20,9 +22,11 @@ from extras.AFC_Vivid_rfid import (
     load_config_prefix,
 )
 from extras.AFC_lane import AssistActive, SpeedMode
+from extras.AFC_vivid import AFC_vivid
 from extras.AFC_rfid_keys import AFC_rfid_keys
 from extras.AFC_rfid_readers import Mfrc522
-from tests.bambu_helpers import BambuConfig, BambuLogger, BambuPrinter, FakeGcmd, LogLine, Recorder
+from tests.bambu_helpers import (BambuConfig, BambuLogger, BambuPrinter, fault_lines, FakeGcmd,
+                                 LogLine, Recorder)
 
 
 #: The wall-clock time AFC_RFID stamps on every tag-read record here.
@@ -48,7 +52,7 @@ VIVID_BTT_SLOT3_SUMMARY = ("ViViD RFID tag on slot 3:\n"
                            "  Material: PET\n"
                            "  Color: #c0ffee\n"
                            "  Diameter: 1.75mm\n"
-                           "  Nozzle temp: 220\u00b0C (200\u2013240)\n"
+                           "  Nozzle temp: 220\u00b0C (200-240)\n"
                            "  Bed temp: 60\u00b0C\n"
                            "  Tag UID: d13fdb0e")
 
@@ -187,14 +191,17 @@ class VividTagField:
 
 class VividAntenna:
     """
-    ``MifareClassic`` as the stage poll uses it: built on the real Mfrc522,
+    ``MifareClassic`` as the staging uses it: built on the real Mfrc522,
     ``activate`` answers the UID of the tag on the coil, passing over one
-    the excluder halts, or raises ``raises``.
+    the excluder halts, or raises ``raises``. A tag set as ``behind`` answers
+    only once the first one is halted. ``list_tags`` names them all. Every
+    call is recorded in ``activations``.
     """
 
     def __init__(self, uid: Optional[bytes] = None) -> None:
         """:param uid: the UID of the tag on the coil; None for a clear coil"""
         self.uid = uid
+        self.behind: Optional[bytes] = None
         self.raises: Optional[Exception] = None
         self.activations: List[Tuple[Any, Optional[Callable[[str], bool]]]] = []
         self._mfrc: Optional[Mfrc522] = None
@@ -217,12 +224,20 @@ class VividAntenna:
         self.activations.append((link, is_excluded))
         if self.raises is not None:
             raise self.raises
-        if self.uid is None:
-            return None, None
-        if (is_excluded is not None
-            and is_excluded(self.uid.hex())):
-            return None, None
-        return self.uid, 0x08
+        for uid in (self.uid, self.behind):
+            if uid is None:
+                continue
+            if (is_excluded is None
+                or not is_excluded(uid.hex())):
+                return uid, 0x08
+        return None, None
+
+    def list_tags(self) -> List[str]:
+        """:return List[str]: the UIDs, hex, of the tags on the coil"""
+        self.activations.append((self._mfrc.l, None))
+        if self.raises is not None:
+            raise self.raises
+        return [uid.hex() for uid in (self.uid, self.behind) if uid is not None]
 
 
 class VividUnit:
@@ -298,6 +313,9 @@ class VividLane:
         self.spool_vendor = ""
         self.multi_color: Optional[List[str]] = None
         self.spool_id: Optional[int] = None
+        self.send_lane_data = Recorder()
+        #: AFC is loading a freshly inserted spool.
+        self.prep_active = True
 
     @property
     def raw_load_state(self) -> bool:
@@ -331,6 +349,28 @@ class VividLane:
         return True, abs(distance), None
 
 
+class VividFlappingLane(VividLane):
+    """
+    A VividLane whose load switch gives scripted readings, one per look, then
+    its last one, as a switch that flips between two reads of it would.
+    """
+
+    def __init__(self, name: str, readings: Sequence[bool]) -> None:
+        """
+        :param name: the lane's name
+        :param readings: what the load switch reads at each look
+        """
+        super().__init__(name)
+        self.readings = list(readings)
+
+    @property
+    def raw_load_state(self) -> bool:
+        """:return bool: the next scripted reading"""
+        if len(self.readings) > 1:
+            return self.readings.pop(0)
+        return self.readings[0]
+
+
 class VividBareAfc:
     """An AFC object without a ``lanes`` table."""
 
@@ -361,7 +401,7 @@ class VividTriggerCmd:
 class VividTrsync:
     """An MCU trsync, with Klipper's host-request reason code."""
 
-    REASON_HOST_REQUEST = 3
+    REASON_HOST_REQUEST = 2
 
     def __init__(self, oid: int, cmd: VividTriggerCmd) -> None:
         """
@@ -462,17 +502,16 @@ def build_vivid(monkeypatch: pytest.MonkeyPatch, *,
     monkeypatch.setattr(vivid_mod, "MifareClassic", antenna)
     monkeypatch.setattr(afc_rfid_mod, "time", VividWallClock())
     printer = BambuPrinter()
+    printer.afc.spool.next_spool_id = None
     unit = AFC_Vivid_rfid(BambuConfig("AFC_Vivid_rfid", printer, options))
     printer.add_object("AFC_Vivid_rfid", unit)
     built: Dict[str, AFC_Vivid_rfid_reader] = {}
     for index, (name, slots) in enumerate(readers):
         section = f"AFC_Vivid_rfid {name}"
         built[name] = AFC_Vivid_rfid_reader(BambuConfig(
-            section, printer, {"cs_pin": f"PA{index}", "spi_bus": "spi1",
-                               "slots": slots}))
+            section, printer, {"cs_pin": f"PA{index}", "spi_bus": "spi1", "slots": slots}))
         printer.add_object(section, built[name])
-    for lane in lanes:
-        printer.afc.lanes[lane.name] = lane
+    printer.afc.lanes.update({lane.name: lane for lane in lanes})
     if ready:
         printer.send_event("klippy:ready")
         printer.afc.logger.messages.clear()
@@ -502,10 +541,9 @@ def vivid_probe(**changes: Any) -> Dict[str, Any]:
     :param changes: fields that differ from a fresh probe
     :return dict: the stage-read probe for lane0 on slot 0
     """
-    probe: Dict[str, Any] = {"slot": 0, "lane": "lane0", "uid": None, "count": 0,
-                             "done": False, "sib_lane": None, "sib_dist": 0.0,
-                             "baseline": None, "blocked_sib": None,
-                             "read_ok": False}
+    probe: Dict[str, Any] = {"slot": 0, "lane": "lane0", "stopped": False, "attempts": 0,
+                             "sib_lane": None, "sib_dist": 0.0, "baseline": [],
+                             "blocked_sib": None, "read_ok": False}
     probe.update(changes)
     return probe
 
@@ -570,15 +608,6 @@ class TestVividSpiRegLinkRegWrite:
         assert spi.sent == [[0x22, 0x3D]]
 
 
-class TestVividSpiRegLinkReaderPower:
-    def test_reader_power_is_noop(self):
-        spi = VividSpi()
-        link = _VividSpiRegLink(spi)
-        assert link.reader_power(True) is None
-        assert link.reader_power(False) is None
-        assert spi.sent == [] and spi.transfers == []
-
-
 class TestAFCVividrfidreaderInit:
     @staticmethod
     def _config(monkeypatch: pytest.MonkeyPatch,
@@ -638,7 +667,7 @@ class TestAFCVividrfidreaderInit:
         config, _bus = self._config(monkeypatch, "0, x")
         with pytest.raises(VIVID_CONFIG_ERROR) as exc:
             AFC_Vivid_rfid_reader(config)
-        assert str(exc.value) == "AFC_Vivid_rfid reader0: bad slot number 'x' in 'slots'"
+        assert str(exc.value) == "[AFC_Vivid_rfid reader0] slots: 'x' is not a slot number"
         assert config.get_printer().afc.logger.messages == []
 
 
@@ -672,21 +701,21 @@ class TestAFCVividrfidInit:
         assert unit.auto_tag_adjust_dist == 75.0
         assert unit._lane_slot == {}
         assert unit._slot_reader == {} and unit._slot_lane == {}
-        assert unit._last == {} and unit._slot_uid == {}
+        assert unit._slot_uid == {}
         assert unit._probe is None and unit._poll_timer is None
         assert rig.logger.messages == []
 
     def test_options_and_brand_keys_parsed(self, monkeypatch):
         rig = build_vivid(monkeypatch, ready=False, options={
-            "bambu_master_key": " 00ff ", "creality_key": "0102",
-            "creality_encryption_key": "a0b0", "auto_spoolman_create": True,
+            "bambu_master_key": f" {'00ff' * 8} ", "creality_key": "0102" * 8,
+            "creality_encryption_key": "a0b0" * 8, "auto_spoolman_create": True,
             "stage_read": False, "stage_poll_interval": 0.3,
             "stage_confirm_reads": 4, "stage_max_aborts": 5,
             "auto_tag_adjust": False, "auto_tag_adjust_dist": 40.0})
         unit = rig.unit
-        assert unit.bambu_master_key == b"\x00\xff"
-        assert unit.creality_key == b"\x01\x02"
-        assert unit.creality_encryption_key == b"\xa0\xb0"
+        assert unit.bambu_master_key == b"\x00\xff" * 8
+        assert unit.creality_key == b"\x01\x02" * 8
+        assert unit.creality_encryption_key == b"\xa0\xb0" * 8
         assert unit.auto_create is True
         assert unit.stage_read is False
         assert unit.stage_poll_interval == 0.3
@@ -696,21 +725,20 @@ class TestAFCVividrfidInit:
         assert unit.auto_tag_adjust_dist == 40.0
         assert rig.logger.messages == []
 
-    def test_bad_lane_slot_map_raises(self):
-        printer = BambuPrinter()
+    @pytest.mark.parametrize("option", ["bambu_master_key", "creality_key",
+                                        "creality_encryption_key"])
+    def test_a_bad_key_is_a_config_error_naming_the_option(self, monkeypatch, option):
         with pytest.raises(VIVID_CONFIG_ERROR) as exc:
-            AFC_Vivid_rfid(BambuConfig("AFC_Vivid_rfid", printer,
-                                       {"lane_slot_map": "lane0"}))
-        assert str(exc.value) == ("AFC_Vivid_rfid: 'lane_slot_map' entries must be "
-                                  "'lane:slot', got 'lane0'")
-        assert printer.afc.logger.messages == []
+            build_vivid(monkeypatch, ready=False, options={option: "0102"})
+        assert str(exc.value) == (
+            f"[AFC_Vivid_rfid] {option} must be 32 hex characters, but has 4")
 
-    def test_bad_slot_number_in_lane_slot_map_raises(self):
+    def test_a_bad_lane_slot_map_raises(self):
         printer = BambuPrinter()
         with pytest.raises(VIVID_CONFIG_ERROR) as exc:
-            AFC_Vivid_rfid(BambuConfig("AFC_Vivid_rfid", printer,
-                                       {"lane_slot_map": "lane0:x"}))
-        assert str(exc.value) == "AFC_Vivid_rfid: bad slot number in 'lane0:x'"
+            AFC_Vivid_rfid(BambuConfig("AFC_Vivid_rfid", printer, {"lane_slot_map": "lane0"}))
+        assert str(exc.value) == ("[AFC_Vivid_rfid] lane_slot_map: 'lane0' is not a lane and "
+                                  "its slot number, such as lane1:0")
         assert printer.afc.logger.messages == []
 
     def test_read_command_registered(self, monkeypatch):
@@ -724,25 +752,12 @@ class TestAFCVividrfidInit:
         assert rig.printer._event_handlers == {
             "klippy:ready": [rig.unit._on_ready],
             "afc_vivid:stage_read_begin": [rig.unit._stage_read_begin],
+            "afc_vivid:stage_feed_ended": [rig.unit._stage_feed_ended],
             "afc_vivid:stage_read_end": [rig.unit._stage_read_end]}
         assert rig.logger.messages == []
 
 
 class TestAFCVividrfidOnReady:
-    MAPPED_ONE_READER: LogLine = (
-        "info", "AFC_Vivid_rfid: 2 slot(s) mapped across 1 reader(s)")
-
-    @staticmethod
-    def _add_keys(rig: VividRig, values: Dict[str, Any]) -> None:
-        """
-        Register a real [AFC_rfid_keys] section.
-
-        :param rig: the rig whose printer gets it
-        :param values: its options
-        """
-        rig.printer.add_object("AFC_rfid_keys", AFC_rfid_keys(
-            BambuConfig("AFC_rfid_keys", rig.printer, values)))
-
     def test_on_ready_indexes_slots_to_readers(self, monkeypatch):
         rig = build_vivid(monkeypatch, ready=False,
                           options={"lane_slot_map": "lane0:0, lane3:3"},
@@ -766,7 +781,7 @@ class TestAFCVividrfidOnReady:
         assert target.serves("lane0") is True
         assert target.serves("lane3") is False
 
-    def test_no_reader_sections_warns_reads_disabled(self, monkeypatch):
+    def test_no_readers_warns_reads_disabled(self, monkeypatch):
         rig = build_vivid(monkeypatch, ready=False, readers=())
         rig.printer.send_event("klippy:ready")
         assert rig.unit._slot_reader == {}
@@ -774,47 +789,17 @@ class TestAFCVividrfidOnReady:
             ("warning", "AFC_Vivid_rfid: no [AFC_Vivid_rfid <name>] reader sections "
                         "found, RFID reads disabled")]
 
-    def test_only_reader_sections_are_indexed(self, monkeypatch):
-        rig = build_vivid(monkeypatch, ready=False, readers=(("reader0", "0, 1"),))
-        # A reader object outside a reader section, and a non-reader inside one.
-        spare = AFC_Vivid_rfid_reader(BambuConfig(
-            "AFC_Vivid_rfid spare", rig.printer, {"cs_pin": "PA9", "slots": "4"}))
-        rig.printer.add_object("spare_reader", spare)
-        rig.printer.add_object("AFC_Vivid_rfid notes", VividBareAfc())
+    def test_a_key_it_does_not_set_is_the_shared_one(self, monkeypatch):
+        rig = build_vivid(monkeypatch, ready=False, options={"creality_key": "11" * 16})
+        # The section may come after the reader's in the config.
+        rig.printer.add_object("AFC_rfid_keys", AFC_rfid_keys(BambuConfig(
+            "AFC_rfid_keys", rig.printer, {"bambu_master_key": "aa" * 16,
+                                           "creality_key": "bb" * 16})))
         rig.printer.send_event("klippy:ready")
-        r0 = rig.readers["reader0"]
-        assert rig.unit._slot_reader == {0: r0, 1: r0}
-        assert rig.logger.messages == [self.MAPPED_ONE_READER]
-
-    def test_shared_keys_fallback_fills_unset_key(self, monkeypatch):
-        rig = build_vivid(monkeypatch, ready=False)
-        self._add_keys(rig, {"bambu_master_key": "aabb"})
-        rig.printer.send_event("klippy:ready")
-        assert rig.unit.bambu_master_key == b"\xaa\xbb"
-        assert rig.unit.creality_key is None
-        assert rig.unit.creality_encryption_key is None
-        assert rig.logger.messages == [self.MAPPED_ONE_READER]
-
-    def test_shared_keys_do_not_override_own_key(self, monkeypatch):
-        rig = build_vivid(monkeypatch, ready=False,
-                          options={"bambu_master_key": "0011"})
-        self._add_keys(rig, {"bambu_master_key": "aa", "creality_key": "bb"})
-        rig.printer.send_event("klippy:ready")
-        assert rig.unit.bambu_master_key == b"\x00\x11"
-        assert rig.unit.creality_key == b"\xbb"
-        assert rig.logger.messages == [self.MAPPED_ONE_READER]
-
-    def test_resolves_keys_when_helper_present(self, monkeypatch):
-        rig = build_vivid(monkeypatch, ready=False,
-                          options={"bambu_master_key": "0011"})
-        resolve = Recorder(result=(b"\x01", b"\x02", b"\x03"))
-        monkeypatch.setattr(vivid_mod, "resolve_rfid_keys", resolve)
-        rig.printer.send_event("klippy:ready")
-        assert resolve.calls == [((rig.printer, b"\x00\x11", None, None), {})]
-        assert rig.unit.bambu_master_key == b"\x01"
-        assert rig.unit.creality_key == b"\x02"
-        assert rig.unit.creality_encryption_key == b"\x03"
-        assert rig.logger.messages == [self.MAPPED_ONE_READER]
+        assert (rig.unit.bambu_master_key, rig.unit.creality_key,
+                rig.unit.creality_encryption_key) == (b"\xaa" * 16, b"\x11" * 16, None)
+        assert rig.logger.messages == [
+            ("info", "AFC_Vivid_rfid: 2 slot(s) mapped across 1 reader(s)")]
 
     def test_duplicate_slot_warns_and_keeps_first(self, monkeypatch):
         rig = build_vivid(monkeypatch, ready=False,
@@ -937,7 +922,7 @@ class TestAFCVividrfidExcluderWith:
     def test_returns_base_when_no_extra(self, monkeypatch):
         rig = vivid_pair_rig(monkeypatch)
         rig.unit._slot_uid[1] = "AABB"
-        ex = rig.unit._excluder_with(0, None)
+        ex = rig.unit._excluder_with(0)
         assert ex is not None
         assert ex("aabb") is True
         assert ex("beef") is False
@@ -945,13 +930,12 @@ class TestAFCVividrfidExcluderWith:
 
     def test_returns_none_base_when_no_extra_and_no_sibling(self, monkeypatch):
         rig = build_vivid(monkeypatch, readers=(("reader0", "5"),))
-        assert rig.unit._excluder_with(5, None) is None
-        assert rig.unit._excluder_with(5, "") is None
+        assert rig.unit._excluder_with(5) is None
         assert rig.logger.messages == []
 
     def test_extra_only_when_base_none(self, monkeypatch):
         rig = build_vivid(monkeypatch, readers=(("reader0", "5"),))
-        ex = rig.unit._excluder_with(5, "CAFE")
+        ex = rig.unit._excluder_with(5, ["cafe"])
         assert ex is not None
         assert ex("cafe") is True
         assert ex("CAFE") is True
@@ -962,40 +946,37 @@ class TestAFCVividrfidExcluderWith:
     def test_extra_and_base_both_halt(self, monkeypatch):
         rig = vivid_pair_rig(monkeypatch)
         rig.unit._slot_uid[1] = "AABB"
-        ex = rig.unit._excluder_with(0, "CAFE")
+        ex = rig.unit._excluder_with(0, ["cafe"])
         assert ex("cafe") is True
         assert ex("aabb") is True
         assert ex("beef") is False
         assert rig.logger.messages == []
 
 
-class TestAFCVividrfidParkedTag:
-    def test_none_when_no_reader(self, monkeypatch):
+class TestAFCVividrfidParkedTags:
+    def test_a_slot_without_a_reader_has_none(self, monkeypatch):
         rig = build_vivid(monkeypatch)
         rig.antenna.uid = b"\xca\xfe"
-        assert rig.unit._parked_tag(9) is None
+        assert rig.unit._parked_tags(9) == []
         assert rig.antenna.activations == []
         assert rig.logger.messages == []
 
-    def test_returns_hex_uid(self, monkeypatch):
+    @pytest.mark.parametrize("uid, behind, parked", [
+        (None, None, []), (b"\xca\xfe", None, ["cafe"]),
+        (b"\xca\xfe", b"\xaa\xbb", ["cafe", "aabb"])])
+    def test_names_every_tag_on_the_coil(self, monkeypatch, uid, behind, parked):
         rig = build_vivid(monkeypatch)
-        rig.antenna.uid = b"\xca\xfe"
-        assert rig.unit._parked_tag(0) == "cafe"
+        rig.antenna.uid, rig.antenna.behind = uid, behind
+        assert rig.unit._parked_tags(0) == parked
         # A raw probe on reader0's link, with nothing excluded.
         assert rig.antenna.activations == [(rig.readers["reader0"].link, None)]
         assert rig.logger.messages == []
 
-    def test_none_when_uid_missing(self, monkeypatch):
-        rig = build_vivid(monkeypatch)
-        assert rig.unit._parked_tag(0) is None
-        assert rig.antenna.activations == [(rig.readers["reader0"].link, None)]
-        assert rig.logger.messages == []
-
-    def test_none_on_activate_exception(self, monkeypatch):
+    def test_a_probe_that_fails_finds_none(self, monkeypatch):
         rig = build_vivid(monkeypatch)
         rig.antenna.uid = b"\xca\xfe"
         rig.antenna.raises = RuntimeError("boom")
-        assert rig.unit._parked_tag(0) is None
+        assert rig.unit._parked_tags(0) == []
         assert rig.logger.messages == []
 
 
@@ -1023,14 +1004,14 @@ class TestAFCVividrfidReadSlot:
     def test_read_slot_passes_configured_brand_keys(self, monkeypatch):
         rig = build_vivid(monkeypatch, options={
             "bambu_master_key": "00112233445566778899aabbccddeeff",
-            "creality_key": "0102", "creality_encryption_key": "0304"})
+            "creality_key": "0102" * 8, "creality_encryption_key": "0304" * 8})
         assert rig.unit.read_slot(0) is None
         _link, kwargs = rig.field.calls[0]
         assert kwargs["bambu_master_key"] == bytes(
             [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
              0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
-        assert kwargs["creality_key"] == b"\x01\x02"
-        assert kwargs["creality_encryption_key"] == b"\x03\x04"
+        assert kwargs["creality_key"] == b"\x01\x02" * 8
+        assert kwargs["creality_encryption_key"] == b"\x03\x04" * 8
         # Nothing read, so nothing remembered.
         assert rig.unit._slot_uid == {}
         assert rig.logger.messages == []
@@ -1064,40 +1045,6 @@ class TestAFCVividrfidReadSlot:
         assert rig.logger.messages == []
 
 
-class TestAFCVividrfidMap:
-    def test_map_single_color_btt(self, monkeypatch):
-        rig = build_vivid(monkeypatch)
-        assert rig.unit._map(vivid_btt_tag()) == {
-            "material": "PET", "color_hex": "c0ffee", "multi_color": ["c0ffee"],
-            "is_dual_color": False, "sku": "", "brand": "BQ Tech",
-            "sub_type": "PET (CEP)", "diameter": 1.75, "extruder_temp": 220,
-            "bed_temp": 60, "mfg_date": "", "uid": "d13fdb0e", "weight_g": None,
-            "extruder_temp_min": 200, "extruder_temp_max": 240,
-            "tag_type": "MifareClassic1k"}
-        assert rig.logger.messages == []
-
-    def test_map_dual_color_bambu(self, monkeypatch):
-        rig = build_vivid(monkeypatch)
-        si = rig.unit._map({"uid": "7bf0afff",
-                            "filament": {"manufacturer": "Bambu", "type": "PLA",
-                                         "color_argb": 0xFFE7C1D5,
-                                         "colors_argb": [0xFFE7C1D5, 0xFF8EC9E9]}})
-        assert si["color_hex"] == "e7c1d5"
-        assert si["multi_color"] == ["e7c1d5", "8ec9e9"]
-        assert si["is_dual_color"] is True
-        assert si["brand"] == "Bambu" and si["material"] == "PLA"
-        assert rig.logger.messages == []
-
-    def test_map_empty_when_no_filament(self, monkeypatch):
-        rig = build_vivid(monkeypatch)
-        assert rig.unit._map({"uid": "aa", "filament": None}) == {
-            "material": "", "color_hex": "", "multi_color": [],
-            "is_dual_color": False, "sku": "", "brand": "", "sub_type": "",
-            "diameter": 1.75, "extruder_temp": None, "bed_temp": None,
-            "mfg_date": "", "uid": "aa", "weight_g": None}
-        assert rig.logger.messages == []
-
-
 class TestAFCVividrfidReadLane:
     @staticmethod
     def _elegoo_info() -> Dict[str, Any]:
@@ -1124,7 +1071,6 @@ class TestAFCVividrfidReadLane:
         tag = vivid_elegoo_tag()
         rig.field.tags = [tag]
         assert rig.unit.read_lane("lane0", gcmd="callback") == self._elegoo_info()
-        assert rig.unit._last == {0: tag}
         assert rig.unit.get_status()["last_reads"] == {"lane0": vivid_elegoo_record()}
         assert rig.console == []
         assert rig.logger.messages == []
@@ -1134,7 +1080,6 @@ class TestAFCVividrfidReadLane:
         rig.field.tags = [{"uid": "AABB", "tag_type": "MifareClassic1k",
                            "filament": None}]
         assert rig.unit.read_lane("lane0", gcmd="callback") is None
-        assert rig.unit._last == {}
         assert rig.unit.get_status()["last_reads"] == {"lane0": {
             "uid": "AABB", "tag_type": "MifareClassic1k", "decoded": False,
             "scan_time": VIVID_WALL_TIME}}
@@ -1154,7 +1099,6 @@ class TestAFCVividrfidReadLane:
         rig.field.tags = [vivid_elegoo_tag()]
         assert rig.unit.read_lane("ghost", gcmd="callback") is None
         assert rig.field.calls == []
-        assert rig.unit._last == {}
         assert rig.unit.last_reads_status() == {}
         assert rig.console == []
         assert rig.logger.messages == [
@@ -1167,7 +1111,6 @@ class TestAFCVividrfidReadLane:
         tag = vivid_elegoo_tag()
         rig.field.tags = [tag]
         assert rig.unit.read_lane("lane0", gcmd="callback") == self._elegoo_info()
-        assert rig.unit._last == {0: tag}
         assert rig.unit.get_status()["last_reads"] == {"lane0": vivid_elegoo_record()}
         # Not applied: the registered lane is untouched and nothing is printed.
         assert lane0.material is None
@@ -1180,7 +1123,6 @@ class TestAFCVividrfidReadLane:
         tag = vivid_elegoo_tag()
         rig.field.tags = [tag]
         assert rig.unit.read_lane("lane0", gcmd="callback") == self._elegoo_info()
-        assert rig.unit._last == {0: tag}
         assert rig.unit.get_status()["last_reads"] == {"lane0": vivid_elegoo_record()}
         assert rig.console == []
         assert rig.logger.messages == []
@@ -1191,7 +1133,6 @@ class TestAFCVividrfidReadLane:
         tag = vivid_elegoo_tag()
         rig.field.tags = [tag]
         assert rig.unit.read_lane("lane0", gcmd="callback") == self._elegoo_info()
-        assert rig.unit._last == {0: tag}
         assert rig.unit.get_status()["last_reads"] == {"lane0": vivid_elegoo_record()}
         assert lane1.material is None
         assert rig.console == []
@@ -1214,7 +1155,6 @@ class TestAFCVividrfidReadLane:
         assert len(returned) == 1 and result is returned[0]
         assert given == [gcmd]
         assert result == self._elegoo_info()
-        assert rig.unit._last == {0: tag}
         # apply_to_lane filled the lane and printed the read-out.
         assert (lane0.material, lane0.spool_vendor, lane0.bed_temp,
                 lane0.weight) == ("PLA", "Elegoo", 60.0, 1000)
@@ -1254,9 +1194,7 @@ class TestAFCVividrfidStageReadBegin:
         assert rig.logger.messages == []
 
     def test_lane_without_a_name_is_ignored(self, monkeypatch):
-        # ":0" maps the empty name to slot 0, so only the name guard stops it.
-        rig = build_vivid(monkeypatch, options={"lane_slot_map": ":0"})
-        assert rig.unit._lane_slot == {"": 0}
+        rig = build_vivid(monkeypatch, options={"lane_slot_map": "lane0:0"})
         rig.unit._stage_read_begin(VividLane(""), LOAD_GCMD)
         assert rig.unit._probe is None
         assert rig.printer.reactor.timers == []
@@ -1284,6 +1222,24 @@ class TestAFCVividrfidStageReadBegin:
         assert rig.logger.messages == [
             ("info", "ViViD RFID: tag cafe on the shared reader for slot 0 is this "
                      "slot's own, no collision, leaving the sibling alone")]
+
+    def test_of_two_parked_tags_only_the_siblings_is_cleared(self, monkeypatch):
+        rig = vivid_pair_rig(monkeypatch, options={"auto_tag_adjust": False})
+        rig.unit._slot_uid[0] = "BEEF"
+        rig.antenna.uid, rig.antenna.behind = b"\xbe\xef", b"\xca\xfe"
+        rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
+        assert rig.unit._probe == vivid_probe(baseline=["cafe"], blocked_sib="lane1")
+        assert rig.logger.messages == [VIVID_PARKED_CAFE]
+
+    def test_of_two_unknown_parked_tags_either_may_be_the_siblings(self, monkeypatch):
+        rig = vivid_pair_rig(monkeypatch)
+        rig.antenna.uid, rig.antenna.behind = b"\xbe\xef", b"\xca\xfe"
+        rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
+        assert rig.unit._probe == vivid_probe(sib_lane=rig.lane("lane1"), sib_dist=75.0)
+        assert rig.logger.messages == [
+            ("info", "ViViD RFID: tag beef and cafe parked on the shared reader for slot 0, "
+                     "clearing the sibling before the read"),
+            VIVID_RETRACTING]
 
     def test_stage_an_unknown_parked_tag_is_still_cleared(self, monkeypatch):
         # No history to attribute it by, so it stays a collision.
@@ -1315,7 +1271,7 @@ class TestAFCVividrfidStageReadBegin:
         rig.antenna.uid = b"\xca\xfe"
         rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
         assert rig.lane("lane1").moves == []
-        assert rig.unit._probe == vivid_probe(baseline="cafe", blocked_sib="lane1")
+        assert rig.unit._probe == vivid_probe(baseline=["cafe"], blocked_sib="lane1")
         assert rig.logger.messages == [VIVID_PARKED_CAFE]
 
     def test_parked_unmovable_sibling_sets_baseline_and_logs(self, monkeypatch):
@@ -1324,7 +1280,7 @@ class TestAFCVividrfidStageReadBegin:
         rig.antenna.uid = b"\xca\xfe"
         rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
         assert rig.lane("lane1").moves == []
-        assert rig.unit._probe == vivid_probe(baseline="cafe", blocked_sib="lane1")
+        assert rig.unit._probe == vivid_probe(baseline=["cafe"], blocked_sib="lane1")
         assert rig.logger.messages == [
             VIVID_PARKED_CAFE, VIVID_REFUSED]
 
@@ -1386,78 +1342,59 @@ class TestAFCVividrfidStageReadBegin:
         assert rig.printer.reactor.timers == [rig.unit._poll_timer]
         assert rig.logger.messages == [
             VIVID_PARKED_CAFE, VIVID_RETRACTING,
-            ("warning", "ViViD RFID: sibling pre-check failed: boom")]
+            *fault_lines("ViViD RFID: sibling pre-check failed: boom")]
 
-    def test_timer_register_failure_clears_probe(self, monkeypatch):
-        rig = build_vivid(monkeypatch, options={"lane_slot_map": "lane0:0"},
-                          lanes=[VividLane("lane0")])
-        monkeypatch.setattr(rig.printer.reactor, "register_timer",
-                            Recorder(raises=RuntimeError("boom")))
-        rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
-        assert rig.unit._probe is None and rig.unit._poll_timer is None
-        assert rig.logger.messages == [
-            ("warning", "ViViD RFID: could not start stage poll: boom")]
 
-    def test_timer_register_failure_restores_a_moved_sibling(self, monkeypatch):
-        rig = vivid_pair_rig(monkeypatch)
-        rig.antenna.uid = b"\xca\xfe"
-        monkeypatch.setattr(rig.printer.reactor, "register_timer",
-                            Recorder(raises=RuntimeError("boom")))
-        rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
-        lane1 = rig.lane("lane1")
-        assert lane1.moves == vivid_retract_moves(*VIVID_FULL_RETRACT) + [
-            (75.0, SpeedMode.SHORT, None, AssistActive.NO, False)]
-        assert lane1.gcmds == [LOAD_GCMD] * len(lane1.moves)
-        assert lane1.pos == 500.0
-        assert rig.unit._probe is None
-        assert rig.logger.messages == [
-            VIVID_PARKED_CAFE, VIVID_RETRACTING,
-            ("warning", "ViViD RFID: could not start stage poll: boom")]
+def vivid_staging_rig(monkeypatch: pytest.MonkeyPatch,
+                      options: Optional[Dict[str, Any]] = None
+                      ) -> Tuple[VividRig, VividTriggerCmd]:
+    """
+    lane0 on slot 0, its load sensor on a trsync the reader can trigger, with a stage
+    read begun.
+
+    :param monkeypatch: for build_vivid
+    :param options: coordinator options over a 0.2s poll interval
+    :return tuple: the rig and the trsync's trigger command
+    """
+    values: Dict[str, Any] = {"lane_slot_map": "lane0:0", "stage_poll_interval": 0.2}
+    values.update(options or {})
+    rig = build_vivid(monkeypatch, options=values,
+                      lanes=[VividLane("lane0", load_endstop_name="load_es0")])
+    cmd = add_vivid_endstop(rig.printer)
+    rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
+    return rig, cmd
+
+
+def note_apply_gcmds(monkeypatch: pytest.MonkeyPatch, rig: VividRig) -> List[Any]:
+    """
+    Record the command context each tag is applied through.
+
+    :param monkeypatch: wraps the coordinator's apply_to_lane
+    :param rig: the rig
+    :return list: the contexts, filled as tags are applied
+    """
+    given: List[Any] = []
+    real = rig.unit.apply_to_lane
+    monkeypatch.setattr(rig.unit, "apply_to_lane",
+                        lambda lane, tag, gcmd, keep: given.append(gcmd) or real(
+                            lane, tag, gcmd=gcmd, keep=keep))
+    return given
 
 
 class TestAFCVividrfidStagePoll:
-    @staticmethod
-    def _rig(monkeypatch: pytest.MonkeyPatch,
-             options: Optional[Dict[str, Any]] = None
-             ) -> Tuple[VividRig, VividTriggerCmd]:
-        """
-        lane0 on slot 0, its load sensor on a trsync the poll can trigger,
-        with a stage read begun.
-
-        :param monkeypatch: for build_vivid
-        :param options: coordinator options over a 0.2s poll interval
-        :return tuple: the rig and the trsync's trigger command
-        """
-        values: Dict[str, Any] = {"lane_slot_map": "lane0:0",
-                                  "stage_poll_interval": 0.2}
-        values.update(options or {})
-        rig = build_vivid(monkeypatch, options=values,
-                          lanes=[VividLane("lane0", load_endstop_name="load_es0")])
-        cmd = add_vivid_endstop(rig.printer)
-        rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
-        return rig, cmd
-
-    def test_stage_poll_detects_aborts_reads_and_applies(self, monkeypatch):
-        rig, cmd = self._rig(monkeypatch)
+    def test_a_tag_in_range_stops_the_feed_and_waits_for_it_to_end(self, monkeypatch):
+        rig, cmd = vivid_staging_rig(monkeypatch)
         rig.antenna.uid = b"\xaa\xbb"
-        tag = vivid_elegoo_tag()
-        rig.field.tags = [tag]
-        real = rig.unit.apply_to_lane
-        given: List[Any] = []
-        monkeypatch.setattr(rig.unit, "apply_to_lane",
-                            lambda lane, t, gcmd: given.append(gcmd) or real(lane, t, gcmd=gcmd))
+        rig.field.tags = [vivid_elegoo_tag()]
         assert rig.unit._stage_poll(100.2) == rig.printer.reactor.NEVER
-        assert given == ["callback"]
-        assert cmd.sent == [[7, 3]]                    # the feed was stopped
-        assert len(rig.field.calls) == 2               # read, then confirmed
-        assert rig.unit._probe == vivid_probe(done=True, read_ok=True, aborts=1)
-        assert rig.unit._last == {0: tag}
-        assert rig.lane("lane0").material == "PLA"
-        assert rig.console == [VIVID_ELEGOO_READ_OUT]
+        assert cmd.sent == [[7, 2]]
+        assert rig.field.calls == []                   # the spool still turns
+        assert rig.unit._probe == vivid_probe(stopped=True)
+        assert rig.console == []
         assert rig.logger.messages == []
 
-    def test_stage_poll_no_tag_in_range_keeps_polling(self, monkeypatch):
-        rig, cmd = self._rig(monkeypatch)
+    def test_no_tag_in_range_keeps_polling(self, monkeypatch):
+        rig, cmd = vivid_staging_rig(monkeypatch)
         assert rig.unit._stage_poll(1.0) == pytest.approx(1.2)
         assert cmd.sent == []
         assert rig.field.calls == []
@@ -1465,33 +1402,41 @@ class TestAFCVividrfidStagePoll:
         assert rig.console == []
         assert rig.logger.messages == []
 
-    def test_stage_poll_gives_up_after_max_aborts(self, monkeypatch):
-        rig, cmd = self._rig(monkeypatch, options={"stage_max_aborts": 2})
-        rig.antenna.uid = b"\xaa"
-        rig.field.tags = [{"uid": "AA", "filament": None}]   # never decodes
+    def test_a_feed_that_cannot_be_stopped_is_read_on_the_move(self, monkeypatch):
+        rig, _cmd = vivid_staging_rig(monkeypatch)
+        rig.printer.objects.pop("query_endstops")
+        rig.antenna.uid = b"\xaa\xbb"
+        rig.field.tags = [None, vivid_elegoo_tag()]
+        given = note_apply_gcmds(monkeypatch, rig)
         assert rig.unit._stage_poll(1.0) == pytest.approx(1.2)
-        assert rig.unit._probe == vivid_probe(aborts=1)
-        assert rig.logger.messages == []
+        assert rig.unit._probe == vivid_probe(attempts=1)
         assert rig.unit._stage_poll(1.2) == rig.printer.reactor.NEVER
-        assert rig.unit._probe == vivid_probe(aborts=2, done=True)
-        assert cmd.sent == [[7, 3], [7, 3]]
-        assert rig.console == []
-        assert rig.logger.messages == [
-            ("info", "ViViD RFID: gave up reading lane0 after 2 attempts")]
+        assert rig.unit._probe == vivid_probe(attempts=2, read_ok=True)
+        assert given == ["callback"]
+        assert rig.lane("lane0").material == "PLA"
+        assert rig.logger.messages == []
 
-    def test_stage_poll_skips_parked_baseline_sibling(self, monkeypatch):
-        # The unmovable parked sibling's UID never stops the feed.
-        rig, cmd = self._rig(monkeypatch)
-        rig.unit._probe["baseline"] = "cafe"
+    def test_a_parked_baseline_sibling_never_stops_the_feed(self, monkeypatch):
+        rig, cmd = vivid_staging_rig(monkeypatch)
+        rig.unit._probe["baseline"] = ["cafe"]
         rig.antenna.uid = b"\xca\xfe"
         assert rig.unit._stage_poll(1.0) == pytest.approx(1.2)
         assert cmd.sent == []
-        assert rig.field.calls == []
-        assert rig.unit._probe == vivid_probe(baseline="cafe")
+        assert rig.unit._probe == vivid_probe(baseline=["cafe"])
         assert rig.console == []
         assert rig.logger.messages == []
 
-    def test_returns_never_when_no_probe(self, monkeypatch):
+    def test_the_tag_behind_a_parked_sibling_stops_the_feed(self, monkeypatch):
+        # Nothing has recorded the sibling's UID, so only the baseline halts its tag.
+        rig, cmd = vivid_staging_rig(monkeypatch)
+        rig.unit._probe["baseline"] = ["cafe"]
+        rig.antenna.uid, rig.antenna.behind = b"\xca\xfe", b"\xaa\xbb"
+        assert rig.unit._stage_poll(1.0) == rig.printer.reactor.NEVER
+        assert cmd.sent == [[7, 2]]
+        assert rig.unit._probe == vivid_probe(baseline=["cafe"], stopped=True)
+        assert rig.logger.messages == []
+
+    def test_no_staging_is_not_polled(self, monkeypatch):
         rig = build_vivid(monkeypatch)
         rig.antenna.uid = b"\xaa"
         assert rig.unit._stage_poll(1.0) == rig.printer.reactor.NEVER
@@ -1499,25 +1444,145 @@ class TestAFCVividrfidStagePoll:
         assert rig.console == []
         assert rig.logger.messages == []
 
-    def test_returns_never_when_probe_done(self, monkeypatch):
-        rig, cmd = self._rig(monkeypatch)
-        rig.unit._probe["done"] = True
-        rig.antenna.uid = b"\xaa"
+    def test_a_staging_that_ends_while_the_reader_answers_is_left_alone(self, monkeypatch):
+        rig, cmd = vivid_staging_rig(monkeypatch)
+
+        def detect(slot: int, baseline: List[str]) -> str:
+            rig.unit._stage_read_end(rig.lane("lane0"), LOAD_GCMD)
+            return "aabb"
+        monkeypatch.setattr(rig.unit, "_detect_uid", detect)
         assert rig.unit._stage_poll(1.0) == rig.printer.reactor.NEVER
-        assert rig.antenna.activations == []
         assert cmd.sent == []
-        assert rig.console == []
-        assert rig.logger.messages == []
+        assert rig.field.calls == []
+        assert rig.logger.messages == [
+            ("info", "ViViD RFID: no tag decoded on lane0 during staging")]
 
     def test_detect_exception_warns_and_keeps_polling(self, monkeypatch):
-        rig, cmd = self._rig(monkeypatch)
+        rig, cmd = vivid_staging_rig(monkeypatch)
         rig.antenna.raises = RuntimeError("boom")
         assert rig.unit._stage_poll(1.0) == pytest.approx(1.2)
         assert rig.unit._probe == vivid_probe()
         assert cmd.sent == []
         assert rig.console == []
+        assert rig.logger.messages == fault_lines("ViViD RFID: detect error on slot 0: boom")
+
+
+class TestAFCVividrfidStageFeedEnded:
+    def test_nothing_staged_is_no_stop(self, monkeypatch):
+        rig = build_vivid(monkeypatch, lanes=[VividLane("lane0")])
+        assert rig.unit._stage_feed_ended(rig.lane("lane0"), LOAD_GCMD) is False
+        assert rig.field.calls == []
+        assert rig.logger.messages == []
+
+    def test_a_feed_that_ended_by_itself_is_no_stop(self, monkeypatch):
+        rig, _cmd = vivid_staging_rig(monkeypatch)
+        assert rig.unit._stage_feed_ended(rig.lane("lane0"), LOAD_GCMD) is False
+        assert rig.field.calls == []
+        assert rig.unit._probe == vivid_probe()
+        assert rig.logger.messages == []
+
+    def test_a_stopped_feeds_tag_is_read_in_place_and_not_polled_again(self, monkeypatch):
+        rig, _cmd = vivid_staging_rig(monkeypatch)
+        rig.antenna.uid = b"\xaa\xbb"
+        rig.field.tags = [vivid_elegoo_tag()]
+        given = note_apply_gcmds(monkeypatch, rig)
+        timer = rig.unit._poll_timer
+        timer.waketime = rig.unit._stage_poll(100.2)
+        assert rig.unit._stage_feed_ended(rig.lane("lane0"), LOAD_GCMD) is True
+        assert timer.waketime == rig.printer.reactor.NEVER
+        assert rig.unit._probe == vivid_probe(attempts=1, read_ok=True)
+        assert given == [LOAD_GCMD]
+        assert rig.console == [VIVID_ELEGOO_READ_OUT]
+        assert rig.logger.messages == []
+        # The next feed runs to the load sensor
+        assert rig.unit._stage_feed_ended(rig.lane("lane0"), LOAD_GCMD) is False
+
+    def test_a_tag_that_does_not_read_is_polled_for_again(self, monkeypatch):
+        rig, _cmd = vivid_staging_rig(monkeypatch)
+        rig.unit._probe["stopped"] = True
+        timer = rig.unit._poll_timer
+        timer.waketime = rig.printer.reactor.NEVER
+        assert rig.unit._stage_feed_ended(rig.lane("lane0"), LOAD_GCMD) is True
+        assert timer.waketime == pytest.approx(100.2)
+        assert rig.unit._probe == vivid_probe(attempts=1)
+        assert rig.console == []
+        assert rig.logger.messages == []
+
+    def test_the_unit_feeds_on_once_the_tag_is_read(self, monkeypatch):
+        # The unit's own staging feed: the spool stands still while its tag is read
+        rig, cmd = vivid_staging_rig(monkeypatch)
+        rig.unit._cancel_poll(gcmd=LOAD_GCMD)
+        lane = rig.lane("lane0")
+        lane.calibrated_lane, lane.dist_hub = True, 200.0
+        lane.pos = -150.0
+        stood: List[Tuple[float, bool]] = []
+        moving = False
+        real_read = vivid_mod.read_tag
+
+        def read(link: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
+            stood.append((lane.pos, moving))
+            return real_read(link, **kwargs)
+        monkeypatch.setattr(vivid_mod, "read_tag", read)
+
+        def move_to(distance: float, *args: Any, **kwargs: Any) -> Tuple[bool, float, None]:
+            nonlocal moving
+            moving = True
+            if lane.pos == -150.0:
+                rig.antenna.uid, rig.field.tags = b"\xaa\xbb", [vivid_elegoo_tag()]
+                rig.unit._poll_timer.waketime = rig.unit._stage_poll(100.2)
+                lane.pos = -90.0
+                homed, moved = False, 250.0            # as Klipper reports a stopped move
+            else:
+                homed, moved = True, -lane.pos
+                lane.pos = 0.5
+            moving = False
+            return homed, moved, None
+        monkeypatch.setattr(lane, "move_to", move_to)
+        stepper = SimpleNamespace(get_mcu_position=lambda: int(lane.pos * 100),
+                                  get_step_dist=lambda: 0.01)
+        vivid = SimpleNamespace(
+            printer=rig.printer,
+            drive_stepper_obj=SimpleNamespace(extruder_stepper=SimpleNamespace(stepper=stepper)))
+        assert AFC_vivid._stage_and_load(vivid, lane, gcmd=LOAD_GCMD) == (True, 150.0)
+        assert stood == [(-90.0, False)] * 2           # read, then confirmed
+        assert cmd.sent == [[7, 2]]
+        assert lane.material == "PLA"
+        assert rig.unit._probe is None
+        assert rig.console == [VIVID_ELEGOO_READ_OUT]
+        assert rig.logger.messages == []
+
+
+class TestAFCVividrfidReadStaged:
+    def test_a_confirmed_tag_is_applied(self, monkeypatch):
+        rig, _cmd = vivid_staging_rig(monkeypatch)
+        rig.field.tags = [vivid_elegoo_tag()]
+        given = note_apply_gcmds(monkeypatch, rig)
+        assert rig.unit._read_staged(rig.unit._probe, gcmd=LOAD_GCMD) is True
+        assert rig.unit._probe == vivid_probe(attempts=1, read_ok=True)
+        assert len(rig.field.calls) == 2               # read, then confirmed
+        assert given == [LOAD_GCMD]
+        assert rig.lane("lane0").material == "PLA"
+        assert rig.console == [VIVID_ELEGOO_READ_OUT]
+        assert rig.logger.messages == []
+
+    def test_gives_up_after_stage_max_aborts(self, monkeypatch):
+        rig, _cmd = vivid_staging_rig(monkeypatch, options={"stage_max_aborts": 2})
+        rig.field.tags = [{"uid": "AA", "filament": None}]   # never decodes
+        assert rig.unit._read_staged(rig.unit._probe, gcmd=LOAD_GCMD) is False
+        assert rig.logger.messages == []
+        assert rig.unit._read_staged(rig.unit._probe, gcmd=LOAD_GCMD) is True
+        assert rig.unit._probe == vivid_probe(attempts=2)
+        assert rig.console == []
         assert rig.logger.messages == [
-            ("warning", "ViViD RFID: detect error on slot 0: boom")]
+            ("info", "ViViD RFID: gave up reading lane0 after 2 attempts")]
+
+    def test_a_parked_siblings_tag_is_no_read(self, monkeypatch):
+        rig, _cmd = vivid_staging_rig(monkeypatch)
+        rig.unit._probe["baseline"] = ["aabb"]
+        rig.field.tags = [vivid_elegoo_tag()]
+        assert rig.unit._read_staged(rig.unit._probe, gcmd=LOAD_GCMD) is False
+        assert rig.unit._probe == vivid_probe(baseline=["aabb"], attempts=1)
+        assert rig.logger.messages == []
 
 
 class TestAFCVividrfidDetectUid:
@@ -1554,6 +1619,13 @@ class TestAFCVividrfidDetectUid:
         assert rig.unit._detect_uid(0) is None
         assert rig.logger.messages == []
 
+    def test_a_parked_tag_does_not_hide_the_one_behind_it(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.antenna.uid, rig.antenna.behind = b"\xca\xfe", b"\xaa\xbb"
+        assert rig.unit._detect_uid(0) == "cafe"
+        assert rig.unit._detect_uid(0, "cafe") == "aabb"
+        assert rig.logger.messages == []
+
 
 class TestAFCVividrfidReadConfirmed:
     @staticmethod
@@ -1570,8 +1642,7 @@ class TestAFCVividrfidReadConfirmed:
         rig.field.raises = RuntimeError("boom")
         assert rig.unit._read_confirmed(0) is None
         assert len(rig.field.calls) == 1
-        assert rig.logger.messages == [
-            ("warning", "ViViD RFID: stage read error on slot 0: boom")]
+        assert rig.logger.messages == fault_lines("ViViD RFID: stage read error on slot 0: boom")
 
     def test_none_when_no_tag(self, monkeypatch):
         rig = self._rig(monkeypatch, confirm=2)
@@ -1607,7 +1678,7 @@ class TestAFCVividrfidReadConfirmed:
         rig = self._rig(monkeypatch, confirm=1)
         tag = {"uid": "AA", "filament": {"type": "PLA"}}
         rig.field.tags = [tag]
-        assert rig.unit._read_confirmed(0, baseline="BASE") is tag
+        assert rig.unit._read_confirmed(0, baseline=["base"]) is tag
         ex = rig.field.calls[0][1]["is_excluded"]
         assert ex("base") is True
         assert ex("aa") is False
@@ -1631,7 +1702,7 @@ class TestAFCVividrfidAbortFeed:
         rig = self._rig(monkeypatch)
         cmd = add_vivid_endstop(rig.printer)
         rig.unit.afc = None
-        rig.unit._abort_feed("lane0")
+        assert rig.unit._abort_feed("lane0") is False
         assert cmd.sent == []
         assert rig.logger.messages == []
 
@@ -1639,26 +1710,26 @@ class TestAFCVividrfidAbortFeed:
         rig = self._rig(monkeypatch)
         cmd = add_vivid_endstop(rig.printer)
         rig.unit.afc = VividBareAfc()
-        rig.unit._abort_feed("lane0")
+        assert rig.unit._abort_feed("lane0") is False
         assert cmd.sent == []
         assert rig.logger.messages == []
 
     def test_noop_when_lane_missing_endstop_name(self, monkeypatch):
         rig = self._rig(monkeypatch, endstop=None)
         cmd = add_vivid_endstop(rig.printer)
-        rig.unit._abort_feed("lane0")
+        assert rig.unit._abort_feed("lane0") is False
         assert cmd.sent == []
         assert rig.logger.messages == []
 
     def test_returns_when_query_endstops_absent(self, monkeypatch):
         rig = self._rig(monkeypatch)
-        rig.unit._abort_feed("lane0")
+        assert rig.unit._abort_feed("lane0") is False
         assert rig.logger.messages == []
 
     def test_returns_when_endstop_not_matched(self, monkeypatch):
         rig = self._rig(monkeypatch)
         cmd = add_vivid_endstop(rig.printer, name="other")
-        rig.unit._abort_feed("lane0")
+        assert rig.unit._abort_feed("lane0") is False
         assert cmd.sent == []
         assert rig.logger.messages == []
 
@@ -1666,30 +1737,33 @@ class TestAFCVividrfidAbortFeed:
         rig = self._rig(monkeypatch)
         rig.printer.add_object("query_endstops", VividQueryEndstops(
             [(VividMcuEndstop(None), "load_es0")]))
-        rig.unit._abort_feed("lane0")
+        assert rig.unit._abort_feed("lane0") is False
         assert rig.logger.messages == []
 
     def test_returns_when_trsyncs_empty(self, monkeypatch):
         rig = self._rig(monkeypatch)
         rig.printer.add_object("query_endstops", VividQueryEndstops(
             [(VividMcuEndstop(VividDispatch([])), "load_es0")]))
-        rig.unit._abort_feed("lane0")
+        assert rig.unit._abort_feed("lane0") is False
         assert rig.logger.messages == []
 
     def test_success_sends_trigger(self, monkeypatch):
         rig = self._rig(monkeypatch)
         cmd = add_vivid_endstop(rig.printer)
-        rig.unit._abort_feed("lane0")
-        assert cmd.sent == [[7, 3]]                    # oid, host request
+        assert rig.unit._abort_feed("lane0") is True
+        assert cmd.sent == [[7, 2]]                    # oid, host request
         assert rig.logger.messages == []
 
     def test_send_exception_logs_debug(self, monkeypatch):
         rig = self._rig(monkeypatch)
         add_vivid_endstop(rig.printer, cmd=VividTriggerCmd(raises=RuntimeError("boom")))
-        rig.unit._abort_feed("lane0")
-        assert rig.logger.messages == [
-            ("debug", "ViViD RFID: fake-trigger of load_es0 not available (boom), "
-                      "feeding to the real sensor instead")]
+        assert rig.unit._abort_feed("lane0") is False
+        failed = ("ViViD RFID: fake-trigger of load_es0 not available (boom), feeding to the real "
+                  "sensor instead")
+        assert rig.logger.messages == [("debug", failed)]
+        (message, trace), = rig.logger.tracebacks
+        assert message == failed
+        assert trace.endswith("RuntimeError: boom\n")
 
 
 class TestAFCVividrfidApplyStaged:
@@ -1703,23 +1777,21 @@ class TestAFCVividrfidApplyStaged:
         return build_vivid(monkeypatch, options={"lane_slot_map": "lane0:0"},
                            lanes=[VividLane(lane)])
 
-    def test_caches_without_apply_when_afc_none(self, monkeypatch):
+    def test_skips_apply_when_afc_none(self, monkeypatch):
         rig = self._rig(monkeypatch)
         rig.unit.afc = None
         tag = vivid_elegoo_tag()
         rig.unit._apply_staged(vivid_probe(), tag, gcmd="callback")
-        assert rig.unit._last == {0: tag}
         assert rig.lane("lane0").material is None
         assert rig.unit.last_reads_status() == {}
         assert rig.console == []
         assert rig.logger.messages == []
 
-    def test_caches_without_apply_when_no_lanes_attr(self, monkeypatch):
+    def test_skips_apply_when_afc_has_no_lanes(self, monkeypatch):
         rig = self._rig(monkeypatch)
         rig.unit.afc = VividBareAfc()
         tag = vivid_elegoo_tag()
         rig.unit._apply_staged(vivid_probe(), tag, gcmd="callback")
-        assert rig.unit._last == {0: tag}
         assert rig.lane("lane0").material is None
         assert rig.unit.last_reads_status() == {}
         assert rig.console == []
@@ -1729,7 +1801,6 @@ class TestAFCVividrfidApplyStaged:
         rig = self._rig(monkeypatch, lane="lane1")
         tag = vivid_elegoo_tag()
         rig.unit._apply_staged(vivid_probe(), tag, gcmd="callback")
-        assert rig.unit._last == {0: tag}
         assert rig.lane("lane1").material is None
         assert rig.unit.last_reads_status() == {}
         assert rig.console == []
@@ -1739,23 +1810,48 @@ class TestAFCVividrfidApplyStaged:
         rig = self._rig(monkeypatch)
         tag = vivid_elegoo_tag()
         rig.unit._apply_staged(vivid_probe(), tag, gcmd="callback")
-        assert rig.unit._last == {0: tag}
         assert rig.lane("lane0").material == "PLA"
         assert rig.unit.last_reads_status() == {"lane0": vivid_elegoo_record()}
         assert rig.console == [VIVID_ELEGOO_READ_OUT]
         assert rig.logger.messages == []
 
+    def test_an_inserted_spools_tag_replaces_what_the_lane_showed(self, monkeypatch):
+        rig = self._rig(monkeypatch)
+        lane = rig.lane("lane0")
+        rig.unit._apply_staged(vivid_probe(), vivid_elegoo_tag(), gcmd="callback")
+        assert rig.printer.afc.spool.calls == [
+            ("clear_values", (lane,), {}), ("set_snapmaker_filament_params", (lane,), {})]
+        assert rig.logger.messages == []
+
+    def test_a_feed_without_an_insert_keeps_the_lanes_spool(self, monkeypatch):
+        rig = self._rig(monkeypatch)
+        lane = rig.lane("lane0")
+        lane.prep_active, lane.material = False, "PETG"
+        rig.unit._apply_staged(vivid_probe(), vivid_elegoo_tag(), gcmd="callback")
+        assert (lane.material, lane.spool_vendor) == ("PETG", "Elegoo")
+        assert rig.printer.afc.spool.calls == []
+        assert rig.console == [VIVID_ELEGOO_READ_OUT]
+        assert rig.logger.messages == []
+
+    def test_a_spool_set_for_this_load_is_kept(self, monkeypatch):
+        rig = self._rig(monkeypatch)
+        afc = rig.printer.afc
+        afc.spoolman, afc.spool.next_spool_id = "http://spoolman", 7
+        rig.unit._apply_staged(vivid_probe(), vivid_elegoo_tag(), gcmd="callback")
+        assert rig.lane("lane0").material == "PLA"
+        assert afc.spool.calls == []
+        assert rig.logger.messages == [
+            ("info", "ViViD RFID: lane0 keeps spool #7, which was set for this load")]
+
     def test_warns_when_apply_raises(self, monkeypatch):
         rig = self._rig(monkeypatch)
         tag = {"uid": "AA", "filament": "PLA"}         # a malformed decode
         rig.unit._apply_staged(vivid_probe(), tag, gcmd="callback")
-        assert rig.unit._last == {0: tag}
         assert rig.lane("lane0").material is None
         assert rig.console == []
         assert rig.unit.last_reads_status() == {}
-        assert rig.logger.messages == [
-            ("warning", "ViViD RFID: applying lane0 read failed: "
-                        "'str' object has no attribute 'get'")]
+        assert rig.logger.messages == fault_lines(
+            "ViViD RFID: applying lane0 read failed: 'str' object has no attribute 'get'")
 
 
 class TestAFCVividrfidRetractSibling:
@@ -1903,6 +1999,16 @@ class TestAFCVividrfidRetractSibling:
         assert p == {"slot": 0}
         assert rig.logger.messages == [VIVID_REFUSED]
 
+    def test_a_switch_that_releases_before_the_first_hop_moves_nothing(self, monkeypatch):
+        # Seated when checked, released by the time the stepped retract looks again.
+        sibling = VividFlappingLane("lane1", [True, False])
+        rig = vivid_pair_rig(monkeypatch, sibling=sibling)
+        p: Dict[str, Any] = {"slot": 0}
+        rig.unit._retract_sibling(p, gcmd="sub_command")
+        assert sibling.moves == []
+        assert p == {"slot": 0}
+        assert rig.logger.messages == [VIVID_RETRACTING]
+
 
 class TestAFCVividrfidRestoreSibling:
     #: The unhomed give-back of a 30mm retract.
@@ -2047,8 +2153,21 @@ class TestAFCVividrfidRestoreSibling:
         p: Dict[str, Any] = {"slot": 0, "sib_lane": sib, "sib_dist": 75.0}
         rig.unit._restore_sibling(p, gcmd="sub_command")
         assert p == {"slot": 0, "sib_lane": None, "sib_dist": 0.0}
-        assert rig.logger.messages == [
-            ("error", "ViViD RFID: FAILED to restore sibling by 75mm: boom")]
+        failed = "ViViD RFID: FAILED to restore sibling by 75mm: boom"
+        assert rig.logger.messages == [("error", failed)]
+        (message, trace), = rig.logger.tracebacks
+        assert message == failed
+        assert trace.endswith("RuntimeError: boom\n")
+
+    def test_a_switch_back_on_before_the_creep_needs_no_creep(self, monkeypatch):
+        # Released right after the give-back, back on by the first creep look.
+        sib = VividFlappingLane("lane1", [False, True])
+        rig = self._rig(monkeypatch, sib, homing=False)
+        p: Dict[str, Any] = {"slot": 0, "sib_lane": sib, "sib_dist": 30.0}
+        rig.unit._restore_sibling(p, gcmd="sub_command")
+        assert sib.moves == [self.GIVE_BACK_30]
+        assert p == {"slot": 0, "sib_lane": None, "sib_dist": 0.0}
+        assert rig.logger.messages == []
 
 
 class TestAFCVividrfidAfcIsPrinting:
@@ -2071,13 +2190,26 @@ class TestAFCVividrfidAfcIsPrinting:
         assert rig.unit._afc_is_printing() is False
         assert rig.logger.messages == []
 
-    def test_false_on_exception(self, monkeypatch):
+
+class TestAFCVividrfidSisterBlockedHint:
+    def test_names_both_lanes(self, monkeypatch):
         rig = build_vivid(monkeypatch)
-        rig.printer.set_print_state("printing")
-        monkeypatch.setattr(rig.printer.print_stats, "get_status",
-                            Recorder(raises=RuntimeError("boom")))
-        assert rig.unit._afc_is_printing() is False
+        rig.unit._sister_blocked_hint("lane0", "lane1")
+        assert rig.console == [(
+            "respond_info",
+            "ViViD RFID: couldn't read lane0's RFID, lane lane1's spool is on the shared "
+            "reader blocking it. Manually move lane lane1's spool and re-run "
+            "VIVID_RFID_READ, or set lane0's spool id by hand.")]
         assert rig.logger.messages == []
+
+    def test_no_active_lane_says_this_lane(self, monkeypatch):
+        rig = build_vivid(monkeypatch)
+        rig.unit._sister_blocked_hint(None, "lane1")
+        assert rig.console == [(
+            "respond_info",
+            "ViViD RFID: couldn't read this lane's RFID, lane lane1's spool is on the shared "
+            "reader blocking it. Manually move lane lane1's spool and re-run "
+            "VIVID_RFID_READ, or set this lane's spool id by hand.")]
 
 
 class TestAFCVividrfidStageReadEnd:
@@ -2163,17 +2295,20 @@ class TestAFCVividrfidCancelPoll:
         assert rig.unit._probe is None and rig.unit._poll_timer is None
         assert rig.logger.messages == []
 
-    def test_unregister_exception_swallowed(self, monkeypatch):
-        rig = build_vivid(monkeypatch, options={"lane_slot_map": "lane0:0"},
-                          lanes=[VividLane("lane0")])
+    def test_the_poll_is_off_before_the_sibling_moves_back(self, monkeypatch):
+        rig = vivid_pair_rig(monkeypatch)
+        rig.antenna.uid = b"\xca\xfe"
         rig.unit._stage_read_begin(rig.lane("lane0"), LOAD_GCMD)
-        timer = rig.unit._poll_timer
-        unregister = Recorder(raises=RuntimeError("boom"))
-        monkeypatch.setattr(rig.printer.reactor, "unregister_timer", unregister)
-        rig.unit._cancel_poll(gcmd="sub_command")
-        assert unregister.calls == [((timer,), {})]
-        assert rig.unit._poll_timer is None and rig.unit._probe is None
-        assert rig.logger.messages == []
+        lane1 = rig.lane("lane1")
+        seen: List[Tuple[Any, ...]] = []
+        real = lane1.move_to
+        monkeypatch.setattr(lane1, "move_to", lambda *args, **kwargs: (
+            seen.append((rig.unit._probe, rig.unit._poll_timer, list(rig.printer.reactor.timers)))
+            or real(*args, **kwargs)))
+        rig.unit._cancel_poll(gcmd=LOAD_GCMD)
+        assert seen == [(None, None, [])]
+        assert lane1.pos == 500.0
+        assert rig.logger.messages == [VIVID_PARKED_CAFE, VIVID_RETRACTING]
 
 
 class TestAFCVividrfidCmdVividRFIDRead:
@@ -2296,8 +2431,7 @@ class TestAFCVividrfidGetStatus:
 class TestLoadConfig:
     def test_load_config_builds_coordinator(self):
         printer = BambuPrinter()
-        unit = load_config(BambuConfig("AFC_Vivid_rfid", printer,
-                                       {"lane_slot_map": "lane0:0"}))
+        unit = load_config(BambuConfig("AFC_Vivid_rfid", printer, {"lane_slot_map": "lane0:0"}))
         assert isinstance(unit, AFC_Vivid_rfid)
         assert unit.printer is printer
         assert unit._lane_slot == {"lane0": 0}

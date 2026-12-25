@@ -133,9 +133,9 @@ class TestRepoLayout:
             self.narration: List[Tuple[str, str]] = []
             self.wifi: Any = None
 
-        def start(self, defer_open: bool = False) -> None:
-            """:param defer_open: keep retrying a port that is not up yet"""
-            self.starts.append(defer_open)
+        def start(self, may_be_late: bool = False) -> None:
+            """:param may_be_late: whether the port often comes up after Klipper"""
+            self.starts.append(may_be_late)
 
         def use_wifi(self, link: Any) -> None:
             """:param link: the chain's WifiLink"""
@@ -314,7 +314,7 @@ class TestRepoLayout:
         assert bridge.sent == [{"cmd": "status"}]
         assert bridge.narration == [(str(tmp_path), "usb-chain2-if00")]
         assert owner.logger.messages == [
-            ("debug", "Bambu_AMS_1: brought the bridge up as the pool "
+            ("debug", "Bambu_AMS_1: brought the BridgeBox up as the pool "
                      "owner on /dev/serial/by-id/usb-chain2-if00 "
                      "(variant=auto); units claim onto it live.")]
 

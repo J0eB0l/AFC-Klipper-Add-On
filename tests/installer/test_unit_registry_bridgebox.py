@@ -33,11 +33,12 @@ def make_ctx(tree: PrinterTree) -> Context:
     return Context.create(tree.afc_path, home=tree.home)
 
 
-def install(tree: PrinterTree, sel: UnitSelection, additional: bool = False) -> Context:
+def install(tree: PrinterTree, sel: UnitSelection, additional: bool = False,
+            answers: Sequence[str] = ()) -> Context:
     ctx = make_ctx(tree)
     ctx.afc_config_dir.mkdir(parents=True, exist_ok=True)
     action = BridgeBox().install_additional if additional else BridgeBox().copy_files
-    action(ctx, RecordingConsole(), ScriptedPrompter([]), sel)
+    action(ctx, RecordingConsole(), ScriptedPrompter(answers), sel)
     return ctx
 
 
@@ -157,6 +158,39 @@ class TestAdditionalChain:
             assert f"#{original[0]}\n" in text
             assert f"\n{original[0]}\n" not in text
 
+
+@pytest.mark.parametrize("additional, name", [(False, TEMPLATE), (True, "AFC_BridgeBox_2.cfg")],
+                         ids=["copy_files", "install_additional"])
+class TestAnExistingChainFile:
+    OLD = "[AFC_BridgeBox Chain_1]\npool_ams: 3\npool_ht: 1\nams_names: Left\n"
+
+    def _install(self, tree: PrinterTree, additional: bool, name: str, answer: str) -> str:
+        """
+        :param tree: the printer's files
+        :param additional: install a further chain instead of the first
+        :param name: the chain file that is already there
+        :param answer: what the user answers about it
+        :return str: the chain file afterwards
+        """
+        path = make_ctx(tree).afc_config_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.OLD)
+        install(tree, selection(unit_name="Chain_2", bridgebox_pool_ams=2, bridgebox_pool_ht=0),
+                additional, [answer])
+        return path.read_text()
+
+    def test_a_skipped_file_stays_as_it_is(self, printer_tree: PrinterTree, additional: bool,
+                                           name: str) -> None:
+        assert self._install(printer_tree, additional, name, "s") == self.OLD
+
+    def test_an_overwritten_file_gets_the_choices(self, printer_tree: PrinterTree,
+                                                  additional: bool, name: str) -> None:
+        lines = self._install(printer_tree, additional, name, "o").splitlines()
+        assert "pool_ams: 2" in lines
+        assert "pool_ht: 0" in lines
+
+
+class TestAdditionalBufferSupported:
     def test_the_chain_builds_its_own_buffer(self) -> None:
         assert additional_buffer_supported(BRIDGEBOX) is False
 

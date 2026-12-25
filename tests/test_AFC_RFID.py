@@ -6,13 +6,14 @@ import copy
 import json
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.request import Request
+from urllib.parse import quote
 
 import pytest
 
 from extras.AFC_ACE2_rfid import AFC_ACE2_RFID
-import extras.AFC_RFID as AFC_RFID
+from extras import AFC_RFID as AFC_RFID
 from extras.AFC_RFID import (
     _cached_spoolman_client,
     _card_uids,
@@ -31,11 +32,9 @@ from extras.AFC_RFID import (
     default_bed_temp_for_material,
     density_for_material,
     dismiss_prompt,
-    enrich_from_spool,
-    find_spool_by_tray_uid,
-    find_spool_by_uid,
     format_tag_summary,
     get_auto_spoolman_create,
+    log_fault,
     log_new_filament,
     log_new_spool,
     make_tag_record,
@@ -43,13 +42,17 @@ from extras.AFC_RFID import (
     match_spool_for_tag,
     merge_duplicate_spool,
     multi_color_direction,
+    overlay_lane_spool,
     prompt_hold_spool,
-    resolve_rfid_keys,
+    put_tag_on_lane,
+    replace_lane_filament,
     report_tag_scan,
+    resolve_rfid_keys,
     rgb_array_to_hex,
     scan_reader,
     SpoolmanClient,
     spoolmandb_multi_color_direction,
+    SpoolmanLookupError,
     sync_rfid_to_spoolman,
 )
 from extras.AFC_lane import AFCLane
@@ -62,73 +65,28 @@ from tests.ace_helpers import (
     Hook,
     make_ace2_unit,
     Recorder,
+    set_lane_state,
 )
 from tests.ace2_rfid_helpers import (
     make_ace2_rfid,
 )
+from tests.bambu_helpers import (
+    BambuLogger,
+    fault_lines,
+)
+from tests.rfid_helpers import (
+    RfidSpoolmanMoonraker,
+    use_afc_spool,
+)
 
 
-ProxyCall = Tuple[str, str, Any, bool]
-
-
-class RfidSpoolmanMoonraker:
+def rfid_traced(logger: AceLogger) -> List[str]:
     """
-    AFC_moonraker stand-in for SpoolmanClient. _get_results is the HTTP edge.
-
-    A moonraker Spoolman proxy request is decoded and answered from
-    routes[(method, path)]: an exception instance is raised, a callable is
-    called with the request body, anything else is returned as a deep copy.
-    An unknown route answers None, as a failed request does. Each proxy
-    request lands in .calls as (method, path, body, print_error) and in
-    .requests as (url, content type, decoded payload); any other fetch lands
-    in .fetches as (url, print_error) and answers fetch_result.
+    :param logger: the logger under test
+    :return list: the lines logged with a traceback
     """
-
-    def __init__(self, routes: Optional[Dict[Tuple[str, str], Any]] = None, *,
-                 logger: Optional[AceLogger] = None, fetch_result: Any = None) -> None:
-        """
-        :param routes: answers keyed by (method, path)
-        :param logger: AFC logger, a new AceLogger when None
-        :param fetch_result: answer to a fetch that is not a proxy request
-        """
-        self.host = "http://moonraker:7125/"
-        self.logger = logger if logger is not None else AceLogger()
-        self.routes: Dict[Tuple[str, str], Any] = dict(routes or {})
-        self.fetch_result = fetch_result
-        self.calls: List[ProxyCall] = []
-        self.requests: List[Tuple[str, Optional[str], Dict[str, Any]]] = []
-        self.fetches: List[Tuple[Any, bool]] = []
-        self._write_queue: Any = None
-
-    def _get_results(self, url_string: Any, print_error: bool = True) -> Any:
-        """
-        :param url_string: URL string or urllib Request
-        :param print_error: moonraker's flag, recorded
-        :return Any: the routed answer
-        """
-        if not isinstance(url_string, Request):
-            self.fetches.append((url_string, print_error))
-            return self.fetch_result
-        payload = json.loads(url_string.data.decode("utf-8"))
-        self.requests.append((url_string.full_url, url_string.get_header("Content-type"),
-                              payload))
-        method, path = payload["request_method"], payload["path"]
-        body = payload.get("body")
-        self.calls.append((method, path, body, print_error))
-        answer = self.routes.get((method, path))
-        if isinstance(answer, BaseException):
-            raise answer
-        if callable(answer):
-            return answer(body)
-        return copy.deepcopy(answer)
-
-    def sent(self, method: str, path: str) -> List[Any]:
-        """
-        :param method: HTTP method
-        :param path: Spoolman path
-        :return list: the body of every request made to that route, in order
-        """
-        return [body for m, p, body, _ in self.calls if (m, p) == (method, path)]
+    return [message for _level, message, options in logger.calls
+            if (options.get("traceback") or "").startswith("Traceback")]
 
 
 def rfid_spoolman_client(routes: Optional[Dict[Tuple[str, str], Any]] = None
@@ -157,12 +115,14 @@ def rfid_lane(name: str = "lane1") -> AFCLane:
 def rfid_reader(lane_name: str = "lane1") -> Tuple[AFC_ACE2_RFID, AFCLane]:
     """
     Build a real AFC_ACE2_RFID, the AFCUnitRFID production subclass, bound to
-    an ACE 2 unit with one lane. Its afc, logger and gcode are the printer's.
+    an ACE 2 unit with one lane. Its afc, logger and gcode are the printer's,
+    and afc.spool is the real AFC_spool.
 
     :param lane_name: the unit's lane
     :return tuple: (reader, lane)
     """
     unit = make_ace2_unit(lanes=[lane_name])
+    use_afc_spool(unit.printer)
     reader = make_ace2_rfid(ace2=unit)
     return reader, unit.printer.afc.lanes[lane_name]
 
@@ -178,6 +138,208 @@ def rfid_wall_clock(monkeypatch: pytest.MonkeyPatch) -> List[float]:
     now = [1000.0]
     monkeypatch.setattr(time, "time", lambda: now[0])
     return now
+
+
+class TestSpoolmanClientInit:
+    def test_wraps_moonraker_with_nothing_learned(self):
+        client, moonraker = rfid_spoolman_client()
+        assert client._mr is moonraker
+        assert client.host == "http://moonraker:7125/"
+        assert client.logger is moonraker.logger
+        assert (client._known_fields, client.next_spool_scans) == (set(), 0)
+        assert (client.native_tags, client.external_search, client._version_asked_at) == (
+            None, None, None)
+        assert (client._last_scans, client._external_cache) == ({}, {})
+        assert client._external_failed_at is None
+        assert moonraker.calls == []
+
+
+class TestSpoolmanClientLearnNativeFromInfo:
+    def test_a_0_27_server_links_tags_and_searches(self):
+        client, _ = rfid_spoolman_client()
+        client._learn_native_from_info({"version": "0.27.0"})
+        assert (client.external_search, client.native_tags) == (True, True)
+
+    def test_a_0_26_server_searches_but_does_not_link(self):
+        client, _ = rfid_spoolman_client()
+        client._learn_native_from_info({"version": "0.26.3"})
+        assert (client.external_search, client.native_tags) == (True, False)
+
+    def test_a_known_native_answer_is_kept(self):
+        client, _ = rfid_spoolman_client()
+        client.native_tags = False
+        client._learn_native_from_info({"version": "0.27.0"})
+        assert (client.external_search, client.native_tags) == (True, False)
+
+    def test_an_unreadable_version_learns_nothing(self):
+        client, _ = rfid_spoolman_client()
+        client._learn_native_from_info({"version": "dev"})
+        client._learn_native_from_info({})
+        assert (client.external_search, client.native_tags) == (None, None)
+
+    def test_an_answer_that_is_not_a_map_learns_nothing(self):
+        client, _ = rfid_spoolman_client()
+        client._learn_native_from_info(["0.27.0"])
+        client._learn_native_from_info(None)
+        assert (client.external_search, client.native_tags) == (None, None)
+
+
+class TestSpoolmanClientExternalFilaments:
+    PATH = "/v1/external/filament/search?query=Snapmaker%20PLA&limit=100"
+
+    def test_searches_once_and_caches_the_answer(self):
+        found = [{"id": "snapmaker_pla"}]
+        client, moonraker = rfid_spoolman_client({("GET", self.PATH): found})
+        assert client.external_filaments("Snapmaker PLA") == found
+        assert client.external_filaments("Snapmaker PLA") == found
+        assert moonraker.calls == [("GET", self.PATH, None, False)]
+        assert client._external_cache == {"Snapmaker PLA": found}
+
+    def test_an_answer_that_is_not_a_list_caches_as_empty(self):
+        client, moonraker = rfid_spoolman_client({("GET", self.PATH): {"detail": "x"}})
+        assert client.external_filaments("Snapmaker PLA") == []
+        assert client._external_cache == {"Snapmaker PLA": []}
+
+    def test_an_older_server_is_not_asked(self):
+        client, moonraker = rfid_spoolman_client({("GET", self.PATH): [{"id": 1}]})
+        client.external_search = False
+        assert client.external_filaments("Snapmaker PLA") == []
+        assert moonraker.calls == []
+
+    def test_a_failed_search_waits_before_asking_again(self, monkeypatch):
+        clock = [100.0]
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        client, moonraker = rfid_spoolman_client()
+        assert client.external_filaments("Snapmaker PLA") == []
+        assert client._external_failed_at == 100.0
+        assert client._external_cache == {}
+        clock[0] += 599.0
+        assert client.external_filaments("Snapmaker PLA") == []
+        assert len(moonraker.calls) == 1
+        clock[0] += 1.0
+        moonraker.routes[("GET", self.PATH)] = [{"id": 2}]
+        assert client.external_filaments("Snapmaker PLA") == [{"id": 2}]
+        assert len(moonraker.calls) == 2
+
+
+class TestSpoolmanClientTagHolderRecord:
+    SPOOLS = "/v1/spool?tag=CCDD&allow_archived=true"
+
+    def test_a_spool_holds_it(self):
+        spool = {"id": 5, "archived": True, "tags": [{"uid": "CCDD"}]}
+        client, moonraker = rfid_spoolman_client({("GET", self.SPOOLS): [spool]})
+        assert client.tag_holder_record("CCDD") == ("spool", spool)
+        assert moonraker.calls == [("GET", self.SPOOLS, None, False)]
+
+    def test_a_filament_holds_it(self):
+        filament = {"id": 7, "tags": [{"uid": "CCDD"}]}
+        client, _ = rfid_spoolman_client({("GET", self.SPOOLS): [],
+                                          ("GET", "/v1/filament?tag=CCDD"): [filament]})
+        assert client.tag_holder_record("CCDD") == ("filament", filament)
+
+    def test_a_free_tag_has_no_holder(self):
+        client, _ = rfid_spoolman_client({("GET", self.SPOOLS): [],
+                                          ("GET", "/v1/filament?tag=CCDD"): []})
+        assert client.tag_holder_record("CCDD") is None
+
+
+class TestSpoolmanClientFindFilament:
+    BASE = "/v1/filament?vendor.id=3&name=Basic%20PLA"
+
+    def test_needs_a_vendor_and_a_name(self):
+        client, moonraker = rfid_spoolman_client()
+        assert client.find_filament(None, "Basic PLA", color_hex="FF0000") is None
+        assert client.find_filament(3, "", color_hex="FF0000") is None
+        assert moonraker.calls == []
+
+    def test_matches_name_material_and_color(self):
+        match = {"id": 9, "name": " basic pla ", "material": "pla", "color_hex": "#ff0000"}
+        client, moonraker = rfid_spoolman_client({("GET", self.BASE + "&material=PLA"): [
+            {"id": 7, "name": "Other", "material": "PLA", "color_hex": "FF0000"},
+            {"id": 8, "name": "Basic PLA", "material": "PETG", "color_hex": "FF0000"},
+            {"id": 6, "name": "Basic PLA", "material": "PLA", "color_hex": "00FF00"},
+            match]})
+        assert client.find_filament(3, "Basic PLA", "PLA", "FF0000") == match
+        assert moonraker.calls == [("GET", self.BASE + "&material=PLA", None, False)]
+
+    def test_without_a_material_any_material_matches(self):
+        match = {"id": 8, "name": "Basic PLA", "material": "PETG", "color_hex": "FF0000"}
+        client, moonraker = rfid_spoolman_client({("GET", self.BASE): [match]})
+        assert client.find_filament(3, "Basic PLA", color_hex="FF0000") == match
+        assert moonraker.calls == [("GET", self.BASE, None, False)]
+
+    def test_multi_color_hexes_win_over_the_single_color(self):
+        match = {"id": 4, "name": "Basic PLA", "multi_color_hexes": "FF0000,00FF00",
+                 "color_hex": "FFFFFF"}
+        client, _ = rfid_spoolman_client({("GET", self.BASE): [match]})
+        assert client.find_filament(3, "Basic PLA", color_hex="FFFFFF",
+                                    multi_color_hexes=["#ff0000", " 00ff00", ""]) == match
+        assert client.find_filament(3, "Basic PLA", color_hex="FFFFFF") is None
+
+    def test_no_color_to_match_finds_nothing(self):
+        client, _ = rfid_spoolman_client({("GET", self.BASE): [
+            {"id": 4, "name": "Basic PLA", "color_hex": None}]})
+        assert client.find_filament(3, "Basic PLA") is None
+
+    def test_a_failed_lookup_is_an_error(self):
+        client, _ = rfid_spoolman_client()
+        with pytest.raises(SpoolmanLookupError) as raised:
+            client.find_filament(3, "Basic PLA", color_hex="FF0000")
+        assert str(raised.value) == "Spoolman did not send its filament list"
+
+
+class TestSpoolmanClientSetRemainingWeight:
+    PATCH = ("PATCH", "/v1/spool/4")
+
+    def _client(self, spool: Any) -> Tuple[SpoolmanClient, RfidSpoolmanMoonraker]:
+        return rfid_spoolman_client({("GET", "/v1/spool/4"): spool,
+                                     self.PATCH: lambda body: {"id": 4, **body}})
+
+    def test_used_weight_is_initial_less_remaining(self):
+        client, moonraker = self._client({"id": 4, "initial_weight": 1000})
+        assert client.set_remaining_weight(4, 412.3) == {"id": 4, "used_weight": 587.7}
+        assert moonraker.sent(*self.PATCH) == [{"used_weight": 587.7}]
+
+    def test_the_filaments_weight_stands_in_for_an_unset_initial(self):
+        client, moonraker = self._client({"id": 4, "initial_weight": 0,
+                                          "filament": {"weight": "750"}})
+        client.set_remaining_weight(4, 800)
+        assert moonraker.sent(*self.PATCH) == [{"used_weight": 0.0}]
+
+    def test_no_weight_known_writes_nothing(self):
+        client, moonraker = self._client({"id": 4, "filament": {}})
+        assert client.set_remaining_weight(4, 100) is None
+        assert moonraker.sent(*self.PATCH) == []
+
+    def test_a_weight_that_is_not_a_number_writes_nothing(self):
+        client, moonraker = self._client({"id": 4, "initial_weight": "heavy"})
+        assert client.set_remaining_weight(4, 100) is None
+        assert moonraker.sent(*self.PATCH) == []
+
+    def test_a_missing_spool_writes_nothing(self):
+        client, moonraker = self._client(None)
+        assert client.set_remaining_weight(4, 100) is None
+        assert moonraker.sent(*self.PATCH) == []
+
+    def test_no_spool_or_no_grams_asks_nothing(self):
+        client, moonraker = self._client({"id": 4, "initial_weight": 1000})
+        for spool_id, grams in ((None, 1.0), ("", 1.0), (0, 1.0), (4, None), (4, -1.0)):
+            assert client.set_remaining_weight(spool_id, grams) is None
+        assert moonraker.calls == []
+
+
+class TestSpoolmanClientMigrateCardUids:
+    def test_links_each_legacy_uid_and_clears_the_field(self):
+        client, moonraker = rfid_spoolman_client()
+        linked: List[Tuple[Any, str]] = []
+        client.ensure_tag_linked = lambda sid, spool, uid: linked.append((sid, uid)) or True
+        spool = {"id": 4, "tags": [{"uid": "BB22"}], "extra": {"card_uids": '"CC33,AA11,BB22"'}}
+        assert client._migrate_card_uids(4, spool, done="CC33") == {"card_uids": '""'}
+        assert linked == [(4, "AA11")]
+
+    def test_no_legacy_uids_is_none(self):
+        client, _ = rfid_spoolman_client()
+        assert client._migrate_card_uids(4, {"id": 4, "extra": {}}) is None
 
 
 class TestSpoolmanClientGetResults:
@@ -281,6 +443,20 @@ class TestSpoolmanClientLoggingTo:
         assert moonraker.logger.messages == []
 
 
+class TestLogFault:
+    def test_the_warning_is_followed_by_the_line_with_the_traceback(self):
+        logger = BambuLogger()
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError as e:
+            log_fault(logger, f"TEST: {e}")
+        assert logger.messages == fault_lines("TEST: boom")
+        (message, trace), = logger.tracebacks
+        assert message == "TEST: boom"
+        assert trace.startswith("Traceback")
+        assert trace.endswith("RuntimeError: boom\n")
+
+
 class TestSpoolmanClientReachable:
     def test_true_when_info_returns(self):
         client, moonraker = rfid_spoolman_client({("GET", "/v1/info"): {"version": "1"}})
@@ -294,11 +470,28 @@ class TestSpoolmanClientReachable:
         assert moonraker.calls == [("GET", "/v1/info", None, False)]
         assert moonraker.logger.messages == []
 
-    def test_false_on_exception(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/info"): RuntimeError("down")})
-        assert client.reachable() is False
-        assert moonraker.calls == [("GET", "/v1/info", None, False)]
+    @pytest.mark.parametrize("version, search", [
+        ("0.25.1", False), ("0.26.0", True), ("0.27.1", True), ("dev", None)])
+    def test_the_version_says_whether_spoolmandb_can_be_searched(self, version, search):
+        client, _ = rfid_spoolman_client({("GET", "/v1/info"): {"version": version}})
+        # A spool record already said how tags link; the version still answers search.
+        client._learn_native_tags({"id": 1})
+        assert client.reachable() is True
+        assert (client.external_search, client.native_tags) == (search, False)
+
+
+class TestSpoolmanClientLookup:
+    def test_an_empty_list_is_an_answer(self):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool"): []})
+        assert client._lookup("/v1/spool", "spool list") == []
+        assert moonraker.calls == [("GET", "/v1/spool", None, False)]
+
+    @pytest.mark.parametrize("answer", [None, {"detail": "x"}])
+    def test_anything_else_is_an_error(self, answer):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool"): answer})
+        with pytest.raises(SpoolmanLookupError) as raised:
+            client._lookup("/v1/spool", "spool list")
+        assert str(raised.value) == "Spoolman did not send its spool list"
         assert moonraker.logger.messages == []
 
 
@@ -316,9 +509,11 @@ class TestSpoolmanClientSearchSpools:
         assert moonraker.calls == [("GET", "/v1/spool?filament.id=5", None, False)]
         assert moonraker.logger.messages == []
 
-    def test_non_list_returns_empty(self):
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool"): {"not": "list"}})
-        assert client.search_spools() == []
+    def test_a_failed_lookup_is_an_error(self):
+        client, moonraker = rfid_spoolman_client()
+        with pytest.raises(SpoolmanLookupError) as raised:
+            client.search_spools()
+        assert str(raised.value) == "Spoolman did not send its spool list"
         assert client.native_tags is None
         assert moonraker.logger.messages == []
 
@@ -365,9 +560,11 @@ class TestSpoolmanClientLearnNativeTags:
 
 
 class TestSpoolmanClientSpoolsByTag:
-    def test_blank_uid_asks_nothing(self):
+    # Blank, a reader's serial and half a byte.
+    @pytest.mark.parametrize("uid", [" : ", "S0395MB251230046650C3", "ABC"])
+    def test_a_uid_spoolman_does_not_take_is_on_no_spool(self, uid):
         client, moonraker = rfid_spoolman_client()
-        assert client.spools_by_tag(" : ") == []
+        assert client.spools_by_tag(uid) == []
         assert moonraker.calls == []
         assert moonraker.logger.messages == []
 
@@ -380,17 +577,20 @@ class TestSpoolmanClientSpoolsByTag:
         assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD", None, False)]
         assert moonraker.logger.messages == []
 
-    def test_non_list_answer_is_empty(self):
+    def test_a_failed_lookup_is_an_error(self):
         client, moonraker = rfid_spoolman_client()
-        assert client.spools_by_tag("CCDD") == []
+        with pytest.raises(SpoolmanLookupError) as raised:
+            client.spools_by_tag("CCDD")
+        assert str(raised.value) == "Spoolman did not send its spool list"
         assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD", None, False)]
         assert moonraker.logger.messages == []
 
 
 class TestSpoolmanClientFilamentsByTag:
-    def test_blank_uid_asks_nothing(self):
+    @pytest.mark.parametrize("uid", ["", "S0395MB251230046650C3", "ABC"])
+    def test_a_uid_spoolman_does_not_take_is_on_no_filament(self, uid):
         client, moonraker = rfid_spoolman_client()
-        assert client.filaments_by_tag("") == []
+        assert client.filaments_by_tag(uid) == []
         assert moonraker.calls == []
         assert moonraker.logger.messages == []
 
@@ -402,35 +602,11 @@ class TestSpoolmanClientFilamentsByTag:
         assert moonraker.calls == [("GET", "/v1/filament?tag=CCDD", None, False)]
         assert moonraker.logger.messages == []
 
-    def test_non_list_answer_is_empty(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/filament?tag=CCDD"): {"not": "list"}})
-        assert client.filaments_by_tag("CCDD") == []
-        assert moonraker.logger.messages == []
-
-
-class TestSpoolmanClientTagHolder:
-    def test_a_spool_holds_it(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"):
-                [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
-        assert client.tag_holder("CCDD") == ("spool", 5)
-        # The filament lookup is never needed.
-        assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False)]
-
-    def test_a_filament_holds_it(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
-             ("GET", "/v1/filament?tag=CCDD"): [{"id": 7, "tags": [{"uid": "CCDD"}]}]})
-        assert client.tag_holder("CCDD") == ("filament", 7)
-        assert moonraker.calls == [("GET", "/v1/spool?tag=CCDD&allow_archived=true", None, False),
-                                   ("GET", "/v1/filament?tag=CCDD", None, False)]
-
-    def test_a_free_tag_has_no_holder(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
-             ("GET", "/v1/filament?tag=CCDD"): []})
-        assert client.tag_holder("CCDD") is None
+    def test_a_failed_lookup_is_an_error(self):
+        client, moonraker = rfid_spoolman_client()
+        with pytest.raises(SpoolmanLookupError) as raised:
+            client.filaments_by_tag("CCDD")
+        assert str(raised.value) == "Spoolman did not send its filament list"
         assert moonraker.logger.messages == []
 
 
@@ -490,6 +666,15 @@ class TestSpoolmanClientEnsureTagLinked:
         assert moonraker.logger.messages == [
             ("error", 'Spoolman POST /v1/spool/5/tag failed; request body: {"uid": "CCDD"}')]
 
+    @pytest.mark.parametrize("answered", [
+        {}, {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): []}])
+    def test_the_link_is_tried_when_its_holder_cannot_be_looked_up(self, answered):
+        client, moonraker = self._client(
+            {**answered, ("POST", "/v1/spool/5/tag"): {"uid": "CCDD"}})
+        assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is True
+        assert moonraker.sent("POST", "/v1/spool/5/tag") == [{"uid": "CCDD"}]
+        assert moonraker.logger.messages == []
+
     def test_a_blank_uid_does_nothing(self):
         client, moonraker = self._client(dict(self._FREE))
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "") is False
@@ -538,8 +723,8 @@ class TestSpoolmanClientEnsureTagLinked:
 
     def test_a_tag_on_another_spool_is_reported_not_moved(self):
         client, moonraker = self._client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"):
-                [{"id": 9, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 9,
+                                                                  "tags": [{"uid": "CCDD"}]}]})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
         assert moonraker.sent("POST", "/v1/spool/5/tag") == []
         assert moonraker.logger.messages == [
@@ -588,8 +773,8 @@ class TestSpoolmanClientEnsureTagLinked:
     def test_a_stale_record_of_this_spool_says_nothing(self):
         # The record was read before the link landed: Spoolman already has it here.
         client, moonraker = self._client(
-            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"):
-                [{"id": 5, "tags": [{"uid": "CCDD"}]}]})
+            {("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [{"id": 5,
+                                                                  "tags": [{"uid": "CCDD"}]}]})
         assert client.ensure_tag_linked(5, {"id": 5, "tags": []}, "CCDD") is False
         assert moonraker.sent("POST", "/v1/spool/5/tag") == []
         assert moonraker.logger.messages == []
@@ -720,20 +905,12 @@ class TestSpoolmanClientGetOrCreateVendor:
                                    ("POST", "/v1/vendor", {"name": "New"}, True)]
         assert moonraker.logger.messages == []
 
-    def test_non_list_response_creates_vendor(self):
-        client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/vendor?name=X"): {"id": 1, "name": "X"},
-            ("POST", "/v1/vendor"): {"id": 10}})
-        assert client.get_or_create_vendor("X") == {"id": 10}
-        assert moonraker.calls == [("GET", "/v1/vendor?name=X", None, False),
-                                   ("POST", "/v1/vendor", {"name": "X"}, True)]
-        assert moonraker.logger.messages == []
-
-    def test_none_response_creates_vendor(self):
+    def test_a_failed_lookup_creates_no_vendor(self):
         client, moonraker = rfid_spoolman_client({("POST", "/v1/vendor"): {"id": 10}})
-        assert client.get_or_create_vendor("X") == {"id": 10}
-        assert moonraker.calls == [("GET", "/v1/vendor?name=X", None, False),
-                                   ("POST", "/v1/vendor", {"name": "X"}, True)]
+        with pytest.raises(SpoolmanLookupError) as raised:
+            client.get_or_create_vendor("X")
+        assert str(raised.value) == "Spoolman did not send its vendor list"
+        assert moonraker.calls == [("GET", "/v1/vendor?name=X", None, False)]
         assert moonraker.logger.messages == []
 
 
@@ -773,9 +950,9 @@ class TestSpoolmanClientCreateFilament:
             "multi_color_direction": "coaxial"}]
         assert moonraker.logger.messages == []
 
-    def test_multi_color_string_and_explicit_direction(self):
+    def test_multi_color_explicit_direction(self):
         client, moonraker = self._client()
-        client.create_filament(name="X", multi_color_hexes="aa0000,00bb00",
+        client.create_filament(name="X", multi_color_hexes=["aa0000", "00bb00"],
                                multi_color_direction="longitudinal")
         assert moonraker.sent("POST", "/v1/filament") == [{
             "name": "X", "multi_color_hexes": "aa0000,00bb00",
@@ -814,102 +991,72 @@ class TestSpoolmanClientCreateSpool:
         assert moonraker.logger.messages == []
 
 
-class TestSpoolmanClientEnsureSpoolFields:
-    _GET = ("GET", "/v1/field/spool", None, False)
-    _POST = ("POST", "/v1/field/spool/card_uids",
-             {"name": "Card UIDs", "field_type": "text"}, True)
-
-    def test_creates_missing_and_caches(self):
+class TestSpoolmanClientEnsureFields:
+    @pytest.mark.parametrize("kind, key, name, field_type", [
+        ("spool", "card_uids", "Card UIDs", "text"),
+        ("spool", "flow_k", "Flow K", "float"),
+        ("spool", "tray_uid", "Tray UID", "text"),
+        ("filament", "variant", "Variant", "text"),
+        ("filament", "drying_temp_c", "Drying temp (C)", "integer"),
+        ("filament", "drying_time_h", "Drying time (h)", "integer")])
+    def test_a_missing_field_is_created_once(self, kind, key, name, field_type):
         client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/field/spool"): [],
-            ("POST", "/v1/field/spool/card_uids"): {"ok": 1}})
-        assert client._fields_ensured is False
-        client._ensure_spool_fields()
-        client._ensure_spool_fields()
-        assert moonraker.calls == [self._GET, self._POST]
-        assert client._fields_ensured is True
+            ("GET", f"/v1/field/{kind}"): ["junk", {"key": "other"}],
+            ("POST", f"/v1/field/{kind}/{key}"): [{"key": key}]})
+        client._ensure_fields(kind, key)
+        client._ensure_fields(kind, key)
+        assert moonraker.calls == [
+            ("GET", f"/v1/field/{kind}", None, False),
+            ("POST", f"/v1/field/{kind}/{key}", {"name": name, "field_type": field_type}, True)]
+        assert client._known_fields == {(kind, key)}
         assert moonraker.logger.messages == []
 
-    def test_skips_existing_field(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/field/spool"): [{"key": "card_uids"}]})
-        client._ensure_spool_fields()
-        assert moonraker.calls == [self._GET]
-        assert client._fields_ensured is True
-        assert moonraker.logger.messages == []
-
-    def test_non_list_existing_still_creates(self):
-        client, moonraker = rfid_spoolman_client(
-            {("POST", "/v1/field/spool/card_uids"): {"ok": 1}})
-        client._ensure_spool_fields()
-        assert moonraker.calls == [self._GET, self._POST]
-        assert client._fields_ensured is True
-        assert moonraker.logger.messages == []
-
-    def test_ignores_non_dict_entries(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/field/spool"): ["junk", {"key": "card_uids"}]})
-        client._ensure_spool_fields()
-        assert moonraker.calls == [self._GET]
-        assert client._fields_ensured is True
-        assert moonraker.logger.messages == []
-
-
-class TestSpoolmanClientEnsureFlowKField:
-    _GET = ("GET", "/v1/field/spool", None, False)
-    _POST = ("POST", "/v1/field/spool/flow_k", {"name": "Flow K", "field_type": "float"}, True)
-
-    def test_creates_missing_and_caches(self):
-        client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/field/spool"): [],
-            ("POST", "/v1/field/spool/flow_k"): {"ok": 1}})
-        assert client._flow_k_field_ensured is False
-        client._ensure_flow_k_field()
-        client._ensure_flow_k_field()
-        assert moonraker.calls == [self._GET, self._POST]
-        assert client._flow_k_field_ensured is True
-        assert moonraker.logger.messages == []
-
-    def test_skips_existing_ignoring_non_dict(self):
+    def test_a_field_spoolman_has_is_left_as_it_is(self):
         client, moonraker = rfid_spoolman_client(
             {("GET", "/v1/field/spool"): ["junk", {"key": "flow_k"}]})
-        client._ensure_flow_k_field()
-        assert moonraker.calls == [self._GET]
-        assert client._flow_k_field_ensured is True
-        assert moonraker.logger.messages == []
+        client._ensure_fields("spool", "flow_k")
+        client._ensure_fields("spool", "flow_k")
+        assert moonraker.calls == [("GET", "/v1/field/spool", None, False)]
+        assert client._known_fields == {("spool", "flow_k")}
 
-    def test_non_list_existing_still_creates(self):
-        client, moonraker = rfid_spoolman_client(
-            {("POST", "/v1/field/spool/flow_k"): {"ok": 1}})
-        client._ensure_flow_k_field()
-        assert moonraker.calls == [self._GET, self._POST]
-        assert client._flow_k_field_ensured is True
-        assert moonraker.logger.messages == []
-
-
-class TestSpoolmanClientEnsureTrayUidField:
-    _GET = ("GET", "/v1/field/spool", None, False)
-    _POST = ("POST", "/v1/field/spool/tray_uid",
-             {"name": "Tray UID", "field_type": "text"}, True)
-
-    def test_creates_missing_and_caches(self):
+    def test_only_the_missing_one_of_two_is_created(self):
         client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/field/spool"): [],
-            ("POST", "/v1/field/spool/tray_uid"): {"ok": 1}})
-        assert client._tray_uid_field_ensured is False
-        client._ensure_tray_uid_field()
-        client._ensure_tray_uid_field()
-        assert moonraker.calls == [self._GET, self._POST]
-        assert client._tray_uid_field_ensured is True
-        assert moonraker.logger.messages == []
+            ("GET", "/v1/field/filament"): [{"key": "drying_time_h"}],
+            ("POST", "/v1/field/filament/drying_temp_c"): [{"key": "drying_temp_c"}]})
+        client._ensure_fields("filament", "drying_temp_c", "drying_time_h")
+        assert [call[:2] for call in moonraker.calls] == [
+            ("GET", "/v1/field/filament"), ("POST", "/v1/field/filament/drying_temp_c")]
+        assert client._known_fields == {("filament", "drying_temp_c"),
+                                        ("filament", "drying_time_h")}
 
-    def test_skips_existing(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/field/spool"): [{"key": "tray_uid"}]})
-        client._ensure_tray_uid_field()
-        assert moonraker.calls == [self._GET]
-        assert client._tray_uid_field_ensured is True
-        assert moonraker.logger.messages == []
+    @pytest.mark.parametrize("answer", [None, {"detail": "x"}])
+    def test_an_unanswered_list_creates_nothing_and_is_asked_again(self, answer):
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/field/spool"): answer,
+            ("POST", "/v1/field/spool/tray_uid"): [{"key": "tray_uid"}]})
+        client._ensure_fields("spool", "tray_uid")
+        assert client._known_fields == set()
+        moonraker.routes[("GET", "/v1/field/spool")] = []
+        client._ensure_fields("spool", "tray_uid")
+        assert [call[:2] for call in moonraker.calls] == [
+            ("GET", "/v1/field/spool"), ("GET", "/v1/field/spool"),
+            ("POST", "/v1/field/spool/tray_uid")]
+        assert client._known_fields == {("spool", "tray_uid")}
+
+    def test_a_refused_field_is_tried_again(self):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/field/spool"): []})
+        client._ensure_fields("spool", "tray_uid")
+        assert client._known_fields == set()
+        moonraker.routes[("POST", "/v1/field/spool/tray_uid")] = [{"key": "tray_uid"}]
+        client._ensure_fields("spool", "tray_uid")
+        assert len(moonraker.sent("POST", "/v1/field/spool/tray_uid")) == 2
+        assert client._known_fields == {("spool", "tray_uid")}
+
+    def test_spool_and_filament_fields_are_told_apart(self):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/field/filament"): []})
+        client._known_fields.add(("spool", "variant"))
+        client._ensure_fields("filament", "variant")
+        assert len(moonraker.sent("POST", "/v1/field/filament/variant")) == 1
 
 
 class TestSpoolmanClientWriteTrayUid:
@@ -926,7 +1073,7 @@ class TestSpoolmanClientWriteTrayUid:
             ("PATCH", "/v1/spool/7",
              {"extra": {"card_uids": '"AABBCCDD"',
                         "tray_uid": '"cf34cf1d212f46b5bc8561e05eb644c8"'}}, True)]
-        assert client._tray_uid_field_ensured is True
+        assert client._known_fields == {("spool", "tray_uid")}
         assert moonraker.logger.messages == []
 
     def test_nothing_to_write_is_a_no_op(self):
@@ -934,75 +1081,6 @@ class TestSpoolmanClientWriteTrayUid:
         assert client.write_tray_uid(7, "") is None
         assert client.write_tray_uid(7, "0" * 32) is None   # an unread field
         assert moonraker.calls == []
-        assert client._tray_uid_field_ensured is False
-        assert moonraker.logger.messages == []
-
-
-class TestSpoolmanClientEnsureFilamentFields:
-    _GET = ("GET", "/v1/field/filament", None, False)
-    _POST = ("POST", "/v1/field/filament/variant",
-             {"name": "Variant", "field_type": "text"}, True)
-
-    def test_creates_variant_field_and_caches(self):
-        client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/field/filament"): [],
-            ("POST", "/v1/field/filament/variant"): {"ok": 1}})
-        assert client._filament_fields_ensured is False
-        client._ensure_filament_fields()
-        client._ensure_filament_fields()
-        assert moonraker.calls == [self._GET, self._POST]
-        assert client._filament_fields_ensured is True
-        assert moonraker.logger.messages == []
-
-    def test_skips_existing_ignoring_non_dict(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/field/filament"): ["junk", {"key": "variant"}]})
-        client._ensure_filament_fields()
-        assert moonraker.calls == [self._GET]
-        assert client._filament_fields_ensured is True
-        assert moonraker.logger.messages == []
-
-    def test_non_list_existing_still_creates(self):
-        client, moonraker = rfid_spoolman_client(
-            {("POST", "/v1/field/filament/variant"): {"ok": 1}})
-        client._ensure_filament_fields()
-        assert moonraker.calls == [self._GET, self._POST]
-        assert client._filament_fields_ensured is True
-        assert moonraker.logger.messages == []
-
-
-class TestSpoolmanClientEnsureDryingFields:
-    _GET = ("GET", "/v1/field/filament", None, False)
-    _POST_TEMP = ("POST", "/v1/field/filament/drying_temp_c",
-                  {"name": "Drying temp (C)", "field_type": "integer"}, True)
-    _POST_TIME = ("POST", "/v1/field/filament/drying_time_h",
-                  {"name": "Drying time (h)", "field_type": "integer"}, True)
-    _CREATED = {("POST", "/v1/field/filament/drying_temp_c"): {"ok": 1},
-                ("POST", "/v1/field/filament/drying_time_h"): {"ok": 1}}
-
-    def test_creates_only_missing_field(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/field/filament"): [{"key": "drying_time_h"}], **self._CREATED})
-        client._ensure_drying_fields()
-        assert moonraker.calls == [self._GET, self._POST_TEMP]
-        assert client._drying_fields_ensured is True
-        assert moonraker.logger.messages == []
-
-    def test_skips_when_both_present_ignoring_non_dict(self):
-        client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/field/filament"): ["junk", {"key": "drying_temp_c"},
-                                            {"key": "drying_time_h"}]})
-        client._ensure_drying_fields()
-        assert moonraker.calls == [self._GET]
-        assert client._drying_fields_ensured is True
-        assert moonraker.logger.messages == []
-
-    def test_non_list_existing_creates_both(self):
-        client, moonraker = rfid_spoolman_client(dict(self._CREATED))
-        client._ensure_drying_fields()
-        client._ensure_drying_fields()
-        assert moonraker.calls == [self._GET, self._POST_TEMP, self._POST_TIME]
-        assert client._drying_fields_ensured is True
         assert moonraker.logger.messages == []
 
 
@@ -1032,13 +1110,11 @@ class TestSpoolmanClientWriteFilamentDrying:
         client, moonraker = self._client()
         assert client.write_filament_drying(1, None, None) is None
         assert moonraker.calls == []                  # not even the ensure GET
-        assert client._drying_fields_ensured is False
         assert moonraker.logger.messages == []
 
     def test_writes_both_fields(self):
         client, moonraker = self._client()
         assert client.write_filament_drying(7, 70, 8) == {"ok": True}
-        assert client._drying_fields_ensured is True
         assert moonraker.calls == [
             self._GET, self._POST_TEMP, self._POST_TIME,
             ("PATCH", "/v1/filament/7",
@@ -1050,7 +1126,6 @@ class TestSpoolmanClientWriteFilamentDrying:
         client.write_filament_drying(7, 65, None)
         assert moonraker.sent("PATCH", "/v1/filament/7") == [
             {"extra": {"drying_temp_c": "65"}}]
-        assert client._drying_fields_ensured is True
         assert moonraker.logger.messages == []
 
     def test_time_only(self):
@@ -1058,7 +1133,6 @@ class TestSpoolmanClientWriteFilamentDrying:
         assert client.write_filament_drying(2, None, 6) == {"ok": True}
         assert moonraker.sent("PATCH", "/v1/filament/2") == [
             {"extra": {"drying_time_h": "6"}}]
-        assert client._drying_fields_ensured is True
         assert moonraker.logger.messages == []
 
     def test_noop_when_values_current(self):
@@ -1066,7 +1140,6 @@ class TestSpoolmanClientWriteFilamentDrying:
         current = {"drying_temp_c": "70", "drying_time_h": "8"}
         assert client.write_filament_drying(7, 70, 8, current_extra=current) is None
         assert moonraker.calls == [self._GET, self._POST_TEMP, self._POST_TIME]
-        assert client._drying_fields_ensured is True
         assert moonraker.logger.messages == []
 
     def test_ensure_creates_fields_once(self):
@@ -1079,7 +1152,6 @@ class TestSpoolmanClientWriteFilamentDrying:
              {"extra": {"drying_temp_c": "70", "drying_time_h": "8"}}, True),
             ("PATCH", "/v1/filament/2",
              {"extra": {"drying_temp_c": "60", "drying_time_h": "6"}}, True)]
-        assert client._drying_fields_ensured is True
         assert moonraker.logger.messages == []
 
     def test_ensure_skips_existing_fields(self):
@@ -1090,7 +1162,6 @@ class TestSpoolmanClientWriteFilamentDrying:
             self._GET,
             ("PATCH", "/v1/filament/1",
              {"extra": {"drying_temp_c": "70", "drying_time_h": "8"}}, True)]
-        assert client._drying_fields_ensured is True
         assert moonraker.logger.messages == []
 
 
@@ -1106,7 +1177,6 @@ class TestSpoolmanClientWriteFilamentVariant:
         client, moonraker = rfid_spoolman_client(dict(self._ROUTES))
         assert client.write_filament_variant(5, "") is None
         assert moonraker.calls == []
-        assert client._filament_fields_ensured is False
         assert moonraker.logger.messages == []
 
     def test_noop_when_already_current(self):
@@ -1114,14 +1184,12 @@ class TestSpoolmanClientWriteFilamentVariant:
         current = {"variant": '"Matte"'}
         assert client.write_filament_variant(5, "Matte", current_extra=current) is None
         assert moonraker.calls == self._ENSURE
-        assert client._filament_fields_ensured is True
         assert moonraker.logger.messages == []
 
     def test_writes_variant_merged(self):
         client, moonraker = rfid_spoolman_client(dict(self._ROUTES))
         result = client.write_filament_variant(5, "Silk", current_extra={"other": "x"})
         assert result == {"ok": 1}
-        assert client._filament_fields_ensured is True
         assert moonraker.calls == self._ENSURE + [
             ("PATCH", "/v1/filament/5", {"extra": {"other": "x", "variant": '"Silk"'}},
              True)]
@@ -1151,12 +1219,16 @@ class TestSpoolmanClientPatchSpool:
             ("PATCH", "/v1/spool/5", {"extra": {"keep": "1", "new": "2"}}, True)]
         assert moonraker.logger.messages == []
 
-    def test_extra_updates_absent_spool(self):
+    def test_a_spool_that_cannot_be_read_is_not_written(self):
         client, moonraker = rfid_spoolman_client({("PATCH", "/v1/spool/9"): {"ok": 1}})
-        client._patch_spool(9, extra_updates={"new": "2"})
-        assert moonraker.calls == [
-            ("GET", "/v1/spool/9", None, True),
-            ("PATCH", "/v1/spool/9", {"extra": {"new": "2"}}, True)]
+        assert client._patch_spool(9, lot_nr="2024-01", extra_updates={"new": "2"}) is None
+        assert moonraker.calls == [("GET", "/v1/spool/9", None, True)]
+
+    def test_a_spool_without_extra_fields_gets_its_first(self):
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/9"): {}, ("PATCH", "/v1/spool/9"): {"ok": 1}})
+        assert client._patch_spool(9, extra_updates={"new": "2"}) == {"ok": 1}
+        assert moonraker.sent("PATCH", "/v1/spool/9") == [{"extra": {"new": "2"}}]
         assert moonraker.logger.messages == []
 
 
@@ -1171,7 +1243,6 @@ class TestSpoolmanClientWriteSpoolMetadata:
         client, moonraker = rfid_spoolman_client({("PATCH", "/v1/spool/5"): {"ok": 1}})
         assert client.write_spool_metadata(5, lot_nr="2024-05", uid="") == {"ok": 1}
         assert moonraker.calls == [("PATCH", "/v1/spool/5", {"lot_nr": "2024-05"}, True)]
-        assert client._fields_ensured is False
         assert moonraker.logger.messages == []
 
     def test_an_older_server_keeps_the_uid_in_card_uids(self):
@@ -1189,9 +1260,27 @@ class TestSpoolmanClientWriteSpoolMetadata:
             ("GET", "/v1/spool/5", None, True),
             ("PATCH", "/v1/spool/5",
              {"lot_nr": "2024-05", "extra": {"card_uids": '"AABB,CCDD"'}}, True)]
-        assert client._fields_ensured is True
+        assert client._known_fields == {("spool", "card_uids")}
         assert client.native_tags is False
         assert moonraker.logger.messages == []
+
+    def test_an_older_server_that_does_not_send_the_spool_keeps_its_card_uids(self):
+        client, moonraker = rfid_spoolman_client({("PATCH", "/v1/spool/5"): {"ok": 1}})
+        client.native_tags = False
+        assert client.write_spool_metadata(5, uid="cc:dd") is None
+        assert client.write_spool_metadata(5, lot_nr="2024-05", uid="cc:dd") == {"ok": 1}
+        assert moonraker.calls == [
+            ("GET", "/v1/spool/5", None, True), ("GET", "/v1/spool/5", None, True),
+            ("PATCH", "/v1/spool/5", {"lot_nr": "2024-05"}, True)]
+
+    def test_a_native_server_that_does_not_send_the_spool_still_links_the_tag(self):
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool?tag=CCDD&allow_archived=true"): [],
+            ("GET", "/v1/filament?tag=CCDD"): [],
+            ("POST", "/v1/spool/5/tag"): {"uid": "CCDD"}})
+        client.native_tags = True
+        assert client.write_spool_metadata(5, uid="cc:dd") is None
+        assert moonraker.sent("POST", "/v1/spool/5/tag") == [{"uid": "CCDD"}]
 
     def test_a_native_server_links_the_tag_and_empties_card_uids(self):
         spool = {"id": 5, "extra": {"card_uids": '"AABB"'}, "tags": [{"uid": "AABB"}]}
@@ -1210,7 +1299,7 @@ class TestSpoolmanClientWriteSpoolMetadata:
             ("GET", "/v1/spool/5", None, True),
             ("PATCH", "/v1/spool/5", {"extra": {"card_uids": '""'}}, True)]
         assert client.native_tags is True
-        assert client._fields_ensured is False
+        assert client._known_fields == set()
         assert moonraker.logger.messages == []
 
     def test_a_native_server_moves_old_card_uids_to_native_links(self):
@@ -1269,9 +1358,10 @@ class TestSpoolmanClientReadFlowK:
         """
         return rfid_spoolman_client({("GET", "/v1/spool/1"): spool})
 
-    def test_none_when_no_spool(self):
+    def test_a_spool_not_sent_is_an_error(self):
         client, moonraker = self._client(None)
-        assert client.read_flow_k(1) is None
+        with pytest.raises(SpoolmanLookupError, match="^Spoolman did not send spool 1$"):
+            client.read_flow_k(1)
         assert moonraker.calls == [("GET", "/v1/spool/1", None, True)]
         assert moonraker.logger.messages == []
 
@@ -1307,7 +1397,6 @@ class TestSpoolmanClientWriteFlowK:
             ("POST", "/v1/field/spool/flow_k", {"name": "Flow K", "field_type": "float"},
              True),
             ("GET", "/v1/spool/1", None, True)]
-        assert client._flow_k_field_ensured is True
         assert moonraker.logger.messages == []
 
     def test_writes_rounded_k_merged(self):
@@ -1318,7 +1407,6 @@ class TestSpoolmanClientWriteFlowK:
         assert client.write_flow_k(1, 1.23456789) == {"ok": 1}
         assert moonraker.sent("PATCH", "/v1/spool/1") == [
             {"extra": {"keep": "x", "flow_k": "1.234568"}}]
-        assert client._flow_k_field_ensured is True
         assert moonraker.logger.messages == []
 
 
@@ -1336,6 +1424,11 @@ class TestBedTempForMaterial:
         assert bed_temp_for_material("PLA Basic") == 55
         assert bed_temp_for_material("ABS Something") == 90
         assert bed_temp_for_material("PVA") == 45
+
+    def test_pctg_and_ppa_do_not_take_another_materials_row(self):
+        assert bed_temp_for_material("PCTG-GF") == 70
+        assert bed_temp_for_material("PPA-CF") == 100
+        assert bed_temp_for_material("PC-CF") == 100
 
 
 class TestNormUid:
@@ -1410,43 +1503,6 @@ class TestNormTrayUid:
         assert _norm_tray_uid(None) == ""
 
 
-class TestFindSpoolByTrayUid:
-    _SPOOL_3 = {"id": 3, "extra": {"tray_uid": '"cf34cf1d"',
-                                   "card_uids": '"D34E4E39,13F56D32"'}}
-    _SPOOL_4 = {"id": 4, "extra": {"tray_uid": '"4e3177c3"'}}
-
-    def test_finds_the_roll_whichever_face_was_read(self):
-        # One record taught both faces of the reel, which is the fixed state.
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool"): [self._SPOOL_3, self._SPOOL_4]})
-        assert find_spool_by_tray_uid(client, "CF34CF1D") == self._SPOOL_3
-        assert find_spool_by_tray_uid(client, "4e3177c3") == self._SPOOL_4
-        assert moonraker.logger.messages == []
-
-    def test_an_ambiguous_answer_is_no_answer(self):
-        # Picking one of two records for one roll would bind consumption to a
-        # coin flip.
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool"): [
-            {"id": 3, "extra": {"tray_uid": '"cf34cf1d"'}},
-            {"id": 9, "extra": {"tray_uid": '"cf34cf1d"'}}]})
-        assert find_spool_by_tray_uid(client, "cf34cf1d") is None
-        assert moonraker.logger.messages == []
-
-    def test_unknown_and_unusable_are_none(self):
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool"): [self._SPOOL_3]})
-        assert find_spool_by_tray_uid(client, "deadbeef") is None
-        assert find_spool_by_tray_uid(client, "") is None
-        # The unusable id never reached Spoolman.
-        assert moonraker.calls == [("GET", "/v1/spool", None, False)]
-        assert moonraker.logger.messages == []
-
-    def test_a_broken_listing_does_not_raise(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool"): RuntimeError("spoolman down")})
-        assert find_spool_by_tray_uid(client, "cf34cf1d") is None
-        assert moonraker.logger.messages == []
-
-
 class TestMatchSpoolForTag:
     @staticmethod
     def _roll(sid: int, uids: List[str], tray: Optional[str] = None) -> Dict[str, Any]:
@@ -1512,9 +1568,10 @@ class TestMatchSpoolForTag:
         assert match_spool_for_tag(client, "d34e4e39", "cf34cf1d") == (right, True, 132)
         assert moonraker.logger.messages == []
 
-    def test_a_broken_listing_matches_nothing_and_says_nothing(self):
-        client, moonraker = self._client(RuntimeError("spoolman unreachable"))
-        assert match_spool_for_tag(client, "AABBCCDD", "cf34cf1d") == (None, False, None)
+    def test_an_unanswered_listing_is_no_miss(self):
+        client, moonraker = self._client(None)
+        with pytest.raises(SpoolmanLookupError):
+            match_spool_for_tag(client, "AABBCCDD", "cf34cf1d")
         assert moonraker.logger.messages == []
 
     def test_native_lookup_answers_without_the_listing(self):
@@ -1536,16 +1593,21 @@ class TestMatchSpoolForTag:
                                    ("GET", "/v1/spool", None, False)]
         assert moonraker.logger.messages == []
 
-    def test_native_lookup_error_falls_back_to_card_uids(self):
-        roll = self._roll(7, ["AABBCCDD"])
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool?tag=AABBCCDD"): RuntimeError("down"),
-             ("GET", "/v1/spool"): [roll]})
+    def test_an_unanswered_native_lookup_is_no_miss(self):
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool"): []})
         client.native_tags = True
-        assert match_spool_for_tag(client, "AABBCCDD", "") == (roll, False, None)
-        assert moonraker.calls == [("GET", "/v1/spool?tag=AABBCCDD", None, False),
-                                   ("GET", "/v1/spool", None, False)]
+        with pytest.raises(SpoolmanLookupError):
+            match_spool_for_tag(client, "AABBCCDD", "")
+        assert moonraker.calls == [("GET", "/v1/spool?tag=AABBCCDD", None, False)]
         assert moonraker.logger.messages == []
+
+    def test_a_uid_spoolman_does_not_take_is_looked_up_in_card_uids(self):
+        # A reader's serial, which an older AFC stored there.
+        roll = self._roll(7, ["S0395MB251230046650C3"])
+        client, moonraker = self._client([roll])
+        client.native_tags = True
+        assert match_spool_for_tag(client, "S0395MB251230046650C3", "") == (roll, False, None)
+        assert moonraker.calls == [("GET", "/v1/spool", None, False)]
 
     def test_a_roll_id_skips_the_native_lookup(self):
         roll = self._roll(7, ["AABBCCDD"], "cf34cf1d")
@@ -1566,6 +1628,26 @@ class TestMatchSpoolForTag:
         client.native_tags = False
         assert match_spool_for_tag(client, "AABBCCDD", "") == (roll, False, None)
         assert moonraker.calls == [("GET", "/v1/spool", None, False)]
+
+    def test_match_finds_the_one_spool_of_a_tagged_filament(self):
+        spool = {"id": 4, "tags": []}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool?tag=CCDD"): [],
+            ("GET", "/v1/spool"): [spool],
+            ("GET", "/v1/filament?tag=CCDD"): [{"id": 2, "tags": [{"uid": "CCDD"}]}],
+            ("GET", "/v1/spool?filament.id=2"): [spool]})
+        client.native_tags = True
+        assert match_spool_for_tag(client, "CCDD") == (spool, False, None)
+
+    def test_match_ignores_a_tagged_filament_with_two_spools(self):
+        spools = [{"id": 4, "tags": []}, {"id": 5, "tags": []}]
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool?tag=CCDD"): [],
+            ("GET", "/v1/spool"): spools,
+            ("GET", "/v1/filament?tag=CCDD"): [{"id": 2, "tags": [{"uid": "CCDD"}]}],
+            ("GET", "/v1/spool?filament.id=2"): spools})
+        client.native_tags = True
+        assert match_spool_for_tag(client, "CCDD") == (None, False, None)
 
 
 class TestMergeDuplicateSpool:
@@ -1667,9 +1749,105 @@ class TestMergeDuplicateSpool:
                                         **{"PATCH /v1/spool/10": None})
         assert result is None
         assert moonraker.sent("PATCH", "/v1/spool/20") == []
-        assert moonraker.logger.messages[-1] == (
-            "warning", "TEST: merging spool #20 into #10 failed while updating #10; it is "
-                       "tried again on the next read of this reel")
+        assert moonraker.logger.messages == [
+            ("error", 'Spoolman PATCH /v1/spool/10 failed; request body: {"extra": '
+                      '{"tray_uid": "\\"cf34\\"", "card_uids": "\\"\\""}}'),
+            ("warning", "TEST: merging spool #20 into #10 failed while updating #10; it is "
+                        "tried again on the next read of this reel")]
+
+    def test_an_older_server_merges_card_uids_as_before(self):
+        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"},
+                "extra": {"card_uids": '"AA11"'}}
+        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"},
+                "extra": {"card_uids": '"BB22"'}}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
+            ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20}})
+        merge_duplicate_spool(client, keep, 20, "cf34", moonraker.logger, "TEST")
+        # No POST or DELETE: an older server has no tags to link.
+        assert moonraker.calls == [
+            ("GET", "/v1/spool/20", None, True), ("GET", "/v1/spool/10", None, True),
+            ("PATCH", "/v1/spool/10",
+             {"extra": {"card_uids": '"AA11,BB22"', "tray_uid": '"cf34"'}}, True),
+            ("PATCH", "/v1/spool/20",
+             {"archived": True,
+              "comment": "Merged into spool #10 by AFC: the same reel, a tag on each side."},
+             True)]
+
+    def test_a_native_merge_links_card_uids_of_both_records(self):
+        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"}, "tags": [],
+                "extra": {"card_uids": '"AA11"'}}
+        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"}, "tags": [],
+                "extra": {"card_uids": '"BB22"'}}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
+            ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20},
+            ("POST", "/v1/spool/10/tag"): {"uid": "x"}})
+        merge_duplicate_spool(client, keep, 20, "cf34", moonraker.logger, "TEST")
+        assert moonraker.sent("POST", "/v1/spool/10/tag") == [{"uid": "AA11"}, {"uid": "BB22"}]
+        assert moonraker.sent("PATCH", "/v1/spool/10") == [
+            {"extra": {"card_uids": '""', "tray_uid": '"cf34"'}}]
+
+    def test_a_failed_update_of_the_kept_record_merges_nothing(self):
+        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"},
+                "first_used": "2024-03-01", "last_used": "2024-04-01",
+                "extra": {"note": '"a"'}}
+        dupe = {"id": 20, "used_weight": 5, "filament": {"material": "PLA"},
+                "first_used": "2024-01-01", "last_used": "2024-02-01",
+                "extra": {"note": '"b"', "other": '"c"'}}
+        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool/10"): keep,
+                                                  ("GET", "/v1/spool/20"): dupe})
+        client.native_tags = False
+        assert merge_duplicate_spool(client, keep, 20, "", moonraker.logger, "TEST") is None
+        # The kept record's own extra value stays; only the earlier first use moves over.
+        assert moonraker.sent("PATCH", "/v1/spool/10") == [
+            {"extra": {"note": '"a"', "other": '"c"'}, "used_weight": 5.0,
+             "first_used": "2024-01-01"}]
+        assert moonraker.sent("PATCH", "/v1/spool/20") == []
+        assert moonraker.logger.messages == [
+            ("error", 'Spoolman PATCH /v1/spool/10 failed; request body: {"extra": {"note": '
+                      '"\\"a\\"", "other": "\\"c\\""}, "used_weight": 5.0, "first_used": '
+                      '"2024-01-01"}'),
+            ("warning", "TEST: merging spool #20 into #10 failed while updating #10; it is "
+                        "tried again on the next read of this reel")]
+
+    def test_records_without_extras_dates_or_uids_merge_plainly(self):
+        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"}, "tags": []}
+        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"}, "tags": []}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
+            ("PATCH", "/v1/spool/20"): {"id": 20}})
+        assert merge_duplicate_spool(client, keep, 20, "", moonraker.logger, "TEST") == keep
+        # Nothing to change on the kept record, so it is not patched.
+        assert moonraker.sent("PATCH", "/v1/spool/10") == []
+        assert moonraker.sent("PATCH", "/v1/spool/20") == [
+            {"archived": True,
+             "comment": "Merged into spool #10 by AFC: the same reel, a tag on each side."}]
+
+    def test_an_older_server_with_no_uids_writes_no_card_uids(self):
+        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"}}
+        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"},
+                "last_used": "2024-02-01"}
+        client, moonraker = rfid_spoolman_client({
+            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
+            ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20}})
+        client.native_tags = False
+        merge_duplicate_spool(client, keep, 20, "", moonraker.logger, "TEST")
+        assert moonraker.sent("PATCH", "/v1/spool/10") == [{"last_used": "2024-02-01"}]
+
+    def test_a_failed_archive_is_reported(self):
+        result, moonraker = self._merge(self._KEEP, self._DUPE,
+                                        **{"PATCH /v1/spool/20": None})
+        assert result is not None
+        assert moonraker.logger.messages == [
+            ("error", 'Spoolman PATCH /v1/spool/20 failed; request body: {"archived": true, '
+                      '"comment": "bought in May\\nMerged into spool #10 by AFC: the same '
+                      'reel, a tag on each side."}'),
+            ("warning", "TEST: spool #20 was merged into #10 but archiving it failed; "
+                        "archive it in Spoolman"),
+            ("info", "TEST: spool #20 was the same physical reel as #10 (a tag on each "
+                     "side); merged it into #10 (kept #10's used weight, the larger of the "
+                     "two) and archived #20")]
 
 
 class TestScanReader:
@@ -1695,18 +1873,13 @@ class TestReportTagScan:
     class _Client:
         """SpoolmanClient's report_scan, recorded."""
 
-        def __init__(self, raises: Optional[Exception] = None) -> None:
-            """
-            :param raises: raised by report_scan when given
-            """
+        def __init__(self) -> None:
+            """Start with no reports."""
             self.reports: List[Tuple[Any, ...]] = []
-            self.raises = raises
 
         def report_scan(self, reader_id: str, uid: Any, name: Any, fmt: Any) -> None:
             """Record one report."""
             self.reports.append((reader_id, uid, name, fmt))
-            if self.raises is not None:
-                raise self.raises
 
     def test_reports_as_the_lane_reader(self, monkeypatch):
         monkeypatch.setattr(AFC_RFID.socket, "gethostname", lambda: "lava")
@@ -1716,12 +1889,6 @@ class TestReportTagScan:
 
     def test_no_client_does_nothing(self):
         assert report_tag_scan(None, "lane1", "AABB") is None
-
-    def test_a_failing_report_never_raises(self, monkeypatch):
-        monkeypatch.setattr(AFC_RFID.socket, "gethostname", lambda: "lava")
-        client = self._Client(raises=RuntimeError("down"))
-        report_tag_scan(client, "lane1", "AABB")
-        assert client.reports == [("afc-lava-lane1", "AABB", "lava lane1", None)]
 
 
 class TestReportLaneScan:
@@ -1786,47 +1953,6 @@ class TestCachedSpoolmanClient:
         client = _cached_spoolman_client(self._AFC(moonraker))
         assert client is not old
         assert client._mr is moonraker
-
-
-class TestFindSpoolByUid:
-    @staticmethod
-    def _spool(sid: int, uids: List[str]) -> Dict[str, Any]:
-        """
-        :param sid: spool id
-        :param uids: chip UIDs in card_uids
-        :return dict: a Spoolman spool record
-        """
-        return {"id": sid, "extra": {"card_uids": json.dumps(",".join(uids))}}
-
-    def test_empty_uid_returns_none_without_search(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool"): [self._spool(1, ["AABB"])]})
-        assert find_spool_by_uid(client, "") is None
-        assert moonraker.calls == []
-        assert moonraker.logger.messages == []
-
-    def test_find_spool_by_uid_matches_regardless_of_case_or_separators(self):
-        first = self._spool(1, ["AAAA1111"])
-        second = self._spool(2, ["10C7E32F", "7BF0AFFF"])
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool"): [first, second]})
-        assert find_spool_by_uid(client, "7bf0afff") == second
-        assert find_spool_by_uid(client, "10:C7:E3:2F") == second
-        assert find_spool_by_uid(client, "AAAA1111") == first
-        assert moonraker.logger.messages == []
-
-    def test_find_spool_by_uid_unknown_uid_returns_none(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool"): [self._spool(1, ["AAAA1111"])]})
-        assert find_spool_by_uid(client, "DEADBEEF") is None
-        assert moonraker.logger.messages == []
-
-    def test_find_spool_by_uid_search_failure_returns_none(self):
-        # A failed listing reads as "no match", so the caller leaves the tag's
-        # values in place rather than creating a duplicate.
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool"): RuntimeError("spoolman unreachable")})
-        assert find_spool_by_uid(client, "AAAA1111") is None
-        assert moonraker.logger.messages == []
 
 
 class TestDensityForMaterial:
@@ -2188,7 +2314,7 @@ class TestFormatTagSummary:
             "  Color: #12cd56",
             "  Diameter: 1.75mm",
             "  Density: 1.24g/cm³",
-            "  Nozzle temp: 220°C (210–230)",
+            "  Nozzle temp: 220°C (210-230)",
             "  Bed temp: 60°C",
             "  Drying: 70°C for 8h",
             "  Tag weight: 750g",
@@ -2243,76 +2369,6 @@ class TestDismissPrompt:
         out: List[str] = []
         dismiss_prompt(out.append)
         assert out == ["// action:prompt_end"]
-
-
-class TestEnrichFromSpool:
-    def test_client_none_returns_copy(self):
-        slot = {"material": "PLA"}
-        out = enrich_from_spool(None, 5, slot)
-        assert out == {"material": "PLA"}
-        assert out is not slot
-
-    def test_get_spool_exception_returns_copy(self):
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool/5"): RuntimeError("down")})
-        slot = {"material": "PLA"}
-        out = enrich_from_spool(client, 5, slot)
-        assert out == {"material": "PLA"}
-        assert out is not slot
-        assert moonraker.calls == [("GET", "/v1/spool/5", None, True)]
-        assert moonraker.logger.messages == []
-
-    def test_non_dict_spool_returns_copy(self):
-        client, moonraker = rfid_spoolman_client()
-        out = enrich_from_spool(client, 5, {"material": "PLA"})
-        assert out == {"material": "PLA"}
-        assert moonraker.calls == [("GET", "/v1/spool/5", None, True)]
-        assert moonraker.logger.messages == []
-
-    def test_only_present_fields_overlaid(self):
-        client, moonraker = rfid_spoolman_client(
-            {("GET", "/v1/spool/5"): {"id": 5, "filament": {"name": "N"}}})
-        out = enrich_from_spool(client, 5, {"material": "PLA", "brand": "B"})
-        # No vendor, material, temps or remaining weight on the spool record.
-        assert out == {"material": "PLA", "brand": "B", "display_name": "N", "spool_id": 5}
-        assert moonraker.logger.messages == []
-
-    def test_vendor_without_filament_name(self):
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool/5"): {
-            "id": 5, "filament": {"vendor": {"name": "V"}}, "remaining_weight": 0}})
-        out = enrich_from_spool(client, 5, {"brand": "old"})
-        assert out == {"brand": "V", "remaining_weight": 0, "spool_id": 5}
-        assert moonraker.logger.messages == []
-
-    def test_enrich_from_spool_overlays_record(self):
-        slot = {"brand": "Bambu", "material": "PLA", "color_hex": "00ff00"}
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool/7"): {
-            "id": 7, "remaining_weight": 640.0,
-            "filament": {"name": "Bambu PLA Basic", "material": "PLA+",
-                         "settings_extruder_temp": 220, "settings_bed_temp": 60,
-                         "diameter": 1.75, "vendor": {"name": "Bambu Lab"},
-                         "color_hex": "ffffff"}}})
-        out = enrich_from_spool(client, 7, slot)
-        # The record wins; the colour stays as the tag decoded it.
-        assert out == {"brand": "Bambu Lab", "material": "PLA+", "color_hex": "00ff00",
-                       "display_name": "Bambu PLA Basic", "extruder_temp": 220,
-                       "bed_temp": 60, "diameter": 1.75, "remaining_weight": 640.0,
-                       "spool_id": 7}
-        assert slot == {"brand": "Bambu", "material": "PLA", "color_hex": "00ff00"}
-        assert moonraker.logger.messages == []
-
-    def test_enrich_from_spool_no_id_returns_copy(self):
-        # Spool 0 is readable here, so only the no-id guard keeps it out.
-        client, moonraker = rfid_spoolman_client({("GET", "/v1/spool/0"): {
-            "id": 0, "remaining_weight": 640.0,
-            "filament": {"name": "Bambu PLA Basic", "material": "PLA+",
-                         "vendor": {"name": "Bambu Lab"}}}})
-        slot = {"brand": "Bambu", "material": "PLA"}
-        for spool_id in (0, None):
-            out = enrich_from_spool(client, spool_id, slot)
-            assert out == {"brand": "Bambu", "material": "PLA"}
-            assert out is not slot
-        assert moonraker.calls == []
-        assert moonraker.logger.messages == []
 
 
 class TestRgbArrayToHex:
@@ -2392,35 +2448,6 @@ class TestGetAutoSpoolmanCreate:
         assert get_auto_spoolman_create(lane) is False
 
 
-class TestResolveRfidKeys:
-    @staticmethod
-    def _printer(values: Optional[Dict[str, str]]) -> AcePrinter:
-        """
-        :param values: [AFC_rfid_keys] options, None for no section
-        :return AcePrinter: a printer with that section registered
-        """
-        printer = AcePrinter()
-        if values is not None:
-            keys = AFC_rfid_keys(AceConfig("AFC_rfid_keys", printer, values))
-            printer.add_section("AFC_rfid_keys", keys, values)
-        return printer
-
-    def test_resolve_rfid_keys_no_shared_section_is_passthrough(self):
-        printer = self._printer(None)
-        assert resolve_rfid_keys(printer, b"\x01", None, None) == (b"\x01", None, None)
-
-    def test_resolve_rfid_keys_fills_unset_from_shared(self):
-        printer = self._printer({"bambu_master_key": "aa", "creality_key": "bb",
-                                 "creality_encryption_key": "cc"})
-        assert resolve_rfid_keys(printer, None, None, None) == (b"\xaa", b"\xbb", b"\xcc")
-
-    def test_resolve_rfid_keys_own_key_wins(self):
-        printer = self._printer({"bambu_master_key": "aa", "creality_key": "bb",
-                                 "creality_encryption_key": "cc"})
-        assert resolve_rfid_keys(printer, b"\x11", None, b"\x33") == (
-            b"\x11", b"\xbb", b"\x33")
-
-
 class TestDefaultBedTempForMaterial:
     def test_empty_and_none_return_none(self):
         assert default_bed_temp_for_material("") is None
@@ -2438,6 +2465,14 @@ class TestDefaultBedTempForMaterial:
         assert default_bed_temp_for_material("PLA-CF") == 60
         # Longest key first: "PETG HF" is petg (75), not pet (70).
         assert default_bed_temp_for_material("PETG HF") == 75
+
+    def test_a_name_starting_like_another_material_keeps_its_own_temp(self):
+        # PPS and PPA start like PP, and PCTG like PC.
+        assert default_bed_temp_for_material("PPS-CF") == 100
+        assert default_bed_temp_for_material("PPA-CF") == 100
+        assert default_bed_temp_for_material("PCTG") == 70
+        assert default_bed_temp_for_material("PP") == 35
+        assert default_bed_temp_for_material("PC") == 100
 
 
 class TestApplyFilamentDefaults:
@@ -2534,6 +2569,12 @@ class TestApplyFilamentDefaults:
     def test_bed_temp_invalid_then_material_default(self):
         lane = rfid_lane()
         apply_filament_defaults(lane, {"material": "PLA", "bed_temp": "x"})
+        assert self._state(lane) == {**self._FRESH, "material": "PLA", "bed_temp": 60.0,
+                                     "weight": 1000}
+
+    def test_a_zero_temperature_on_the_tag_is_no_temperature(self):
+        lane = rfid_lane()
+        apply_filament_defaults(lane, {"material": "PLA", "extruder_temp": 0, "bed_temp": 0})
         assert self._state(lane) == {**self._FRESH, "material": "PLA", "bed_temp": 60.0,
                                      "weight": 1000}
 
@@ -2753,26 +2794,29 @@ class TestSyncRfidToSpoolman:
     class _Spool:
         """afc.spool: stages the next spool, or assigns one as set_spoolID does."""
 
-        def __init__(self, raises: Optional[BaseException] = None) -> None:
+        def __init__(self, refuses: bool = False) -> None:
             """
-            :param raises: exception set_spoolID raises, if any
+            :param refuses: leave the lane alone, as for a spool with nothing left on it
             """
             self.next_spool_id: Optional[int] = None
             self.assigned: List[Tuple[str, Any]] = []
             self.gcmds: List[Any] = []
-            self._raises = raises
+            self._lane_resets: Dict[str, int] = {}
+            self._refuses = refuses
 
-        def set_spoolID(self, cur_lane: Any, SpoolID: Any, *, gcmd: Any) -> None:
+        def set_spoolID(self, cur_lane: Any, SpoolID: Any, *, on_done: Callable[[], None],
+                        gcmd: Any) -> None:
             """
             :param cur_lane: lane to assign
             :param SpoolID: Spoolman spool id
+            :param on_done: called once the lane is settled
             :param gcmd: command context the assignment is run through
             """
             self.gcmds.append(gcmd)
-            if self._raises is not None:
-                raise self._raises
             self.assigned.append((cur_lane.name, SpoolID))
-            cur_lane.spool_id = SpoolID
+            if not self._refuses:
+                cur_lane.spool_id = SpoolID
+            on_done()
 
     class _AFC:
         """The AFC core object as the sync reaches it."""
@@ -2807,11 +2851,17 @@ class TestSyncRfidToSpoolman:
                 func(*args)
 
     class _Reactor:
-        """Klipper reactor: holds async callbacks until the reactor runs them."""
+        """Klipper reactor: holds callbacks until the reactor runs them."""
 
         def __init__(self) -> None:
             """Start empty."""
             self.callbacks: List[Callable[[float], None]] = []
+
+        def register_callback(self, callback: Callable[[float], None]) -> None:
+            """
+            :param callback: called with the event time
+            """
+            self.callbacks.append(callback)
 
         def register_async_callback(self, callback: Callable[[float], None]) -> None:
             """
@@ -2927,13 +2977,22 @@ class TestSyncRfidToSpoolman:
         routes.setdefault(("PATCH", "/v1/spool/500"), {"id": 500})
         return routes
 
+    @staticmethod
+    def _no_filament(name: str, material: str = "PLA") -> Dict[str, Any]:
+        """
+        :param name: the filament searched for
+        :param material: its material
+        :return dict: vendor #7 not having it, as an extra for _routes
+        """
+        return {f"GET /v1/filament?vendor.id=7&name={quote(name)}&material={material}": []}
+
     def _run(self, slot_info: Any, routes: Dict[Tuple[str, str], Any], *,
              allow_create: Optional[bool] = None, set_next: Optional[bool] = None,
              lane: Any = None, spool: Any = None, spoolman: Any = "http://spoolman:7912",
              reactor: Any = None, queue: Any = None, on_done: Any = None,
              logger: Optional[AceLogger] = None,
              prepare: Optional[Callable[[Any], None]] = None,
-             gcmd: Any = "callback") -> Tuple[Any, Any, AceLogger]:
+             gcmd: Any = "callback", **options: Any) -> Tuple[Any, Any, AceLogger]:
         """
         Run sync_rfid_to_spoolman with one logger shared with moonraker, as AFC's is.
 
@@ -2942,6 +3001,7 @@ class TestSyncRfidToSpoolman:
 
         :param prepare: called with the AFC object before the sync runs
         :param gcmd: command context passed to the sync
+        :param options: more keywords for the sync
         :return tuple: (afc, lane, logger)
         """
         logger = logger if logger is not None else AceLogger()
@@ -2949,7 +3009,7 @@ class TestSyncRfidToSpoolman:
         moonraker._write_queue = queue
         afc = self._AFC(moonraker, spool if spool is not None else self._Spool(), spoolman)
         lane = lane if lane is not None else self._Lane()
-        flags: Dict[str, bool] = {}
+        flags: Dict[str, Any] = dict(options)
         if allow_create is not None:
             flags["allow_create"] = allow_create
         if set_next is not None:
@@ -2962,8 +3022,12 @@ class TestSyncRfidToSpoolman:
 
     def test_set_next_returns_with_no_spoolman(self):
         slot = {"uid": "AA", "material": "PLA"}
-        afc, lane, logger = self._run(slot, self._routes([]), set_next=True, spoolman=None)
+        spool = self._Spool()
+        spool.next_spool_id = 5
+        afc, lane, logger = self._run(slot, self._routes([]), set_next=True, spoolman=None,
+                                      spool=spool)
         assert afc.moonraker.calls == []
+        assert spool.next_spool_id == 5
         assert slot == {"uid": "AA", "material": "PLA"}
         assert logger.messages == []
         # No moonraker stops it the same way, before the bed default is written.
@@ -2999,7 +3063,7 @@ class TestSyncRfidToSpoolman:
         assert slot == {"uid": "AABB", "material": "xyz", "color_hex": "00ff00"}
         assert logger.messages == [
             ("info", "TEST: no Spoolman spool matches UID AABB and auto-create is OFF "
-                     "(set 'auto_spoolman_create: True' to create one)")]
+                     "(set auto_spoolman_create: True in the tag reader's section to create one)")]
 
     def test_no_match_no_uid_on(self):
         slot = {"uid": "", "material": "PLA", "color_hex": "00ff00"}
@@ -3009,12 +3073,12 @@ class TestSyncRfidToSpoolman:
             ("info", "TEST: no Spoolman spool matches this tag (no UID) and auto-create "
                      "is ON")]
 
-    def test_incomplete_missing_material_and_colour(self):
+    def test_incomplete_missing_material_and_color(self):
         slot = {"uid": "AABB", "material": "", "color_hex": ""}
         afc, lane, logger = self._run(slot, self._routes([]), allow_create=True)
         assert afc.moonraker.sent("POST", "/v1/filament") == []
         assert logger.messages == [
-            ("info", "TEST: incomplete tag decode (missing material, colour), applied to "
+            ("info", "TEST: incomplete tag decode (missing material, color), applied to "
                      "the lane, not creating a Spoolman entry")]
 
     def test_incomplete_missing_material_only(self):
@@ -3213,8 +3277,8 @@ class TestSyncRfidToSpoolman:
         assert lane.spool_id == 300
         assert logger.messages == [
             ("info", "TEST: matched spool #300 by tag UID AABB"),
-            ("warning", "TEST: recording the roll id on spool #300 failed (roll down); the "
-                        "tag on the other side of this spool will not match it yet"),
+            *fault_lines("TEST: recording the roll id on spool #300 failed (roll down); the tag "
+                         "on the other side of this spool will not match it yet"),
             ("info", "TEST: spool #300 ('Bambu PLA', #00ff00, 100g left) assigned to lane1")]
 
     def test_matched_spool_backfill_logs(self):
@@ -3247,6 +3311,7 @@ class TestSyncRfidToSpoolman:
             ("info", "TEST: matched spool #300 by tag UID AABB"),
             ("debug", "TEST: filament backfill skipped: bf fail"),
             ("info", "TEST: spool #300 ('N', #00ff00, 100g left) assigned to lane1")]
+        assert rfid_traced(logger) == ["TEST: filament backfill skipped: bf fail"]
 
     def test_metadata_stamp_failure_warns(self):
         matched = self._matched(300, "AABB", 100, self._FULL_FILAMENT)
@@ -3255,8 +3320,8 @@ class TestSyncRfidToSpoolman:
         assert lane.spool_id == 300
         assert logger.messages == [
             ("info", "TEST: matched spool #300 by tag UID AABB"),
-            ("warning", "TEST: stamping UID/lot on new spool #300 failed (stamp fail), next "
-                        "scan of this tag may not re-match it"),
+            *fault_lines("TEST: stamping UID/lot on new spool #300 failed (stamp fail), next "
+                         "scan of this tag may not re-match it"),
             ("info", "TEST: spool #300 ('Bambu PLA', #00ff00, 100g left) assigned to lane1")]
 
     def test_no_match_no_create_off(self):
@@ -3267,7 +3332,22 @@ class TestSyncRfidToSpoolman:
         assert lane.spool_id is None
         assert logger.messages == [
             ("info", "TEST: no Spoolman spool matches UID AABB and auto-create is OFF "
-                     "(set 'auto_spoolman_create: True' to create one)")]
+                     "(set auto_spoolman_create: True in the tag reader's section to create one)")]
+
+    def test_no_match_names_the_option_that_creates_spools(self):
+        slot = {"uid": "AABB", "material": "PLA", "color_hex": "00ff00"}
+        want = [("info", "TEST: no Spoolman spool matches UID AABB and auto-create is OFF "
+                         "(set scanner_auto_create: True in the tag reader's section to create "
+                         "one)")]
+        afc, lane, logger = self._run(dict(slot), self._routes([]),
+                                      create_option="scanner_auto_create")
+        assert logger.messages == want
+        queue, reactor = self._WriteQueue(), self._Reactor()
+        afc, lane, logger = self._run(dict(slot), self._routes([]), queue=queue, reactor=reactor,
+                                      create_option="scanner_auto_create")
+        queue.run()
+        reactor.run()
+        assert logger.messages == want
 
     def test_a_new_spool_joins_the_filament_of_its_product_and_color(self):
         slot = {"uid": "AABB", "brand": "Bambu", "material": "PLA", "color_hex": "00ff00",
@@ -3305,7 +3385,8 @@ class TestSyncRfidToSpoolman:
     def test_create_filament_failure_warns(self):
         slot = {"uid": "AABB", "brand": "Bambu", "material": "PLA", "color_hex": "00ff00",
                 "sub_type": "Basic"}
-        routes = self._routes([], **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]})
+        routes = self._routes([], **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]},
+                              **self._no_filament("Bambu PLA Basic"))
         afc, lane, logger = self._run(slot, routes, allow_create=True)
         assert afc.moonraker.sent("POST", "/v1/spool") == []
         assert lane.spool_id is None
@@ -3320,7 +3401,8 @@ class TestSyncRfidToSpoolman:
     def test_a_gradient_spool_creates_a_gradient_filament(self):
         slot = {"uid": "AABB", "brand": "Bambu", "material": "PLA", "sub_type": "Basic",
                 "color_hex": "e7c1d5", "multi_color": ["e7c1d5", "8ec9e9"]}
-        routes = self._routes([], **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]})
+        routes = self._routes([], **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]},
+                              **self._no_filament("Bambu PLA Basic"))
         afc, lane, logger = self._run(slot, routes, allow_create=True)
         body = afc.moonraker.sent("POST", "/v1/filament")[0]
         assert (body["multi_color_hexes"], body["multi_color_direction"]) == (
@@ -3335,7 +3417,8 @@ class TestSyncRfidToSpoolman:
             "GET /v1/info": {"version": "0.26.0"},
             "GET /v1/vendor?name=Elegoo": [{"id": 7, "name": "Elegoo"}],
             "GET /v1/external/filament/search?query=Elegoo%20PLA&limit=100": [
-                {"color_hexes": ["FF0000", "00FF00"], "multi_color_direction": "longitudinal"}]})
+                {"color_hexes": ["FF0000", "00FF00"], "multi_color_direction": "longitudinal"}]},
+                              **self._no_filament("Elegoo PLA Silk"))
         afc, lane, logger = self._run(slot, routes, allow_create=True)
         body = afc.moonraker.sent("POST", "/v1/filament")[0]
         assert (body["multi_color_hexes"], body["multi_color_direction"]) == (
@@ -3373,14 +3456,15 @@ class TestSyncRfidToSpoolman:
                 "mfg_date": "2024-01", "drying_temp": 70, "drying_time_h": 8,
                 "weight_g": 750}
         # The backfill PATCH fails, so no backfill is claimed and the created
-        # filament is the one kept: its extra is merged into the later writes
-        # and its name ends the summary.
+        # filament is the one kept: its extra is merged into the later writes,
+        # each on top of the one before, and its name ends the summary.
+        created = {"id": 99, "name": "Bambu PLA Basic", "color_hex": "00ff00",
+                   "extra": {"note": '"x"'}}
         routes = self._create_routes(
-            {"id": 99, "name": "Bambu PLA Basic", "color_hex": "00ff00",
-             "extra": {"note": '"x"'}},
-            patched=lambda body: None if "extra" not in body else {"id": 99, **body},
+            created, patched=lambda body: {**created, **body} if "extra" in body else None,
             spool={"id": 500, "remaining_weight": 750.0},
-            **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]})
+            **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]},
+            **self._no_filament("Bambu PLA Basic"))
         afc, lane, logger = self._run(slot, routes, allow_create=True)
         assert afc.moonraker.calls == [
             ("GET", "/v1/info", None, False),
@@ -3400,8 +3484,8 @@ class TestSyncRfidToSpoolman:
              {"extra": {"note": '"x"', "variant": '"Basic"'}}, True),
             ("GET", "/v1/field/filament", None, False),
             ("PATCH", "/v1/filament/99",
-             {"extra": {"note": '"x"', "drying_temp_c": "70", "drying_time_h": "8"}},
-             True),
+             {"extra": {"note": '"x"', "variant": '"Basic"', "drying_temp_c": "70",
+                        "drying_time_h": "8"}}, True),
             ("POST", "/v1/spool",
              {"filament_id": 99, "initial_weight": 750.0, "remaining_weight": 750.0}, True),
             ("GET", "/v1/spool/500", None, True),
@@ -3446,6 +3530,8 @@ class TestSyncRfidToSpoolman:
             ("debug", "TEST: filament drying write skipped: x"),
             ("info", self._SPOOL_1000_LOG),
             ("info", "TEST: spool #500 ('PLA', #00ff00, 1000g left) assigned to lane1")]
+        assert rfid_traced(logger) == ["TEST: filament variant write skipped: x",
+                                        "TEST: filament drying write skipped: x"]
 
     def test_set_next_stages_spool_id(self):
         slot = dict(self._CREATE_TAG)
@@ -3500,6 +3586,7 @@ class TestSyncRfidToSpoolman:
             ("debug", "TEST: filament backfill skipped: bf"),
             ("info", self._SPOOL_1000_LOG),
             ("info", "TEST: spool #500 ('PLA', #00ff00, 1000g left) assigned to lane1")]
+        assert rfid_traced(logger) == ["TEST: filament backfill skipped: bf"]
 
     def test_create_no_backfill_when_complete(self):
         routes = self._create_routes({**self._FULL_FILAMENT, "id": 99, "name": "Full"})
@@ -3536,18 +3623,6 @@ class TestSyncRfidToSpoolman:
                      "settings_extruder_temp on filament #99"),
             ("info", self._SPOOL_1000_LOG),
             ("info", "TEST: spool #500 ('Bambu PLA', #00ff00, 1000g left) assigned to lane1")]
-
-    def test_outer_exception_logs_error(self):
-        matched = self._matched(300, "AABB", 100, self._FULL_FILAMENT)
-        afc, lane, logger = self._run(
-            {**self._FULL_TAG, "mfg_date": ""}, self._routes([matched]),
-            lane=self._Lane("lane9"), spool=self._Spool(raises=RuntimeError("kaboom")))
-        assert lane.spool_id is None
-        assert lane.sends == 0
-        # "apply", not "sync": the Spoolman round trips worked, the lane did not.
-        assert logger.messages == [
-            ("info", "TEST: matched spool #300 by tag UID AABB"),
-            ("error", "TEST Spoolman apply failed for lane9: kaboom")]
 
     def test_a_reel_recorded_twice_is_merged_into_the_roll_match(self):
         # A spool with a tag on each side, one record per chip UID: the roll
@@ -3596,7 +3671,7 @@ class TestSyncRfidToSpoolman:
         assert afc.moonraker.sent("POST", "/v1/filament") == []
         assert afc.moonraker.sent("POST", "/v1/spool") == []
         assert logger.messages == [
-            ("info", "TEST: incomplete tag decode (missing colour), applied to the lane, "
+            ("info", "TEST: incomplete tag decode (missing color), applied to the lane, "
                      "not creating a Spoolman entry")]
 
     def test_sync_creates_new_filament_for_new_uid(self):
@@ -3604,8 +3679,10 @@ class TestSyncRfidToSpoolman:
         slot = {"uid": "AABBCCDD", "brand": "Bambu", "material": "PLA",
                 "color_hex": "ffffff", "sub_type": "Basic"}
         routes = self._create_routes(
-            lambda body: {"id": 99, **body}, patched={"id": 99},
-            **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]})
+            lambda body: {"id": 99, **body},
+            patched={"id": 99, "name": "Bambu PLA Basic", "color_hex": "ffffff"},
+            **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]},
+            **self._no_filament("Bambu PLA Basic"))
         afc, lane, logger = self._run(slot, routes, allow_create=True)
         assert afc.moonraker.sent("POST", "/v1/filament") == [
             {"name": "Bambu PLA Basic", "vendor_id": 7, "material": "PLA", "density": 1.24,
@@ -3754,8 +3831,10 @@ class TestSyncRfidToSpoolman:
             ("info", "TEST: spool #300 ('N', #00ff00, 100g left) assigned to lane1")]
         # The replay passes the recorded keywords on; the apply step's direct
         # call passes none.
+        trace = logger.passed[1][1]["traceback"]
+        assert trace.endswith("RuntimeError: bf fail\n")
         assert logger.passed == [("info", {"console_only": False}),
-                                 ("debug", {"only_debug": False, "traceback": None}),
+                                 ("debug", {"only_debug": False, "traceback": trace}),
                                  ("info", {})]
         assert lane.spool_id == 300
 
@@ -3921,7 +4000,8 @@ class TestSyncRfidToSpoolman:
         return self._create_routes(
             lambda body: {"id": 99, **body}, patched={"id": 99},
             spool=lambda body: {"id": 500, **body},
-            **{"GET /v1/vendor?name=BQ%20Tech": [{"id": 7, "name": "BQ Tech"}]})
+            **{"GET /v1/vendor?name=BQ%20Tech": [{"id": 7, "name": "BQ Tech"}]},
+            **self._no_filament("BQ Tech PLA"), **self._no_filament("BQ Tech PETG", "PETG"))
 
     @staticmethod
     def _base_filament(weight: Any) -> Dict[str, Any]:
@@ -3953,29 +4033,473 @@ class TestSyncRfidToSpoolman:
             ("info", f"TEST: spool #500 ('BQ Tech PLA', #aa0000, {left}g left) assigned to "
                      f"lane1")]
 
+    def test_a_failing_done_callback_is_logged(self):
+        def broken() -> None:
+            raise RuntimeError("caller gone")
+
+        afc, lane, logger = self._run({"uid": "AA"}, self._routes([]), spoolman=None,
+                                      on_done=broken)
+        assert logger.messages == [("error", "TEST: finishing the tag read failed: caller gone")]
+        assert "in broken" in logger.calls[0][2]["traceback"]
+
+    _MATCHED_LOG = ("info", "TEST: matched spool #300 by tag UID AABB")
+    _ASSIGNED_LOG = ("info", "TEST: spool #300 ('Bambu PLA', #00ff00, 100g left) assigned to "
+                             "lane1")
+
+    def _asked(self, **options: Any) -> SimpleNamespace:
+        """
+        Read spool #300's tag and leave Spoolman's answer open until .answer().
+
+        :param options: keywords for _run
+        :return SimpleNamespace: afc, lane, logger, reactor and answer
+        """
+        matched = self._matched(300, "AABB", 100, self._FULL_FILAMENT)
+        queue, reactor = self._WriteQueue(), self._Reactor()
+        afc, lane, logger = self._run(dict(self._FULL_TAG), self._routes([matched]),
+                                      reactor=reactor, queue=queue, **options)
+
+        def answer() -> None:
+            """Let the writer thread ask Spoolman, then the reactor take the answer."""
+            queue.run()
+            reactor.run()
+
+        return SimpleNamespace(afc=afc, lane=lane, logger=logger, reactor=reactor, answer=answer)
+
+    def test_replace_gives_a_lane_the_tags_spool_over_its_own(self):
+        read = self._asked(replace=True, lane=self._Lane(spool_id=7))
+        read.answer()
+        assert read.lane.spool_id == 300
+        assert read.logger.messages == [self._MATCHED_LOG, self._ASSIGNED_LOG]
+
+    # Another spool assigned, then the lane emptied or read again.
+    @pytest.mark.parametrize("spool_id, resets", [(12, 0), (None, 1)])
+    def test_replace_leaves_a_lane_alone_that_changed_while_spoolman_was_asked(self, spool_id,
+                                                                               resets):
+        spool_out: Dict[str, Any] = {}
+        done: List[int] = []
+        read = self._asked(replace=True, spool_out=spool_out, on_done=lambda: done.append(1))
+        read.lane.spool_id = spool_id
+        read.afc.spool._lane_resets["lane1"] = resets
+        read.answer()
+        assert read.lane.spool_id == spool_id
+        assert (read.afc.spool.assigned, spool_out, done) == ([], {}, [1])
+        assert read.logger.messages == [
+            self._MATCHED_LOG,
+            ("info", "TEST: lane1 changed while Spoolman was asked, so spool #300 was not put "
+                     "on it")]
+
+    def test_replace_goes_on_when_the_lane_got_the_same_spool_meanwhile(self):
+        read = self._asked(replace=True)
+        read.lane.spool_id = 300
+        read.answer()
+        assert read.afc.spool.assigned == [("lane1", 300)]
+        assert read.logger.messages == [self._MATCHED_LOG, self._ASSIGNED_LOG]
+
+    def test_without_replace_a_change_of_the_lane_is_not_looked_at(self):
+        read = self._asked()
+        read.afc.spool._lane_resets["lane1"] = 1
+        read.answer()
+        assert read.lane.spool_id == 300
+        assert read.logger.messages == [self._MATCHED_LOG, self._ASSIGNED_LOG]
+
+    # No spool of the tag, then no answer at all.
+    @pytest.mark.parametrize("reachable", [True, False])
+    def test_a_scan_that_matches_nothing_clears_the_spool_staged_before(self, reachable):
+        spool = self._Spool()
+        spool.next_spool_id = 5
+        self._run(dict(self._FULL_TAG), self._routes([]) if reachable else {}, set_next=True,
+                  spool=spool)
+        assert spool.next_spool_id is None
+
+    def test_a_spool_set_for_the_next_load_while_spoolman_was_asked_stays(self):
+        spool_out: Dict[str, Any] = {}
+        read = self._asked(set_next=True, spool_out=spool_out)
+        read.afc.spool.next_spool_id = 12
+        read.answer()
+        assert (read.afc.spool.next_spool_id, spool_out) == (12, {})
+        assert read.logger.messages == [
+            self._MATCHED_LOG,
+            ("info", "TEST: another spool was scanned or set for the next load while Spoolman "
+                     "was asked, so spool #300 was not staged")]
+
+    def test_only_the_newest_scan_stages_its_spool(self):
+        read = self._asked(set_next=True)
+        # The next tag, which Spoolman does not know, is scanned before the first is answered.
+        sync_rfid_to_spoolman(read.afc, read.lane, {**self._FULL_TAG, "uid": "CCDD"}, read.logger,
+                              "TEST", set_next=True, reactor=read.reactor, gcmd="callback")
+        read.answer()
+        assert read.afc.spool.next_spool_id is None
+        assert read.logger.messages == [
+            self._MATCHED_LOG,
+            ("info", "TEST: another spool was scanned or set for the next load while Spoolman "
+                     "was asked, so spool #300 was not staged"),
+            ("info", "TEST: no Spoolman spool matches UID CCDD and auto-create is OFF "
+                     "(set auto_spoolman_create: True in the tag reader's section to create one)")]
+
+    def test_the_tags_spool_is_handed_over_before_on_done(self):
+        spool_out: Dict[str, Any] = {}
+        seen: List[Dict[str, Any]] = []
+        self._run(dict(self._FULL_TAG),
+                  self._routes([self._matched(300, "AABB", 100, self._FULL_FILAMENT)]),
+                  spool_out=spool_out, on_done=lambda: seen.append(dict(spool_out)))
+        assert seen == [self._matched(300, "AABB", 100, self._FULL_FILAMENT)]
+        self._run(dict(self._FULL_TAG), self._routes([]), spool_out=spool_out,
+                  on_done=lambda: seen.append(dict(spool_out)))
+        assert seen[1:] == seen[:1]
+
+    def test_an_error_on_the_moonraker_thread_is_logged_on_the_reactor(self, monkeypatch):
+        def broken(*args: Any) -> None:
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(AFC_RFID, "_spoolman_resolve", broken)
+        queue, reactor = self._WriteQueue(), self._Reactor()
+        done: List[int] = []
+        afc, lane, logger = self._run(dict(self._FULL_TAG), self._routes([]), reactor=reactor,
+                                      queue=queue, on_done=lambda: done.append(1))
+        queue.run()
+        assert logger.messages == []
+        reactor.run()
+        assert logger.messages == [("error", "TEST Spoolman sync failed: db down")]
+        assert rfid_traced(logger) == ["TEST Spoolman sync failed: db down"]
+        assert lane.spool_id is None
+        assert done == [1]
+
+
+class TestOverlayLaneSpool:
+    TAG = {"material": "PETG", "sub_type": "Basic", "color_hex": "00ff00",
+           "multi_color": ["00ff00"], "extruder_temp": 240, "bed_temp": 80, "diameter": 2.85}
+
+    def test_the_lanes_spool_wins_over_the_tag(self):
+        lane = rfid_lane()
+        shows = {"spool_id": 7, "filament_name": "Basic PLA", "spool_vendor": "Bambu Lab",
+                 "material": "PLA", "extruder_temp": 220, "bed_temp": 60, "weight": 512.6,
+                 "filament_diameter": 1.75, "color": "#ff0000"}
+        for name, value in shows.items():
+            setattr(lane, name, value)
+        tag = dict(self.TAG)
+        assert overlay_lane_spool(lane, tag) == {
+            "display_name": "Basic PLA", "brand": "Bambu Lab", "material": "PLA",
+            "sub_type": "Basic", "color_hex": "00ff00", "multi_color": ["#ff0000"],
+            "extruder_temp": 220, "bed_temp": 60, "diameter": 1.75, "remaining_weight": 512.6,
+            "spool_id": 7}
+        assert tag == self.TAG
+
+    def test_every_color_of_the_spool_is_shown(self):
+        lane = rfid_lane()
+        lane.color, lane.multi_color = "#ff0000", ["ff0000", "0000ff"]
+        assert overlay_lane_spool(lane, {})["multi_color"] == ["ff0000", "0000ff"]
+
+    def test_what_the_lane_does_not_know_stays_the_tags(self):
+        lane = rfid_lane()
+        lane.material = ""
+        lane.filament_diameter = lane.weight = None
+        assert (lane.color, lane.extruder_temp, lane.spool_id) == ("", None, None)
+        assert overlay_lane_spool(lane, dict(self.TAG)) == self.TAG
+
+
+class TestReplaceLaneFilament:
+    @staticmethod
+    def _rig(**shows: Any) -> Tuple[Any, AFCLane, RfidSpoolmanMoonraker]:
+        """
+        :param shows: lane attributes before the read
+        :return tuple: (AFC with its real spool object, the lane, moonraker)
+        """
+        unit = make_ace2_unit(lanes=["lane1"])
+        afc = unit.printer.afc
+        use_afc_spool(unit.printer)
+        afc.moonraker = RfidSpoolmanMoonraker()
+        lane = afc.lanes["lane1"]
+        for name, value in shows.items():
+            setattr(lane, name, value)
+        return afc, lane, afc.moonraker
+
+    def test_nothing_of_the_old_spool_is_left(self):
+        afc, lane, moonraker = self._rig(
+            spool_id=7, material="PETG", sub_type="Rapid", color="#00ff00",
+            multi_color=["00ff00", "0000ff"], extruder_temp=240, bed_temp=80, weight=640.0,
+            spool_vendor="Elegoo", filament_name="Rapid PETG")
+        replace_lane_filament(afc, lane, {"material": "PLA", "color_hex": "ff0000"})
+        assert (lane.spool_id, lane.material, lane.sub_type, lane.color, lane.multi_color,
+                lane.extruder_temp, lane.bed_temp, lane.spool_vendor, lane.filament_name) == (
+            None, "PLA", "", "#ff0000", [], None, 60.0, "", "")
+        # The old spool's weight is not the new one's.
+        assert lane.weight == 1000
+
+    def test_afcs_own_count_of_what_is_left_stays(self):
+        afc, lane, _ = self._rig(spool_id=None, material="PETG", weight=640.0)
+        replace_lane_filament(afc, lane, {"material": "PLA"})
+        assert (lane.material, lane.weight) == ("PLA", 640.0)
+
+    @pytest.mark.parametrize("tag, material", [({"material": "PLA"}, "PLA"),
+                                               ({"color_hex": "ff0000"}, "ABS")])
+    def test_the_default_material_is_for_a_tag_that_names_none(self, tag, material):
+        afc, lane, _ = self._rig(material="ABS")
+        afc.default_material_type = "ABS"
+        replace_lane_filament(afc, lane, tag)
+        assert lane.material == material
+
+    def test_the_new_filament_is_sent_on_and_saved(self, monkeypatch):
+        afc, lane, moonraker = self._rig(map=["T0"])
+        params = Recorder()
+        monkeypatch.setattr(afc.spool, "set_snapmaker_filament_params", params)
+        afc.save_vars = Hook(lambda: params.calls.append("saved"))
+        replace_lane_filament(afc, lane, {"material": "PLA", "color_hex": "ff0000"})
+        assert (moonraker.lane_data[-1]["material"], moonraker.lane_data[-1]["color"]) == (
+            "PLA", "#ff0000")
+        assert params.calls == [((lane,), {}), "saved"]
+
+
+class TestPutTagOnLane:
+    Sync = TestSyncRfidToSpoolman
+    SPOOL = {"id": 300, "remaining_weight": 412.5, "extra": {"card_uids": '"AABB"'},
+             "filament": {"id": 88, "name": "Basic PLA", "material": "PLA", "density": 1.24,
+                          "diameter": 1.75, "color_hex": "ff0000", "settings_extruder_temp": 220,
+                          "settings_bed_temp": 60}}
+    TAG = {"uid": "AABB", "material": "PLA", "color_hex": "ff0000", "diameter": 1.75}
+    MATCHED = ("info", "TEST: matched spool #300 by tag UID AABB")
+    ASSIGNED = [("debug", "Weight remaining for SpoolID 300: 412.5"),
+                ("info", "TEST: spool #300 ('Basic PLA', #ff0000, 412g left) assigned to lane1")]
+    NO_MATCH = ("info", "TEST: no Spoolman spool matches UID AABB and auto-create is OFF "
+                        "(set auto_spoolman_create: True in the tag reader's section to create "
+                        "one)")
+    REPLACED = ("info", "TEST: the tag on lane1 replaced spool #7. SET_SPOOL_ID LANE=lane1 "
+                        "SPOOL_ID=7 puts it back.")
+
+    def _rig(self, spools: List[Dict[str, Any]], spool_id: Optional[int] = 7) -> SimpleNamespace:
+        """
+        lane1 showing green PETG, on the real AFC_spool, with a Spoolman that answers at .answer().
+
+        :param spools: Spoolman's spools
+        :param spool_id: the spool the lane has
+        :return SimpleNamespace: afc, unit, lane, logger, active (what the toolhead was said to
+        use), done (what on_done was called with), put and answer
+        """
+        unit = make_ace2_unit(lanes=["lane1"])
+        printer, afc = unit.printer, unit.printer.afc
+        use_afc_spool(printer)
+        call_remote_method = Recorder()
+        printer.add_object("webhooks", SimpleNamespace(call_remote_method=call_remote_method))
+        afc.moonraker = RfidSpoolmanMoonraker(self.Sync()._routes(spools), logger=printer.logger)
+        afc.moonraker._write_queue = queue = self.Sync._WriteQueue()
+        afc.spoolman = "http://spoolman:7912"
+        unit.lane_loaded = Recorder()
+        lane = afc.lanes["lane1"]
+        lane.spool_id, lane.material, lane.color, lane.weight = spool_id, "PETG", "#00ff00", 640.0
+        printer.logger.clear()
+        reactor = self.Sync._Reactor()
+        rig = SimpleNamespace(afc=afc, unit=unit, lane=lane, logger=printer.logger, done=[],
+                              active=call_remote_method.calls, reactor=reactor)
+
+        def put(**options: Any) -> None:
+            """:param options: more keywords for put_tag_on_lane"""
+            put_tag_on_lane(afc, lane, dict(self.TAG), printer.logger, "TEST", reactor,
+                            rig.done.append, gcmd="callback", **options)
+
+        def answer() -> None:
+            """Let the writer thread ask Spoolman, then the reactor take the answer."""
+            queue.run()
+            reactor.run()
+
+        rig.put, rig.answer = put, answer
+        return rig
+
+    def test_the_tags_values_go_on_at_once_and_its_spool_with_the_answer(self):
+        rig = self._rig([self.SPOOL])
+        rig.put()
+        assert (rig.lane.spool_id, rig.lane.material, rig.lane.color) == (None, "PLA", "#ff0000")
+        assert (rig.done, rig.logger.messages) == ([], [])
+        rig.answer()
+        assert (rig.lane.spool_id, rig.lane.weight) == (300, 412.5)
+        assert rig.done == [True]
+        assert rig.logger.messages == [self.MATCHED, *self.ASSIGNED]
+
+    def test_a_lane_that_lost_its_spool_says_how_to_put_it_back(self):
+        rig = self._rig([])
+        rig.put()
+        rig.answer()
+        assert (rig.lane.spool_id, rig.lane.material) == (None, "PLA")
+        assert rig.done == [False]
+        assert rig.logger.messages == [self.NO_MATCH, self.REPLACED]
+
+    def test_a_lane_that_had_no_spool_lost_none(self):
+        rig = self._rig([], spool_id=None)
+        rig.put()
+        rig.answer()
+        assert rig.done == [False]
+        assert rig.logger.messages == [self.NO_MATCH]
+
+    def test_a_spool_afc_refuses_is_not_on_the_lane(self):
+        # AFC takes no spool with nothing left on it, and says so itself.
+        rig = self._rig([{**self.SPOOL, "remaining_weight": 0}])
+        rig.put()
+        rig.answer()
+        assert rig.lane.spool_id is None
+        assert rig.done == [False]
+        assert rig.logger.messages == [
+            self.MATCHED, ("debug", "Weight remaining for SpoolID 300: 0"), self.REPLACED]
+        assert len(rig.afc.error.AFC_error.calls) == 1
+
+    def test_a_uid_only_tag_waits_for_its_spool(self):
+        rig = self._rig([self.SPOOL])
+        rig.put(decoded=False)
+        assert (rig.lane.spool_id, rig.lane.material, rig.lane.weight) == (7, "PETG", 640.0)
+        rig.answer()
+        assert (rig.lane.spool_id, rig.lane.material, rig.lane.weight) == (300, "PLA", 412.5)
+        assert rig.done == [True]
+        assert rig.unit.lane_loaded.calls == []
+
+    def test_a_uid_only_tag_without_a_spool_leaves_the_lane_as_it_is(self):
+        rig = self._rig([])
+        rig.put(decoded=False)
+        rig.answer()
+        assert (rig.lane.spool_id, rig.lane.material, rig.lane.weight) == (7, "PETG", 640.0)
+        assert rig.done == [False]
+        assert rig.logger.messages == [self.NO_MATCH]
+
+    def test_a_spool_set_by_hand_before_the_answer_stays(self):
+        rig = self._rig([self.SPOOL])
+        rig.put()
+        rig.lane.spool_id = 12
+        rig.answer()
+        assert rig.lane.spool_id == 12
+        assert rig.done == [False]
+        assert rig.logger.messages == [
+            self.MATCHED,
+            ("info", "TEST: lane1 changed while Spoolman was asked, so spool #300 was not put "
+                     "on it")]
+
+    def test_a_second_read_before_the_answer_voids_the_first(self):
+        rig = self._rig([self.SPOOL])
+        rig.put()
+        rig.put()
+        rig.answer()
+        assert rig.lane.spool_id == 300
+        assert rig.done == [False, True]
+        assert rig.logger.messages == [
+            self.MATCHED,
+            ("info", "TEST: lane1 changed while Spoolman was asked, so spool #300 was not put "
+                     "on it"),
+            self.REPLACED, self.MATCHED, *self.ASSIGNED]
+
+    def test_a_spool_is_only_created_when_allowed(self):
+        rig = self._rig([])
+        rig.put(allow_create=True)
+        rig.answer()
+        assert rig.afc.moonraker.sent("POST", "/v1/filament")[0]["material"] == "PLA"
+
+    @pytest.mark.parametrize("spools, active", [([SPOOL], 300), ([], None)])
+    def test_spoolman_is_told_what_the_toolhead_uses_now(self, spools, active):
+        rig = self._rig(spools)
+        rig.afc.current = "lane1"
+        rig.put()
+        rig.answer()
+        assert rig.active == [(("spoolman_set_active_spool",), {"spool_id": active})]
+
+    def test_a_lane_that_is_not_in_the_toolhead_changes_nothing_there(self):
+        rig = self._rig([self.SPOOL])
+        rig.afc.current = "lane2"
+        rig.put()
+        rig.answer()
+        assert rig.active == []
+
+    def test_a_loaded_lane_shows_its_new_color(self):
+        rig = self._rig([], spool_id=None)
+        set_lane_state(rig.lane, load=True)
+        rig.put()
+        assert rig.unit.lane_loaded.calls == []          # apart from the read
+        rig.reactor.run()
+        assert rig.unit.lane_loaded.calls == [((rig.lane,), {"force": True, "gcmd": "callback"})]
+
+    @pytest.mark.parametrize("load_state, known", [(False, True), (True, False)])
+    def test_an_empty_lane_or_one_without_a_unit_shows_none(self, load_state, known):
+        rig = self._rig([], spool_id=None)
+        set_lane_state(rig.lane, load=load_state)
+        if not known:
+            rig.afc.units.clear()
+        rig.put()
+        rig.reactor.run()
+        assert rig.unit.lane_loaded.calls == []
+
+
+class TestAFCUnitRFIDMap:
+    def test_a_read_becomes_a_slot_info(self):
+        reader, _ = rfid_reader()
+        tag = {"uid": "DEADBEEF", "tag_type": "MifareClassic1k", "filament": {
+            "type": "PLA", "manufacturer": "Bambu", "color_argb": 0xFFE7C1D5,
+            "colors_argb": [0xFFE7C1D5, 0xFF8EC9E9], "hotend_min_c": 190, "hotend_max_c": 230,
+            "bed_temp_c": 60}}
+        assert reader._map(tag) == {
+            "material": "PLA", "color_hex": "e7c1d5", "multi_color": ["e7c1d5", "8ec9e9"],
+            "is_dual_color": True, "sku": "", "brand": "Bambu", "sub_type": "", "diameter": 1.75,
+            "extruder_temp": 210, "bed_temp": 60, "mfg_date": "", "uid": "DEADBEEF",
+            "weight_g": None, "extruder_temp_min": 190, "extruder_temp_max": 230,
+            "tag_type": "MifareClassic1k"}
+
+
+class TestAFCUnitRFIDHomingAvailable:
+    @staticmethod
+    def _available(homing: Any = True, **lane: Any) -> bool:
+        """
+        :param homing: AFC's homing setting, None for an AFC without it
+        :param lane: lane attributes, those of a lane that can home by default
+        :return bool: the answer
+        """
+        reader, _ = rfid_reader()
+        if homing is not None:
+            reader.afc.homing_enabled = homing
+        return reader._homing_available(
+            SimpleNamespace(**{"move_to": Recorder(), "load_es": "load", **lane}))
+
+    def test_a_lane_that_can_home(self):
+        assert self._available() is True
+
+    @pytest.mark.parametrize("without", [{"move_to": None}, {"load_es": None},
+                                         {"homing": False}, {"homing": None}])
+    def test_each_missing_part_rules_it_out(self, without):
+        assert self._available(**without) is False
+
+    def test_a_lane_that_knows_no_homing(self):
+        reader, _ = rfid_reader()
+        reader.afc.homing_enabled = True
+        assert reader._homing_available(SimpleNamespace()) is False
+
+
+class TestAFCUnitRFIDSeated:
+    @pytest.mark.parametrize("lane, seated", [
+        ({"raw_load_state": False, "load_state": True}, False),
+        ({"raw_load_state": True, "load_state": False}, True),
+        ({"raw_load_state": None, "load_state": 1}, True),
+        ({"load_state": True}, True), ({"load_state": False}, False), ({}, False)])
+    def test_the_raw_reading_wins_over_the_debounced_one(self, lane, seated):
+        reader, _ = rfid_reader()
+        assert reader._seated(SimpleNamespace(**lane)) is seated
+
+
+class TestAFCUnitRFIDNextSpoolStays:
+    def test_a_spool_set_for_the_load_stays(self):
+        reader, lane = rfid_reader()
+        reader.afc.spoolman = "http://spoolman:7912"
+        assert reader._next_spool_stays(lane, 5) is True
+        assert reader.logger.messages == [
+            ("info", "ACE2 RFID: lane1 keeps spool #5, which was set for this load")]
+
+    @pytest.mark.parametrize("spool_id, spoolman", [(None, "http://spoolman:7912"), (5, None)])
+    def test_no_spool_was_set_or_none_can_be_put_on(self, spool_id, spoolman):
+        reader, lane = rfid_reader()
+        reader.afc.spoolman = spoolman
+        assert reader._next_spool_stays(lane, spool_id) is False
+        assert reader.logger.messages == []
+
 
 class TestAFCUnitRFIDResolveAutoCreate:
-    class _UnreadableLane:
-        """A lane whose unit cannot be read, so the auto-create helper raises."""
-
-        @property
-        def unit_obj(self) -> Any:
-            """
-            :return Any: never returns
-            """
-            error_str = "lane gone"
-            raise RuntimeError(error_str)
-
-    def test_mixin_resolve_auto_create_prefers_lane(self):
+    def test_the_lanes_unit_or_the_readers_own_setting_allows_it(self):
         reader, lane = rfid_reader()
-        assert reader.auto_create is False
+        assert (reader.auto_create, reader._resolve_auto_create(lane)) == (False, False)
         lane.unit_obj.auto_spoolman_create = True
         assert reader._resolve_auto_create(lane) is True
-        # When the helper raises, the unit default stands.
+        lane.unit_obj.auto_spoolman_create = False
         reader.auto_create = True
-        assert reader._resolve_auto_create(self._UnreadableLane()) is True
-        reader.auto_create = False
-        assert reader._resolve_auto_create(self._UnreadableLane()) is False
+        assert reader._resolve_auto_create(lane) is True
         assert reader.logger.messages == []
 
 
@@ -4078,118 +4602,116 @@ class TestAFCUnitRFIDApplyToLane:
                  "extruder_temp": None, "bed_temp": None, "mfg_date": "", "uid": "",
                  "weight_g": None}
 
-    def test_sync_exception_warns(self, rfid_wall_clock):
-        reader, lane = rfid_reader()
-        reader.afc.spoolman = "http://spoolman:7912"
-        # A moonraker without a host: building the Spoolman client raises.
-        reader.afc.moonraker = object()
-        out = reader.apply_to_lane(lane, {"uid": "aa", "filament": {"type": "PLA"}},
-                                   gcmd="callback")
-        assert out == {**self._DEFAULTS, "material": "PLA", "uid": "aa", "bed_temp": 60}
-        assert (lane.material, lane.bed_temp, lane.weight) == ("PLA", 60.0, 1000)
-        assert reader.logger.messages == [
-            ("warning", "ACE2 RFID Spoolman sync failed: 'object' object has no attribute "
-                        "'host'")]
-        assert reader.gcode.messages == [
-            ("info", "ACE2 RFID: read spool on lane1\n"
-                     "  Name: PLA\n"
-                     "  Material: PLA\n"
-                     "  Diameter: 1.75mm\n"
-                     "  Bed temp: 60°C\n"
-                     "  Tag UID: aa")]
-        assert reader.last_reads_status() == {
-            "lane1": {"material": "PLA", "is_dual_color": False, "diameter": 1.75,
-                      "bed_temp": 60, "uid": "aa", "decoded": True, "scan_time": 1000.0}}
+    TAG = {"uid": "aa", "filament": {"type": "PLA", "color_argb": 0xFFFF0000}}
+    #: What the lane shows before the read: the last spool, half used.
+    OLD = {"spool_id": 7, "material": "PETG", "color": "#00ff00", "weight": 640.0,
+           "bed_temp": 80.0, "filament_name": "Old PETG"}
 
-    def test_mixin_apply_to_lane_maps_applies_and_syncs(self, rfid_wall_clock):
+    def _rig(self, routes: Dict[Tuple[str, str], Any], **shows: Any
+             ) -> Tuple[AFC_ACE2_RFID, AFCLane, RfidSpoolmanMoonraker]:
+        """
+        A reader and its lane with a Spoolman that answers at once.
+
+        :param routes: the moonraker's Spoolman answers
+        :param shows: lane attributes before the read
+        :return tuple: (reader, lane, moonraker)
+        """
         reader, lane = rfid_reader()
-        moonraker = RfidSpoolmanMoonraker(
-            {("GET", "/v1/info"): {"version": "0.22.1"}, ("GET", "/v1/spool"): []},
-            logger=reader.logger)
+        moonraker = RfidSpoolmanMoonraker(routes, logger=reader.logger)
         reader.afc.moonraker = moonraker
         reader.afc.spoolman = "http://spoolman:7912"
-        out = reader.apply_to_lane(
-            lane, {"uid": "aa", "filament": {"type": "PLA", "weight_g": 250}}, gcmd="callback")
-        # The weight travels inside slot_info; the sync only uses it to create.
-        assert out == {**self._DEFAULTS, "material": "PLA", "uid": "aa", "weight_g": 250,
-                       "bed_temp": 60}
-        assert (lane.material, lane.bed_temp, lane.weight) == ("PLA", 60.0, 1000)
-        assert moonraker.calls == [("GET", "/v1/info", None, False),
-                                   ("GET", "/v1/spool", None, False)]
+        for name, value in shows.items():
+            setattr(lane, name, value)
+        return reader, lane, moonraker
+
+    def test_the_tags_spool_replaces_the_one_the_lane_had(self, rfid_wall_clock):
+        spool = {"id": 300, "remaining_weight": 412.5, "extra": {"card_uids": '"AA"'},
+                 "filament": {"id": 88, "name": "Basic PLA", "vendor": {"name": "Bambu Lab"},
+                              "material": "PLA", "density": 1.24, "diameter": 1.75,
+                              "color_hex": "ff0000", "settings_extruder_temp": 220,
+                              "settings_bed_temp": 60}}
+        reader, lane, moonraker = self._rig(TestSyncRfidToSpoolman()._routes([spool]), **self.OLD)
+        reader.apply_to_lane(lane, dict(self.TAG), gcmd="callback")
+        assert (lane.spool_id, lane.material, lane.color, lane.weight, lane.filament_name) == (
+            300, "PLA", "#ff0000", 412.5, "Basic PLA")
+        assert reader.logger.messages == [
+            ("info", "ACE2 RFID: matched spool #300 by tag UID AA"),
+            ("debug", "Weight remaining for SpoolID 300: 412.5"),
+            ("info", "ACE2 RFID: spool #300 ('Basic PLA', #ff0000, 412g left) assigned to lane1")]
+        assert reader.gcode.messages == [
+            ("info", "ACE2 RFID: read spool on lane1\n"
+                     "  Name: Basic PLA\n"
+                     "  Brand: Bambu Lab\n"
+                     "  Material: PLA\n"
+                     "  Color: #ff0000\n"
+                     "  Diameter: 1.75mm\n"
+                     "  Nozzle temp: 220°C\n"
+                     "  Bed temp: 60°C\n"
+                     "  Remaining: 412g\n"
+                     "  Tag UID: aa\n"
+                     "  Spoolman ID: 300")]
+
+    def test_a_tag_without_a_spool_leaves_its_own_values(self, rfid_wall_clock):
+        reader, lane, moonraker = self._rig(TestSyncRfidToSpoolman()._routes([]), **self.OLD)
+        out = reader.apply_to_lane(lane, dict(self.TAG), gcmd="callback")
+        assert out == {**self._DEFAULTS, "material": "PLA", "color_hex": "ff0000",
+                       "multi_color": ["ff0000"], "uid": "aa", "bed_temp": 60}
+        assert (lane.spool_id, lane.material, lane.color, lane.weight, lane.bed_temp,
+                lane.filament_name) == (None, "PLA", "#ff0000", 1000, 60.0, "")
         assert reader.logger.messages == [
             ("info", "ACE2 RFID: no Spoolman spool matches UID AA and auto-create is OFF "
-                     "(set 'auto_spoolman_create: True' to create one)")]
+                     "(set auto_spoolman_create: True in the tag reader's section to create one)"),
+            ("info", "ACE2 RFID: the tag on lane1 replaced spool #7. SET_SPOOL_ID LANE=lane1 "
+                     "SPOOL_ID=7 puts it back.")]
         assert reader.gcode.messages == [
             ("info", "ACE2 RFID: read spool on lane1\n"
                      "  Name: PLA\n"
                      "  Material: PLA\n"
+                     "  Color: #ff0000\n"
                      "  Diameter: 1.75mm\n"
                      "  Bed temp: 60°C\n"
-                     "  Tag weight: 250g\n"
                      "  Tag UID: aa")]
+        assert reader.last_reads_status()["lane1"]["decoded"] is True
+
+    def test_a_read_that_gave_only_the_uid_changes_nothing_by_itself(self, rfid_wall_clock):
+        reader, lane, moonraker = self._rig(TestSyncRfidToSpoolman()._routes([]), **self.OLD)
+        for tag in ({"uid": "aa"}, {"uid": "aa", "filament": None}):
+            assert reader.apply_to_lane(lane, tag, gcmd="callback") == {**self._DEFAULTS,
+                                                                        "uid": "aa"}
+        assert {name: getattr(lane, name) for name in self.OLD} == self.OLD
         assert reader.last_reads_status() == {
-            "lane1": {"material": "PLA", "is_dual_color": False, "diameter": 1.75,
-                      "bed_temp": 60, "uid": "aa", "weight_g": 250, "decoded": True,
+            "lane1": {"is_dual_color": False, "diameter": 1.75, "uid": "aa", "decoded": False,
                       "scan_time": 1000.0}}
 
-    def test_mixin_apply_to_lane_skips_sync_without_spoolman(self, rfid_wall_clock):
-        reader, lane = rfid_reader()
-        afc = reader.afc
-        # Spoolman answers, so only the missing URL or AFC keeps the sync away.
-        moonraker = RfidSpoolmanMoonraker(
-            {("GET", "/v1/info"): {"version": "0.22.1"}, ("GET", "/v1/spool"): []},
-            logger=reader.logger)
-        afc.moonraker = moonraker
-        assert afc.spoolman is None
-        out = reader.apply_to_lane(lane, {"uid": "aa"}, gcmd="callback")
-        assert out == {**self._DEFAULTS, "uid": "aa"}
-        assert lane.weight == 1000
-        # Without an AFC there is no sync either, and no crash.
-        reader.afc = None
-        second = reader.apply_to_lane(lane, {"uid": "bb", "filament": {"type": "PLA"}},
-                                      gcmd="callback")
-        assert second == {**self._DEFAULTS, "material": "PLA", "uid": "bb"}
-        assert (lane.material, lane.bed_temp) == ("PLA", 60.0)
-        # A blank URL gets past the sync's own None check, so only this guard
-        # stops it. A sync would have written ABS's bed default into the read.
-        reader.afc = afc
-        afc.spoolman = ""
-        third = reader.apply_to_lane(lane, {"uid": "cc", "filament": {"type": "ABS"}},
-                                     gcmd="callback")
-        assert third == {**self._DEFAULTS, "material": "ABS", "uid": "cc"}
-        assert (lane.material, lane.bed_temp) == ("PLA", 60.0)
+    def test_a_lane_that_keeps_its_spool_only_takes_what_it_lacks(self, rfid_wall_clock):
+        reader, lane, moonraker = self._rig(TestSyncRfidToSpoolman()._routes([]),
+                                            **{**self.OLD, "color": ""})
+        reader.apply_to_lane(lane, dict(self.TAG), gcmd="callback", keep=True)
+        assert (lane.spool_id, lane.material, lane.color) == (7, "PETG", "#ff0000")
         assert moonraker.calls == []
         assert reader.logger.messages == []
-        assert reader.gcode.messages == [
-            ("info", "ACE2 RFID: read spool on lane1\n  Diameter: 1.75mm\n  Tag UID: aa"),
-            ("info", "ACE2 RFID: read spool on lane1\n"
-                     "  Name: PLA\n"
-                     "  Material: PLA\n"
-                     "  Diameter: 1.75mm\n"
-                     "  Tag UID: bb"),
-            ("info", "ACE2 RFID: read spool on lane1\n"
-                     "  Name: ABS\n"
-                     "  Material: ABS\n"
-                     "  Diameter: 1.75mm\n"
-                     "  Tag UID: cc")]
-
-    def test_the_sync_runs_through_the_given_command(self, rfid_wall_clock, monkeypatch):
-        reader, lane = rfid_reader()
-        reader.afc.spoolman = "http://spoolman:7912"
-        sync = Recorder()
-        monkeypatch.setattr(AFC_RFID, "sync_rfid_to_spoolman", sync)
-        gcmd = MockGCodeCommand()
-        out = reader.apply_to_lane(lane, {"uid": "aa", "filament": {"type": "PLA"}}, gcmd=gcmd)
-        assert out == {**self._DEFAULTS, "material": "PLA", "uid": "aa"}
-        assert sync.calls == [((reader.afc, lane, out, reader.logger, "ACE2 RFID"),
-                               {"allow_create": False, "gcmd": gcmd})]
-        assert reader.logger.messages == []
+        # The read-out names the tag, not the spool the lane keeps.
         assert reader.gcode.messages == [
             ("info", "ACE2 RFID: read spool on lane1\n"
                      "  Name: PLA\n"
                      "  Material: PLA\n"
+                     "  Color: #ff0000\n"
                      "  Diameter: 1.75mm\n"
                      "  Tag UID: aa")]
+        assert reader.last_reads_status()["lane1"]["decoded"] is True
+
+    @pytest.mark.parametrize("auto_create", [True, False])
+    def test_the_read_goes_on_with_its_command_and_settings(self, monkeypatch, auto_create):
+        reader, lane = rfid_reader()
+        reader.auto_create = auto_create
+        put = Recorder()
+        monkeypatch.setattr(AFC_RFID, "put_tag_on_lane", put)
+        gcmd = MockGCodeCommand()
+        for tag, decoded in ((dict(self.TAG), True), ({"uid": "bb"}, False)):
+            out = reader.apply_to_lane(lane, tag, gcmd=gcmd)
+            args, kwargs = put.calls.pop()
+            assert args[:-1] == (reader.afc, lane, out, reader.logger, "ACE2 RFID", reader.reactor)
+            assert kwargs == {"decoded": decoded, "allow_create": auto_create, "gcmd": gcmd}
 
 
 class TestAFCUnitRFIDConsoleReadOut:
@@ -4204,63 +4726,33 @@ class TestAFCUnitRFIDConsoleReadOut:
             error_str = "ui down"
             raise RuntimeError(error_str)
 
-    def test_no_gcode_noop(self):
+    def test_prints_the_tag(self):
         reader, lane = rfid_reader()
-        gcode = reader.gcode
-        moonraker = RfidSpoolmanMoonraker({("GET", "/v1/spool/5"): {"id": 5}})
-        reader.afc.moonraker = moonraker
-        reader.gcode = None
-        lane.spool_id = 5
-        reader._console_read_out(lane, {"material": "PLA"})
-        assert gcode.messages == []
-        assert moonraker.calls == []
-        assert reader.logger.messages == []
-
-    def test_prints_summary_when_multiline(self):
-        reader, lane = rfid_reader()
-        moonraker = RfidSpoolmanMoonraker()
-        reader.afc.moonraker = moonraker
+        # The lane still has another spool, which is not the one that was read.
+        lane.spool_id, lane.filament_name, lane.material = 7, "Old PETG", "PETG"
         reader._console_read_out(lane, {"material": "PLA", "color_hex": "00ff00"})
         assert reader.gcode.messages == [
             ("info", "ACE2 RFID: read spool on lane1\n"
                      "  Name: PLA\n"
                      "  Material: PLA\n"
                      "  Color: #00ff00")]
-        assert moonraker.calls == []
         assert reader.logger.messages == []
 
-    def test_enriches_when_spool_id_present(self):
+    def test_a_matched_tag_is_printed_with_the_lanes_spool(self):
         reader, lane = rfid_reader()
-        moonraker = RfidSpoolmanMoonraker({("GET", "/v1/spool/7"): {
-            "id": 7, "remaining_weight": 512.6,
-            "filament": {"name": "Enriched", "vendor": {"name": "Bambu Lab"}}}})
-        reader.afc.moonraker = moonraker
-        lane.spool_id = 7
+        lane.spool_id, lane.filament_name, lane.spool_vendor = 7, "Basic PLA", "Bambu Lab"
+        lane.weight = 512.6
         slot = {"material": "PLA"}
-        reader._console_read_out(lane, slot)
+        reader._console_read_out(lane, slot, matched=True)
         assert reader.gcode.messages == [
             ("info", "ACE2 RFID: read spool on lane1\n"
-                     "  Name: Enriched\n"
+                     "  Name: Basic PLA\n"
                      "  Brand: Bambu Lab\n"
                      "  Material: PLA\n"
+                     "  Diameter: 1.75mm\n"
                      "  Remaining: 513g\n"
                      "  Spoolman ID: 7")]
-        assert moonraker.calls == [("GET", "/v1/spool/7", None, True)]
-        assert _cached_spoolman_client(reader.afc)._mr is moonraker
         assert slot == {"material": "PLA"}
-        assert reader.logger.messages == []
-
-    def test_afc_none_skips_enrich(self):
-        reader, lane = rfid_reader()
-        lane.spool_id = 7
-        # An AFC with no moonraker, then no AFC at all: neither enriches.
-        assert reader.afc.moonraker is None
-        reader._console_read_out(lane, {"material": "PLA"})
-        reader.afc = None
-        reader._console_read_out(lane, {"material": "PLA"})
-        assert reader.gcode.messages == [
-            ("info", "ACE2 RFID: read spool on lane1\n  Name: PLA\n  Material: PLA"),
-            ("info", "ACE2 RFID: read spool on lane1\n  Name: PLA\n  Material: PLA")]
         assert reader.logger.messages == []
 
     def test_bare_uid_summary_not_printed(self):
@@ -4269,35 +4761,32 @@ class TestAFCUnitRFIDConsoleReadOut:
         assert reader.gcode.messages == []
         assert reader.logger.messages == []
 
-    def test_no_lane_name(self):
-        reader, lane = rfid_reader()
-        lane.name = ""
-        reader._console_read_out(lane, {"material": "PLA"})
-        assert reader.gcode.messages == [
-            ("info", "ACE2 RFID: read spool\n  Name: PLA\n  Material: PLA")]
-        assert reader.logger.messages == []
-
     def test_exception_logged_debug(self):
         reader, lane = rfid_reader()
         reader.gcode = self._BrokenGcode()
         reader._console_read_out(lane, {"material": "PLA"})
         assert reader.logger.messages == [
             ("debug", "ACE2 RFID console read-out skipped: ui down")]
+        assert "in respond_info" in reader.logger.calls[0][2]["traceback"]
 
 
-class TestSpoolmanNativeTagHelpers:
+class TestVersionTuple:
     @pytest.mark.parametrize("version, want", [
         ("0.27.1", (0, 27)), ("v1.2", (1, 2)), ("0.22.1-dev", (0, 22)), ("", None),
         (None, None), ("abc", None)])
     def test_version_tuple(self, version, want):
         assert AFC_RFID._version_tuple(version) == want
 
+
+class TestSpoolmanUidOk:
     @pytest.mark.parametrize("uid, ok", [
         ("AABB", True), ("ABC", False), ("S0395", False), ("", False), ("A" * 66, False),
         ("A" * 64, True)])
     def test_spoolman_uid_ok(self, uid, ok):
         assert AFC_RFID._spoolman_uid_ok(uid) is ok
 
+
+class TestSpoolmanTagFormat:
     @pytest.mark.parametrize("slot, want", [
         ({"brand": "Bambu", "tag_type": "MifareClassic1k"}, "bambu"),
         ({"brand": "Bambu Lab"}, "bambu"),
@@ -4309,6 +4798,8 @@ class TestSpoolmanNativeTagHelpers:
     def test_spoolman_tag_format(self, slot, want):
         assert AFC_RFID.spoolman_tag_format(slot) == want
 
+
+class TestSpoolmanClientHasNativeTags:
     def test_a_0_27_server_has_native_tags_before_any_spool_exists(self):
         client, moonraker = rfid_spoolman_client({("GET", "/v1/info"): {"version": "0.27.0"}})
         assert client.has_native_tags() is True
@@ -4321,15 +4812,6 @@ class TestSpoolmanNativeTagHelpers:
         assert client.has_native_tags() is False
         assert moonraker.calls == []
 
-    @pytest.mark.parametrize("version, search", [
-        ("0.25.1", False), ("0.26.0", True), ("0.27.1", True), ("dev", None)])
-    def test_the_version_says_whether_spoolmandb_can_be_searched(self, version, search):
-        client, _ = rfid_spoolman_client({("GET", "/v1/info"): {"version": version}})
-        # A spool record already said how tags link; the version still answers search.
-        client._learn_native_tags({"id": 1})
-        assert client.reachable() is True
-        assert (client.external_search, client.native_tags) == (search, False)
-
     def test_an_unanswered_version_is_asked_again_after_a_minute(self, monkeypatch):
         client, moonraker = rfid_spoolman_client()
         clock = [100.0]
@@ -4341,6 +4823,14 @@ class TestSpoolmanNativeTagHelpers:
         assert client.has_native_tags() is False
         assert moonraker.calls == [("GET", "/v1/info", None, False)] * 2
 
+    def test_a_known_answer_asks_nothing(self):
+        client, moonraker = rfid_spoolman_client()
+        client.native_tags = True
+        assert client.has_native_tags() is True
+        assert moonraker.calls == []
+
+
+class TestSpoolmanClientUnlinkSpoolTag:
     def test_unlink_reads_the_spool_back_past_moonrakers_failed_204(self):
         client, moonraker = rfid_spoolman_client(
             {("GET", "/v1/spool/9"): {"id": 9, "tags": [{"uid": "EEFF"}]}})
@@ -4357,58 +4847,447 @@ class TestSpoolmanNativeTagHelpers:
             ("error", "Spoolman DELETE /v1/spool/9/tag/CCDD failed; spool #9 still holds tag "
                       "CCDD")]
 
-    def test_match_finds_the_one_spool_of_a_tagged_filament(self):
-        spool = {"id": 4, "tags": []}
-        client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/spool?tag=CCDD"): [],
-            ("GET", "/v1/spool"): [spool],
-            ("GET", "/v1/filament?tag=CCDD"): [{"id": 2, "tags": [{"uid": "CCDD"}]}],
-            ("GET", "/v1/spool?filament.id=2"): [spool]})
+    def test_a_blank_uid_is_false_without_asking(self):
+        client, moonraker = rfid_spoolman_client()
+        assert client.unlink_spool_tag(9, " : ") is False
+        assert moonraker.calls == []
+        assert moonraker.logger.messages == []
+
+    def test_a_spool_that_cannot_be_read_back_is_an_error(self):
+        client, moonraker = rfid_spoolman_client()
+        assert client.unlink_spool_tag(9, "CCDD") is False
+        assert moonraker.logger.messages == [(
+            "error", "Spoolman DELETE /v1/spool/9/tag/CCDD failed; spool #9 still holds tag "
+                     "CCDD")]
+
+
+class TestSpoolTrayUid:
+    def test_reads_the_recorded_roll_id(self):
+        spool = {"extra": {"tray_uid": '"00112233445566778899AABBCCDDEEFF"'}}
+        assert AFC_RFID._spool_tray_uid(spool) == "00112233445566778899aabbccddeeff"
+
+    def test_no_extra_is_blank(self):
+        assert AFC_RFID._spool_tray_uid({"extra": None}) == ""
+        assert AFC_RFID._spool_tray_uid({}) == ""
+
+
+class TestClientNativeTags:
+    def test_asks_a_client_that_can_answer(self):
+        client, _ = rfid_spoolman_client()
         client.native_tags = True
-        assert match_spool_for_tag(client, "CCDD") == (spool, False, None)
+        assert AFC_RFID._client_native_tags(client) is True
+        client.native_tags = False
+        assert AFC_RFID._client_native_tags(client) is False
 
-    def test_match_ignores_a_tagged_filament_with_two_spools(self):
-        spools = [{"id": 4, "tags": []}, {"id": 5, "tags": []}]
-        client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/spool?tag=CCDD"): [],
-            ("GET", "/v1/spool"): spools,
-            ("GET", "/v1/filament?tag=CCDD"): [{"id": 2, "tags": [{"uid": "CCDD"}]}],
-            ("GET", "/v1/spool?filament.id=2"): spools})
-        client.native_tags = True
-        assert match_spool_for_tag(client, "CCDD") == (None, False, None)
+    def test_reads_the_flag_of_a_client_that_cannot_ask(self):
+        assert AFC_RFID._client_native_tags(SimpleNamespace(native_tags=1)) is True
+        assert AFC_RFID._client_native_tags(SimpleNamespace()) is False
 
-    def test_an_older_server_merges_card_uids_as_before(self):
-        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"},
-                "extra": {"card_uids": '"AA11"'}}
-        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"},
-                "extra": {"card_uids": '"BB22"'}}
-        client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
-            ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20}})
-        merge_duplicate_spool(client, keep, 20, "cf34", moonraker.logger, "TEST")
-        assert moonraker.sent("PATCH", "/v1/spool/10") == [
-            {"extra": {"card_uids": '"AA11,BB22"', "tray_uid": '"cf34"'}}]
-        # Nothing is posted or deleted: the old server keeps uids in extra.
-        assert moonraker.calls == [
-            ("GET", "/v1/spool/20", None, True),
-            ("GET", "/v1/spool/10", None, True),
-            ("PATCH", "/v1/spool/10",
-             {"extra": {"card_uids": '"AA11,BB22"', "tray_uid": '"cf34"'}}, True),
-            ("PATCH", "/v1/spool/20",
-             {"archived": True,
-              "comment": "Merged into spool #10 by AFC: the same reel, a tag on each side."},
-             True)]
 
-    def test_a_native_merge_links_card_uids_of_both_records(self):
-        keep = {"id": 10, "used_weight": 1, "filament": {"material": "PLA"}, "tags": [],
-                "extra": {"card_uids": '"AA11"'}}
-        dupe = {"id": 20, "used_weight": 1, "filament": {"material": "PLA"}, "tags": [],
-                "extra": {"card_uids": '"BB22"'}}
+class TestFilamentForTag:
+    FILAMENTS = ("GET", "/v1/filament?tag=CCDD")
+
+    def test_the_tagged_filament_and_its_spools(self):
+        filament = {"id": 2, "tags": [{"uid": "CCDD"}]}
+        spools = [{"id": 4}, {"id": 5}]
         client, moonraker = rfid_spoolman_client({
-            ("GET", "/v1/spool/10"): keep, ("GET", "/v1/spool/20"): dupe,
-            ("PATCH", "/v1/spool/10"): {"id": 10}, ("PATCH", "/v1/spool/20"): {"id": 20},
-            ("POST", "/v1/spool/10/tag"): {"uid": "x"}})
-        merge_duplicate_spool(client, keep, 20, "cf34", moonraker.logger, "TEST")
-        assert moonraker.sent("POST", "/v1/spool/10/tag") == [{"uid": "AA11"}, {"uid": "BB22"}]
-        assert moonraker.sent("PATCH", "/v1/spool/10") == [
-            {"extra": {"card_uids": '""', "tray_uid": '"cf34"'}}]
+            self.FILAMENTS: [filament], ("GET", "/v1/spool?filament.id=2"): spools})
+        assert AFC_RFID.filament_for_tag(client, "CCDD") == (filament, spools)
+
+    def test_no_tagged_filament(self):
+        client, moonraker = rfid_spoolman_client({self.FILAMENTS: []})
+        assert AFC_RFID.filament_for_tag(client, "CCDD") == (None, [])
+        assert len(moonraker.calls) == 1
+
+    # No filament list, then no list of the found filament's spools.
+    @pytest.mark.parametrize("answered", [
+        {}, {FILAMENTS: [{"id": 2, "tags": [{"uid": "CCDD"}]}]}])
+    def test_an_unanswered_lookup_is_no_miss(self, answered):
+        client, moonraker = rfid_spoolman_client(answered)
+        with pytest.raises(SpoolmanLookupError):
+            AFC_RFID.filament_for_tag(client, "CCDD")
+        assert moonraker.logger.messages == []
+
+
+class TestSpoolMaterial:
+    def test_the_filaments_material_lowercased(self):
+        assert AFC_RFID._spool_material({"filament": {"material": " PETG "}}) == "petg"
+
+    def test_no_filament_or_material_is_blank(self):
+        assert AFC_RFID._spool_material({"filament": None}) == ""
+        assert AFC_RFID._spool_material({"filament": {"material": None}}) == ""
+
+
+class TestMergedUsedWeight:
+    def test_the_duplicates_larger_use_wins(self):
+        assert AFC_RFID._merged_used_weight({"used_weight": 10}, {"used_weight": "25.456"}) == (
+            25.46)
+
+    def test_the_kept_records_larger_or_equal_use_stays(self):
+        assert AFC_RFID._merged_used_weight({"used_weight": 25}, {"used_weight": 25}) is None
+        assert AFC_RFID._merged_used_weight({"used_weight": 30}, {}) is None
+
+    def test_a_weight_that_is_not_a_number_counts_as_none_used(self):
+        assert AFC_RFID._merged_used_weight({"used_weight": "lots"}, {"used_weight": 5}) == 5
+        assert AFC_RFID._merged_used_weight({}, {"used_weight": [1]}) is None
+
+
+class TestBambuTag:
+    def test_no_brand_or_a_bambu_brand(self):
+        assert AFC_RFID._bambu_tag({}) is True
+        assert AFC_RFID._bambu_tag({"brand": "Bambu Lab"}) is True
+
+    def test_another_brand(self):
+        assert AFC_RFID._bambu_tag({"brand": "Elegoo"}) is False
+
+
+class TestBambuVariantId:
+    def test_the_variant_id_field(self):
+        assert AFC_RFID.bambu_variant_id({"variant_id": " a00-k0 ", "sku": "B01-W1"}) == (
+            "A00-K0")
+
+    def test_the_sku_when_the_variant_id_is_not_one(self):
+        assert AFC_RFID.bambu_variant_id({"variant_id": "GFA00", "sku": "B01-W1"}) == "B01-W1"
+
+    def test_neither_is_blank(self):
+        assert AFC_RFID.bambu_variant_id({"variant_id": "x", "sku": None}) == ""
+        assert AFC_RFID.bambu_variant_id(None) == ""
+
+    def test_another_brand_is_blank(self):
+        assert AFC_RFID.bambu_variant_id({"brand": "Elegoo", "variant_id": "A00-K0"}) == ""
+
+
+class TestFirstTagColor:
+    def test_the_first_of_several_colors(self):
+        assert AFC_RFID._first_tag_color({"multi_color": ["#AA0000", "00BB00"]}) == "aa0000"
+
+    def test_the_single_color_then_the_color_field(self):
+        assert AFC_RFID._first_tag_color({"color_hex": "#00FF00", "color": "0000ff"}) == (
+            "00ff00")
+        assert AFC_RFID._first_tag_color({"color": "0000FF"}) == "0000ff"
+
+    def test_black_when_the_tag_says_so(self):
+        assert AFC_RFID._first_tag_color({"color_black": True}) == "000000"
+
+    def test_no_color_is_blank(self):
+        assert AFC_RFID._first_tag_color({}) == ""
+        assert AFC_RFID._first_tag_color({"multi_color": [None], "color_black": False}) == ""
+
+
+class TestDeferredLogInit:
+    def test_starts_empty(self):
+        assert AFC_RFID._DeferredLog().entries == []
+
+
+class TestDeferredLogInfo:
+    def test_records_the_line_and_its_flag(self):
+        log = AFC_RFID._DeferredLog()
+        log.info("a")
+        log.info("b", console_only=True)
+        assert log.entries == [("info", "a", {"console_only": False}),
+                               ("info", "b", {"console_only": True})]
+
+
+class TestDeferredLogWarning:
+    def test_records_the_line(self):
+        log = AFC_RFID._DeferredLog()
+        log.warning("careful")
+        assert log.entries == [("warning", "careful", {})]
+
+
+class TestDeferredLogDebug:
+    def test_records_the_line_and_its_options(self):
+        log = AFC_RFID._DeferredLog()
+        log.debug("d", only_debug=True, traceback="tb")
+        assert log.entries == [("debug", "d", {"only_debug": True, "traceback": "tb"})]
+
+
+class TestDeferredLogError:
+    def test_records_the_line_and_its_options(self):
+        log = AFC_RFID._DeferredLog()
+        log.error("e", traceback="tb", stack_name="stack")
+        assert log.entries == [("error", "e", {"traceback": "tb", "stack_name": "stack"})]
+
+
+class TestDeferredLogReplay:
+    def test_replays_each_line_with_its_keywords_and_empties(self):
+        log = AFC_RFID._DeferredLog()
+        log.info("a", console_only=True)
+        log.warning("w")
+        log.debug("d", only_debug=True, traceback="where")
+        log.error("e", traceback="there", stack_name="stack")
+        logger = AceLogger()
+        log.replay(logger)
+        assert logger.calls == [
+            ("info", "a", {"console_only": True}), ("warning", "w", {}),
+            ("debug", "d", {"only_debug": True, "traceback": "where"}),
+            ("error", "e", {"traceback": "there", "stack_name": "stack"})]
+        assert log.entries == []
+
+
+class TestSpoolmanPrepare:
+    @staticmethod
+    def _afc(spoolman: Any = "http://spoolman", moonraker: Any = "mr") -> Any:
+        return SimpleNamespace(spoolman=spoolman, moonraker=moonraker)
+
+    def test_gathers_the_tags_fields(self):
+        slot = {"brand": "Elegoo", "material": "PETG", "sub_type": "Rapid",
+                "color_hex": "#AA0000", "multi_color": ["#AA0000", "00BB00", ""],
+                "diameter": 2.85, "extruder_temp": 240, "bed_temp": 80, "weight_g": "750",
+                "sku": " E1 ", "density": 1.3}
+        lane = SimpleNamespace(spool_id=None)
+        assert AFC_RFID._spoolman_prepare(self._afc(), lane, slot, False) == {
+            "brand": "Elegoo", "material": "PETG", "sub_type": "Rapid",
+            "color_hex": "#AA0000", "multi_color": ["#AA0000", "00BB00", ""],
+            "scanned_colors": ["aa0000", "00bb00"], "is_multi": True, "diameter": 2.85,
+            "ext_temp": 240, "bed_temp": 80, "net_weight": 750.0, "sku": "E1",
+            "density": 1.3}
+
+    def test_the_defaults_for_a_bare_tag(self):
+        slot: Dict[str, Any] = {"material": "PLA", "weight_g": "heavy"}
+        prep = AFC_RFID._spoolman_prepare(self._afc(), SimpleNamespace(), slot, False)
+        assert prep == {
+            "brand": "", "material": "PLA", "sub_type": "", "color_hex": None,
+            "multi_color": [], "scanned_colors": [], "is_multi": False, "diameter": 1.75,
+            "ext_temp": None, "bed_temp": 60, "net_weight": 1000, "sku": "", "density": 1.24}
+        # The material's bed temperature is written back to the tag's fields.
+        assert slot["bed_temp"] == 60
+
+    def test_one_color_and_an_unknown_material(self):
+        slot: Dict[str, Any] = {"material": "", "color_hex": "#AA0000", "weight_g": 0}
+        prep = AFC_RFID._spoolman_prepare(self._afc(), SimpleNamespace(), slot, False)
+        assert (prep["multi_color"], prep["is_multi"]) == (["#AA0000"], False)
+        assert (prep["bed_temp"], prep["net_weight"]) == (None, 1000)
+        assert "bed_temp" not in slot
+
+    def test_no_spoolman_or_moonraker_is_none(self):
+        lane = SimpleNamespace(spool_id=None)
+        assert AFC_RFID._spoolman_prepare(self._afc(spoolman=None), lane, {}, False) is None
+        assert AFC_RFID._spoolman_prepare(self._afc(moonraker=None), lane, {}, False) is None
+
+    def test_a_lane_with_a_spool_is_left_alone_unless_staging(self):
+        lane = SimpleNamespace(spool_id=7)
+        assert AFC_RFID._spoolman_prepare(self._afc(), lane, {}, False) is None
+        assert AFC_RFID._spoolman_prepare(self._afc(), lane, {}, True)["net_weight"] == 1000
+        for empty in (None, "", 0):
+            lane.spool_id = empty
+            assert AFC_RFID._spoolman_prepare(self._afc(), lane, {}, False) is not None
+
+    def test_a_lane_whose_spool_is_replaced_goes_on(self):
+        prep = AFC_RFID._spoolman_prepare(self._afc(), SimpleNamespace(spool_id=7), {}, False,
+                                          replace=True)
+        assert prep["net_weight"] == 1000
+
+
+class TestSpoolmanApply:
+    Lane = TestSyncRfidToSpoolman._Lane
+    Spool = TestSyncRfidToSpoolman._Spool
+
+    def _run(self, spool: Any, resolved: Any,
+             set_next: bool = False) -> Tuple[Any, AceLogger, List[int]]:
+        lane = self.Lane()
+        logger = AceLogger()
+        finished: List[int] = []
+        AFC_RFID._spoolman_apply(SimpleNamespace(spool=spool), lane, logger, "TEST", resolved,
+                                 set_next, lambda: finished.append(1), "cmd")
+        return lane, logger, finished
+
+    RESOLVED = {"spool_id": 4, "desc": "'Basic PLA'"}
+
+    def test_assigns_the_spool_and_pushes_lane_data(self):
+        spool = self.Spool()
+        lane, logger, finished = self._run(spool, self.RESOLVED)
+        assert spool.assigned == [("lane1", 4)]
+        assert lane.sends == 1
+        assert logger.messages == [("info", "TEST: spool #4 ('Basic PLA') assigned to lane1")]
+        assert finished == [1]
+
+    def test_a_spool_afc_refused_is_not_called_assigned(self):
+        spool = self.Spool(refuses=True)
+        lane, logger, finished = self._run(spool, self.RESOLVED)
+        assert spool.assigned == [("lane1", 4)]
+        assert lane.sends == 1
+        assert logger.messages == []
+        assert finished == [1]
+
+    def test_staging_sets_the_next_spool(self):
+        spool = self.Spool()
+        lane, logger, finished = self._run(spool, self.RESOLVED, set_next=True)
+        assert spool.next_spool_id == 4
+        assert spool.assigned == []
+        assert lane.sends == 0
+        assert logger.messages == [("info", "TEST: spool #4 ('Basic PLA') staged as "
+                                            "next_spool_id")]
+        assert finished == [1]
+
+    def test_nothing_resolved_only_finishes(self):
+        spool = self.Spool()
+        lane, logger, finished = self._run(spool, None)
+        assert (spool.assigned, lane.sends, logger.messages, finished) == ([], 0, [], [1])
+
+
+class TestSpoolmanResolve:
+    Sync = TestSyncRfidToSpoolman
+
+    #: What Spoolman holds for _FULL_TAG, which the read hands back.
+    MATCHED = TestSyncRfidToSpoolman._matched(300, "AABB", 100,
+                                              TestSyncRfidToSpoolman._FULL_FILAMENT)
+
+    def _resolve(self, slot: Dict[str, Any], routes: Dict[Tuple[str, str], Any],
+                 allow_create: bool = False) -> Tuple[Any, AceLogger, Any]:
+        logger = AceLogger()
+        afc = self.Sync._AFC(RfidSpoolmanMoonraker(routes, logger=logger), self.Sync._Spool(),
+                             "http://spoolman:7912")
+        prep = AFC_RFID._spoolman_prepare(afc, self.Sync._Lane(), slot, False)
+        result = AFC_RFID._spoolman_resolve(afc, prep, slot, logger, "TEST", allow_create)
+        return result, logger, afc
+
+    def test_a_matched_spool_resolves_to_it(self):
+        result, logger, _ = self._resolve(dict(self.Sync._FULL_TAG),
+                                          self.Sync._routes(self.Sync, [self.MATCHED]))
+        assert result == {"spool_id": 300, "desc": "'Bambu PLA', #00ff00, 100g left",
+                          "spool": self.MATCHED}
+        assert logger.messages == [("info", "TEST: matched spool #300 by tag UID AABB")]
+
+    def test_an_unreachable_spoolman_resolves_nothing(self):
+        result, logger, _ = self._resolve(dict(self.Sync._FULL_TAG), {})
+        assert result is None
+        assert logger.messages == [
+            ("info", "TEST: Spoolman unreachable, using the tag's own values on the lane "
+                     "(no Spoolman match this scan)")]
+
+    @pytest.mark.parametrize("path, what", [
+        ("/v1/spool", "spool list"), ("/v1/vendor?name=Bambu", "vendor list"),
+        ("/v1/filament?vendor.id=7&name=Bambu%20PLA&material=PLA", "filament list")])
+    def test_an_unanswered_lookup_creates_nothing(self, path, what):
+        routes = self.Sync()._create_routes(
+            {"id": 99}, patched={"id": 99},
+            **{"GET /v1/vendor?name=Bambu": [{"id": 7, "name": "Bambu"}]},
+            **self.Sync._no_filament("Bambu PLA"))
+        slot = {**self.Sync._CREATE_TAG, "brand": "Bambu"}
+        result, logger, afc = self._resolve(dict(slot), dict(routes), allow_create=True)
+        assert result["spool_id"] == 500                 # with every answer it is created
+        routes[("GET", path)] = None
+        result, logger, afc = self._resolve(dict(slot), routes, allow_create=True)
+        assert result is None
+        assert [call for call in afc.moonraker.calls if call[0] != "GET"] == []
+        assert logger.messages == [
+            ("warning", f"TEST: Spoolman did not send its {what}, so the tag was not matched "
+                        f"and no spool was created. Read the tag again once Spoolman answers.")]
+
+    def test_a_failing_lookup_is_logged_and_resolves_nothing(self, monkeypatch):
+        def broken(*args: Any) -> None:
+            raise RuntimeError("db down")
+
+        monkeypatch.setattr(AFC_RFID, "match_spool_for_tag", broken)
+        result, logger, _ = self._resolve(dict(self.Sync._FULL_TAG),
+                                          self.Sync._routes(self.Sync, []))
+        assert result is None
+        assert logger.messages == [("error", "TEST Spoolman sync failed: db down")]
+        assert rfid_traced(logger) == ["TEST Spoolman sync failed: db down"]
+
+    def test_a_tray_match_skips_every_stamp(self, monkeypatch):
+        seen: List[Tuple[str, str]] = []
+
+        def by_tray(client: Any, uid: str, tray: str) -> Tuple[Any, bool, Any]:
+            seen.append((uid, tray))
+            return dict(self.MATCHED), True, None
+
+        monkeypatch.setattr(AFC_RFID, "match_spool_for_tag", by_tray)
+        slot = {"material": "PLA", "color_hex": "00ff00", "diameter": 1.75,
+                "extruder_temp": 220, "bed_temp": 60, "sku": "S1", "tray_uid": "CF 34"}
+        result, logger, afc = self._resolve(slot, self.Sync._routes(self.Sync, [self.MATCHED]))
+        assert result == {"spool_id": 300, "desc": "'Bambu PLA', #00ff00, 100g left",
+                          "spool": self.MATCHED}
+        assert seen == [("", "cf34")]
+        assert logger.messages == [("info", "TEST: matched spool #300 by tray UID cf34")]
+        assert afc.moonraker.sent("PATCH", "/v1/spool/300") == []
+
+    def test_a_uid_match_already_on_this_roll_is_left_alone(self, monkeypatch):
+        matched = self.Sync._matched(300, "AABB", 100, self.Sync._FULL_FILAMENT)
+        matched["extra"]["tray_uid"] = json.dumps("cf34")
+
+        def by_uid(client: Any, uid: str, tray: str) -> Tuple[Any, bool, Any]:
+            return copy.deepcopy(matched), False, None
+
+        monkeypatch.setattr(AFC_RFID, "match_spool_for_tag", by_uid)
+        slot = {"material": "PLA", "color_hex": "00ff00", "diameter": 1.75,
+                "extruder_temp": 220, "bed_temp": 60, "sku": "S1", "tray_uid": "CF34"}
+        result, logger, afc = self._resolve(slot, self.Sync._routes(self.Sync, [matched]))
+        assert result == {"spool_id": 300, "desc": "'Bambu PLA', #00ff00, 100g left",
+                          "spool": matched}
+        assert logger.messages == [("info", "TEST: matched spool #300 by tag UID ")]
+        assert afc.moonraker.sent("PATCH", "/v1/spool/300") == []
+
+    def test_a_bare_tag_on_an_unnamed_filament_calls_it_unknown(self):
+        fil = {"id": 88, "tags": [{"uid": "AABBCCDD"}]}
+        routes = self.Sync._routes(
+            self.Sync, [], **{"GET /v1/info": {"version": "0.27.1"},
+                              "GET /v1/filament?tag=AABBCCDD": [fil],
+                              "GET /v1/spool?tag=AABBCCDD": [],
+                              "GET /v1/spool?filament.id=88": [],
+                              "POST /v1/spool": {"id": 500},
+                              "GET /v1/spool/500": {"id": 500, "extra": {}, "tags": []},
+                              "GET /v1/spool?tag=AABBCCDD&allow_archived=true": [],
+                              "PATCH /v1/spool/500": {"id": 500}})
+        result, logger, afc = self._resolve({"uid": "AABBCCDD"}, routes, allow_create=True)
+        assert result == {"spool_id": 500, "desc": "''",
+                          "spool": {"id": 500, "filament": fil}}
+        assert afc.moonraker.sent("POST", "/v1/spool")[0]["filament_id"] == 88
+        assert logger.messages == [
+            ("info", "TEST: tag UID AABBCCDD identifies filament #88 (Unknown); new spool of "
+                     "it in Spoolman"),
+            ("info", "TEST: created spool #500 in Spoolman:\n  filament weight: 1000g\n"
+                     "  remaining: 1000g"),
+            ("debug", "Spoolman: tag AABBCCDD identifies filament #88, so it is not linked "
+                      "to spool #500")]
+
+    def test_a_failed_merge_keeps_the_matched_spool(self, monkeypatch):
+        merges: List[Tuple[Any, Any]] = []
+
+        def with_dupe(client: Any, uid: str, tray: str) -> Tuple[Any, bool, Any]:
+            return dict(self.MATCHED), False, 301
+
+        def failed_merge(client: Any, keep: dict, dupe_id: Any, tray: str, logger: Any,
+                         prefix: str) -> None:
+            merges.append((keep["id"], dupe_id))
+
+        monkeypatch.setattr(AFC_RFID, "match_spool_for_tag", with_dupe)
+        monkeypatch.setattr(AFC_RFID, "merge_duplicate_spool", failed_merge)
+        result, logger, _ = self._resolve(dict(self.Sync._FULL_TAG),
+                                          self.Sync._routes(self.Sync, [self.MATCHED]))
+        assert merges == [(300, 301)]
+        assert result == {"spool_id": 300, "desc": "'Bambu PLA', #00ff00, 100g left",
+                          "spool": self.MATCHED}
+        assert logger.messages == [("info", "TEST: matched spool #300 by tag UID AABB")]
+
+
+class TestResolveRfidKeys:
+    OWN, BAMBU, CREALITY, ENCRYPTION = (bytes([n]) * 16 for n in (0x11, 0xAA, 0xBB, 0xCC))
+
+    def _printer(self, shared: bool = True) -> AcePrinter:
+        """
+        :param shared: whether it has [AFC_rfid_keys], with every key set
+        :return AcePrinter: the printer
+        """
+        printer = AcePrinter()
+        if shared:
+            values = {"bambu_master_key": self.BAMBU.hex(), "creality_key": self.CREALITY.hex(),
+                      "creality_encryption_key": self.ENCRYPTION.hex()}
+            keys = AFC_rfid_keys(AceConfig("AFC_rfid_keys", printer, values))
+            printer.add_section("AFC_rfid_keys", keys, values)
+        return printer
+
+    def test_without_the_shared_section_the_readers_own_are_all_there_is(self):
+        assert resolve_rfid_keys(self._printer(shared=False), self.OWN) == (self.OWN, None, None)
+
+    def test_a_key_the_reader_did_not_set_is_the_shared_one(self):
+        assert resolve_rfid_keys(self._printer()) == (self.BAMBU, self.CREALITY, self.ENCRYPTION)
+
+    @pytest.mark.parametrize("which", [0, 1, 2])
+    def test_a_key_the_reader_set_wins(self, which):
+        own = [None, None, None]
+        own[which] = self.OWN
+        want = [self.BAMBU, self.CREALITY, self.ENCRYPTION]
+        want[which] = self.OWN
+        assert resolve_rfid_keys(self._printer(), *own) == tuple(want)

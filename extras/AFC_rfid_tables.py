@@ -305,7 +305,7 @@ QIDI_MATERIALS = {
     50: ('TPU', ''),
 }
 
-#: colour code -> RRGGBB
+#: color code -> RRGGBB
 QIDI_COLORS = {
     1: 0xFAFAFA,
     2: 0x060606,

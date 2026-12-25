@@ -1,15 +1,15 @@
 """
 Builders for the AFC_ACE2_rfid tests: AFC_ACE2_RFID bound to an afcACE2, and
-its reader links (_Ace2RegLink, Ace2Link).
+its reader link (_Ace2RegLink).
 
 Kept apart from ace_helpers so that file stays the ACE units' own.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, List, Mapping, Optional
+from typing import Any, Mapping, Optional
 
-from extras.AFC_ACE2_rfid import AFC_ACE2_RFID, Ace2Link, _Ace2RegLink
+from extras.AFC_ACE2_rfid import AFC_ACE2_RFID, _Ace2RegLink
 from tests.ace_helpers import AceConfig, AcePrinter, DEFAULT, make_ace2_unit
 
 
@@ -69,41 +69,4 @@ def make_ace2_reg_link(slot: int = 0, *, ace2: Any = DEFAULT, cls: Optional[type
     if ace2 is DEFAULT:
         ace2 = make_ace2_unit()
     return (cls or _Ace2RegLink)(ace2, slot, **options)
-
-
-class FakeTransport:
-    """Ace2Link transport: records each frame, answers with .replies in order
-    (last repeats), b"" when none is set."""
-
-    def __init__(self, *replies: bytes) -> None:
-        """
-        :param replies: response frames
-        """
-        self.frames: List[bytes] = []
-        self.replies: List[bytes] = list(replies)
-
-    def __call__(self, frame: bytes) -> bytes:
-        """
-        :param frame: request frame
-        :return bytes: the next reply
-        """
-        self.frames.append(bytes(frame))
-        if not self.replies:
-            return b""
-        return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
-
-
-def make_ace2_link(slot: int = 0, *, transport: Optional[Callable[[bytes], bytes]] = None,
-                   ftype: int = 0x0000, cls: Optional[type] = None) -> Ace2Link:
-    """
-    Build an Ace2Link over a recording transport.
-
-    :param slot: reader slot
-    :param transport: frame transport, defaults to a FakeTransport
-    :param ftype: frame type word
-    :param cls: link class to build, e.g. a module copy's Ace2Link
-    :return Ace2Link: the link; its transport is link._tx
-    """
-    return (cls or Ace2Link)(transport if transport is not None else FakeTransport(),
-                             slot=slot, ftype=ftype)
 

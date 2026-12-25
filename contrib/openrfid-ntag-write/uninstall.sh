@@ -1,7 +1,6 @@
 #!/bin/sh
 # Put the stock OpenRFID daemon files back. RUN AS ROOT.
-# Leaves the [file_write_watch] config and the request dir in place (harmless
-# without the controller); remove them by hand if you want them gone.
+# Leaves the request dir in place; remove it by hand if you want it gone.
 set -e
 R=/usr/local/share/openrfid
 HERE=$(cd "$(dirname "$0")" && pwd)

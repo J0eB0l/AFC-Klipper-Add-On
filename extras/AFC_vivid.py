@@ -63,9 +63,6 @@ class AFC_vivid(afcBoxTurtle):
     drive_stepper_obj: AFCExtruderStepper
     selector_stepper_obj: AFCExtruderStepper
 
-    # Most feed segments a stage-and-load may take; a normal load needs 1 or 2.
-    STAGE_MAX_SEGMENTS = 8
-
     def __init__(self, config: ConfigWrapper) -> None:
         """
         Initialize a ViViD style AFC unit.
@@ -259,7 +256,7 @@ class AFC_vivid(afcBoxTurtle):
         """
         self.lane_loading(lane, gcmd=gcmd)
         self.select_lane(lane, sel_dir=True, gcmd=gcmd)
-        # An RFID module (AFC_Vivid_rfid) may read the tag while this feed runs.
+        # The unit's RFID reader may read the tag while this feed runs.
         homed, distance = self._stage_and_load(lane, gcmd=gcmd)
         if homed:
             lane.loaded_to_hub = True
@@ -284,49 +281,47 @@ class AFC_vivid(afcBoxTurtle):
 
     def _stage_and_load(self, lane: AFCLane, *, gcmd: AFCGcmd) -> tuple[bool, float]:
         """
-        Feed the lane to the load sensor with the normal homing move, sending
-        stage-read events around it so an RFID module can read the tag meanwhile.
+        Home the lane to its load sensor, sending stage-read events around the feed so an
+        RFID module can read the tag. The module may stop the feed to read the tag in
+        place, the lane then feeds on from there.
 
         :param lane: AFCLane being staged
         :param gcmd: command context the feed is run through
-        :return tuple: (homed, distance fed from origin to the load sensor)
+        :return tuple: True once at the load sensor, and the distance fed to it
         """
+        distance: float
         if not lane.calibrated_lane:
-            budget = self.CALIBRATION_DISTANCE
+            distance = self.CALIBRATION_DISTANCE
             move_speed = SpeedMode.SHORT
         else:
-            budget = lane.dist_hub
+            distance = lane.dist_hub
             move_speed = SpeedMode.LONG
-
-        # 'end' is sent in a finally so a reader always stops polling.
+        stepper = self.drive_stepper_obj.extruder_stepper.stepper
+        num_tries = 0
+        homed = False
+        moved = fed_to_tag = 0.0
+        self.printer.send_event("afc_vivid:stage_read_begin", lane, gcmd)
         try:
-            self.printer.send_event("afc_vivid:stage_read_begin", lane, gcmd)
-        except Exception as e:
-            self.logger.error(f"ViViD stage read begin error: {e}")
-
-        # An RFID detect stops the move early with the load sensor still open, so
-        # feed again until the real sensor trips. A real miss is retried once.
-        total = 0.0
-        misses = 0
-        segments = 0
-        try:
-            while (lane.prep_state
-                   and not lane.raw_load_state
-                   and misses < 2
-                   and segments < self.STAGE_MAX_SEGMENTS):
-                homed, moved, _ = lane.move_to(
-                    budget, move_speed, assist_active=AssistActive.NO,
-                    endstop=lane.load_endstop_name, use_homing=True, gcmd=gcmd)
-                total += moved
-                segments += 1
-                if not homed:
-                    misses += 1
+            while (num_tries < 2
+                   and lane.prep_state
+                   and not lane.raw_load_state):
+                start = stepper.get_mcu_position()
+                homed, moved, _ = lane.move_to(distance, move_speed, assist_active=AssistActive.NO,
+                                               endstop=lane.load_endstop_name, use_homing=True,
+                                               gcmd=gcmd)
+                stopped = any(self.printer.send_event("afc_vivid:stage_feed_ended", lane, gcmd))
+                if (stopped
+                    and not homed):
+                    # The move reports its full length, the stepper how far it came
+                    fed_to_tag += (abs(stepper.get_mcu_position() - start)
+                                   * stepper.get_step_dist())
+                    homed, moved = lane.raw_load_state, 0.0
+                    continue
+                distance = moved
+                num_tries += 1
         finally:
-            try:
-                self.printer.send_event("afc_vivid:stage_read_end", lane, gcmd)
-            except Exception as e:
-                self.logger.error(f"ViViD stage read end error: {e}")
-        return bool(lane.raw_load_state), total
+            self.printer.send_event("afc_vivid:stage_read_end", lane, gcmd)
+        return homed, fed_to_tag + moved
 
     def prep_post_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """

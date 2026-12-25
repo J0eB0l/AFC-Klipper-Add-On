@@ -3,7 +3,7 @@ Daemon-side write path without hardware: a fake reader behind Runtime.write_ntag
 driven through the real FileWriteWatchController over a temp request dir.
 Run from repo root: python3 test_write_watch.py
 """
-import sys, os, json, threading, types, tempfile, time
+import sys, os, json, threading, types, tempfile
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src")
 sys.path.insert(0, SRC)
@@ -144,7 +144,7 @@ with tempfile.TemporaryDirectory() as d:
         pass
     check("request already gone", not os.path.exists(os.path.join(d, "req-t7.json")))
 
-print("the lock actually serialises against a scan")
+print("the lock keeps a write and a scan apart")
 with tempfile.TemporaryDirectory() as d:
     fake = FakeUltralight()
     rt = runtime_with(fake)

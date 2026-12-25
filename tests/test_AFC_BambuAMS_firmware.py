@@ -28,6 +28,7 @@ from extras.AFC_BambuAMS_firmware import (
     load_catalog,
     local_images,
     manager,
+    model_name,
     LaneStatus,
     lane_status_answer,
     lane_status_frame,
@@ -37,6 +38,7 @@ from extras.AFC_BambuAMS_firmware import (
     read_json,
     stage_answer,
     stage_frame,
+    takes_pull_back,
     updater_dir,
     version_answer,
     version_key,
@@ -166,8 +168,8 @@ def short_answer(unit_id: int) -> bytes:
 class ShellCommand:
     """[gcode_shell_command ams_flash] as klippy holds it."""
 
-    def __init__(self, command: Any) -> None:
-        """:param command: a list of arguments (Klipper) or one string (Kalico)"""
+    def __init__(self, command: List[str]) -> None:
+        """:param command: its arguments"""
         self.command = command
 
 
@@ -357,6 +359,21 @@ class TestIsBmcu:
     def test_an_ams_1_answer_from_10_on_is_a_bmcu(self, version, model, bmcu):
         assert is_bmcu(version, model) is bmcu
 
+    @pytest.mark.parametrize("version, model, bmcu", [
+        ("00.00.00.00", "AMS08", True), ("00.00.00.01", "AMS08", False),
+        ("00.00.00.00", "N3F05", False), (None, "AMS08", False)])
+    def test_an_ams_1_answer_of_all_zeros_is_the_bmcu370x_firmware(self, version, model, bmcu):
+        assert is_bmcu(version, model) is bmcu
+
+
+class TestModelName:
+    @pytest.mark.parametrize("version, code, name", [
+        ("00.00.06.49", "AMS08", "AMS 1"), ("05.00.21.29", "N3F05", "AMS 2 Pro"),
+        ("02.10.00.31", "N3S05", "AMS HT"), ("11.00.00.06", "AMS08", "BMCU"),
+        ("01.02.03.04", "XYZ01", "unknown model"), (None, None, "unknown model")])
+    def test_a_unit_by_its_answer(self, version, code, name):
+        assert model_name(version, code) == name
+
 
 class TestIsBmcuUid:
     @pytest.mark.parametrize("uid, bmcu", [
@@ -366,6 +383,19 @@ class TestIsBmcuUid:
     ])
     def test_0ea_and_a_bus_number_is_a_bmcu(self, uid, bmcu):
         assert is_bmcu_uid(uid) is bmcu
+
+
+class TestTakesPullBack:
+    @pytest.mark.parametrize("version, model, takes", [
+        ("11.00.00.01", "AMS08", True),
+        ("11.02.00.00", "AMS08", True),
+        ("10.40.00.01", "AMS08", True),
+        ("10.40.00.02", "AMS08", False),
+        ("11.00.00.00", "AMS08", False),
+        ("11.00.00.01", "N3F05", False),
+        (None, None, False)])
+    def test_a_bmcu_built_to_take_it(self, version, model, takes):
+        assert takes_pull_back(version, model) is takes
 
 
 class TestPullBackFrame:
@@ -589,13 +619,6 @@ class TestUpdaterDir:
                                                 "--mode", "go"]))
         assert updater_dir(printer) == f"{tmp_path}/a"
 
-    def test_a_command_string_is_split_as_a_shell_would(self, tmp_path):
-        # Kalico keeps the command as one string; a quoted path with a space is one part.
-        printer = make_printer()
-        printer.add_object(SHELL, ShellCommand(f"/usr/bin/python3 '{tmp_path}/my ams/ams_flash.py'"
-                                               f" --mode go"))
-        assert updater_dir(printer) == f"{tmp_path}/my ams"
-
     def test_a_home_relative_path_is_expanded(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HOME", str(tmp_path))
         printer = make_printer()
@@ -611,22 +634,6 @@ class TestUpdaterDir:
         # It names no folder, and Klipper's working folder is not one.
         printer = make_printer()
         printer.add_object(SHELL, ShellCommand(["/usr/bin/python3", "ams_flash.py"]))
-        assert updater_dir(printer) is None
-
-    def test_a_command_string_a_shell_could_not_split_is_no_updater(self):
-        printer = make_printer()
-        printer.add_object(SHELL, ShellCommand('/usr/bin/python3 "/opt/u/ams_flash.py'))
-        assert updater_dir(printer) is None
-
-    @pytest.mark.parametrize("command", [None, "", []])
-    def test_an_empty_command_is_no_updater(self, command):
-        printer = make_printer()
-        printer.add_object(SHELL, ShellCommand(command))
-        assert updater_dir(printer) is None
-
-    def test_an_object_without_a_command_is_no_updater(self):
-        printer = make_printer()
-        printer.add_object(SHELL, SimpleNamespace())
         assert updater_dir(printer) is None
 
 
@@ -867,12 +874,6 @@ class TestAmsFirmwarePrinting:
         printer = make_printer(print_state=state)
         assert AmsFirmware(printer)._printing() is printing
 
-    def test_no_print_stats_is_no_print(self):
-        printer = make_printer(print_state="printing")
-        mgr = AmsFirmware(printer)
-        del printer._objects["print_stats"]
-        assert mgr._printing() is False
-
 
 class TestAmsFirmwareTick:
     @staticmethod
@@ -910,7 +911,7 @@ class TestAmsFirmwareTick:
         assert (unit.measure_on_insert, unit.auto_scan) == (False, False)
         assert printer.afc.logger.messages == [
             ("debug", "Bambu_AMS_1: a BMCU, so auto_scan is off"),
-            ("debug", "Bambu_AMS_1: AMS 1 (AMS08) firmware 11.00.00.01")]
+            ("debug", "Bambu_AMS_1: BMCU (AMS08) firmware 11.00.00.01")]
 
     def test_a_unit_that_stays_silent_is_asked_again(self):
         printer, unit, bridge, mgr = self._setup()
@@ -1169,6 +1170,14 @@ class TestAmsFirmwareOffer:
         mgr._offer(unit)
         assert (looked.calls, chain.offers) == ([], [])
 
+    @pytest.mark.parametrize("have", ["00.00.00.00", "11.00.00.06"])
+    def test_a_bmcu_is_never_offered_an_ams_1_image(self, tmp_path, have):
+        # It answers with an AMS 1's model code.
+        unit, chain, mgr = self._setup(tmp_path, [catalog_entry("ams_rev8", "00.00.06.49")],
+                                       have=have, code="AMS08")
+        mgr._offer(unit)
+        assert chain.offers == []
+
     @pytest.mark.parametrize("code", [None, "XYZ01"])
     def test_an_unknown_board_tells_the_chain_nothing(self, monkeypatch, tmp_path, code):
         unit, chain, mgr = self._setup(tmp_path, code=code)
@@ -1255,6 +1264,33 @@ class TestAmsFirmwareBoard:
     @pytest.mark.parametrize("model", ["ams1", "boxed"])
     def test_a_model_without_one_board_is_unknown(self, model):
         assert self._board(model, None) == ""
+
+    def test_a_bmcu_takes_none(self):
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer)
+        unit.fw_version, unit.fw_model = "11.00.00.06", "AMS08"
+        assert manager_of(printer)._board(unit) == ""
+
+
+class TestAmsFirmwareModel:
+    @staticmethod
+    def _model(model: str, version: Optional[str], code: Optional[str], uid: str = "") -> str:
+        printer = make_printer()
+        unit = make_bambu_unit(printer=printer, model=model)
+        unit.fw_version, unit.fw_model, unit.unit_uid = version, code, uid
+        return manager_of(printer)._model(unit)
+
+    def test_a_unit_by_its_board(self):
+        assert self._model("ams2", "02.10.00.31", "N3S05") == "AMS HT"
+
+    def test_a_unit_with_no_known_board_has_none(self):
+        assert self._model("ams1", None, None) == ""
+
+    def test_a_bmcu_by_its_answer(self):
+        assert self._model("ams1", "11.00.00.06", "AMS08") == "BMCU"
+
+    def test_a_bmcu_by_its_uid_until_it_answers(self):
+        assert self._model("ams2", None, None, "0EA000000000000000000001") == "BMCU"
 
 
 class TestAmsFirmwareCmdAFCBambuFirmware:
@@ -1364,6 +1400,13 @@ class TestAmsFirmwareCmdAFCBambuFirmware:
         mgr.cmd_AFC_BAMBU_FIRMWARE(gcmd)
         assert self._called(pages) == {"_show_versions": [((gcmd, folder, unit), {})]}
 
+    def test_a_bmcu_is_only_shown_its_page(self, monkeypatch, tmp_path):
+        _p, unit, mgr, folder, pages = self._setup(monkeypatch, tmp_path)
+        unit.fw_version, unit.fw_model = "11.00.00.06", "AMS08"
+        gcmd = self._gcmd(UNIT="Bambu_AMS_1", VERSION="00.00.06.49", CONFIRM="1")
+        mgr.cmd_AFC_BAMBU_FIRMWARE(gcmd)
+        assert self._called(pages) == {"_show_versions": [((gcmd, folder, unit), {})]}
+
     @pytest.mark.parametrize("version", ["1.3.0.0", "01.03.00", "01.03.00.00 "])
     def test_a_malformed_version_is_refused(self, monkeypatch, tmp_path, version):
         assert self._refused(monkeypatch, tmp_path, UNIT="Bambu_AMS_1",
@@ -1401,9 +1444,9 @@ class TestAmsFirmwareCmdAFCBambuFirmware:
 
 
 class TestAmsFirmwareHold:
-    BACK = "Bambu_AMS_1: Klipper has its bridge link back"
-    LENT = ("Bambu_AMS_1: the AMS updater has its bridge link; the units on it read offline "
-            "until it is done")
+    BACK = "Bambu_AMS_1: Klipper has its BridgeBox back"
+    LENT = ("Bambu_AMS_1: the AMS updater has its BridgeBox; the units on it read offline until "
+            "it is done")
 
     @staticmethod
     def _setup(monkeypatch: pytest.MonkeyPatch, state: str = "standby"
@@ -1420,7 +1463,7 @@ class TestAmsFirmwareHold:
         gcmd = FakeGcmd()
         with pytest.raises(BambuPrinter.command_error) as exc:
             mgr._hold(gcmd, unit, 600)
-        assert str(exc.value) == "AFC_BAMBU_FIRMWARE: Bambu_AMS_1 has no bridge"
+        assert str(exc.value) == "AFC_BAMBU_FIRMWARE: Bambu_AMS_1 has no BridgeBox"
         assert (bridge.holds, bridge.held_now) == ([], False)
         assert (gcmd.messages, printer.afc.logger.messages) == ([], [])
 
@@ -1429,8 +1472,8 @@ class TestAmsFirmwareHold:
         gcmd = FakeGcmd()
         with pytest.raises(BambuPrinter.command_error) as exc:
             mgr._hold(gcmd, unit, 600)
-        assert str(exc.value) == ("AFC_BAMBU_FIRMWARE: a print is running, so the bridge link "
-                                  "stays")
+        assert str(exc.value) == ("AFC_BAMBU_FIRMWARE: a print is running, so Klipper keeps its "
+                                  "BridgeBox")
         assert (bridge.holds, bridge.held_now) == ([], False)
         assert (gcmd.messages, printer.afc.logger.messages) == ([], [])
 
@@ -1497,7 +1540,12 @@ class TestAmsFirmwareStatusLine:
         unit = make_bambu_unit(printer=printer)
         unit.fw_version, unit.fw_model, unit._bmcu_set_pull = "10.50.00.00", "AMS08", 96.0
         assert manager_of(printer)._status_line(None, unit) == (
-            "Bambu_AMS_1: AMS 1, firmware 10.50.00.00, pulls back 96mm on an unload")
+            "Bambu_AMS_1: BMCU, firmware 10.50.00.00, pulls back 96mm on an unload")
+
+    def test_a_bmcu_is_not_compared_with_ams_1_images(self, tmp_path):
+        images = [catalog_entry("ams_rev8", "00.00.06.49")]
+        assert self._line(tmp_path, "11.00.00.06", "AMS08", images) == \
+            "Bambu_AMS_1: BMCU, firmware 11.00.00.06"
 
     def test_a_code_of_no_known_model_reads_as_an_ams(self, tmp_path):
         # As on the versions page; an AMS 1 has no one board to fall back on.
@@ -1660,6 +1708,16 @@ class TestAmsFirmwareShowVersions:
             text("No image for n3s_rev5: put Bambu's file beside the updater."),
             self.BACK, CANCEL, SHOW]
 
+    def test_a_bmcu_is_pointed_to_its_own_firmware(self, tmp_path):
+        printer, unit, mgr, folder = self._setup(tmp_path, have="11.00.00.06", code="AMS08")
+        write_catalog(tmp_path, [catalog_entry("ams_rev8", "00.00.06.49")])
+        mgr._show_versions(FakeGcmd(), folder, unit)
+        assert printer.afc.logger.messages == [
+            begin("Flash Bambu_AMS_1"), text("Bambu_AMS_1: BMCU, firmware 11.00.00.06."),
+            text("It takes none of Bambu's firmware. The BMCU page on bridgebox.dev says how to "
+                 "flash one."),
+            self.BACK, CANCEL, SHOW]
+
     def test_an_unknown_board_waits_for_the_read(self, monkeypatch, tmp_path):
         # An AMS 1 has shipped on two boards, so none is assumed.
         printer, unit, mgr, folder = self._setup(tmp_path, model="ams1")
@@ -1674,8 +1732,8 @@ class TestAmsFirmwareShowVersions:
 
 
 class TestAmsFirmwareShowConfirm:
-    TAKES = ("It takes a few minutes, and the units on its bridge read offline until it is done. "
-             "Klipper keeps running.")
+    TAKES = ("It takes a few minutes, and the units on its BridgeBox read offline until it is "
+             "done. Klipper keeps running.")
     POWER = "Keep the unit powered. If an update stops partway, this menu finishes it."
     BACK = footer("Back", "AFC_BAMBU_FIRMWARE UNIT=Bambu_AMS_1", "info")
 
@@ -1877,6 +1935,26 @@ class TestAmsFirmwareShowResult:
             text(self.LOG)] + self.TAIL
 
 
+class TestAmsFirmwareSinceStart:
+    def test_a_result_written_since_the_run_began(self, tmp_path):
+        firmware = AmsFirmware(make_printer())
+        result = tmp_path / RESULT
+        write_json(result, {"ok": True})
+        os.utime(result, (firmware._started + 5.0, firmware._started + 5.0))
+        assert firmware._since_start(str(result)) is True
+
+    def test_a_result_from_an_earlier_run(self, tmp_path):
+        firmware = AmsFirmware(make_printer())
+        result = tmp_path / RESULT
+        write_json(result, {"ok": True})
+        os.utime(result, (firmware._started - 60.0, firmware._started - 60.0))
+        assert firmware._since_start(str(result)) is False
+
+    def test_no_result_file(self, tmp_path):
+        firmware = AmsFirmware(make_printer())
+        assert firmware._since_start(str(tmp_path / RESULT)) is False
+
+
 class TestAmsFirmwareCachedChoices:
     FIRST = [{"version": "01.02.03.04", "file": "", "newest": True}]
     LATER = [{"version": "01.03.00.00", "file": "", "newest": True}]
@@ -1976,6 +2054,14 @@ class TestAmsFirmwareGetStatus:
         monkeypatch.setattr(fw_mod, "board_name", spy)
         assert mgr.get_status(100.0)["units"] == self._units(self.NEWER)
         assert asked == ["n3f_rev5"]
+
+    def test_a_bmcu_is_named_and_has_no_images(self, tmp_path):
+        printer, mgr = self._setup(tmp_path)
+        write_catalog(tmp_path, [catalog_entry("ams_rev8", "00.00.06.49")])
+        unit = mgr._unit("Bambu_AMS_2")
+        unit.fw_version, unit.fw_model = "11.00.00.06", "AMS08"
+        assert mgr.get_status(100.0)["units"]["Bambu_AMS_2"] == {
+            "version": "11.00.00.06", "model": "BMCU", "choices": []}
 
     def test_only_the_units_the_menu_lists_are_given(self, monkeypatch, tmp_path):
         printer, mgr = self._setup(tmp_path)

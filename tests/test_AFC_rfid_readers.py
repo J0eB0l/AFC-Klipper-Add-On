@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import struct
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import pytest
 
+from extras import AFC_rfid_readers as readers_mod
 from extras.AFC_rfid_readers import (
     _aes_cbc_decrypt,
     _aes_decrypt_block,
@@ -16,7 +17,6 @@ from extras.AFC_rfid_readers import (
     _bambu_apply_multicolor,
     _classic_btt,
     _is_writable_classic_block,
-    bambu_classic_write_test,
     classic_write_block,
     creality_mifare_key,
     decode_afc_block,
@@ -30,8 +30,8 @@ from extras.AFC_rfid_readers import (
     encode_tag_payload,
     hkdf_sha256,
     Mfrc522,
+    ntag_chip,
     MifareClassic,
-    read_bambu,
     read_tag,
     snapmaker_keys,
     write_tag,
@@ -61,6 +61,9 @@ RFID_REG_CONTROL = 0x0C
 
 
 RFID_REG_BIT_FRAMING = 0x0D
+
+
+RFID_REG_COLL = 0x0E
 
 
 RFID_REG_TX_CONTROL = 0x14
@@ -143,7 +146,7 @@ def rfid_cbc_encrypt(data: bytes, key: bytes, iv: bytes = b"\x00" * 16) -> bytes
 
     :param data: plaintext, a multiple of 16 bytes
     :param key: 16-byte key
-    :param iv: initialisation vector
+    :param iv: initialization vector
     :return bytes: the ciphertext
     """
     out, prev = bytearray(), iv
@@ -347,7 +350,7 @@ def rfid_creality_payload(vendor: bytes = b"0276", film: bytes = b"101001",
 
     :param vendor: 4-char vendor code
     :param film: 6-char film id
-    :param color: 7-char colour, "0RRGGBB"
+    :param color: 7-char color, "0RRGGBB"
     :param length: 4 hex chars of length in metres
     :param serial: 6-char serial
     :return bytes: the payload
@@ -405,7 +408,7 @@ class RfidScriptedLink:
         self.replies = list(replies)
         self.error = error
         self.comirq = comirq
-        self.regs: Dict[int, int] = dict(regs or {})
+        self.regs: Dict[int, int] = {RFID_REG_COLL: 0xA0, **(regs or {})}
         self.fifo = bytearray()
         self.frames: List[bytes] = []
         self.writes: List[Tuple[int, int]] = []
@@ -484,7 +487,7 @@ class RfidSimTag:
         :param keys_a: Classic per-sector Key A, default all FF
         :param sak: final SAK, default 0x00 for NTAG and 0x08 for Classic
         :param ignores: frames the tag never answers (reqa, wupa, anticoll1,
-            select1, anticoll2, select2)
+            select1, anticoll2, select2) or obeys (hlta)
         :param nak_writes: pages or blocks whose write is NAKed
         :param unreadable: pages or blocks whose READ is NAKed
         :param corrupt: page or block -> bytes stored instead of the write
@@ -609,13 +612,16 @@ class RfidSimLink:
     CommandReg write). ``trace`` names every reader event in order.
     """
 
-    def __init__(self, *tags: RfidSimTag) -> None:
+    def __init__(self, *tags: RfidSimTag, flags_collisions: bool = False) -> None:
         """
         Power up with the antenna off.
 
-        :param tags: tags in the field, in anticollision order
+        :param tags: tags in the field
+        :param flags_collisions: True for a chip that reports a collision, as
+            the datasheet has it; False for one that only ends the answer there
         """
         self.tags = list(tags)
+        self.flags_collisions = flags_collisions
         self.regs: Dict[int, int] = {RFID_REG_TX_CONTROL: 0x80}
         self.fifo = bytearray()
         self.frames: List[bytes] = []
@@ -764,8 +770,10 @@ class RfidSimLink:
         if (tx_bits == 7
             and frame in (b"\x26", b"\x52")):
             return "REQA" if frame == b"\x26" else "WUPA"
-        if frame in (b"\x93\x20", b"\x95\x20"):
-            return "ANTICOLL1" if frame[0] == 0x93 else "ANTICOLL2"
+        known = self._known_bits(frame, tx_bits)
+        if known is not None:
+            level = 1 if frame[0] == 0x93 else 2
+            return f"ANTICOLL{level}" + (f" {frame[2:].hex()}/{known}" if known else "")
         if not crc_ok:
             return f"BAD-FRAME {frame.hex()}"
         body = frame[:-2]
@@ -783,6 +791,27 @@ class RfidSimLink:
             return f"WRITE {body[1]}"
         return f"UNKNOWN {frame.hex()}"
 
+    def _known_bits(self, frame: bytes, tx_bits: int) -> Optional[int]:
+        """
+        How many UID bits an anticollision frame carries.
+
+        :param frame: the frame
+        :param tx_bits: valid bits in its last byte
+        :return Optional[int]: that many, None when it is no such frame or
+            its bits don't match how it was sent
+        """
+        if (len(frame) < 2
+            or frame[0] not in (0x93, 0x95)
+            or not 0x20 <= frame[1] < 0x70):
+            return None
+        whole, part = (frame[1] >> 4) - 2, frame[1] & 0x0F
+        align = self.regs.get(RFID_REG_BIT_FRAMING, 0) >> 4 & 0x07
+        if (len(frame) != 2 + whole + (1 if part else 0)
+            or tx_bits != part
+            or align != part):
+            return None
+        return 8 * whole + part
+
     def _transceive(self, frame: bytes, tx_bits: int) -> None:
         """
         Transceive: deliver a frame to the field and load the answer.
@@ -792,18 +821,21 @@ class RfidSimLink:
         """
         name = self._name(frame, tx_bits)
         self.trace.append(name)
+        self.regs[RFID_REG_ERROR] = 0x00
+        self.regs[RFID_REG_COLL] = 0xA0
         reply = self._respond(name, frame) if self.field_on() else None
         if reply is None:
             self.regs[RFID_REG_COM_IRQ] = 0x01
             self.regs[RFID_REG_CONTROL] = 0
-            self.regs[RFID_REG_ERROR] = 0x00
             return
         data, bits = reply
         self.fifo = bytearray(data)
         self.regs[RFID_REG_COM_IRQ] = 0x30
         self.regs[RFID_REG_CONTROL] = bits
-        # A 4-bit ACK/NAK carries no parity, so the chip flags ProtocolErr.
-        self.regs[RFID_REG_ERROR] = 0x01 if bits else 0x00
+        if (bits
+            and name.startswith(("READ", "WRITE", "DATA"))):
+            # A 4-bit ACK/NAK carries no parity, so the chip flags ProtocolErr.
+            self.regs[RFID_REG_ERROR] = 0x01
 
     def _respond(self, name: str, frame: bytes) -> Optional[Tuple[bytes, int]]:
         """
@@ -817,15 +849,17 @@ class RfidSimLink:
         if verb in ("REQA", "WUPA"):
             return self._wake(verb == "WUPA")
         if verb.startswith("ANTICOLL"):
-            return self._anticoll(int(verb[-1]))
+            return self._anticoll(int(verb[-1]), int(arg.partition("/")[2] or 0),
+                                  int.from_bytes(frame[2:], "little"))
         if verb.startswith("SELECT"):
             return self._select(int(verb[-1]), frame[2:6], frame[6])
         tag = self.active()
         if tag is None:
             return None
         if verb == "HLTA":
-            tag.state = "halt"
             tag.crypto_sector = None
+            if "hlta" not in tag.ignores:
+                tag.state = "halt"
             return None
         if verb == "READ":
             return tag.read(int(arg))
@@ -853,25 +887,61 @@ class RfidSimLink:
                           or t.wakes < t.wake_limit))]
         for tag in woken:
             tag.wake()
-        if not woken:
-            return None
-        return (b"\x44\x00" if len(woken[0].uid) == 7 else b"\x04\x00"), 0
+        return self._hear([b"\x44\x00" if len(tag.uid) == 7 else b"\x04\x00" for tag in woken])
 
-    def _anticoll(self, level: int) -> Optional[Tuple[bytes, int]]:
+    def _anticoll(self, level: int, known: int, prefix: int) -> Optional[Tuple[bytes, int]]:
         """
-        The first READY tag at this level answers with its UID bytes and BCC.
+        READY tags at this level whose UID starts with the bits sent answer with
+        the rest of their UID bytes and BCC.
 
         :param level: cascade level
-        :return Optional[Tuple[bytes, int]]: four UID bytes and BCC, None for silence
+        :param known: how many bits were sent
+        :param prefix: those bits, the first on air is the lowest
+        :return Optional[Tuple[bytes, int]]: what the chip hears of that, None for silence
         """
+        answers = []
         for tag in self.tags:
+            part = tag.cascade_bytes(level)
             if (tag.state == "ready"
-                and tag.level == level):
-                if f"anticoll{level}" in tag.ignores:
-                    return None
-                part = tag.cascade_bytes(level)
-                return part + bytes([part[0] ^ part[1] ^ part[2] ^ part[3]]), 0
-        return None
+                and tag.level == level
+                and f"anticoll{level}" not in tag.ignores
+                and int.from_bytes(part, "little") & ((1 << known) - 1) == prefix):
+                answers.append(part + bytes([part[0] ^ part[1] ^ part[2] ^ part[3]]))
+        return self._hear(answers, known)
+
+    def _hear(self, answers: List[bytes], start: int = 0) -> Optional[Tuple[bytes, int]]:
+        """
+        What the chip hears when tags answer at once: all of it when they say
+        the same, else up to the first bit that differs. A chip that flags the
+        collision goes on receiving and holds the position; the others end the
+        answer there.
+
+        :param answers: the tags' whole answers
+        :param start: the bit they answer from. Kept in place in its byte, as
+            RxAlign has it.
+        :return Optional[Tuple[bytes, int]]: (rx bytes, rx last bits), None for silence
+        """
+        if not answers:
+            return None
+        values = [int.from_bytes(answer, "little") for answer in answers]
+        end = 8 * len(answers[0])
+        differ = 0
+        for value in values:
+            differ |= value ^ values[0]
+        heard = values[0]
+        if differ:
+            at = next(bit for bit in range(start, end) if differ >> bit & 1)
+            if self.flags_collisions:
+                # CollErr, and the parity bits of the answers can collide too.
+                self.regs[RFID_REG_ERROR] = 0x0A
+                self.regs[RFID_REG_COLL] = 0x80 | (at - start // 8 * 8 + 1) & 0x1F
+                for value in values:
+                    heard |= value
+            else:
+                end = at
+        heard = heard % (1 << end) >> start << start % 8
+        size = end - start // 8 * 8
+        return heard.to_bytes((size + 7) // 8, "little"), size % 8
 
     def _select(self, level: int, uid4: bytes, bcc: int) -> Optional[Tuple[bytes, int]]:
         """
@@ -905,6 +975,297 @@ class RfidSimLink:
             chosen.state = "active"
             sak = chosen.sak
         return bytes([sak]) + rfid_crc_a(bytes([sak])), 0
+
+
+class RfidBlockReader:
+    """An Mfrc522 that answers read_block from a page -> 16 bytes table; None elsewhere."""
+
+    def __init__(self, blocks: Dict[int, bytes]) -> None:
+        """:param blocks: first page of each READ -> the 16 bytes it returns"""
+        self.blocks = blocks
+        self.reads: List[int] = []
+
+    def read_block(self, page: int) -> Optional[bytes]:
+        """:return Optional[bytes]: the scripted block, or None"""
+        self.reads.append(page)
+        return self.blocks.get(page)
+
+
+class RfidFakeClassic:
+    """A MifareClassic whose read_blocks and read_ntag hand back scripted images."""
+
+    def __init__(self, *images: Optional[bytes], ntag: Optional[bytes] = None,
+                 fail_after: Optional[int] = None) -> None:
+        """
+        :param images: what each read_blocks call returns, in order
+        :param ntag: what read_ntag returns
+        :param fail_after: read_blocks raises once this many calls were made
+        """
+        self.images = list(images)
+        self.ntag = ntag
+        self.fail_after = fail_after
+        self.calls: List[tuple] = []
+
+    def read_blocks(self, uid: bytes, keys: List[List[int]], blocks: Any) -> Optional[bytes]:
+        """:return Optional[bytes]: the next scripted image"""
+        if (self.fail_after is not None
+            and len(self.calls) >= self.fail_after):
+            raise OSError("tag left")
+        self.calls.append(("blocks", uid, [bytes(k) for k in keys], tuple(blocks)))
+        return self.images.pop(0) if self.images else None
+
+    def read_ntag(self, nbytes: int, start_page: int = 0) -> Optional[bytes]:
+        """:return Optional[bytes]: the scripted pages"""
+        self.calls.append(("ntag", nbytes, start_page))
+        return self.ntag
+
+
+class TestNtagChip:
+    @staticmethod
+    def _cc(size: int, magic: int = 0xE1) -> bytes:
+        return bytes(12) + bytes([magic, 0x10, size, 0x00])
+
+    def test_names_a_known_chip_and_its_size(self):
+        assert ntag_chip(self._cc(0x3E)) == ("NTAG215", 496)
+        assert ntag_chip(self._cc(0x12)) == ("NTAG213", 144)
+        assert ntag_chip(self._cc(0x6D)) == ("NTAG216", 872)
+
+    def test_an_unknown_size_has_no_name(self):
+        assert ntag_chip(self._cc(0x20)) == (None, 256)
+
+    def test_too_short_is_nothing(self):
+        assert ntag_chip(self._cc(0x3E)[:15]) == (None, None)
+
+    def test_no_ndef_magic_is_nothing(self):
+        assert ntag_chip(self._cc(0x3E, magic=0x00)) == (None, None)
+
+    def test_a_zero_size_is_nothing(self):
+        assert ntag_chip(self._cc(0x00)) == (None, None)
+
+
+class TestMfrc522Init:
+    def test_keeps_the_link(self):
+        link = RfidScriptedLink()
+        assert Mfrc522(link).l is link
+        assert link.writes == []
+
+
+class TestMfrc522Set:
+    def test_ors_the_mask_into_the_register(self):
+        link = RfidScriptedLink(regs={RFID_REG_TX_CONTROL: 0x80})
+        Mfrc522(link)._set(RFID_REG_TX_CONTROL, 0x03)
+        assert link.writes == [(RFID_REG_TX_CONTROL, 0x83)]
+
+
+class TestMfrc522Clr:
+    def test_clears_the_mask_from_the_register(self):
+        link = RfidScriptedLink(regs={RFID_REG_STATUS2: 0x0F})
+        Mfrc522(link)._clr(RFID_REG_STATUS2, 0x08)
+        assert link.writes == [(RFID_REG_STATUS2, 0x07)]
+
+
+class TestMfrc522Reset:
+    def test_soft_resets_then_configures_the_timer_and_mode(self):
+        link = RfidScriptedLink()
+        Mfrc522(link).reset()
+        assert link.writes == [(RFID_REG_COMMAND, RFID_CMD_SOFT_RESET), (0x2A, 0x8D),
+                               (0x2B, 0x3E), (0x2D, 30), (0x2C, 0), (0x15, 0x40),
+                               (0x11, 0x3D)]
+
+
+class TestMfrc522StopCrypto:
+    def test_clears_mfcrypto1on(self):
+        link = RfidScriptedLink(regs={RFID_REG_STATUS2: 0x0C})
+        Mfrc522(link).stop_crypto()
+        assert link.writes == [(RFID_REG_STATUS2, 0x04)]
+
+
+class TestMfrc522Request:
+    def test_a_two_byte_atqa_is_returned(self):
+        link = RfidScriptedLink((b"\x44\x00", 0))
+        assert Mfrc522(link).request() == b"\x44\x00"
+        assert link.writes[0] == (RFID_REG_BIT_FRAMING, 0x07)
+        assert link.frames == [b"\x26"]
+
+    def test_wupa_is_sent_when_asked(self):
+        link = RfidScriptedLink((b"\x44\x00", 0))
+        assert Mfrc522(link).request(0x52) == b"\x44\x00"
+        assert link.frames == [b"\x52"]
+
+    def test_an_answer_cut_short_counts(self):
+        # An NTAG and a MIFARE Classic at once: their ATQAs differ in bit 6.
+        assert Mfrc522(RfidScriptedLink((b"\x04", 6))).request() == b"\x04"
+
+    def test_a_flagged_collision_counts(self):
+        link = RfidScriptedLink((b"\x44\x00", 0), error=0x08)
+        assert Mfrc522(link).request() == b"\x44\x00"
+
+    @pytest.mark.parametrize("error", [0x01, 0x10])
+    def test_a_spoiled_answer_is_none(self, error):
+        link = RfidScriptedLink((b"\x44\x00", 0), error=error)
+        assert Mfrc522(link).request() is None
+
+    def test_an_empty_answer_is_none(self):
+        assert Mfrc522(RfidScriptedLink((b"", 0))).request() is None
+
+    def test_no_answer_is_none(self):
+        assert Mfrc522(RfidScriptedLink(None)).request() is None
+
+    def test_it_forgets_an_earlier_collision(self):
+        mfrc = Mfrc522(RfidScriptedLink((b"\x44\x00", 0)))
+        mfrc.collided = True
+        mfrc.request()
+        assert mfrc.collided is False
+
+
+class TestMfrc522Select:
+    def test_sends_uid_bcc_and_crc_and_returns_the_sak(self):
+        link = RfidScriptedLink((b"\x08\xb6\xdd", 0))
+        assert Mfrc522(link).select(RFID_UID4) == 0x08
+        body = b"\x93\x70" + RFID_UID4 + bytes([0x04 ^ 0xA1 ^ 0xB2 ^ 0xC3])
+        assert link.frames == [body + rfid_crc_a(body)]
+
+    def test_cascade_level_two(self):
+        link = RfidScriptedLink((b"\x00", 0))
+        assert Mfrc522(link).select(RFID_UID4, 0x95) == 0x00
+        assert link.frames[0][:2] == b"\x95\x70"
+
+    def test_an_empty_answer_is_none(self):
+        assert Mfrc522(RfidScriptedLink((b"", 0))).select(RFID_UID4) is None
+
+    def test_no_answer_is_none(self):
+        assert Mfrc522(RfidScriptedLink(None)).select(RFID_UID4) is None
+
+
+class TestMfrc522Auth:
+    KEY = b"\xff" * 6
+
+    def test_crypto_on_after_authent_is_true(self):
+        link = RfidScriptedLink((b"", 0), regs={RFID_REG_STATUS2: 0x08})
+        assert Mfrc522(link).auth(0x60, 4, self.KEY, RFID_UID4) is True
+        assert link.frames == [b"\x60\x04" + self.KEY + RFID_UID4]
+
+    def test_crypto_off_after_authent_is_false(self):
+        link = RfidScriptedLink((b"", 0), regs={RFID_REG_STATUS2: 0x00})
+        assert Mfrc522(link).auth(0x60, 4, self.KEY, RFID_UID4) is False
+
+    def test_a_failed_authent_is_false(self):
+        link = RfidScriptedLink(None, regs={RFID_REG_STATUS2: 0x08})
+        assert Mfrc522(link).auth(0x60, 4, self.KEY, RFID_UID4) is False
+
+
+class TestMfrc522ReadBlock:
+    DATA = bytes(range(16))
+
+    def test_returns_the_first_sixteen_bytes(self):
+        link = RfidScriptedLink((self.DATA + b"\xaa\xbb", 0))
+        assert Mfrc522(link).read_block(4) == self.DATA
+        assert link.frames == [b"\x30\x04" + rfid_crc_a(b"\x30\x04")]
+
+    def test_a_short_answer_is_none(self):
+        assert Mfrc522(RfidScriptedLink((self.DATA[:15], 0))).read_block(4) is None
+
+    def test_no_answer_is_none(self):
+        assert Mfrc522(RfidScriptedLink(None)).read_block(4) is None
+
+
+class TestMfrc522ShortAck:
+    @staticmethod
+    def _link(fifo: bytes, last_bits: int) -> RfidScriptedLink:
+        link = RfidScriptedLink(regs={RFID_REG_CONTROL: last_bits})
+        link.fifo = bytearray(fifo)
+        return link
+
+    def test_a_four_bit_ack_is_true(self):
+        link = self._link(b"\x0a", 4)
+        assert Mfrc522(link)._short_ack() is True
+        assert link.reads[RFID_REG_FIFO_LEVEL] == 1
+
+    def test_the_high_nibble_is_ignored(self):
+        assert Mfrc522(self._link(b"\xfa", 4))._short_ack() is True
+
+    def test_a_nak_is_false(self):
+        assert Mfrc522(self._link(b"\x00", 4))._short_ack() is False
+
+    def test_an_empty_fifo_is_false_after_eight_looks(self):
+        link = self._link(b"", 4)
+        assert Mfrc522(link)._short_ack() is False
+        assert link.reads[RFID_REG_FIFO_LEVEL] == 8
+
+    def test_more_than_one_byte_is_false(self):
+        assert Mfrc522(self._link(b"\x0a\x0a", 4))._short_ack() is False
+
+    def test_a_full_byte_is_false(self):
+        assert Mfrc522(self._link(b"\x0a", 0))._short_ack() is False
+
+
+class TestMfrc522ClassicPhase:
+    def test_an_ack_is_true(self):
+        link = RfidScriptedLink(RFID_ACK, comirq=0x20)
+        assert Mfrc522(link)._classic_phase(b"\xa0\x04") is True
+        assert link.frames == [b"\xa0\x04" + rfid_crc_a(b"\xa0\x04")]
+        assert link.writes[-1] == (RFID_REG_BIT_FRAMING, 0x00)
+
+    def test_a_nak_is_false(self):
+        assert Mfrc522(RfidScriptedLink(RFID_NAK, comirq=0x20))._classic_phase(
+            b"\xa0\x04") is False
+
+    def test_no_answer_is_false(self):
+        link = RfidScriptedLink(None)
+        assert Mfrc522(link)._classic_phase(b"\xa0\x04") is False
+        assert link.reads[RFID_REG_COM_IRQ] == 1
+        assert RFID_REG_ERROR not in link.reads
+
+    def test_a_buffer_or_parity_error_is_false(self):
+        assert Mfrc522(RfidScriptedLink(RFID_ACK, comirq=0x20, error=0x02))._classic_phase(
+            b"\xa0\x04") is False
+        assert Mfrc522(RfidScriptedLink(RFID_ACK, comirq=0x20, error=0x10))._classic_phase(
+            b"\xa0\x04") is False
+
+    def test_an_irq_that_never_comes_still_reads_the_ack(self):
+        link = RfidScriptedLink(RFID_ACK, comirq=0x00)
+        assert Mfrc522(link)._classic_phase(b"\xa0\x04") is True
+        assert link.reads[RFID_REG_COM_IRQ] == 4000
+
+
+class TestMfrc522CrcA:
+    def test_iso14443_examples(self):
+        # ISO/IEC 14443-3 Annex B: 00 00 sends A0 1E; 12 34 sends 26 CF.
+        assert Mfrc522._crc_a(b"\x00\x00") == 0x1EA0
+        assert Mfrc522._crc_a(b"\x12\x34") == 0xCF26
+
+    def test_no_data_is_the_preset(self):
+        assert Mfrc522._crc_a(b"") == 0x6363
+
+
+class TestMifareClassicInit:
+    def test_keeps_the_driver(self):
+        mfrc = Mfrc522(RfidScriptedLink())
+        assert MifareClassic(mfrc).m is mfrc
+
+
+class TestMifareClassicVerifyNtag:
+    PAYLOAD = bytes(range(32))
+
+    def test_a_matching_read_back_is_none(self):
+        reader = RfidBlockReader({4: self.PAYLOAD[:16], 8: self.PAYLOAD[16:]})
+        assert MifareClassic(reader)._verify_ntag(4, self.PAYLOAD) is None
+        assert reader.reads == [4, 8]
+
+    def test_a_partial_last_read_compares_only_what_was_written(self):
+        reader = RfidBlockReader({4: self.PAYLOAD[:8] + b"\xee" * 8})
+        assert MifareClassic(reader)._verify_ntag(4, self.PAYLOAD[:8]) is None
+
+    def test_a_page_that_cannot_be_read_is_named(self):
+        reader = RfidBlockReader({4: self.PAYLOAD[:16]})
+        assert MifareClassic(reader)._verify_ntag(4, self.PAYLOAD) == (
+            "could not read page 8 back")
+
+    def test_the_first_differing_page_is_named(self):
+        bad = self.PAYLOAD[16:24] + b"\xde\xad\xbe\xef" + self.PAYLOAD[28:]
+        reader = RfidBlockReader({4: self.PAYLOAD[:16], 8: bad})
+        assert MifareClassic(reader)._verify_ntag(4, self.PAYLOAD) == (
+            "page 10 reads back as deadbeef, not 18191a1b")
 
 
 class TestMfrc522AntennaOn:
@@ -981,30 +1342,90 @@ class TestMfrc522ToCard:
 
 
 class TestMfrc522Anticoll:
-    def test_transceive_failure_returns_none(self):
-        # Two tags answering at once: a well-formed reply flagged CollErr.
-        link = RfidScriptedLink((b"\x01\x02\x03\x04\x04", 0), error=0x08)
+    @pytest.mark.parametrize("error", [0x01, 0x10])
+    def test_a_spoiled_answer_returns_none(self, error):
+        link = RfidScriptedLink((b"\x01\x02\x03\x04\x04", 0), error=error)
         assert Mfrc522(link).anticoll() is None
         assert link.frames == [b"\x93\x20"]
 
     def test_bad_bcc_returns_none(self):
         link = RfidScriptedLink((b"\x01\x02\x03\x04\x05", 0))
         assert Mfrc522(link).anticoll() is None
+        assert link.frames == [b"\x93\x20"]
 
     def test_good_bcc_returns_uid(self):
         link = RfidScriptedLink((b"\x01\x02\x03\x04\x04", 0))
-        assert Mfrc522(link).anticoll() == b"\x01\x02\x03\x04"
+        mfrc = Mfrc522(link)
+        assert mfrc.anticoll() == b"\x01\x02\x03\x04"
+        assert mfrc.collided is False
         assert link.writes[0] == (RFID_REG_BIT_FRAMING, 0x00)
         assert link.frames == [b"\x93\x20"]
 
     def test_a_short_reply_returns_none(self):
         link = RfidScriptedLink((b"\x01\x02\x03\x00", 0))
         assert Mfrc522(link).anticoll() is None
+        assert link.frames == [b"\x93\x20"]
 
     def test_cascade_level_two_sends_its_own_command(self):
         link = RfidScriptedLink((b"\xd4\xe5\xf6\x07\xc0", 0))
         assert Mfrc522(link).anticoll(0x95) == b"\xd4\xe5\xf6\x07"
         assert link.frames == [b"\x95\x20"]
+
+    def test_two_tags_are_split_at_the_bit_they_differ_in(self):
+        # As an ACE 2's reader answers: no error, the answer ends after two bits.
+        link = RfidScriptedLink((b"\x02", 2), (b"\x58\xa1\xb2\xc3\x8e", 0))
+        mfrc = Mfrc522(link)
+        assert mfrc.anticoll() == bytes.fromhex("5ea1b2c3")
+        assert mfrc.collided is True
+        assert link.frames == [b"\x93\x20", b"\x93\x23\x06"]
+        # Three bits of the last byte go out, and the answer goes on behind them.
+        assert [val for reg, val in link.writes if reg == RFID_REG_BIT_FRAMING] == [
+            0x00, 0x80, 0x00, 0x33, 0xB3, 0x33, 0x00]
+
+    @pytest.mark.parametrize("flags_collisions", [False, True])
+    @pytest.mark.parametrize("uids,rounds", [
+        (["01112233", "00112233"], ["", " 01/1"]),
+        (["80112233", "00112233"], ["", " 80/8"]),
+        (["04a1b2c3", "04a0b2c3"], ["", " 0401/9"]),
+        (["04a1b2c3", "04a1b243"], ["", " 04a1b2c3/32"]),
+        (["07112233", "03112233", "01112233"], ["", " 03/2", " 07/3"]),
+        (["0311ab33", "0311aa33", "0111aa33"], ["", " 03/2", " 031101/17"]),
+    ])
+    def test_the_tag_with_the_bit_set_is_named_first(self, uids, rounds, flags_collisions):
+        tags = [RfidSimTag(bytes.fromhex(uid)) for uid in reversed(uids)]
+        link = RfidSimLink(*tags, flags_collisions=flags_collisions)
+        link.power_on()
+        mfrc = Mfrc522(link)
+        mfrc.request()
+        assert mfrc.anticoll() == bytes.fromhex(uids[0])
+        assert mfrc.collided is True
+        assert link.trace == ["REQA"] + [f"ANTICOLL1{known}" for known in rounds]
+
+    @pytest.mark.parametrize("reply", [None, (b"", 0), (b"\x02", 2)])
+    def test_no_more_of_an_answer_ends_it(self, reply):
+        link = RfidScriptedLink((b"\x02", 2), reply)
+        assert Mfrc522(link).anticoll() is None
+        assert link.frames == [b"\x93\x20", b"\x93\x23\x06"]
+
+    @pytest.mark.parametrize("coll,frames", [
+        (0xA8, [b"\x93\x20"]),                       # flagged without a valid position
+        (0x83, [b"\x93\x20", b"\x93\x23\x05"]),     # again where it was split before
+    ])
+    def test_a_collision_that_does_not_split_returns_none(self, coll, frames):
+        answer = (b"\x01\x02\x03\x04\x04", 0)
+        link = RfidScriptedLink(answer, answer, error=0x08, regs={RFID_REG_COLL: coll})
+        assert Mfrc522(link).anticoll() is None
+        assert link.frames == frames
+
+    def test_it_gives_up_on_more_tags_than_a_reader_covers(self):
+        tags = [RfidSimTag(bytes([bits]) + b"\x11\x22\x33") for bits in (0, 1, 3, 7, 15)]
+        link = RfidSimLink(*tags)
+        link.power_on()
+        mfrc = Mfrc522(link)
+        mfrc.request()
+        assert mfrc.anticoll() is None
+        assert link.trace[1:] == ["ANTICOLL1", "ANTICOLL1 01/1", "ANTICOLL1 03/2",
+                                  "ANTICOLL1 07/3"]
 
 
 class TestMfrc522WriteClassicBlock:
@@ -1228,14 +1649,21 @@ class TestMifareClassicActivate:
         assert (uid_a.hex(), uid_b.hex()) == ("04112233445566", "04112233445577")
 
     def test_activate_halts_excluded_neighbour_and_returns_own(self):
+        link, (neigh, own) = self.field(b"\xbb" * 4, b"\xaa" * 4)
+        uid, sak = MifareClassic(Mfrc522(link)).activate(
+            is_excluded=self.excludes("bbbbbbbb"))
+        assert (uid, sak) == (b"\xaa" * 4, 0x08)
+        assert (neigh.state, own.state) == ("halt", "active")
+        assert link.trace == ["SOFT-RESET", "FIELD-ON", "WUPA", "ANTICOLL1",
+                              "ANTICOLL1 01/1", "SELECT1 bbbbbbbb", "HLTA", "REQA",
+                              "ANTICOLL1", "SELECT1 aaaaaaaa"]
+
+    def test_activate_needs_no_halt_when_own_is_named_first(self):
         link, (neigh, own) = self.field(b"\xaa" * 4, b"\xbb" * 4)
         uid, sak = MifareClassic(Mfrc522(link)).activate(
             is_excluded=self.excludes("aaaaaaaa"))
         assert (uid, sak) == (b"\xbb" * 4, 0x08)
-        assert (neigh.state, own.state) == ("halt", "active")
-        assert link.trace == ["SOFT-RESET", "FIELD-ON", "WUPA", "ANTICOLL1",
-                              "SELECT1 aaaaaaaa", "HLTA", "REQA", "ANTICOLL1",
-                              "SELECT1 bbbbbbbb"]
+        assert (neigh.state, own.state) == ("idle", "active")
 
     def test_activate_returns_none_when_only_excluded_present(self):
         link, (neigh,) = self.field(b"\xaa" * 4)
@@ -1245,21 +1673,19 @@ class TestMifareClassicActivate:
         assert neigh.state == "halt"
         assert link.trace[-2:] == ["HLTA", "REQA"]
 
-    def test_activate_without_excluder_returns_first_tag(self):
-        link, (neigh, own) = self.field(b"\xaa" * 4, b"\xbb" * 4)
-        uid, sak = MifareClassic(Mfrc522(link)).activate()
-        assert (uid, sak) == (b"\xaa" * 4, 0x08)
-        assert (neigh.state, own.state) == ("active", "idle")
-        assert link.trace == ["SOFT-RESET", "FIELD-ON", "WUPA", "ANTICOLL1",
-                              "SELECT1 aaaaaaaa"]
+    def test_activate_without_excluder_takes_neither_of_two_tags(self):
+        link, _ = self.field(b"\xaa" * 4, b"\xbb" * 4)
+        seen = []
+        assert MifareClassic(Mfrc522(link)).activate(seen=seen) == (None, None)
+        assert seen == []
 
     def test_activate_seen_records_halted_neighbour_and_own(self):
         link, _ = self.field(b"\xaa" * 4, b"\xbb" * 4)
         seen = []
         # A truthy non-bool predicate: seen still records a real bool.
         MifareClassic(Mfrc522(link)).activate(
-            is_excluded=lambda h: h if h == "aaaaaaaa" else "", seen=seen)
-        assert seen == [("aaaaaaaa", 0x08, True), ("bbbbbbbb", 0x08, False)]
+            is_excluded=lambda h: h if h == "bbbbbbbb" else "", seen=seen)
+        assert seen == [("bbbbbbbb", 0x08, True), ("aaaaaaaa", 0x08, False)]
 
     def test_activate_seen_empty_when_field_empty(self):
         link, _ = self.field()
@@ -1289,9 +1715,9 @@ class TestMifareClassicActivate:
         uid, sak = MifareClassic(Mfrc522(link)).activate(is_excluded=lambda h: True,
                                                          seen=seen)
         assert (uid, sak) == (None, None)
-        assert [t.state for t in tags] == ["halt", "halt", "halt", "halt", "idle"]
-        assert seen == [("01010101", 8, True), ("02020202", 8, True),
-                        ("03030303", 8, True), ("04040404", 8, True)]
+        assert [t.state for t in tags] == ["halt", "halt", "halt", "idle", "halt"]
+        assert seen == [("03030303", 8, True), ("05050505", 8, True),
+                        ("01010101", 8, True), ("02020202", 8, True)]
 
     def test_activate_reset_false_keeps_field_no_soft_reset(self):
         link, (own,) = self.field(b"\xbb" * 4)
@@ -1304,6 +1730,69 @@ class TestMifareClassicActivate:
         assert mc.activate(reset=False) == (b"\xbb" * 4, 0x08)
         assert link.trace == ["CRYPTO-OFF", "WUPA", "ANTICOLL1", "SELECT1 bbbbbbbb"]
         assert link.regs[RFID_REG_STATUS2] == 0x00
+
+
+class TestMifareClassicListTags:
+    @staticmethod
+    def reader(*tags: RfidSimTag) -> Tuple[RfidSimLink, MifareClassic]:
+        """
+        A reader with tags in its field.
+
+        :param tags: the tags
+        :return Tuple[RfidSimLink, MifareClassic]: the link and the reader
+        """
+        link = RfidSimLink(*tags)
+        return link, MifareClassic(Mfrc522(link))
+
+    def test_every_tag_is_named_and_left_halted(self):
+        tags = [RfidSimTag(bytes.fromhex("12345678")), RfidSimTag(bytes.fromhex("5ea1b2c3")),
+                RfidSimTag(RFID_UID7, ntag=True)]
+        link, mc = self.reader(*tags)
+        assert mc.list_tags() == ["5ea1b2c3", "12345678", "04a1b2c3d4e5f6"]
+        assert [tag.state for tag in tags] == ["halt"] * 3
+        assert mc.next_tag() is None
+        assert link.trace.count("SOFT-RESET") == 1
+
+    def test_an_empty_field_is_asked_three_times(self):
+        link, mc = self.reader()
+        assert mc.list_tags() == []
+        assert link.trace == ["SOFT-RESET", "FIELD-ON"] + ["WUPA", "REQA"] * 3
+
+    def test_the_tags_named_stay_out_of_the_later_looks(self):
+        link, mc = self.reader(RfidSimTag(b"\xbb" * 4))
+        assert mc.list_tags() == ["bbbbbbbb"]
+        assert link.trace == ["SOFT-RESET", "FIELD-ON", "WUPA", "ANTICOLL1",
+                              "SELECT1 bbbbbbbb", "HLTA", "REQA", "REQA", "REQA"]
+
+    def test_a_tag_that_answers_again_is_named_once(self):
+        link, mc = self.reader(RfidSimTag(b"\xbb" * 4, ignores=["hlta"]))
+        assert mc.list_tags() == ["bbbbbbbb"]
+        assert link.trace.count("SELECT1 bbbbbbbb") == 4
+
+    def test_it_ends_at_the_most_a_reader_covers(self):
+        tags = [RfidSimTag(bytes([n]) * 4) for n in (1, 2, 3, 4, 5)]
+        link, mc = self.reader(*tags)
+        assert mc.list_tags() == ["03030303", "05050505", "01010101", "02020202"]
+        assert link.trace[-1] == "HLTA"
+
+
+class TestMifareClassicNextTag:
+    def test_only_a_tag_that_came_is_named(self):
+        link = RfidSimLink(RfidSimTag(b"\xbb" * 4))
+        mc = MifareClassic(Mfrc522(link))
+        mc.list_tags()
+        assert mc.next_tag() is None
+        link.tags.append(RfidSimTag(b"\xaa" * 4))
+        link.trace.clear()
+        assert mc.next_tag() == "aaaaaaaa"
+        assert link.trace == ["REQA", "ANTICOLL1", "SELECT1 aaaaaaaa", "HLTA"]
+        assert mc.next_tag() is None
+
+    def test_wake_asks_the_halted_ones_too(self):
+        link = RfidSimLink(RfidSimTag(b"\xbb" * 4))
+        mc = MifareClassic(Mfrc522(link))
+        mc.list_tags()
+        assert mc.next_tag(wake=True) == "bbbbbbbb"
 
 
 class TestMifareClassicActivateOnce:
@@ -1569,46 +2058,6 @@ class TestMifareClassicWriteNtag:
         assert link.trace[-3:] == ["READ 4", "READ 8", "READ 12"]
 
 
-class TestMifareClassicReadAll:
-    IMAGE = b"".join(bytes([n]) * 16 for n in range(64))
-    UID = b"\x01\x02\x03\x04"
-
-    def reader(self, **tag_kw: object) -> Tuple[RfidSimTag, RfidSimLink, MifareClassic]:
-        """
-        A reader with a Classic tag holding IMAGE (block n is n repeated) selected.
-
-        :param tag_kw: extra RfidSimTag options
-        :return Tuple[RfidSimTag, RfidSimLink, MifareClassic]: tag, link, reader
-        """
-        tag = RfidSimTag(self.UID, self.IMAGE, **tag_kw)
-        link = RfidSimLink(tag)
-        link.power_and_select(tag)
-        return tag, link, MifareClassic(Mfrc522(link))
-
-    def test_auth_failure_returns_none(self):
-        tag, link, mc = self.reader()
-        assert mc.read_all(self.UID, [[0] * 6] * 16, sectors=1) is None
-        assert link.trace == ["AUTH 0"]
-        assert tag.state == "idle"
-
-    def test_read_block_failure_returns_none(self):
-        _, link, mc = self.reader(unreadable=[1])
-        assert mc.read_all(self.UID, [[0xFF] * 6] * 16, sectors=1) is None
-        assert link.trace == ["AUTH 0", "READ 0", "READ 1"]
-
-    def test_success_returns_image(self):
-        _, link, mc = self.reader()
-        assert mc.read_all(self.UID, [[0xFF] * 6] * 16, sectors=1) == self.IMAGE[:64]
-        assert link.trace == ["AUTH 0", "READ 0", "READ 1", "READ 2", "READ 3"]
-
-    def test_the_sector_count_is_clamped(self):
-        _, link, mc = self.reader()
-        assert mc.read_all(self.UID, [[0xFF] * 6] * 16, sectors=0) == self.IMAGE[:64]
-        assert mc.read_all(self.UID, [[0xFF] * 6] * 16, sectors=40) == self.IMAGE
-        auths = [event for event in link.trace if event.startswith("AUTH")]
-        assert auths == ["AUTH 0"] + [f"AUTH {sector * 4}" for sector in range(16)]
-
-
 class TestMifareClassicReadBlocks:
     IMAGE = b"".join(bytes([n]) * 16 for n in range(64))
     UID = b"\x01\x02\x03\x04"
@@ -1649,6 +2098,35 @@ class TestMifareClassicReadBlocks:
         want[144:160] = b"\x09" * 16
         assert out == bytes(want)
         assert link.trace == ["AUTH 4", "READ 4", "READ 5", "AUTH 8", "READ 9"]
+
+
+class TestBambuKeys:
+    def test_sixteen_keys_from_the_hkdf_output(self):
+        keys = readers_mod.bambu_keys(RFID_UID4, RFID_BAMBU_MASTER)
+        assert len(keys) == 16
+        assert [bytes(k) for k in keys] == rfid_bambu_keys(RFID_UID4, RFID_BAMBU_MASTER)
+        assert all(type(k) is list for k in keys)
+
+
+class TestS:
+    def test_reads_up_to_the_first_nul(self):
+        assert readers_mod._s(b"xxPLA\x00junk", 2, 8) == "PLA"
+
+    def test_a_full_field_has_no_nul(self):
+        assert readers_mod._s(b"ABCDEF", 1, 3) == "BCD"
+
+    def test_non_ascii_is_replaced(self):
+        assert readers_mod._s(b"A\xffB", 0, 3) == "A\ufffdB"
+
+
+class TestU16:
+    def test_little_endian(self):
+        assert readers_mod._u16(b"\x00\x34\x12", 1) == 0x1234
+
+
+class TestF32:
+    def test_little_endian_float(self):
+        assert readers_mod._f32(b"\x00\x00\x00\xe0\x3f", 1) == 1.75
 
 
 class TestHkdfSha256:
@@ -1722,6 +2200,54 @@ class TestDecodeAnycubic:
         assert decode_anycubic(bytes(image))["manufacturer"] == "Anycubic"
 
 
+class TestPutS:
+    def test_pads_with_nul(self):
+        buf = bytearray(b"\xee" * 8)
+        readers_mod._put_s(buf, 1, 5, "PLA")
+        assert buf == bytearray(b"\xeePLA\x00\x00\xee\xee")
+
+    def test_truncates_to_the_field(self):
+        buf = bytearray(6)
+        readers_mod._put_s(buf, 0, 4, "PETG-CF")
+        assert buf == bytearray(b"PETG\x00\x00")
+
+    def test_none_is_blank_and_non_ascii_is_replaced(self):
+        buf = bytearray(b"\xee" * 3)
+        readers_mod._put_s(buf, 0, 3, None)
+        assert buf == bytearray(3)
+        readers_mod._put_s(buf, 0, 3, "\u00e9")
+        assert buf == bytearray(b"?\x00\x00")
+
+
+class TestPutU16:
+    def test_little_endian(self):
+        buf = bytearray(3)
+        readers_mod._put_u16(buf, 1, 0x1234)
+        assert buf == bytearray(b"\x00\x34\x12")
+
+    def test_clamped_to_the_field(self):
+        buf = bytearray(2)
+        readers_mod._put_u16(buf, 0, 70000)
+        assert buf == bytearray(b"\xff\xff")
+        readers_mod._put_u16(buf, 0, -5)
+        assert buf == bytearray(2)
+
+    def test_none_is_zero(self):
+        buf = bytearray(b"\xee\xee")
+        readers_mod._put_u16(buf, 0, None)
+        assert buf == bytearray(2)
+
+
+class TestAnycubicLengthForWeight:
+    def test_a_standard_weight_has_its_length(self):
+        assert readers_mod.anycubic_length_for_weight(1000) == 330
+        assert readers_mod.anycubic_length_for_weight(250) == 82
+
+    def test_any_other_weight_has_none(self):
+        assert readers_mod.anycubic_length_for_weight(800) == 0
+        assert readers_mod.anycubic_length_for_weight(None) == 0
+
+
 class TestEncodeAnycubic:
     def test_it_round_trips_through_the_decoder(self):
         p = encode_anycubic(manufacturer="Polymaker", sku="PM-PLA-BLK",
@@ -1778,7 +2304,7 @@ class TestEncodeAnycubic:
         p = encode_anycubic(ftype="PLA")
         assert decode_anycubic(bytes(16) + p)["length_m"] is None
 
-    def test_the_colour_byte_order_is_abgr_on_the_tag(self):
+    def test_the_color_byte_order_is_abgr_on_the_tag(self):
         """decode_anycubic reads a, b, g, r in that order."""
         p = encode_anycubic(color_argb=0x11804020)
         assert p[0x40:0x44] == b"\x11\x20\x40\x80"
@@ -1795,6 +2321,22 @@ class TestEncodeAnycubic:
     def test_non_ascii_does_not_raise(self):
         p = encode_anycubic(manufacturer="Prusa\u00e9")
         assert decode_anycubic(bytes(16) + p)["manufacturer"] == "Prusa?"
+
+
+class TestEncodeAfcBlock:
+    def test_every_field(self):
+        block = readers_mod.encode_afc_block(weight_g=750, spool_id=0x01020304, density=1.24,
+                                             drying_temp_c=55, drying_time_h=8)
+        assert block == (b"AFC1" + b"\x01\x00" + b"\xee\x02" + b"\x04\x03\x02\x01"
+                         + b"\xd8\x04" + b"\x37\x00" + b"\x08\x00" + bytes(14))
+
+    def test_nothing_set_is_the_bare_header(self):
+        assert readers_mod.encode_afc_block() == b"AFC1\x01" + bytes(27)
+
+    def test_a_spool_id_is_clamped_to_four_bytes(self):
+        block = readers_mod.encode_afc_block(spool_id=1 << 40)
+        assert block[8:12] == b"\xff\xff\xff\xff"
+        assert readers_mod.encode_afc_block(spool_id=-1)[8:12] == bytes(4)
 
 
 class TestDecodeAfcBlock:
@@ -1917,6 +2459,52 @@ class TestDecodeSnapmaker:
             "color_argb": 0xFF000000, "weight_g": 1000, "diameter_mm": 1.75,
             "hotend_max_c": None, "hotend_min_c": None, "bed_temp_c": None,
             "sku": "", "production": ""}
+
+
+#: FIPS-197 appendix A.1 / C.1 values.
+RFID_AES_KEY_A1 = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+RFID_AES_KEY_C1 = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+
+
+class TestAesGmul:
+    def test_fips_197_products(self):
+        assert readers_mod._aes_gmul(0x57, 0x83) == 0xC1
+        assert readers_mod._aes_gmul(0x57, 0x13) == 0xFE
+
+    def test_by_one_and_zero(self):
+        assert readers_mod._aes_gmul(0xAB, 0x01) == 0xAB
+        assert readers_mod._aes_gmul(0xAB, 0x00) == 0x00
+
+
+class TestAesExpand:
+    def test_fips_197_key_schedule(self):
+        w = readers_mod._aes_expand(RFID_AES_KEY_A1)
+        assert len(w) == 44
+        assert bytes(w[0]) == bytes.fromhex("2b7e1516")
+        assert bytes(w[4]) == bytes.fromhex("a0fafe17")
+        assert bytes(w[5]) == bytes.fromhex("88542cb1")
+        assert bytes(w[43]) == bytes.fromhex("b6630ca6")
+
+
+class TestAesArk:
+    def test_xors_the_rounds_words_into_the_state_columns(self):
+        state = [[0x00, 0x01, 0x02, 0x03] for _ in range(4)]
+        words = [[0] * 4 for _ in range(4)] + [[0x10, 0x20, 0x30, 0x40],
+                                               [0x11, 0x21, 0x31, 0x41],
+                                               [0x12, 0x22, 0x32, 0x42],
+                                               [0x13, 0x23, 0x33, 0x43]]
+        readers_mod._aes_ark(state, words, 1)
+        assert state == [[0x10, 0x10, 0x10, 0x10],
+                         [0x20, 0x20, 0x20, 0x20],
+                         [0x30, 0x30, 0x30, 0x30],
+                         [0x40, 0x40, 0x40, 0x40]]
+
+
+class TestAesDecryptBlock:
+    def test_fips_197_vector(self):
+        ct = bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+        assert _aes_decrypt_block(ct, RFID_AES_KEY_C1) == bytes.fromhex(
+            "00112233445566778899aabbccddeeff")
 
 
 class TestAesEncryptBlock:
@@ -2047,10 +2635,10 @@ class TestBambuApplyMulticolor:
     @staticmethod
     def block16(count: int, abgr: bytes = bytes(4), size: int = 1024) -> bytes:
         """
-        An image with block 16 holding a colour count and a second colour.
+        An image with block 16 holding a color count and a second color.
 
-        :param count: colour count u16 at 258
-        :param abgr: second colour bytes at 260, A B G R
+        :param count: color count u16 at 258
+        :param abgr: second color bytes at 260, A B G R
         :param size: image length
         :return bytes: the image
         """
@@ -2078,7 +2666,7 @@ class TestBambuApplyMulticolor:
                        "colors_argb": [self.PRIMARY]}
 
     def test_bambu_apply_multicolor_count2_but_empty_second_stays_single(self):
-        # No second colour is added, so the count drops to match the list.
+        # No second color is added, so the count drops to match the list.
         fil = {"color_argb": self.PRIMARY}
         _bambu_apply_multicolor(fil, self.block16(2))
         assert fil == {"color_argb": self.PRIMARY, "color_count": 1,
@@ -2096,7 +2684,7 @@ class TestBambuApplyMulticolor:
         (b"\x00\x00\x22\x00", 0x00002200),     # green alone
         (b"\x00\x00\x00\x11", 0x00110000),     # red alone
     ])
-    def test_any_one_non_zero_channel_adds_the_second_colour(self, abgr, second):
+    def test_any_one_non_zero_channel_adds_the_second_color(self, abgr, second):
         fil = {"color_argb": self.PRIMARY}
         _bambu_apply_multicolor(fil, self.block16(2, abgr))
         assert fil == {"color_argb": self.PRIMARY, "color_count": 2,
@@ -2114,10 +2702,71 @@ class TestBambuApplyMulticolor:
         assert fil == {"color_argb": self.PRIMARY, "color_count": 1,
                        "colors_argb": [self.PRIMARY]}
 
-    def test_no_primary_colour_leaves_only_the_second(self):
+    def test_no_primary_color_leaves_only_the_second(self):
         fil: dict = {}
         _bambu_apply_multicolor(fil, self.block16(2, b"\x80\x33\x22\x11"))
         assert fil == {"color_count": 2, "colors_argb": [0x80112233]}
+
+
+class TestClassicBambu:
+    def test_reads_with_the_derived_keys_and_adds_block_16(self):
+        multi = bytearray(1024)
+        multi[258:260] = (2).to_bytes(2, "little")
+        multi[260:264] = b"\xff\x33\x22\x11"
+        mc = RfidFakeClassic(rfid_bambu_image(), bytes(multi))
+        fil = readers_mod._classic_bambu(mc, RFID_UID4, RFID_BAMBU_MASTER, (1, 2))
+        assert fil == rfid_bambu_fields(color_count=2, colors_argb=[0xFF123456, 0xFF112233])
+        keys = rfid_bambu_keys(RFID_UID4, RFID_BAMBU_MASTER)
+        assert mc.calls == [("blocks", RFID_UID4, keys, (1, 2)),
+                            ("blocks", RFID_UID4, keys, (16,))]
+
+    def test_a_failed_read_is_none(self):
+        mc = RfidFakeClassic(None)
+        assert readers_mod._classic_bambu(mc, RFID_UID4, RFID_BAMBU_MASTER, (1, 2)) is None
+        assert len(mc.calls) == 1
+
+    def test_a_block_16_read_that_raises_is_skipped(self):
+        mc = RfidFakeClassic(rfid_bambu_image(), fail_after=1)
+        fil = readers_mod._classic_bambu(mc, RFID_UID4, RFID_BAMBU_MASTER, (1, 2))
+        # No block 16: the tag reads as single color.
+        assert fil == rfid_bambu_fields(color_count=1, colors_argb=[0xFF123456])
+
+
+class TestClassicSnapmaker:
+    def test_reads_with_the_derived_keys(self):
+        mc = RfidFakeClassic(rfid_snapmaker_image())
+        assert readers_mod._classic_snapmaker(mc, RFID_UID4) == RFID_SNAPMAKER_FIELDS
+        assert mc.calls == [("blocks", RFID_UID4, rfid_snapmaker_keys(RFID_UID4),
+                             (1, 2, 4, 5, 6, 8, 9, 10))]
+
+    def test_a_failed_read_is_none(self):
+        assert readers_mod._classic_snapmaker(RfidFakeClassic(None), RFID_UID4) is None
+
+
+class TestClassicCreality:
+    U_KEY = bytes.fromhex("713362755e74316e71665a2870662431")
+    D_KEY = bytes(range(16))
+
+    def test_decrypts_sector_one(self):
+        image = bytearray(1024)
+        image[64:112] = rfid_cbc_encrypt(rfid_creality_payload(), self.D_KEY)
+        mc = RfidFakeClassic(bytes(image))
+        uid = bytes.fromhex("60EA1221")
+        assert readers_mod._classic_creality(mc, uid, self.U_KEY, self.D_KEY) == (
+            rfid_creality_fields())
+        assert mc.calls == [("blocks", uid, [bytes.fromhex("1f1e83a97182")] * 16, (4, 5, 6))]
+
+    def test_a_failed_read_is_none(self):
+        mc = RfidFakeClassic(None)
+        assert readers_mod._classic_creality(mc, RFID_UID4, self.U_KEY, self.D_KEY) is None
+
+
+class TestBttKeys:
+    def test_sixteen_default_keys(self):
+        keys = readers_mod.btt_keys()
+        assert keys == [[0xFF] * 6] * 16
+        keys[0][0] = 0
+        assert keys[1] == [0xFF] * 6
 
 
 class TestDecodeBtt:
@@ -2199,9 +2848,22 @@ class TestClassicBtt:
         assert link.trace == ["AUTH 0"]
 
 
+class TestClassicQidi:
+    def test_reads_sector_one_with_the_default_key(self):
+        image = bytearray(1024)
+        image[64:67] = bytes([0x29, 0x12, 0x01])
+        mc = RfidFakeClassic(bytes(image))
+        fil = readers_mod._classic_qidi(mc, RFID_UID4)
+        assert (fil["manufacturer"], fil["type"]) == ("QIDI", "PETG")
+        assert mc.calls == [("blocks", RFID_UID4, RFID_FF_KEYS, (4, 5, 6))]
+
+    def test_a_failed_read_is_none(self):
+        assert readers_mod._classic_qidi(RfidFakeClassic(None), RFID_UID4) is None
+
+
 class TestReadTag:
-    NEIGH = b"\xaa\xaa\xaa\xaa"
-    OWN = b"\xbb\xbb\xbb\xbb"
+    NEIGH = b"\xbb\xbb\xbb\xbb"
+    OWN = b"\xaa\xaa\xaa\xaa"
 
     @staticmethod
     def bambu_tag(**tag_kw: object) -> RfidSimTag:
@@ -2240,6 +2902,19 @@ class TestReadTag:
             "filament": rfid_bambu_fields(color_count=1, colors_argb=[0xFF123456]),
             "raw_blocks": {5: "123456ffe80300000000e03f00000000",
                            13: "d0d1d2d3d4d5d6d7d8d9dadbdcdddedf"}}
+
+    def test_the_dump_comes_from_the_tag_that_was_read(self):
+        # The neighbor's tag is named first, and has no such keys.
+        neigh = RfidSimTag(b"\xff" * 4)
+        res = read_tag(RfidSimLink(neigh, self.bambu_tag()), bambu_master_key=RFID_BAMBU_MASTER,
+                       is_excluded=lambda uid: uid == "ffffffff", dump_blocks=(5,))
+        assert res == {
+            "uid": "04a1b2c3", "sak": 0x08, "tag_type": "MifareClassic1k",
+            "filament": rfid_bambu_fields(color_count=1, colors_argb=[0xFF123456]),
+            "raw_blocks": {5: "123456ffe80300000000e03f00000000"}}
+
+    def test_two_tags_and_no_way_to_tell_them_apart_read_as_none(self):
+        assert read_tag(RfidSimLink(self.bambu_tag(), self.ntag(b"\x11" * 128))) is None
 
     def test_dump_blocks_need_the_bambu_key(self):
         link = RfidSimLink(self.bambu_tag())
@@ -2375,6 +3050,20 @@ class TestReadTag:
                                                      colors_argb=[0xFF123456])}
         assert link.trace[-1] == "SOFT-RESET"
 
+    def test_a_bambu_tag_reads_beside_another_one(self):
+        own_uid = bytes.fromhex("12345678")
+        own = RfidSimTag(own_uid, rfid_bambu_image(),
+                         keys_a=rfid_bambu_keys(own_uid, RFID_BAMBU_MASTER))
+        neigh_uid = bytes.fromhex("5ea1b2c3")
+        neigh = RfidSimTag(neigh_uid, rfid_bambu_image(length=100),
+                           keys_a=rfid_bambu_keys(neigh_uid, RFID_BAMBU_MASTER))
+        res = read_tag(RfidSimLink(neigh, own), RFID_BAMBU_MASTER,
+                       is_excluded=lambda uid: uid == "5ea1b2c3")
+        assert res == {"uid": "12345678", "sak": 0x08, "tag_type": "MifareClassic1k",
+                       "filament": rfid_bambu_fields(color_count=1,
+                                                     colors_argb=[0xFF123456])}
+        assert neigh.state == "halt"
+
     def test_reselect_pins_to_active_uid_not_sibling_predicate(self):
         # A sibling predicate that only misfires on calls after the first
         # activation must not halt this lane's own tag on the re-select.
@@ -2386,17 +3075,17 @@ class TestReadTag:
 
         def sibling_pred(uid_hex: str) -> bool:
             asked.append(uid_hex)
-            return (uid_hex == "aaaaaaaa"
+            return (uid_hex == "bbbbbbbb"
                     or len(asked) > 2)
 
         seen: list = []
         res = read_tag(link, bambu_master_key=RFID_BAMBU_MASTER, is_excluded=sibling_pred,
                        seen=seen)
-        assert res == {"uid": "bbbbbbbb", "sak": 0x08, "tag_type": "MifareClassic1k",
+        assert res == {"uid": "aaaaaaaa", "sak": 0x08, "tag_type": "MifareClassic1k",
                        "filament": RFID_SNAPMAKER_FIELDS}
-        assert asked == ["aaaaaaaa", "bbbbbbbb"]
-        assert seen == [("aaaaaaaa", 0x08, True), ("bbbbbbbb", 0x08, False),
-                        ("aaaaaaaa", 0x08, True), ("bbbbbbbb", 0x08, False)]
+        assert asked == ["bbbbbbbb", "aaaaaaaa"]
+        assert seen == [("bbbbbbbb", 0x08, True), ("aaaaaaaa", 0x08, False),
+                        ("bbbbbbbb", 0x08, True), ("aaaaaaaa", 0x08, False)]
         assert neigh.state == "halt"
         # The re-select ends Crypto1 and keeps the field up: one SoftReset only.
         assert link.trace.count("SOFT-RESET") == 1
@@ -2433,9 +3122,12 @@ class TestClassicWriteBlock:
         assert classic_write_block(link, 5, b"\xab" * 16) == ("01020304", None)
         assert tag.memory[80:96] == b"\xab" * 16
         assert tag.memory[64:80] == b"\x04" * 16
-        assert link.trace == ["SOFT-RESET", "FIELD-ON", "WUPA", "ANTICOLL1",
-                              "SELECT1 01020304", "AUTH 4", "WRITE-CLASSIC 5", "DATA 5",
-                              "READ 5", "CRYPTO-OFF"]
+        assert link.trace == [
+            # Every tag in the field is named first.
+            "SOFT-RESET", "FIELD-ON", "WUPA", "ANTICOLL1", "SELECT1 01020304", "HLTA",
+            "REQA", "REQA", "REQA",
+            "SOFT-RESET", "FIELD-ON", "WUPA", "ANTICOLL1", "SELECT1 01020304", "AUTH 4",
+            "WRITE-CLASSIC 5", "DATA 5", "READ 5", "CRYPTO-OFF"]
 
     @pytest.mark.parametrize("block", [0, 7])
     def test_a_trailer_is_refused(self, block):
@@ -2488,118 +3180,20 @@ class TestClassicWriteBlock:
         assert classic_write_block(link, 4, b"\x00" * 16) == (
             None, "no tag in the reader's field")
 
+    def test_two_tags_are_refused(self):
+        tag, link = self.field()
+        link.tags.append(RfidSimTag(b"\x11\x12\x13\x14"))
+        before = bytes(tag.memory)
+        assert classic_write_block(link, 4, b"\x00" * 16) == (
+            None, "2 tags in the reader's field, leave only the one to write")
+        assert bytes(tag.memory) == before
+
     @pytest.mark.parametrize("size", [8, 17])
     def test_data_must_be_16_bytes(self, size):
         _, link = self.field()
         assert classic_write_block(link, 4, b"\x00" * size) == (
             None, f"data is {size} bytes, must be 16")
         assert link.trace == []
-
-
-class TestBambuClassicWriteTest:
-    ORIG = bytes(range(0xD0, 0xE0))
-    FLIPPED = bytes([0xD0 ^ 0xFF]) + bytes(range(0xD1, 0xE0))
-
-    def field(self, **tag_kw: object) -> Tuple[RfidSimTag, RfidSimLink]:
-        """
-        A reader with a Bambu tag: block 13 known, trailer 15 with access bytes.
-
-        :param tag_kw: extra RfidSimTag options
-        :return Tuple[RfidSimTag, RfidSimLink]: the tag and the link
-        """
-        tag = RfidSimTag(RFID_UID4, rfid_bambu_image(),
-                         keys_a=rfid_bambu_keys(RFID_UID4, RFID_BAMBU_MASTER), **tag_kw)
-        tag.memory[208:224] = self.ORIG
-        tag.memory[240:256] = bytes(6) + b"\xff\x07\x80\x69" + bytes(6)
-        return tag, RfidSimLink(tag)
-
-    def test_write_test_refuses_a_trailer(self):
-        link = RfidSimLink()
-        assert bambu_classic_write_test(link, b"k" * 16, block=3) == {
-            "error": "block 3 is a sector trailer or block 0; refusing to write it"}
-        assert link.trace == []
-
-    def test_a_write_is_proved_and_undone(self):
-        tag, link = self.field()
-        assert bambu_classic_write_test(link, RFID_BAMBU_MASTER) == {
-            "uid": "04a1b2c3", "block": 13, "orig": self.ORIG.hex(),
-            "modified": self.FLIPPED.hex(), "access": "ff0780",
-            "wrote": True, "changed": True, "read_after_write": self.FLIPPED.hex(),
-            "restored_ack": True, "restored": True, "read_after_restore": self.ORIG.hex()}
-        assert tag.memory[208:224] == self.ORIG
-        assert link.trace[5:] == ["AUTH 12", "READ 13", "READ 15", "WRITE-CLASSIC 13",
-                                  "DATA 13", "READ 13", "WRITE-CLASSIC 13", "DATA 13",
-                                  "READ 13", "CRYPTO-OFF"]
-
-    def test_a_locked_block_reports_every_step_failed(self):
-        tag, _ = self.field(nak_writes=[13])
-        res = bambu_classic_write_test(RfidSimLink(tag), RFID_BAMBU_MASTER)
-        assert res == {
-            "uid": "04a1b2c3", "block": 13, "orig": self.ORIG.hex(),
-            "modified": self.FLIPPED.hex(), "access": "ff0780",
-            "wrote": False, "changed": False, "read_after_write": None,
-            "restored_ack": False, "restored": False, "read_after_restore": None}
-
-    def test_an_unreadable_trailer_leaves_access_unknown(self):
-        _, link = self.field(unreadable=[15])
-        # The trailer NAK drops the tag out of its Crypto1 session, so every later
-        # step fails too.
-        assert bambu_classic_write_test(link, RFID_BAMBU_MASTER) == {
-            "uid": "04a1b2c3", "block": 13, "orig": self.ORIG.hex(),
-            "modified": self.FLIPPED.hex(), "access": None,
-            "wrote": False, "changed": False, "read_after_write": None,
-            "restored_ack": False, "restored": False, "read_after_restore": None}
-        assert link.trace[5:] == ["AUTH 12", "READ 13", "READ 15", "WRITE-CLASSIC 13",
-                                  "READ 13", "WRITE-CLASSIC 13", "READ 13", "CRYPTO-OFF"]
-
-    def test_an_empty_field_is_reported(self):
-        assert bambu_classic_write_test(RfidSimLink(), RFID_BAMBU_MASTER) == {
-            "error": "no tag in the field"}
-
-    def test_an_ntag_is_refused(self):
-        link = RfidSimLink(RfidSimTag(RFID_UID7, ntag=True))
-        assert bambu_classic_write_test(link, RFID_BAMBU_MASTER) == {
-            "error": "not a MIFARE Classic tag (sak 0x00)", "uid": "04a1b2c3d4e5f6"}
-
-    def test_a_wrong_master_key_is_reported(self):
-        _, link = self.field()
-        assert bambu_classic_write_test(link, bytes(16)) == {
-            "error": "Key A did not authenticate sector 3", "uid": "04a1b2c3"}
-        assert link.trace[-2:] == ["AUTH 12", "CRYPTO-OFF"]
-
-    def test_an_unreadable_block_is_reported(self):
-        _, link = self.field(unreadable=[13])
-        assert bambu_classic_write_test(link, RFID_BAMBU_MASTER) == {
-            "error": "could not read block 13", "uid": "04a1b2c3"}
-        assert link.trace[-1] == "CRYPTO-OFF"
-
-
-class TestReadBambu:
-    @staticmethod
-    def field() -> RfidSimLink:
-        """
-        A reader with a Bambu tag keyed to RFID_BAMBU_MASTER.
-
-        :return RfidSimLink: the link
-        """
-        return RfidSimLink(RfidSimTag(RFID_UID4, rfid_bambu_image(),
-                                      keys_a=rfid_bambu_keys(RFID_UID4, RFID_BAMBU_MASTER)))
-
-    def test_full_read_and_decode_end_to_end(self):
-        link = self.field()
-        assert read_bambu(link, RFID_BAMBU_MASTER) == rfid_bambu_fields(uid="04a1b2c3")
-        assert [event for event in link.trace if event.startswith("AUTH")] == [
-            f"AUTH {sector * 4}" for sector in range(16)]
-
-    def test_wrong_master_key_fails_auth(self):
-        link = self.field()
-        assert read_bambu(link, bytes(16)) is None
-        assert link.trace[-1] == "AUTH 0"
-
-    def test_an_empty_field_returns_none(self):
-        link = RfidSimLink()
-        assert read_bambu(link, RFID_BAMBU_MASTER) is None
-        assert link.trace == ["SOFT-RESET", "FIELD-ON", "WUPA", "REQA"]
 
 
 class TestWriteTag:
@@ -2655,10 +3249,22 @@ class TestWriteTag:
             "tag did not ACK the write to page 9 [resp (True, '0x1', 1, 4, '0x0')]")
 
     def test_a_neighbour_tag_is_halted_and_left_unwritten(self):
-        neigh = self.blank_ntag(bytes.fromhex("04111111111111"))
+        neigh = self.blank_ntag(bytes.fromhex("04b1b2c3d4e5f6"))
         own = self.blank_ntag()
         link = RfidSimLink(neigh, own)
-        assert write_tag(link, self.PAYLOAD, is_excluded=lambda h: h == "04111111111111") == (
+        assert write_tag(link, self.PAYLOAD, is_excluded=lambda h: h == "04b1b2c3d4e5f6") == (
             "04a1b2c3d4e5f6", None)
         assert (neigh.state, neigh.memory[16:128]) == ("halt", bytes(112))
         assert own.memory[16:128] == self.PAYLOAD
+
+    def test_two_tags_are_refused(self):
+        link = RfidSimLink(self.blank_ntag(bytes.fromhex("04111111111111")), self.blank_ntag())
+        assert write_tag(link, self.PAYLOAD) == (
+            None, "2 tags in the reader's field, leave only the one to write")
+        assert self.writes(link) == []
+
+    def test_a_field_with_only_a_neighbours_tag_is_empty(self):
+        link = RfidSimLink(self.blank_ntag())
+        assert write_tag(link, self.PAYLOAD, is_excluded=lambda uid: True) == (
+            None, "no tag in the reader's field")
+        assert self.writes(link) == []

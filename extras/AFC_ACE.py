@@ -62,97 +62,16 @@ try: from extras.AFC_respond import AFCprompt
 except:
     error_str = ERROR_STR.format(import_lib="AFC_respond", trace=traceback.format_exc())
     raise error(error_str)
-try:
-    from extras.AFC_RFID import (
-        rgb_array_to_hex, apply_filament_defaults,
-        sync_rfid_to_spoolman, get_auto_spoolman_create,
-        log_new_filament, log_new_spool,
-    )
-except Exception:
-    # AFC_RFID is optional. Provide self-contained fallbacks for the lane-info
-    # path; the Spoolman helpers stay None so their guarded paths no-op.
-    sync_rfid_to_spoolman = None
-    get_auto_spoolman_create = None
-    log_new_filament = None
-    log_new_spool = None
-
-    def rgb_array_to_hex(color_array: Any) -> str:
-        """
-        [r, g, b] -> '#rrggbb' (fallback when AFC_RFID isn't present).
-
-        :param color_array: [r, g, b] values
-        :return str: '#rrggbb', or '' when the input is not a usable colour
-        """
-        if (isinstance(color_array, (list, tuple))
-            and len(color_array) >= 3):
-            try:
-                r, g, b = (int(color_array[0]), int(color_array[1]),
-                           int(color_array[2]))
-                return f"#{r & 0xFF:02x}{g & 0xFF:02x}{b & 0xFF:02x}"
-            except (TypeError, ValueError):
-                return ""
-        return ""
-
-    def apply_filament_defaults(lane: Any, slot_info: Any,
-                                color_converter: Optional[Any] = None,
-                                afc_defaults: Optional[dict] = None) -> None:
-        """
-        Apply the ACE's RFID material/color/temps to a lane when not already
-        set, a dependency-free copy of AFC_RFID.apply_filament_defaults so the
-        ACE can populate the lane (shows in Mainsail) with no AFC_RFID present.
-
-        :param lane: lane to populate
-        :param slot_info: the slot's inventory dict
-        :param color_converter: optional callable turning a raw colour into hex
-        :param afc_defaults: optional default material/colour to fill gaps
-        """
-        info = slot_info or {}
-        has_material = getattr(lane, "material", None) not in (None, "")
-        has_color = getattr(lane, "color", None) not in (None, "", "#000000")
-        has_ext_temp = getattr(lane, "extruder_temp", None) is not None
-        has_bed_temp = getattr(lane, "bed_temp", None) is not None
-
-        material = (info.get("material", "") or "")
-        if material.lower() == "unknown":
-            material = ""
-        color_hex = info.get("color_hex", "") or ""
-        if (not color_hex
-            and color_converter is not None):
-            raw = info.get("color", [0, 0, 0])
-            if raw != [0, 0, 0]:
-                color_hex = color_converter(raw)
-
-        if (not has_material
-            and material):
-            lane.material = material
-        if (not has_color
-            and color_hex):
-            lane.color = color_hex if color_hex.startswith("#") else "#" + color_hex
-        if (not has_ext_temp
-            and info.get("extruder_temp") is not None):
-            try:
-                lane.extruder_temp = float(info.get("extruder_temp"))
-            except (TypeError, ValueError):
-                pass
-        if (not has_bed_temp
-            and info.get("bed_temp") is not None):
-            try:
-                lane.bed_temp = float(info.get("bed_temp"))
-            except (TypeError, ValueError):
-                pass
-
-        if afc_defaults is not None:
-            if not getattr(lane, "material", None):
-                dm = afc_defaults.get("default_material_type")
-                if dm:
-                    lane.material = dm
-            if not getattr(lane, "color", None):
-                dc = afc_defaults.get("default_color")
-                if dc:
-                    lane.color = dc
+try: from extras.AFC_RFID import apply_filament_defaults, rgb_array_to_hex
+except:
+    error_str = ERROR_STR.format(import_lib="AFC_RFID", trace=traceback.format_exc())
+    raise error(error_str)
 
 MODE_COMBINED = "combined"
 MODE_DIRECT = "direct"
+
+# Saved in a lane's record while a failed load has left its filament out past the hub.
+OUT_PAST_HUB_KEY = "ace_out_past_hub"
 
 # Stock ACE2 firmware rejects a feed/unwind speed above 100; the ace2_rfid speed
 # patch raises that (e.g. 140) via max_feed_speed. Time bounds stay pinned to this
@@ -395,6 +314,9 @@ class afcACE(afcUnit):
         self._prev_states_stale = False
         self._prev_slot_states: dict[str, bool] = {}
         self._hub_load_suppressed: set[str] = set()
+        # Lanes a failed load left fed out past the hub, short of the toolhead.
+        self._out_past_hub: set[str] = set()
+        self._load_fed: Optional[str] = None
         # Lanes kept loaded in their toolhead while their slot reads empty
         # outside a print, so the hold is logged once.
         self._held_in_tool: set[str] = set()
@@ -413,6 +335,7 @@ class afcACE(afcUnit):
         self.gcode: GCodeDispatch = self.printer.lookup_object('gcode')
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
+        self.printer.register_event_handler("afc:save_vars", self._handle_save_vars)
         self.printer.register_event_handler("afc:tool_loaded", self._handle_tool_loaded)
         self.printer.register_event_handler("extruder:activate_extruder",
                                             self._handle_extruder_activated)
@@ -639,6 +562,7 @@ class afcACE(afcUnit):
         defer the ACE serial connect onto a reactor callback so it runs once the
         reactor is fully up.
         """
+        self._restore_out_past_hub()
         # Seed each lane's virtual-hub state now, so the hub is right even if the
         # ACE never connects. No-op for physical hubs.
         for lane in self.lanes.values():
@@ -1001,15 +925,58 @@ class afcACE(afcUnit):
         - Virtual (pinless) hub: no physical sensor, so synthesize the live signal
           from tool_loaded (occupied when loaded to toolhead, clear when only
           staged or empty).
-        - Real hub switch: the hub reads its own pin, so raw_load_state is left
-          alone.
+        - Real hub switch: the hub reads its own pin; the lane has no sensor of
+          its own, so raw_load_state reads only a failed load's filament left out
+          past the hub, which AFC_RESET lists.
 
         :param lane: Lane whose hub-presence signal to drive.
         :param state: Unused for the live signal (kept for call-site symmetry);
             occupancy is derived from tool_loaded, not the staged flag.
         """
         if self._is_virtual_hub(lane):
-            lane._load_state = lane.tool_loaded
+            lane._load_state = self._hub_signal(lane)
+        elif lane.hub_obj is not None:
+            lane._load_state = lane.name in self._out_past_hub
+
+    def _handle_save_vars(self, data: Dict[str, Any]) -> None:
+        """
+        Saves the lanes a failed load left out past the hub with the lane records, the way a
+        hub sensor would still read them after a restart.
+
+        :param data: The snapshot AFC.save_vars writes, unit name -> lane name -> record
+        """
+        unit = data.get(self.name)
+        if not isinstance(unit, dict):
+            return
+        for name in self._out_past_hub:
+            if isinstance(unit.get(name), dict):
+                unit[name][OUT_PAST_HUB_KEY] = True
+
+    def _restore_out_past_hub(self) -> None:
+        """
+        Reads back the lanes a failed load left out past the hub, from the saved lane records.
+        """
+        try:
+            with open(f"{self.afc.VarFile}.unit") as fh:
+                saved = json.load(fh).get(self.name) or {}
+        except Exception:
+            return
+        for name, rec in saved.items():
+            if (name in self.lanes
+                and isinstance(rec, dict)
+                and rec.get(OUT_PAST_HUB_KEY)
+                and not self.lanes[name].tool_loaded):
+                self._out_past_hub.add(name)
+
+    def _hub_signal(self, lane: AFCLane) -> bool:
+        """
+        The virtual hub's reading for a lane: filament out past the hub, either loaded in its
+        toolhead or left in the bowden by a failed load.
+
+        :param lane: Lane whose hub-presence signal to read.
+        :return bool: True while the lane has filament out past the hub.
+        """
+        return bool(lane.tool_loaded) or lane.name in self._out_past_hub
 
     def _sync_slot_states(self, hw_status: Dict[str, Any], gcmd: AFCGcmd) -> None:
         """
@@ -1044,8 +1011,12 @@ class afcACE(afcUnit):
                 or not isinstance(slots[slot], dict)):
                 continue
 
-            if self._is_virtual_hub(lane):
-                lane._load_state = lane.tool_loaded
+            if (lane.name in self._out_past_hub
+                and slots[slot].get("status", "") == "empty"
+                and not unit_busy):
+                # The spool came out, so nothing is left in the bowden.
+                self._out_past_hub.discard(lane.name)
+            self._set_hub_state(lane, False)
 
             slot_status = slots[slot].get("status", "")
             slot_ready = slot_status == "ready"
@@ -1121,6 +1092,13 @@ class afcACE(afcUnit):
                     lane.enable_buffer()
                     if self._use_feed_assist(lane):
                         self._start_feed_assist(slot)
+                elif lane.name in self._out_past_hub:
+                    # Its filament is still out in the bowden: staging would push more in.
+                    self.logger.info(f"ACE: {lane.name} still has filament out past the hub from "
+                                     f"a failed load; AFC_RESET lists it")
+                    lane.loaded_to_hub = True
+                    self._set_hub_state(lane, True)
+                    lane.status = AFCLaneState.ERROR
                 else:
                     if lane.name in self._hub_load_suppressed:
                         lane._load_suppressed = True
@@ -1412,7 +1390,6 @@ class afcACE(afcUnit):
         # A spool_id present at insert is a freshly-staged scan or a remembered
         # spool; the staged id lets a fresh scan survive remember_spool off.
         staged_spool_id = getattr(lane, '_afc_staged_spool_id', None)
-        lane._afc_staged_spool_id = None
         # set_loaded() just sent the lookup for a staged spool; it must still apply
         self.afc.spool.clear_values(lane, cancel_lookups=False)
         # V1 ACE identifies the spool through the firmware here; the ACE 2 reads
@@ -1421,7 +1398,7 @@ class afcACE(afcUnit):
             self._refresh_slot_inventory(slot)
             slot_info = self._slot_inventory[slot]
             if apply_filament_defaults is not None:
-                self.afc.spool._set_values(lane, gcmd=gcmd)
+                # The tag goes first, or the default material would hide the tag's.
                 apply_filament_defaults(
                     lane, slot_info,
                     color_converter=rgb_array_to_hex,
@@ -1432,10 +1409,12 @@ class afcACE(afcUnit):
             # V1 ACE does not create/match Spoolman: SKUs aren't unique and the
             # reader has no per-tag UID, so only the tag values are applied.
 
+        # A remembered spool must not follow the staged one, whose lookup is still on its way.
         if (saved_spool_id
             and not lane.spool_id
-            and (staged_spool_id is not None
-                 or lane.remember_spool)):
+            and (saved_spool_id == staged_spool_id
+                 or (staged_spool_id is None
+                     and lane.remember_spool))):
             self.afc.spool.set_spoolID(lane, saved_spool_id, gcmd=gcmd)
         else:
             if not self._uses_firmware_rfid:
@@ -1455,6 +1434,7 @@ class afcACE(afcUnit):
         except Exception as e:
             self.logger.error(
                 f"ACE on_filament_insert: post_insert event error for {lane.name}: {e}")
+        lane._afc_staged_spool_id = None
         super().on_filament_insert(lane, gcmd=gcmd)
 
     def on_filament_remove(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
@@ -2670,8 +2650,20 @@ class afcACE(afcUnit):
         :return bool: True on a successful load transport.
         """
         self._operation_active = True
+        self._load_fed = None
         try:
-            return self._ace_load_inner(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
+            ok = self._ace_load_inner(cur_lane, cur_extruder, load_to_gears, gcmd=gcmd)
+            if ok:
+                self._out_past_hub.discard(cur_lane.name)
+            elif (self._load_fed == cur_lane.name
+                  and not cur_lane.tool_loaded):
+                self._out_past_hub.add(cur_lane.name)
+                self._set_hub_state(cur_lane, True)
+                self.afc.save_vars()
+                self.logger.info(f"{cur_lane.name}: the failed load left filament out past the "
+                                 f"hub; AFC_RESET lists it, and its reset unwinds it back to "
+                                 f"the hub")
+            return ok
         finally:
             self._operation_active = False
             self._prev_states_stale = True
@@ -2814,6 +2806,8 @@ class afcACE(afcUnit):
             return False
 
         stalled = False
+        # From here on the unit feeds, so a failure leaves filament out past the hub.
+        self._load_fed = cur_lane.name
         approach = min(max(self.load_approach_length, 0.0), feed_dist)
         # A unit whose own buffer is the toolhead sensor ends the load itself
         # (_ram_to_buffer) instead of with the approach feed and retry pulses.
@@ -3612,9 +3606,11 @@ class afcACE(afcUnit):
         """
         Read a lane's spool tag again and apply it to the lane.
 
-        ACE 2: the host drives the MFRC522 reader, so [AFC_ACE2_rfid] winds the
-        filament back, feeds it past the reader, winds back to where the tag
-        went past, reads it at rest and feeds the lane back where it was.
+        ACE 2: the host drives the MFRC522 reader, so the unit feeds the lane
+        on, DIST at the most, until its tag comes to the reader, reads it at
+        rest and winds the lane back to where it was. With another filament in
+        the way to the lane's toolhead it winds back first, which only a lane
+        that was not unloaded since its insert can.
         Needs the lane staged and not in the toolhead, and no print running.
 
         V1 ACE: the firmware owns the reader and the host cannot poll it, so
@@ -4386,7 +4382,10 @@ class afcACE(afcUnit):
 
         Usage
         -------
-        `AFC_ACE_LANE_RESET UNIT=<unit> LANE=<lane>`
+        `AFC_ACE_LANE_RESET UNIT=<unit> LANE=<lane> [BOWDEN=1]`
+
+        A lane a failed load left out past the hub unwinds back to the hub; BOWDEN=1 does that
+        for a lane not loaded in its toolhead whatever this session saw, otherwise it is ejected.
 
         Example
         -------
@@ -4402,8 +4401,54 @@ class afcACE(afcUnit):
             gcmd.respond_info("Usage: AFC_ACE_LANE_RESET LANE=<lane_name>")
             return
         cur_lane = self.lanes[lane_name]
+        if (lane_name in self._out_past_hub
+            or (gcmd.get_int('BOWDEN', 0)
+                and not cur_lane.tool_loaded)):
+            if self._unwind_to_hub(cur_lane):
+                gcmd.respond_info(f"Lane {lane_name} reset to the hub")
+            return
         self.eject_lane(cur_lane, gcmd=gcmd)
         gcmd.respond_info(f"Lane {lane_name} reset")
+
+    def _unwind_to_hub(self, lane: AFCLane) -> bool:
+        """
+        Bring back to the hub the filament a failed load left in the bowden: the unload's own
+        unwind, from short of the toolhead.
+
+        :param lane: Lane a failed load left out past the hub.
+        :return bool: True when the unwind completed.
+        """
+        slot = self._get_slot(lane.name)
+        if not (self._ace
+                and self._ace.connected):
+            self.logger.error(f"ACE reset {lane.name}: {self.name} is not connected")
+            return False
+        hub = lane.hub_obj
+        bowden = (getattr(hub, 'afc_unload_bowden_length', getattr(hub, 'afc_bowden_length', 0))
+                  if hub else 0)
+        margin = hub.hub_clear_move_dis if (hub and hub.is_virtual_pin()) else 0
+        dist = bowden + margin
+        with self._operation():
+            try:
+                self._stop_feed_assist(slot)
+                self._wait_for_ace_ready()
+                self.logger.info(f"ACE reset {lane.name}: unwinding {dist:.0f}mm back to the hub")
+                self._ace.unwind_filament(slot, dist, self.retract_speed)
+                if not self._wait_for_feed_complete(slot, dist, self.retract_speed):
+                    self.logger.error(f"ACE reset failed for {lane.name}: the unwind did not "
+                                      f"complete")
+                    return False
+            except Exception as e:
+                self.logger.error(f"ACE reset failed for {lane.name}: {e}")
+                return False
+        self._out_past_hub.discard(lane.name)
+        lane.loaded_to_hub = True
+        self._set_hub_state(lane, False)
+        if lane.status == AFCLaneState.ERROR:
+            lane.status = AFCLaneState.LOADED
+        self._hub_load_suppressed.add(lane.name)
+        self.afc.save_vars()
+        return True
 
     cmd_AFC_ACE_FEED_ASSIST_help = (
         "Start/stop feed assist for a lane/slot, or report its tracked state "

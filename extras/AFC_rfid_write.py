@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 import threading
+import traceback
 import chelper
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from extras.AFC_RFID import _cached_spoolman_client
+from extras.AFC_RFID import _DeferredLog, _cached_spoolman_client, match_spool_for_tag
 from extras.AFC_rfid_readers import (ANYCUBIC_IMAGE_START, CLASSIC_DEFAULT_KEY, classic_write_block,
                                      decode_afc_block, decode_anycubic, encode_tag_payload,
                                      read_tag, write_tag)
@@ -25,9 +27,11 @@ from extras.AFC_rfid_readers import (ANYCUBIC_IMAGE_START, CLASSIC_DEFAULT_KEY, 
 if TYPE_CHECKING:
     from extras.AFC_utils import AFCGcmd
 
-#: How long a write may take before the g-code gives up. Every page write and
-#: read-back is a round trip over the ACE2's serial passthrough.
+#: How long the g-code waits for a job on a worker thread before it gives up.
 WRITE_TIMEOUT_S = 90.0
+
+#: What to look at when a job on the tag gave no answer in that time.
+_CHECK_THE_TAG = "Read the tag with AFC_RFID_READ"
 
 
 class StageError(RuntimeError):
@@ -282,15 +286,16 @@ def resolve_reader(printer: Any, name: Optional[str],
     """
     reg = _registry(printer)
     if not reg:
-        return None, ("no RFID readers are registered. AFC_RFID_WRITE needs a "
-                      "unit with a host-side reader (BoxTurtle, ACE2, ViViD or OpenAMS).")
+        return None, ("no RFID readers are registered. AFC_RFID_WRITE needs a unit with a "
+                      "host-side reader (BoxTurtle, ACE2, ViViD, OpenAMS or the U1).")
     names = ", ".join(reg)
     if not name:
         if len(reg) == 1:
             return next(iter(reg.values())), None
         if lane:
             hits = [t for t in reg.values()
-                    if t.serves is not None and _serves(t, lane)]
+                    if (t.serves is not None
+                        and t.serves(lane))]
             if len(hits) == 1:
                 return hits[0], None
             if not hits:
@@ -309,18 +314,85 @@ def resolve_reader(printer: Any, name: Optional[str],
     return None, f"no reader called {name}. Available: {names}"
 
 
-def _serves(target: RfidWriteTarget, lane: str) -> bool:
+def _run_blocking(unit: Any, job: Callable[[], Any], failed: Callable[[str], Any], what: str,
+                  check: str, thread_name: str = "afc_rfid_spool") -> Any:
     """
-    Whether a target's reader serves a lane; a failing check says no.
+    Run a blocking job on a worker thread and wait for it while the reactor goes on.
 
-    :param target: the reader
-    :param lane: the lane name
-    :return bool: True when the unit says the lane's spool passes this reader
+    AFC's logger may only be used on the reactor, so what the job's Spoolman client logs is kept
+    and said there.
+
+    :param unit: the owning unit, providing .afc, .reactor and .logger
+    :param job: the work, run on the worker thread
+    :param failed: makes the caller's kind of result from an error text
+    :param what: the job in a few words, for the messages
+    :param check: what to look at before another try when no answer came in time
+    :param thread_name: the worker's name, at most 15 characters for the OS
+    :return Any: the job's result, or what failed makes of the reason there is none
     """
+    reactor = unit.reactor
+    completion = reactor.completion()
+    log = _DeferredLog()
+    client = _cached_spoolman_client(getattr(unit, "afc", None))
+    result: List[Any] = [failed(f"{what} gave no answer within {WRITE_TIMEOUT_S:.0f} s and may "
+                                f"still finish. {check} before you try again")]
+
+    def _answered(_eventtime: float) -> None:
+        """
+        Say what the job logged and end the wait, on the reactor.
+
+        :param _eventtime: reactor event time
+        """
+        log.replay(unit.logger)
+        completion.complete(None)
+
+    def worker() -> None:
+        """
+        Run the job and hand its result back to the reactor.
+        """
+        try:
+            name = threading.current_thread().name
+            chelper.get_ffi()[1].set_thread_name(name.encode("utf-8"))
+        except Exception:
+            pass
+        try:
+            with nullcontext() if client is None else client.logging_to(log):
+                result[0] = job()
+        except Exception as e:
+            log.debug(f"{what} failed: {e}", traceback=traceback.format_exc())
+            result[0] = failed(str(e) or repr(e))
+        reactor.register_async_callback(_answered)
+
+    threading.Thread(target=worker, daemon=True, name=thread_name).start()
+    completion.wait(reactor.monotonic() + WRITE_TIMEOUT_S)
+    return result[0]
+
+
+def _run_on_tag(target: RfidWriteTarget, job: Callable[[], Tuple[Any, Optional[str]]], what: str,
+                check: str, thread_name: str) -> Tuple[Any, Optional[str]]:
+    """
+    Run a job on the tag at a reader, on a worker thread where the transport allows it.
+
+    Only a transport the host owns outright may go off the reactor; anything
+    through a Klipper MCU must stay on it or Klipper shuts down. The unit says
+    which at registration.
+
+    :param target: the reader holding the tag
+    :param job: the work on the tag, giving (result, error)
+    :param what: "write", "erase" or "read", for the messages
+    :param check: what to look at before another try when no answer came in time
+    :param thread_name: the worker's name, at most 15 characters for the OS
+    :return tuple: the job's (result, error), or (None, error) when it failed
+    """
+    what = f"the {what} on {target.name}"
+    if target.threaded:
+        return _run_blocking(target.unit, job, lambda text: (None, text), what, check, thread_name)
     try:
-        return bool(target.serves(lane))
-    except Exception:
-        return False
+        return job()
+    except Exception as e:
+        # An error out of a command stops Klipper, so a reader that fails is reported.
+        target.unit.logger.debug(f"{what} failed: {e}", traceback=traceback.format_exc())
+        return None, str(e) or repr(e)
 
 
 def spool_fields(unit: Any, spool_id: int) -> Tuple[Dict[str, Any], str]:
@@ -369,10 +441,63 @@ def spool_fields(unit: Any, spool_id: int) -> Tuple[Dict[str, Any], str]:
     return out, f"spool {spool_id}"
 
 
-def _write_blocking(target: RfidWriteTarget, spool_id: int, overrides: Dict[str, Any],
+def _write_blocking(target: RfidWriteTarget, fields: Dict[str, Any],
+                    is_excluded: Optional[Callable[[str], bool]] = None
+                    ) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Encode the fields and write them to the tag, on a worker or reactor per target.
+
+    :param target: the reader holding the blank tag
+    :param fields: the tag fields
+    :param is_excluded: uid_hex -> bool, tags in the field to pass over
+    :return tuple: (uid, error)
+    """
+    payload = encode_tag_payload(**fields)
+    if target.write_payload is not None:
+        # A reader this host does not drive (the U1's OpenRFID daemon): hand
+        # off the bytes and take back its verdict.
+        return target.write_payload(payload)
+    link = target.open_link()
+    if link is None:
+        return None, f"{target.name} is offline"
+    target.prepare(link)
+    try:
+        return write_tag(link, payload, is_excluded=is_excluded)
+    finally:
+        target.release(link)
+
+
+def _bind_blocking(unit: Any, spool_id: int, uid: str) -> str:
+    """
+    Bind a written tag's UID to its spool in Spoolman. Worker thread only.
+
+    A tag that is on another spool already stays there, so this asks which spool
+    a scan of the tag finds now.
+
+    :param unit: the owning unit, for its Spoolman client
+    :param spool_id: the spool the tag was written for
+    :param uid: the tag's UID
+    :return str: what to add to the command's note
+    """
+    client: Any = _cached_spoolman_client(getattr(unit, "afc", None))
+    client.write_spool_metadata(spool_id, uid=uid)
+    spool, _by_tray, _dupe_id = match_spool_for_tag(client, uid)
+    if spool is None:
+        return (f", but Spoolman finds no spool by this tag: add it to spool "
+                f"#{spool_id} there")
+    if spool.get("id") != spool_id:
+        return (f", but Spoolman still has this tag on spool #{spool.get('id')}, so a "
+                f"scan finds that one: move it to spool #{spool_id} there")
+    return ", uid bound"
+
+
+def _write_and_bind(target: RfidWriteTarget, spool_id: int, overrides: Dict[str, Any],
                     is_excluded: Optional[Callable[[str], bool]] = None) -> Tuple[Any, ...]:
     """
-    Fetch, encode, write, verify and bind. Worker thread only.
+    Fetch, encode, write, verify and bind. Runs on the reactor.
+
+    The Spoolman requests go to a worker thread whatever the reader is, since
+    one may take 10 s and would hold the reactor up for as long.
 
     :param target: the reader holding the blank tag
     :param spool_id: Spoolman spool id to source fields from, 0 for none
@@ -380,38 +505,29 @@ def _write_blocking(target: RfidWriteTarget, spool_id: int, overrides: Dict[str,
     :param is_excluded: uid_hex -> bool, tags in the field to pass over
     :return tuple: (uid, error, fields, note)
     """
+    unit = target.unit
     fields: Dict[str, Any] = {}
     note = ""
     if spool_id:
-        fields, note = spool_fields(target.unit, spool_id)
+        fields, note = _run_blocking(unit, lambda: spool_fields(unit, spool_id),
+                                     lambda text: ({}, text),
+                                     f"reading spool {spool_id} from Spoolman",
+                                     "Check that Spoolman answers")
         if not fields:
             return None, note, {}, ""
     fields.update(overrides)
-    payload = encode_tag_payload(**fields)
-    if target.write_payload is not None:
-        # A reader this host does not drive (the U1's OpenRFID daemon): hand
-        # off the bytes and take back its verdict.
-        uid, err = target.write_payload(payload)
-    else:
-        link = target.open_link()
-        if link is None:
-            return None, f"{target.name} is offline", {}, ""
-        target.prepare(link)
-        try:
-            uid, err = write_tag(link, payload, is_excluded=is_excluded)
-        finally:
-            target.release(link)
+    # Name the worker after its reader, clipped to the 15-char OS limit.
+    tname = ("afc_wr_" + target.name.split(":")[-1])[:15]
+    uid, err = _run_on_tag(target, lambda: _write_blocking(target, fields, is_excluded), "write",
+                           _CHECK_THE_TAG, tname)
     # Bind the tag's factory UID to the spool so the next scan resolves it.
     if (not err
         and spool_id
         and uid):
-        try:
-            _cached_spoolman_client(
-                getattr(target.unit, "afc", None)).write_spool_metadata(
-                    spool_id, uid=uid)
-            note += ", uid bound"
-        except Exception as e:
-            note += f", but binding the uid failed: {e}"
+        note += _run_blocking(unit, lambda: _bind_blocking(unit, spool_id, uid),
+                              lambda text: f", but binding the uid failed: {text}",
+                              "the request to Spoolman",
+                              f"Look at the tags of spool {spool_id} there")
     return uid, err, fields, note
 
 
@@ -421,10 +537,11 @@ def _with_staging(target: RfidWriteTarget, lane: Optional[str],
     """
     Run ``body`` with the tag brought into the reader's field for ``lane``.
 
-    stage/unstage move filament and must run on the reactor; only ``body``
-    may go to a worker. A unit whose scan is one piece of motion registers
-    stage_around instead and calls body itself while the scan holds the tag.
-    A stationary reader, or a call with no lane, runs body directly.
+    stage/unstage move filament and must run on the reactor, as does ``body``,
+    which waits there for its worker threads. A unit whose scan is one piece of
+    motion registers stage_around instead and calls body itself while the scan
+    holds the tag. A stationary reader, or a call with no lane, runs body
+    directly.
 
     :param target: the write target
     :param lane: the lane whose spool carries the tag, or None
@@ -454,10 +571,12 @@ def _with_staging(target: RfidWriteTarget, lane: Optional[str],
                          f"field, so nothing was written")
             raise StageError(error_str)
         return result[0]
-    token = target.stage(lane, gcmd) if (lane and target.stage is not None) else None
+    token = target.stage(lane, gcmd) if (lane
+                                         and target.stage is not None) else None
     try:
         excluded = (target.exclude(token)
-                    if token is not None and target.exclude is not None
+                    if (token is not None
+                        and target.exclude is not None)
                     else None)
         return body(excluded)
     finally:
@@ -469,11 +588,7 @@ def _with_staging(target: RfidWriteTarget, lane: Optional[str],
 def run_write(target: RfidWriteTarget, spool_id: int, overrides: Dict[str, Any],
               lane: Optional[str] = None, *, gcmd: AFCGcmd) -> Tuple[Any, ...]:
     """
-    Run a write, on a worker thread where the transport allows it.
-
-    Only a transport the host owns outright may go off the reactor; anything
-    through a Klipper MCU must stay on it or Klipper shuts down. The unit says
-    which at registration.
+    Run a write, with the lane's tag brought to the reader first.
 
     :param target: the reader holding the blank tag
     :param spool_id: Spoolman spool id to source fields from, 0 for none
@@ -483,49 +598,14 @@ def run_write(target: RfidWriteTarget, spool_id: int, overrides: Dict[str, Any],
     :param gcmd: command context the staging moves are run through
     :return tuple: (uid, error, fields, note)
     """
-    def _body(excluded: Optional[Callable[[str], bool]]) -> Tuple[Any, ...]:
-        """
-        Run the blocking write, on a worker thread when the target allows it.
-
-        :param excluded: uid_hex -> bool test for tags to pass over
-        :return tuple: (uid, error, fields, note)
-        """
-        if not target.threaded:
-            return _write_blocking(target, spool_id, overrides, excluded)
-        reactor = target.unit.reactor
-        completion = reactor.completion()
-        result: List[Any] = [(None, "the write never ran", {}, "")]
-
-        def worker() -> None:
-            """
-            Background write; completes the reactor completion when done.
-            """
-            try:
-                thread_name = threading.current_thread().name
-                chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))
-            except Exception:
-                pass
-            try:
-                result[0] = _write_blocking(target, spool_id, overrides, excluded)
-            except Exception as e:
-                result[0] = (None, str(e), {}, "")
-            reactor.register_async_callback(lambda et: completion.complete(None))
-
-        # Name the worker after its reader, clipped to the 15-char OS limit.
-        tname = ("afc_wr_" + target.name.split(":")[-1])[:15]
-        threading.Thread(target=worker, daemon=True, name=tname).start()
-        completion.wait(reactor.monotonic() + WRITE_TIMEOUT_S)
-        return result[0]
-
-    return _with_staging(target, lane, _body, gcmd)
+    return _with_staging(target, lane,
+                         lambda excluded: _write_and_bind(target, spool_id, overrides, excluded),
+                         gcmd)
 
 
 def _read_keys(unit: Any) -> Dict[str, Any]:
     """
     The brand keys a read needs, taken off the owning unit.
-
-    Every host-side unit resolves these into the same attribute names at ready
-    (via resolve_rfid_keys).
 
     :param unit: the owning unit
     :return dict: keyword args for read_tag
@@ -600,30 +680,8 @@ def run_erase(target: RfidWriteTarget) -> Tuple[Optional[str], Optional[str]]:
     :param target: the reader holding the tag
     :return tuple: (uid, error)
     """
-    if not target.threaded:
-        return _erase_blocking(target)
-    reactor = target.unit.reactor
-    completion = reactor.completion()
-    result: List[Any] = [(None, "the erase never ran")]
-
-    def worker() -> None:
-        """
-        Background erase; completes the reactor completion when done.
-        """
-        try:
-            thread_name = threading.current_thread().name
-            chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))
-        except Exception:
-            pass
-        try:
-            result[0] = _erase_blocking(target)
-        except Exception as e:
-            result[0] = (None, str(e))
-        reactor.register_async_callback(lambda et: completion.complete(None))
-
-    threading.Thread(target=worker, daemon=True, name="afc_rfid_er").start()
-    completion.wait(reactor.monotonic() + WRITE_TIMEOUT_S)
-    return result[0]
+    return _run_on_tag(target, lambda: _erase_blocking(target), "erase", _CHECK_THE_TAG,
+                       "afc_rfid_er")
 
 
 def _classic_write_run(target: RfidWriteTarget, block: int, data16: bytes,
@@ -655,29 +713,7 @@ def _classic_write_run(target: RfidWriteTarget, block: int, data16: bytes,
         finally:
             target.release(link)
 
-    if not target.threaded:
-        return _do()
-    reactor = target.unit.reactor
-    completion = reactor.completion()
-    result: List[Any] = [(None, "the write never ran")]
-
-    def worker() -> None:
-        """
-        Background Classic write; completes the reactor completion when done.
-        """
-        try:
-            thread_name = threading.current_thread().name
-            chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))
-        except Exception:
-            pass
-        try:
-            result[0] = _do()
-        except Exception as e:
-            result[0] = (None, str(e))
-        reactor.register_async_callback(lambda et: completion.complete(None))
-    threading.Thread(target=worker, daemon=True, name="afc_cw").start()
-    completion.wait(reactor.monotonic() + WRITE_TIMEOUT_S)
-    return result[0]
+    return _run_on_tag(target, _do, "write", _CHECK_THE_TAG, "afc_cw")
 
 
 def cmd_AFC_RFID_CLASSIC_WRITE(printer: Any, gcmd: Any) -> None:
@@ -766,36 +802,13 @@ def cmd_AFC_RFID_ERASE(printer: Any, gcmd: Any) -> None:
 
 def run_read(target: RfidWriteTarget) -> Tuple[Optional[dict], Optional[str]]:
     """
-    Run a read where the transport allows (worker thread or reactor), mirroring
-    run_write.
+    Run a read where the transport allows: worker thread or reactor.
 
     :param target: the reader to read
     :return tuple: (raw read_tag dict, error message)
     """
-    if not target.threaded:
-        return _read_blocking(target)
-    reactor = target.unit.reactor
-    completion = reactor.completion()
-    result: List[Any] = [(None, "the read never ran")]
-
-    def worker() -> None:
-        """
-        Background read; completes the reactor completion when done.
-        """
-        try:
-            thread_name = threading.current_thread().name
-            chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))
-        except Exception:
-            pass
-        try:
-            result[0] = _read_blocking(target)
-        except Exception as e:
-            result[0] = (None, str(e))
-        reactor.register_async_callback(lambda et: completion.complete(None))
-
-    threading.Thread(target=worker, daemon=True, name="afc_rfid_rd").start()
-    completion.wait(reactor.monotonic() + WRITE_TIMEOUT_S)
-    return result[0]
+    return _run_on_tag(target, lambda: _read_blocking(target), "read",
+                       "Look at the reader with AFC_RFID_READERS", "afc_rfid_rd")
 
 
 def _fmt_tag(tag: dict) -> str:
@@ -824,7 +837,7 @@ def _fmt_tag(tag: dict) -> str:
         if fil.get(key) not in (None, "", 0):
             lines.append(f"{label}: {fil[key]}")
     if argb:
-        lines.append(f"colour: #{argb & 0xFFFFFF:06X}")
+        lines.append(f"color: #{argb & 0xFFFFFF:06X}")
     return "\n".join(lines)
 
 
@@ -833,7 +846,7 @@ def cmd_AFC_RFID_READ(printer: Any, gcmd: Any) -> None:
     Read the tag at a reader and report it. The read-side twin of
     AFC_RFID_WRITE.
 
-    Reports the UID and, when the layout is recognised, the decoded filament.
+    Reports the UID and, when the layout is recognized, the decoded filament.
     Nothing is applied to a lane; it is the quick way to confirm a write. Run
     AFC_RFID_READERS for names.
 
@@ -874,9 +887,9 @@ def cmd_AFC_RFID_READERS(printer: Any, gcmd: Any) -> None:
     """
     reg = _registry(printer)
     if not reg:
-        gcmd.respond_info("AFC_RFID_READERS: none registered. A host-side reader "
-                          "(BoxTurtle, ACE2, ViViD or OpenAMS) is what provides them; the "
-                          "Bambu AMS and the U1 read their own tags and cannot write.")
+        gcmd.respond_info("AFC_RFID_READERS: none registered. A host-side reader (BoxTurtle, "
+                          "ACE2, ViViD, OpenAMS or the U1) is what provides them; the Bambu "
+                          "AMS reads its own tags and cannot write.")
         return
     lines = ["AFC RFID readers (READER= takes any name below)"]
     for target in reg.values():
@@ -895,7 +908,7 @@ def _overrides_from(gcmd: Any, command: str) -> Dict[str, Any]:
     :param gcmd: The Klipper GCodeCommand
     :param command: the calling command's name, for its error messages
     :return dict: field name -> value
-    :raises gcmd.error: on a malformed colour
+    :raises gcmd.error: on a malformed color
     """
     out: Dict[str, Any] = {}
     for name, key in (("BRAND", "manufacturer"), ("SKU", "sku"), ("TYPE", "ftype")):
@@ -974,6 +987,8 @@ def apply_written(target: RfidWriteTarget, lane_name: str, uid: Optional[str],
             save()
         return f"applied to {lane_name}"
     except Exception as e:
+        unit.logger.debug(f"applying the tag written on {target.name} to {lane_name} failed: {e}",
+                          traceback=traceback.format_exc())
         return f"but applying it to {lane_name} failed: {e}"
 
 
@@ -1057,13 +1072,14 @@ def _create_spool_blocking(unit: Any, fields: Dict[str, Any]) -> Tuple[int, Opti
         vendor = client.get_or_create_vendor(brand)
         vid = vendor.get("id") if isinstance(vendor, dict) else None
         name = sku or f"{brand} {ftype}"
-        fil = client.find_filament(vid, name, ftype, color_hex=color_hex) \
-            or client.create_filament(name=name, vendor_id=vid, material=ftype,
-                                      density=fields.get("density"),
-                                      diameter=fields.get("diameter_mm"), color_hex=color_hex,
-                                      settings_extruder_temp=fields.get("hotend_max_c") or None,
-                                      settings_bed_temp=fields.get("bed_temp_c") or None,
-                                      weight=weight, article_number=sku)
+        fil = client.find_filament(vid, name, ftype, color_hex=color_hex)
+        if not fil:
+            fil = client.create_filament(name=name, vendor_id=vid, material=ftype,
+                                         density=fields.get("density"),
+                                         diameter=fields.get("diameter_mm"), color_hex=color_hex,
+                                         settings_extruder_temp=fields.get("hotend_max_c") or None,
+                                         settings_bed_temp=fields.get("bed_temp_c") or None,
+                                         weight=weight, article_number=sku)
         if (not isinstance(fil, dict)
             or "id" not in fil):
             return 0, f"Spoolman filament create failed ({fil})"
@@ -1080,7 +1096,7 @@ def run_enroll(target: RfidWriteTarget, spool_id: int, overrides: Dict[str, Any]
                lane: Optional[str] = None, *, gcmd: AFCGcmd) -> Tuple[Any, ...]:
     """
     Enroll a blank tag: create the Spoolman spool if one was not named, then
-    write the tag and bind its UID, on a worker where the transport allows it.
+    write the tag and bind its UID.
 
     :param target: the reader holding the blank tag
     :param spool_id: an existing Spoolman spool to link to, 0 to create one
@@ -1102,11 +1118,14 @@ def run_enroll(target: RfidWriteTarget, spool_id: int, overrides: Dict[str, Any]
             # Confirm a tag is present before creating a Spoolman record, so a
             # missing tag cannot leave an orphan spool. A hand-off reader (the
             # U1) relies on the write's own no-tag check instead.
-            _tag, rerr = _read_blocking(target)
-            if (rerr
-                and ("no tag" in rerr or "offline" in rerr)):
-                return None, rerr, {}, ""
-            sid, err = _create_spool_blocking(target.unit, overrides)
+            if target.write_payload is None:
+                _tag, err = run_read(target)
+                if err:
+                    return None, err, {}, ""
+            sid, err = _run_blocking(target.unit,
+                                     lambda: _create_spool_blocking(target.unit, overrides),
+                                     lambda text: (0, text), "creating the spool in Spoolman",
+                                     "Look for a new spool there")
             if err:
                 return None, err, {}, ""
             prefix = f"created spool {sid}; "
@@ -1115,47 +1134,15 @@ def run_enroll(target: RfidWriteTarget, spool_id: int, overrides: Dict[str, Any]
             tag_only = {key: overrides[key]
                         for key in ("hotend_min_c", "drying_temp_c", "drying_time_h")
                         if key in overrides}
-            uid, err, fields, note = _write_blocking(target, sid, tag_only, excluded)
+            uid, err, fields, note = _write_and_bind(target, sid, tag_only, excluded)
             if err:
                 err = (f"{err}. Spool {sid} was created in Spoolman: give "
                        f"SPOOL={sid} when you enroll a writable tag, or delete it")
         else:
-            uid, err, fields, note = _write_blocking(target, sid, overrides, excluded)
-        return uid, err, fields, prefix + (note or "")
+            uid, err, fields, note = _write_and_bind(target, sid, overrides, excluded)
+        return uid, err, fields, prefix + note
 
-    def _dispatch(excluded: Optional[Callable[[str], bool]]) -> Tuple[Any, ...]:
-        """
-        Run the enroll, on a worker thread when the target allows it.
-
-        :param excluded: uid_hex -> bool test for tags to pass over
-        :return tuple: (uid, error, fields, note)
-        """
-        if not target.threaded:
-            return _do(excluded)
-        reactor = target.unit.reactor
-        completion = reactor.completion()
-        result: List[Any] = [(None, "the enroll never ran", {}, "")]
-
-        def worker() -> None:
-            """
-            Background enroll; completes the reactor completion when done.
-            """
-            try:
-                thread_name = threading.current_thread().name
-                chelper.get_ffi()[1].set_thread_name(thread_name.encode("utf-8"))
-            except Exception:
-                pass
-            try:
-                result[0] = _do(excluded)
-            except Exception as e:
-                result[0] = (None, str(e), {}, "")
-            reactor.register_async_callback(lambda et: completion.complete(None))
-
-        threading.Thread(target=worker, daemon=True, name="afc_rfid_en").start()
-        completion.wait(reactor.monotonic() + WRITE_TIMEOUT_S + 30.0)
-        return result[0]
-
-    return _with_staging(target, lane, _dispatch, gcmd)
+    return _with_staging(target, lane, _do, gcmd)
 
 
 def cmd_AFC_RFID_ENROLL(printer: Any, gcmd: Any) -> None:
@@ -1165,8 +1152,9 @@ def cmd_AFC_RFID_ENROLL(printer: Any, gcmd: Any) -> None:
 
     With SPOOL= it links to that existing spool; without it, a new spool is
     created from the fields typed in. Either way the tag then resolves straight
-    to the spool on the next scan. LANE= lets a spool reader spin the tag into
-    the coil's field before writing; the blank-tag prompt fills it in.
+    to the spool on the next scan, unless Spoolman has the tag on another spool
+    already, which the reply then says. LANE= lets a spool reader spin the tag
+    into the coil's field before writing; the blank-tag prompt fills it in.
 
     Usage
     -------
