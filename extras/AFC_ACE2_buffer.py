@@ -28,22 +28,25 @@ except:
 # The unit's drive is turning without moving the filament when, over this
 # many mm of its motor count, its encoder counts less than half of them.
 SLIP_MIN_FEED = 6.0
-# The encoder runs behind the motor (slip), not ahead of it: a reply whose
-# encoder count is more than this many mm past the motor's count for the same
-# move is a bad reply, not filament movement.
-ENCODER_LEAD_MAX = 20.0
+# The mm the unit reports for a whole turn of its 16-bit encoder counter
+# (65536 counts of 1.2342 mm).
+ENCODER_WRAP = 80884
 
 
 def signed_decoder(value: Any) -> int:
     """
-    The unit's encoder count as a signed number (it reports it as an
-    unsigned 64-bit value, so a move backwards wraps).
+    The unit's encoder count as a signed number. It reports it as an
+    unsigned 64-bit value, so a move backwards wraps. The count starts at
+    zero with each move: filament that springs back a step after that wraps
+    the unit's own 16-bit counter instead, which reads as 80883 for -1.
 
     :param value: the raw decoder value from get_feed_info
     :return int: the signed count
     """
     value = int(value)
-    return value - (1 << 64) if value >= (1 << 63) else value
+    if value >= (1 << 63):
+        return value - (1 << 64)
+    return value - ENCODER_WRAP if value > ENCODER_WRAP // 2 else value
 
 
 class AFCACEBuffer(AFCBuffer):
@@ -102,6 +105,8 @@ class AFCACEBuffer(AFCBuffer):
         until the next load or unload starts, and for a lane AFC has
         recorded as loaded in its toolhead (which covers a restart, where
         the arrival itself was not seen).
+
+        :return bool: True while filament is at the extruder
         """
         if self._arrived:
             return True
@@ -129,6 +134,8 @@ class AFCACEBuffer(AFCBuffer):
         before it retracts. Filament that never reached the gears is not held,
         so the buffer can never come under tension, and an unread buffer must
         not block an unload either.
+
+        :return bool: False while the buffer reads full
         """
         for unit, slot in self._lane_slots():
             sensors = getattr(unit, "_cached_sensor_state", None) or {}
@@ -143,7 +150,6 @@ class AFCACEBuffer(AFCBuffer):
 
         :param value: the state the base class assigns
         """
-        pass
 
     @property
     def last_state(self) -> str:
@@ -151,6 +157,8 @@ class AFCACEBuffer(AFCBuffer):
         The buffer state the GUI shows, read from the unit's last sensor
         read: Trailing while full (pressed forward), Advancing while pulled
         under tension, Neutral otherwise.
+
+        :return str: the state's name, "Unknown" before the first read
         """
         read = False
         for unit, slot in self._lane_slots():
@@ -172,7 +180,6 @@ class AFCACEBuffer(AFCBuffer):
 
         :param value: the state the base class assigns
         """
-        pass
 
     def _lane_slots(self) -> list:
         """
@@ -184,12 +191,8 @@ class AFCACEBuffer(AFCBuffer):
         for lane in self.lanes.values():
             unit = getattr(lane, "unit_obj", None)
             get_slot = getattr(unit, "_get_slot", None)
-            if get_slot is None:
-                continue
-            try:
+            if get_slot is not None:
                 pairs.append((unit, get_slot(lane.name)))
-            except Exception:
-                continue
         return pairs
 
     def enable_advance_latch(self) -> None:
@@ -314,8 +317,7 @@ def read_slot(unit: Any, slot: int) -> Optional[Dict[str, Any]]:
     :param unit: the ACE unit
     :param slot: 0-based slot
     :return dict: {"full", "rest", "back", "decoder", "length"}, or None if a
-        read failed or its encoder count is impossible (see ENCODER_LEAD_MAX);
-        length is how far the unit counts its current move
+        read failed; length is how far the unit counts its current move
     """
     ace = getattr(unit, "_ace", None)
     if (ace is None
@@ -325,15 +327,10 @@ def read_slot(unit: Any, slot: int) -> Optional[Dict[str, Any]]:
         sensors = ace.get_sensor_state(timeout=0.5)
         feed = ace.send_command("get_feed_info", timeout=0.5)["feed_info"][slot]
         slot_sensors = sensors["slot_sensors"][slot]
-        sample = {"full": slot_full(sensors, slot),
-                  "rest": bool(slot_sensors["buf_rst"]),
-                  "back": bool(slot_sensors["buf_back"]),
-                  "decoder": signed_decoder(feed.get("decoder", 0)),
-                  "length": float(feed.get("length", 0))}
+        return {"full": slot_full(sensors, slot),
+                "rest": bool(slot_sensors["buf_rst"]),
+                "back": bool(slot_sensors["buf_back"]),
+                "decoder": signed_decoder(feed.get("decoder", 0)),
+                "length": float(feed.get("length", 0))}
     except Exception:
         return None
-    if abs(sample["decoder"]) > abs(sample["length"]) + ENCODER_LEAD_MAX:
-        unit.logger.debug(f"ACE {unit.name}: slot {slot} encoder read {sample['decoder']}mm "
-                          f"with the motor at {sample['length']:.0f}mm, ignored")
-        return None
-    return sample

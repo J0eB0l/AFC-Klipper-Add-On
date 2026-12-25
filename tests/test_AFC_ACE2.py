@@ -46,7 +46,6 @@ from tests.ace_helpers import (
     LaneSpec,
     make_ace2_unit,
     make_ace_connection,
-    make_ace_printer,
     make_fake_ace_connection,
     make_gcmd,
     reset_ace_globals,
@@ -3831,19 +3830,20 @@ class TestAfcACE2RamToBuffer:
             ("info", "ACE Ace2_1: lane3 reached the extruder, buffer full after 45mm "
                      "of feed assist")]
 
-    def test_an_impossible_encoder_read_is_skipped(self):
-        # The unit once answered the first read of an assist with its motor at
-        # 0 and its encoder at 80883mm.
+    def test_a_feed_that_already_filled_the_buffer_is_arrival(self):
+        # The assist has nothing left to push: its motor stays at 0 and the
+        # encoder springs back a step, which the unit reports as 80883mm.
         unit, lane, buf = self._unit()
-        unit._ace.set_reply("get_sensor_state", *([self.sensors(False)] * 4
-                                                 + [self.sensors(True)]))
-        bad = {"feed_info": [{}, {}, {}, {"steps": 6, "decoder": 80883}]}
-        unit._ace.set_reply("get_feed_info", *(self.feed(0) + [bad]
-                                               + self.feed(20, 40, 45, 45, 45, 45, 45)))
+        unit._ace.set_reply("get_sensor_state", self.sensors(True))
+        unit._ace.set_reply("get_feed_info",
+                            {"feed_info": [{}, {}, {}, {"steps": 6, "decoder": 80883}]})
 
         assert unit._ram_to_buffer(3, lane, 100.0) == ""
 
-        assert buf.arrivals == [("lane3", 3, 45.0)]
+        assert buf.arrivals == [("lane3", 3, 0.0)]
+        assert unit.logger.messages == [
+            ("info", "ACE Ace2_1: lane3 reached the extruder, buffer full after 0mm "
+                     "of feed assist")]
 
     def test_another_lane_resting_full_is_not_arrival(self):
         unit, lane, buf = self._unit()
@@ -5054,3 +5054,367 @@ class TestAfcACE2UnwindMeasured:
         unit, wire = self._unit(decoder=decoder)
 
         assert unit._unwind_measured(3, 1000.0) == 1.0
+
+
+class Ace2MeasuredRun:
+    """
+    An ACE 2 moving slot 3's filament, a step per get_status poll: each poll of
+    a running move turns the motor per_poll mm until the move's length is done
+    or a stop was sent. get_feed_info reports the motor's and the encoder's
+    count of the slot's last move, which start from zero with each move.
+    """
+    _MOVES = ("feed_filament", "unwind_filament")
+
+    def __init__(self, unit: afcACE2, per_poll: float = 10.0, grip: float = 1.0,
+                 starts: bool = True, gives_up_at: Optional[float] = None,
+                 counts: Tuple[float, float] = (480.0, 471.0)) -> None:
+        """
+        :param unit: unit whose scripted link to drive
+        :param per_poll: mm the motor turns per get_status poll
+        :param grip: mm the encoder counts per mm of the motor
+        :param starts: False for a unit that takes a move and never runs it
+        :param gives_up_at: mm of the motor after which the unit ends a move
+        :param counts: the motor's and the encoder's count of the move before
+        """
+        self.link = unit._ace
+        self.per_poll = per_poll
+        self.grip = grip
+        self.starts = starts
+        self.gives_up_at = gives_up_at
+        self.length, self.decoder = counts
+        self._move: Optional[List[Any]] = None
+        for method in self._MOVES:
+            self.link.set_reply(method, self.mover(method))
+        self.link.set_reply("get_status", self.status)
+        self.link.set_reply("get_sensor_state", TestAfcACE2ClearTipSnag.REST)
+        self.link.set_reply("get_feed_info", self.feed_info)
+
+    def moves(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """
+        :return list: the feed and unwind commands sent
+        """
+        return [(m, p) for m, p in self.link.commands if m in self._MOVES]
+
+    def sent(self, method: str) -> int:
+        """
+        :param method: a command name
+        :return int: how many of them were sent
+        """
+        return len([m for m, _ in self.link.commands if m == method])
+
+    def mover(self, method: str) -> Any:
+        """
+        :param method: the move method the reply answers
+        :return Callable: the scripted reply
+        """
+        def reply(params: Dict[str, Any]) -> Dict[str, Any]:
+            """
+            :param params: the move's params
+            :return dict: an empty result
+            """
+            if self.starts:
+                self.length = self.decoder = 0.0
+                direction = 1.0 if method == "feed_filament" else -1.0
+                self._move = [direction, float(params["length"]), len(self.link.commands)]
+            return {}
+        return reply
+
+    def status(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        :param params: get_status params, unused
+        :return dict: the unit's status now, after the running move's next step
+        """
+        slots: List[Dict[str, Any]] = [{"index": i, "status": "ready"} for i in range(4)]
+        if self._move is not None:
+            direction, length, mark = self._move
+            stopped = any(m == "stop_feed_filament" for m, _ in self.link.commands[mark:])
+            step = min(self.per_poll, length - self.length)
+            if (stopped
+                or step <= 0
+                or (self.gives_up_at is not None
+                    and self.length >= self.gives_up_at)):
+                self._move = None
+            else:
+                self.length += step
+                self.decoder += direction * step * self.grip
+                slots[3]["slot_status"] = "feeding" if direction > 0 else "rollback"
+                return {"status": "busy", "slots": slots}
+        return {"status": "ready", "slots": slots}
+
+    def feed_info(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        :param params: get_feed_info params, unused
+        :return dict: slot 3's counts of its last move, as the unit reports them
+        """
+        return {"feed_info": [{}, {}, {}, {"length": self.length,
+                                           "decoder": int(self.decoder) % (1 << 64)}]}
+
+
+class TestAfcACE2SettledCounts:
+    @staticmethod
+    def _unit(*decoders: Any) -> Tuple[afcACE2, List[Any]]:
+        """
+        :param decoders: slot 3's encoder count at each read, None for no
+            answer; the last one repeats
+        :return tuple: the unit and the reads that are left
+        """
+        unit = make_ace2_unit(lanes=[LaneSpec("lane3", slot=3, prep=True)])
+        left = list(decoders)
+
+        def feed_info(params: Dict[str, Any]) -> Dict[str, Any]:
+            """
+            :param params: get_feed_info params, unused
+            :return dict: the next count
+            """
+            count = left.pop(0) if len(left) > 1 else left[0]
+            if count is None:
+                error_str = "no answer"
+                raise RuntimeError(error_str)
+            return {"feed_info": [{}, {}, {}, {"length": 50.0, "decoder": count}]}
+        unit._ace.set_reply("get_sensor_state", TestAfcACE2ClearTipSnag.REST)
+        unit._ace.set_reply("get_feed_info", feed_info)
+        return unit, left
+
+    def test_reads_until_two_counts_agree(self):
+        unit, left = self._unit(52, 50, 49, 49, 12)
+        start = unit.afc.reactor.now
+
+        assert unit._settled_counts(3)["decoder"] == 49
+
+        assert left == [12]
+        assert unit.afc.reactor.now - start == pytest.approx(0.3)
+
+    def test_a_read_without_an_answer_agrees_with_none(self):
+        unit, left = self._unit(49, None, 49, 49, 12)
+
+        assert unit._settled_counts(3)["decoder"] == 49
+
+        assert left == [12]
+
+    def test_a_unit_that_does_not_answer_is_none(self):
+        unit, left = self._unit(None)
+        start = unit.afc.reactor.now
+
+        assert unit._settled_counts(3) is None
+
+        assert unit.afc.reactor.now - start == pytest.approx(1.0)
+
+    def test_counts_that_never_agree_give_the_last_one(self):
+        unit, left = self._unit(*range(100, 80, -1))
+
+        # One read and ten more.
+        assert unit._settled_counts(3)["decoder"] == 90
+
+
+class TestAfcACE2RunUntil:
+    STOPPED = ("debug", "ACE Ace2_1: feed on slot 3 stopped at the toolhead sensor")
+    #: The test reactor's clock when a unit is built.
+    T0 = 100.0
+
+    @staticmethod
+    def _unit(**kwargs: Any) -> Tuple[afcACE2, Ace2MeasuredRun]:
+        """
+        :param kwargs: Ace2MeasuredRun keywords
+        :return tuple: the unit and its moves
+        """
+        unit = make_ace2_unit(lanes=[LaneSpec("lane3", slot=3, prep=True)])
+        return unit, Ace2MeasuredRun(unit, **kwargs)
+
+    def test_feed_is_stopped_once_the_check_says_so(self):
+        unit, run = self._unit()
+
+        # 10mm a poll: the fifth poll is the first past 45mm.
+        assert unit._run_until(3, 4000.0, 100.0, lambda: run.decoder >= 45.0) == (50.0, "")
+
+        assert run.moves() == [("feed_filament", {"index": 3, "length": 4000.0, "speed": 100.0})]
+        assert run.sent("stop_feed_filament") == 1
+        assert unit.logger.messages == [self.STOPPED]
+
+    def test_unwind_is_stopped_the_same_way_and_counts_down(self):
+        unit, run = self._unit()
+
+        assert unit._run_until(3, -300.0, 25.0, lambda: run.decoder <= -25.0) == (-30.0, "")
+
+        assert run.moves() == [("unwind_filament", {"index": 3, "length": 300.0, "speed": 25.0,
+                                                    "mode": "normal"})]
+        assert run.sent("stop_feed_filament") == 1
+        assert unit.logger.messages == [self.STOPPED]
+
+    def test_check_that_is_true_at_once_stops_the_move_before_a_poll(self):
+        unit, run = self._unit()
+
+        assert unit._run_until(3, 4000.0, 100.0, lambda: True) == (0.0, "")
+
+        # One status read before the move and one to confirm the stop, none between.
+        assert run.sent("get_status") == 2
+        assert run.sent("stop_feed_filament") == 1
+
+    def test_the_encoder_says_how_far_not_the_motor(self):
+        unit, run = self._unit(grip=0.9)
+
+        assert unit._run_until(3, 200.0, 100.0) == (180.0, "")
+
+        assert run.length == 200.0
+
+    @pytest.mark.parametrize("distance", [650.0, 65.0, 5.0, -65.0])
+    def test_move_that_ran_out_ends_without_a_wait(self, distance):
+        unit, run = self._unit(per_poll=10.0)
+
+        assert unit._run_until(3, distance, 100.0) == (distance, "")
+
+        # Its polls and one more read of the counts.
+        polls = -(-abs(distance) // 10.0)
+        took = unit.afc.reactor.now - self.T0
+        assert took == pytest.approx(0.1 * polls + 0.1, abs=0.05)
+        assert run.sent("stop_feed_filament") == 0
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("departure", [3.0, 1.0])
+    def test_same_move_again_counts_once_it_was_seen_to_run(self, departure):
+        # The counts are what the move before left, so they can't end the wait.
+        unit, run = self._unit(counts=(20.0, 20.0))
+        unit.feed_departure_timeout = departure
+
+        assert unit._run_until(3, 20.0, 100.0) == (20.0, "")
+
+        assert departure < unit.afc.reactor.now - self.T0 < departure + 1.0
+
+    @pytest.mark.parametrize("departure", [3.0, 1.0])
+    def test_move_that_never_starts_ends_on_the_departure_timeout(self, departure):
+        unit, run = self._unit(starts=False)
+        unit.feed_departure_timeout = departure
+
+        assert unit._run_until(3, 4000.0, 100.0) == (0.0, "the unit did not run it")
+
+        assert departure <= unit.afc.reactor.now - self.T0 < departure + 0.7
+        assert run.sent("stop_feed_filament") == 1
+        assert unit.logger.messages == [self.STOPPED]
+
+    def test_move_that_never_starts_is_no_fault_of_a_check_that_ended_it(self):
+        unit, run = self._unit(starts=False)
+
+        assert unit._run_until(3, 4000.0, 100.0, lambda: True) == (0.0, "")
+
+    def test_move_the_unit_ended_early_is_as_far_as_it_went(self):
+        unit, run = self._unit(gives_up_at=120.0)
+
+        assert unit._run_until(3, 400.0, 100.0) == (120.0, "")
+
+        # Too short to have run out, so the unit's departure timeout ends it.
+        assert 4.0 < unit.afc.reactor.now - self.T0 < 5.0
+
+    @pytest.mark.parametrize("distance, length, grip, went", [
+        (400.0, 250.0, 0.0, 0.0),      # the encoder saw nothing
+        (400.0, 250.0, 0.4, 100.0),    # it saw less than half
+        (-60.0, 60.0, 0.0, 0.0),       # unwound past the end of the filament
+    ])
+    def test_filament_that_did_not_follow_is_told(self, distance, length, grip, went):
+        unit, run = self._unit(gives_up_at=length, grip=grip)
+
+        assert unit._run_until(3, distance, 100.0) == (went, "the filament did not follow")
+
+    def test_a_short_step_may_count_a_few_mm_less(self):
+        unit, run = self._unit(grip=0.0)
+
+        assert unit._run_until(3, 5.0, 100.0) == (0.0, "")
+
+    @pytest.mark.parametrize("distance, speed, per_poll, given", [
+        (100.0, 100.0, 0.1, 16.5),     # 1.5 x 100mm / 100mm/s + 15
+        (100.0, 200.0, 0.1, 16.5),     # no faster than the unit's 100mm/s ceiling
+        (2.0, 0.5, 0.005, 18.0),       # no slower than 1mm/s
+    ])
+    def test_move_still_running_is_stopped_at_its_deadline(self, distance, speed, per_poll,
+                                                           given):
+        unit, run = self._unit(per_poll=per_poll)
+
+        moved, reason = unit._run_until(3, distance, speed)
+
+        # The stop, its 0.3s check and one more read of the counts.
+        assert given + 0.4 < unit.afc.reactor.now - self.T0 < given + 0.7
+        assert run.sent("stop_feed_filament") == 1
+        assert moved == int(run.decoder)
+        assert (moved < distance, reason) == (True, "")
+
+    def test_unanswered_status_reads_as_still_moving(self):
+        unit, run = self._unit()
+        reads: List[int] = []
+
+        def status(params: Dict[str, Any]) -> Dict[str, Any]:
+            """
+            :param params: get_status params, unused
+            :return dict: the unit's status, but for 5s without an answer
+            """
+            reads.append(1)
+            if 4 <= len(reads) < 54:
+                error_str = "no answer"
+                raise RuntimeError(error_str)
+            return run.status(params)
+        unit._ace.set_reply("get_status", status)
+
+        # Read as idle, those 5s would have ended the move after 3.
+        assert unit._run_until(3, -65.0, 100.0) == (-65.0, "")
+
+        assert unit.afc.reactor.now - self.T0 > 5.0
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("method, distance", [("feed_filament", 4000.0),
+                                                  ("unwind_filament", -300.0)])
+    def test_refused_move_is_told_and_stopped_all_the_same(self, method, distance):
+        unit, run = self._unit()
+        unit._ace.set_reply(method, RuntimeError("FORBIDDEN"))
+        looks: List[int] = []
+
+        assert unit._run_until(3, distance, 100.0, lambda: bool(looks.append(1))) == (
+            0.0, "FORBIDDEN")
+
+        assert looks == []
+        assert run.sent("stop_feed_filament") == 1
+        assert unit.logger.messages == [self.STOPPED]
+
+    def test_move_whose_answer_got_lost_counts_what_it_ran(self):
+        unit, run = self._unit()
+        take = run.mover("feed_filament")
+
+        def lost(params: Dict[str, Any]) -> Dict[str, Any]:
+            """
+            :param params: the feed's params
+            :return dict: never
+            """
+            take(params)
+            run.status({})
+            error_str = "timeout"
+            raise RuntimeError(error_str)
+        unit._ace.set_reply("feed_filament", lost)
+
+        assert unit._run_until(3, 4000.0, 100.0) == (10.0, "timeout")
+
+        assert run.status({})["status"] == "ready"
+
+    def test_unit_that_gives_no_counts_is_not_moved(self):
+        unit, run = self._unit()
+        unit._ace.set_reply("get_feed_info", RuntimeError("no answer"))
+
+        assert unit._run_until(3, 4000.0, 100.0) == (
+            0.0, "the unit's encoder could not be read")
+
+        assert run.moves() == []
+        assert run.sent("stop_feed_filament") == 0
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("refusal, told", [
+        ("", "the unit's encoder could not be read"), ("FORBIDDEN", "FORBIDDEN")])
+    def test_counts_that_are_gone_after_the_move_leave_it_unknown(self, refusal, told):
+        unit, run = self._unit()
+
+        def feed(params: Dict[str, Any]) -> Dict[str, Any]:
+            """
+            :param params: the feed's params
+            :return dict: an empty result, unless the feed is refused
+            """
+            unit._ace.set_reply("get_feed_info", RuntimeError("no answer"))
+            if refusal:
+                raise RuntimeError(refusal)
+            return run.mover("feed_filament")(params)
+        unit._ace.set_reply("feed_filament", feed)
+
+        assert unit._run_until(3, 100.0, 100.0, lambda: run.decoder >= 40.0) == (None, told)
