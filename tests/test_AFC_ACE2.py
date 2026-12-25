@@ -4520,6 +4520,124 @@ class TestAfcACE2WaitForFeedComplete:
             "ACE load: lane3 hit a feed error after 20mm, feeding the remaining 870mm again"]
 
 
+class TestAfcACE2SmartLoadRetry:
+    def test_lane_with_a_toolhead_sensor_retries_as_the_base_does(self):
+        unit, lane, buf = ace2_ram_unit()
+        lane.extruder_obj.tool_start = "tool_start_pin"
+        lane.extruder_obj.tool_start_state = True
+        run = Ace2GearsRun(unit)
+
+        assert unit._smart_load_retry(lane, 3, 500.0, 80.0) is True
+
+        assert run.moves() == [("feed_filament", {"index": 3, "length": 500.0, "speed": 80.0})]
+        assert unit.logger.messages == [("info", "Feed retry 1/3 for lane3 (500mm)"),
+                                        FEED_STOPPED]
+
+    @pytest.mark.parametrize("approach, ram_approach, dist", [(50.0, 100.0, 400.0),
+                                                              (120.0, 100.0, 380.0)])
+    def test_first_resend_that_runs_is_enough(self, approach, ram_approach, dist):
+        unit, lane, buf = ace2_ram_unit(approach_length=ram_approach)
+        unit.load_approach_length = approach
+        run = Ace2GearsRun(unit, gears=500.0)
+
+        assert unit._smart_load_retry(lane, 3, 500.0, 80.0) is True
+
+        assert run.moves() == [("feed_filament", {"index": 3, "length": dist, "speed": 80.0})]
+        assert run.sent("stop_feed_filament") == 0
+        assert unit.logger.messages == [("info", f"Feed retry 1/3 for lane3 ({dist:.0f}mm)")]
+
+    def test_gives_up_after_the_last_resend(self):
+        unit, lane, buf = ace2_ram_unit()
+        run = Ace2GearsRun(unit, starts=False)
+        start = unit.afc.reactor.monotonic()
+
+        assert unit._smart_load_retry(lane, 3, 500.0, 80.0, max_retries=2) is False
+
+        assert run.sent("feed_filament") == 2
+        # 3s each for a feed that never starts, and 1s after it.
+        assert unit.afc.reactor.monotonic() - start == pytest.approx(8.0)
+        never = ("debug", "ACE wait: slot 3 never reported motion after its feed command")
+        assert unit.logger.messages == [
+            ("info", "Feed retry 1/2 for lane3 (400mm)"), never,
+            ("info", "Feed retry 2/2 for lane3 (400mm)"), never]
+
+    def test_a_refused_resend_is_sent_again(self):
+        unit, lane, buf = ace2_ram_unit()
+        run = Ace2GearsRun(unit, gears=500.0)
+        unit._ace.set_reply("feed_filament", ACESerialError("FORBIDDEN"), run._start_feed)
+
+        assert unit._smart_load_retry(lane, 3, 500.0, 80.0) is True
+
+        assert run.moves() == [
+            ("feed_filament", {"index": 3, "length": 400.0, "speed": 80.0})] * 2
+        assert unit.logger.messages == [
+            ("info", "Feed retry 1/3 for lane3 (400mm)"),
+            ("debug", "ACE Ace2_1: feed retry 1 for lane3 failed: FORBIDDEN"),
+            ("info", "Feed retry 2/3 for lane3 (400mm)")]
+
+    @pytest.mark.parametrize("known, left", [(True, 250.0), (False, 400.0)])
+    def test_a_resend_that_ends_in_a_feed_error_is_sent_on(self, known, left):
+        unit, lane, buf = ace2_ram_unit()
+        run = Ace2GearsRun(unit, errors_at=150.0)
+        if not known:
+            unit._ace.set_reply("get_feed_info", ACESerialError("no reply"))
+
+        def back_off(params):
+            run.errors_at = None
+            return run._unwind(params)
+        unit._ace.set_reply("unwind_filament", back_off)
+
+        assert unit._smart_load_retry(lane, 3, 500.0, 80.0) is True
+
+        assert run.moves() == [
+            ("feed_filament", {"index": 3, "length": 400.0, "speed": 80.0}),
+            ("unwind_filament", {"index": 3, "length": 5.0, "speed": 100.0,
+                                 "mode": "normal"}),
+            ("feed_filament", {"index": 3, "length": left, "speed": 80.0})]
+        assert [msg for kind, msg in unit.logger.messages
+                if kind == "info" and msg.startswith("Feed retry")] == [
+            "Feed retry 1/3 for lane3 (400mm)", f"Feed retry 2/3 for lane3 ({left:.0f}mm)"]
+
+    def test_a_feed_error_at_the_very_end_of_a_resend_is_enough(self):
+        unit, lane, buf = ace2_ram_unit()
+        run = Ace2GearsRun(unit, errors_at=399.7)
+
+        assert unit._smart_load_retry(lane, 3, 500.0, 80.0) is True
+
+        assert run.moves() == [
+            ("feed_filament", {"index": 3, "length": 400.0, "speed": 80.0})]
+
+    def test_a_feed_error_on_the_last_resend_is_left_to_the_buffer(self):
+        unit, lane, buf = ace2_ram_unit()
+        run = Ace2GearsRun(unit, errors_at=150.0)
+
+        assert unit._smart_load_retry(lane, 3, 500.0, 80.0, max_retries=1) is True
+
+        assert run.moves() == [
+            ("feed_filament", {"index": 3, "length": 400.0, "speed": 80.0})]
+
+    @pytest.mark.parametrize("bowden", [100.0, 1040.0])
+    def test_load_goes_on_after_a_feed_the_unit_never_got(self, bowden):
+        # lane3 is not staged, so its 60mm dist_hub is added, and the last
+        # 100mm are left to _ram_to_buffer.
+        unit, lane, rams = TestAfcACE2WaitForFeedComplete()._load_unit(bowden)
+        run = Ace2GearsRun(unit, gears=bowden + 60.0)
+        unit._ace.set_reply("feed_filament", ACETimeoutError("no reply"), run._start_feed)
+
+        assert unit._ace_load_inner(lane, lane.extruder_obj, gcmd=make_gcmd()) is True
+
+        dist = bowden - 40.0
+        assert run.moves() == [
+            ("feed_filament", {"index": 3, "length": dist, "speed": 80.0})] * 2
+        assert run.tip == dist
+        assert rams == [100.0]
+        assert unit.logger.messages == [
+            ("warning", "no reply, checking lane3 before retrying"),
+            ("debug", "ACE wait: slot 3 never reported motion after its feed command"),
+            ("info", f"Feed retry 1/3 for lane3 ({dist:.0f}mm)"),
+            ("info", "ACE load: advancing tool_stn 72mm to nozzle for lane3")]
+
+
 class TestAfcACE2WatchFeed:
     @staticmethod
     def frame(moving: bool, error: bool = False) -> Dict[str, Any]:
