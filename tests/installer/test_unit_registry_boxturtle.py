@@ -541,7 +541,8 @@ class TestBoxTurtleUSBLaneNumbers:
         cfg.mkdir(parents=True)
         (cfg / "AFC_Turtle_1.cfg").write_text(
             "[AFC_lane lane8]\n[AFC_lane lane11]\n#[AFC_lane lane40]\n[AFC_stepper lane9]\n")
-        (cfg / "AFC_Other.cfg").write_text("  [AFC_hybrid_stepper lane12]  \n[AFC_hub lane99x]\n")
+        (cfg / "AFC_Other.cfg").write_text(
+            "  [AFC_hybrid_stepper lane10]  \n[AFC_lane lane12]  # the last\n[AFC_hub lane99x]\n")
         sel = UnitSelection(installation_type=USB, unit_name="Turtle_2")
         text = usb_unit_file(printer_tree, sel, True)
         assert lanes_of(text) == [f"[AFC_lane lane{n}]" for n in (13, 14, 15, 16)]

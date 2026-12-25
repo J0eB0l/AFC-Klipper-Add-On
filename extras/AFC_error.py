@@ -376,8 +376,7 @@ class afcError:
             f"in toolchange: {self.afc.in_toolchange}"
         )
 
-    def _finish_interrupted_toolchange(self,
-                                       gcmd: AFCGcmd) -> bool:
+    def _finish_interrupted_toolchange(self, gcmd: AFCGcmd) -> bool:
         """
         Finish the tool change a failure interrupted, before the user's RESUME.
 
@@ -440,8 +439,7 @@ class afcError:
             self.afc.run_script("G28 X Y", gcmd)
             self.afc.toolhead.wait_moves()
 
-    def point_snapmaker_resume_at(self, lane: AFCLane,
-                                  gcmd: AFCGcmd) -> None:
+    def point_snapmaker_resume_at(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """
         Tell a Snapmaker U1's INNER_RESUME which head a load during a pause left to resume on.
 

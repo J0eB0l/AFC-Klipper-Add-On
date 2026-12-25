@@ -452,7 +452,6 @@ class AFCSpool:
             # Walking every index the screen's table covers, rather than only the T(n)
             # commands AFC already has a mapping for, so a T(n) the slicer used for the
             # first time this print still gets resolved and checked for collisions too.
-            used_cmds: list[tuple[str, int, Optional[AFCLane]]] = []
             for logical_index in range(len(extruder_map_table)):
                 map_cmd = f"T{logical_index}"
 
@@ -469,9 +468,7 @@ class AFCSpool:
                     cur_lane = self.afc.lanes.get(lane_name)
                     if cur_lane is None:
                         continue
-                used_cmds.append((map_cmd, logical_index, cur_lane))
 
-            for map_cmd, logical_index, cur_lane in used_cmds:
                 screen_extruder_index = extruder_map_table[logical_index]
                 resolved = self._resolve_new_lane_for_remap(
                     cur_lane, screen_extruder_index, map_cmd, unresolved)

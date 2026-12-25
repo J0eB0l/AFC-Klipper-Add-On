@@ -1815,17 +1815,6 @@ class TestPauseOnError:
         buf.pause_on_error("Something went wrong", pause=False, gcmd="callback")
         buf.afc.error.AFC_error.assert_not_called()
 
-    def test_a_fault_outside_a_print_reports_without_pausing(self):
-        buf = _make_buffer()
-        buf.enable = True
-        buf.min_event_systime = 0.0
-        buf.afc.error = MagicMock()
-        buf.afc.function.is_paused.return_value = False
-        buf.afc.function.in_print.return_value = False
-        buf.last_state = ADVANCING_STATE_NAME
-        buf.pause_on_error("Base message", pause=True, gcmd="callback")
-        assert buf.afc.error.AFC_error.call_args[0][1] is False
-
     def test_clog_message_appended_when_trailing(self):
         buf = _make_buffer()
         buf.enable = True
@@ -1999,7 +1988,6 @@ class TestExtruderPosUpdateEvent:
         buf.afc.error = MagicMock()
         buf.afc.function.is_paused.return_value = False
         buf.afc.function.is_printing.return_value = True
-        buf.afc.function.in_print.return_value = True
         buf.get_extruder_pos = MagicMock(return_value=55.0)  # > 50.0
         buf.update_filament_error_pos = MagicMock()
         buf.extruder_pos_update_event(100.0)
@@ -2017,7 +2005,6 @@ class TestExtruderPosUpdateEvent:
         buf.afc.error = MagicMock()
         buf.afc.function.is_paused.return_value = False
         buf.afc.function.is_printing.return_value = True
-        buf.afc.function.in_print.return_value = True
         buf.get_extruder_pos = MagicMock(return_value=55.0)  # > 50.0
         buf.update_filament_error_pos = MagicMock()
         lane.unit_obj.stepperless_drive = None
@@ -2038,7 +2025,6 @@ class TestExtruderPosUpdateEvent:
         buf.afc.error = MagicMock()
         buf.afc.function.is_paused.return_value = False
         buf.afc.function.is_printing.return_value = True
-        buf.afc.function.in_print.return_value = True
         buf.get_extruder_pos = MagicMock(return_value=55.0)  # > 50.0
         lane.unit_obj.stepperless_drive = None
         lane.extruder_obj = MagicMock(th_extruder_name="extruder")
@@ -2057,7 +2043,6 @@ class TestExtruderPosUpdateEvent:
         buf.afc.error = MagicMock()
         buf.afc.function.is_paused.return_value = False
         buf.afc.function.is_printing.return_value = True
-        buf.afc.function.in_print.return_value = True
         buf.get_extruder_pos = MagicMock(return_value=55.0)  # > 50.0
         buf.update_filament_error_pos = MagicMock()
         lane.unit_obj.stepperless_drive = True
@@ -4135,18 +4120,19 @@ class TestFPSEnableBuffer:
     ]
 
     class _BambuLane:
-        """A lane as the Bambu buffer reads it: a name and the buffer it names."""
+        """A lane as the Bambu buffer reads it: a name, its unit and nothing in the toolhead."""
 
-        def __init__(self, name: str, buffer_name: str) -> None:
+        def __init__(self, name: str, unit: Any) -> None:
             self.name = name
-            self.buffer_name = buffer_name
+            self.unit_obj = unit
+            self.tool_loaded = False
+            self.status = None
 
     class _BambuUnit:
-        """An AFC_BambuAMS unit as the buffer reads it: a name, lanes and an odometer."""
+        """An AFC_BambuAMS unit as the buffer reads it: a name and an odometer."""
 
-        def __init__(self, name: str, lane: TestFPSEnableBuffer._BambuLane) -> None:
+        def __init__(self, name: str) -> None:
             self.name = name
-            self.lanes = {lane.name: lane}
             self.odom_m: Optional[float] = None
 
         def _odom_now_mm(self) -> Optional[float]:
@@ -4158,7 +4144,7 @@ class TestFPSEnableBuffer:
     def _bambu_buffer(self) -> Tuple[AFCBambuBuffer, TestFPSEnableBuffer._BambuUnit,
                                       FpsRecordingReactor]:
         """
-        Build a real Bambu buffer, with one unit on its printer and AFC's PREP done.
+        Build a real Bambu buffer, with a lane of one unit on it and AFC's PREP done.
 
         :return: the buffer, its unit and its reactor
         """
@@ -4166,8 +4152,8 @@ class TestFPSEnableBuffer:
             {"type": "bambu", "adc_pin": "bambu_buffer:fps"}, name="Bambu_AMS_Buffer",
             buffer_cls=AFCBambuBuffer)
         buf.afc.prep_done = True
-        unit = self._BambuUnit("Bambu_AMS_1", self._BambuLane("lane12", "Bambu_AMS_Buffer"))
-        buf.printer.objects["AFC_BambuAMS Bambu_AMS_1"] = unit
+        unit = self._BambuUnit("Bambu_AMS_1")
+        buf.lanes["lane12"] = self._BambuLane("lane12", unit)
         return buf, unit, reactor
 
     @staticmethod
@@ -4176,8 +4162,7 @@ class TestFPSEnableBuffer:
         :param buf: the Bambu buffer
         :return: every piece of its odometer gate's state
         """
-        units = None if buf._odom_units is None else list(buf._odom_units)
-        return {"units": units, "prev": dict(buf._odom_prev),
+        return {"prev": dict(buf._odom_prev),
                 "first": buf._first_sample_t, "prep": buf._prep_seen_t,
                 "last_move": buf._last_move_t, "now": buf._now_t,
                 "tension": buf._tension_since, "compressed": buf._compressed_since,
@@ -4202,7 +4187,7 @@ class TestFPSEnableBuffer:
         # An FPS load latch left set, which enable_buffer must clear
         buf._latch_enabled = True
         buf._advance_latched = True
-        lane = self._BambuLane("lane15", "Bambu_AMS_Buffer")
+        lane = self._BambuLane("lane15", unit)
 
         buf.enable_buffer(lane)
 

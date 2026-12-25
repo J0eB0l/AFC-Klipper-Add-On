@@ -2995,16 +2995,11 @@ class AFCLane:
         response["loaded_to_hub"] = self.loaded_to_hub
         response["material"]=self.material
         response["sub_type"] = getattr(self, "sub_type", "")
+        response["density"]=self.filament_density
+        response["diameter"]=self.filament_diameter
+        response["empty_spool_weight"]=self.empty_spool_weight
         if save_to_file:
-            response["density"]=self.filament_density
-            response["diameter"]=self.filament_diameter
-            response["empty_spool_weight"]=self.empty_spool_weight
             response["need_purge"] = self.need_purge
-        else:
-            # Live status for the UIs, the same values the vars file saves above.
-            response["density"] = self.filament_density
-            response["diameter"] = self.filament_diameter
-            response["empty_spool_weight"] = self.empty_spool_weight
 
         response["remember_spool"]= bool(self.remember_spool)
         response["spool_id"]= int(self.spool_id) if self.spool_id else None

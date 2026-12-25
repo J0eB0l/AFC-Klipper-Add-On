@@ -844,12 +844,12 @@ class afcFunction:
         msg += f" absolute_extrude: {get_gcode_absolute_extrude(self.afc.gcode_move)}\n"
         self.logger.debug(msg, only_debug=True)
 
-    def check_absolute_mode( self, func_name:str="" ) -> None:
+    def check_absolute_mode( self, func_name:str="" ):
         """
         Function to verifies that coordinates and extruder is in absolute mode, sets back to absolute mode
         if relative mode is set
 
-        :param func_name: String for name of function that function is being called from,
+        :params func_name: String for name of function that function is being called from,
                            this is added to debug log to aid in debugging
         """
         # Verify that printer is in absolute mode, and set True if in relative mode to prevent out of bound moves

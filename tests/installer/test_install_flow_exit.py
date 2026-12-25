@@ -118,7 +118,9 @@ class TestUninstallAfc:
         (extras / "AFC.py.lite").write_text("original")
         (extras / "AFC.py").write_text("afc replacement")
         (ctx.printer_config_dir / "fluidd.cfg").write_text("")
-        uninstall_afc(ctx, RecordingConsole(), FakeCommandRunner(), printer_idle(False))
+        runner = FakeCommandRunner()
+        uninstall_afc(ctx, RecordingConsole(), runner, printer_idle(False))
+        assert runner.calls == []
         assert (extras / "AFC.py").read_text() == "afc replacement"
         assert (extras / "AFC.py.lite").read_text() == "original"
         assert ctx.printer_config_dir.joinpath("printer.cfg").read_text().count("include") == 0

@@ -87,7 +87,7 @@ def next_lane_number(config_dir: Path, skip: Path) -> int:
         if path == skip:
             continue
         for line in path.read_text(errors="replace").splitlines():
-            lane = _LANE_SECTION.fullmatch(line)
+            lane = _LANE_SECTION.fullmatch(line.split("#", 1)[0])
             if lane:
                 highest = max(highest, int(lane.group(1)))
     return highest + 1
