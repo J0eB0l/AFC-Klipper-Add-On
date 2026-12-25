@@ -71,7 +71,10 @@ def parse_target(spec: str) -> Tuple[str, int]:
         host, _, port = spec.partition(":")
     else:
         host = spec
-    if bad or not host or not port.isdigit() or not 0 < int(port) < 65536:
+    if (bad
+        or not host
+        or not port.isdigit()
+        or not 0 < int(port) < 65536):
         raise ValueError(f"{spec} is not <host>[:<port>]")
     return host, int(port)
 
@@ -91,7 +94,8 @@ def saved_key(path: str, unit: str) -> Optional[str]:
         log(f"cannot read {path}: {e}")
         return None
     key = keys.get(unit) if isinstance(keys, dict) else None
-    if not isinstance(key, str) or not key:
+    if (not isinstance(key, str)
+        or not key):
         log(f"{path} has no link key for {unit}")
         return None
     return key
@@ -170,7 +174,8 @@ def hub_auth(sock: socket.socket, key: Optional[str]) -> bool:
     :return bool: True when the unit may be talked to
     """
     greeting = read_line(sock, GREETING_WAIT)
-    if greeting is None or greeting.get("evt") != "auth":
+    if (greeting is None
+        or greeting.get("evt") != "auth"):
         return True
     if greeting.get("open"):
         if key:
@@ -282,10 +287,14 @@ def flash(sock: socket.socket, flashtool: str, firmware: str) -> int:
     read_lines(sock, BOOT_WAIT)
     master, path = open_tty()
     log(f"flashtool on {path}")
+    proc = None
     try:
-        rc = relay(sock, master, subprocess.Popen(
-            [sys.executable, flashtool, "-d", path, "-f", firmware]))
+        proc = subprocess.Popen([sys.executable, flashtool, "-d", path, "-f", firmware])
+        rc = relay(sock, master, proc)
     finally:
+        # It still runs when the hub was lost.
+        if proc is not None:
+            proc.kill()
         os.close(master)
     log(f"flashtool exit {rc}")
     if rc != 0:
@@ -342,8 +351,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not hub_auth(sock, key):
             return 1
         return flash(sock, args.flashtool, args.firmware)
-    except ConnectionError as e:
-        log(str(e))
+    except OSError as e:
+        # A send that times out is no ConnectionError.
+        log(f"the flash did not finish: {e}. Run it again.")
         return 1
     finally:
         sock.close()

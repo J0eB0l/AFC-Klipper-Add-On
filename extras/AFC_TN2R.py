@@ -9,13 +9,13 @@
 # The TN2R reads its compensator (PSF) and up to five more compensators (ES1-ES5) on its ADC and
 # streams the readings as JSON lines over USB, so it is not a Klipper MCU and unplugging it never
 # shuts Klipper down. This section registers a pin chip under its own name with one virtual ADC
-# pin per input, so an [AFC_buffer] reads it the same way it read the board as an MCU:
+# pin per input, so an [AFC_buffer] of `type: FPS_PSF` reads it the same way it read the board as
+# an MCU:
 #
 #   [AFC_TN2R TN2R]
 #   serial_port: auto
 #
 #   [AFC_buffer Turtle_2]
-#   type: FPS_PSF
 #   adc_pin: TN2R:PSF
 #
 # Put the [AFC_TN2R] section above any section that uses its pins, since those look the chip up
@@ -84,7 +84,6 @@ class AFCTN2R:
         self.pins: List[TN2RAdc] = []
         self.values: List[Optional[float]] = [None] * len(ADC_INPUTS)
         self.switches: Dict[str, int] = {}
-        self.last_reading: Optional[float] = None
         self.disconnects = 0
 
         led_name = config.get('led', None)
@@ -176,6 +175,14 @@ class AFCTN2R:
             return port
         return None
 
+    def in_bootloader(self) -> bool:
+        """
+        Whether the board waits in its bootloader. A TN2R that does is not looked for.
+
+        :return bool: Always False
+        """
+        return False
+
     def handle_link_up(self, info: Dict[str, Any]) -> bool:
         """
         The board answered: sets its stream rate, switches and LEDs.
@@ -223,7 +230,6 @@ class AFCTN2R:
             sw = msg.get("sw") or []
             for index, value in enumerate(sw[:len(SWITCHES)]):
                 self.switches[SWITCHES[index]] = int(value)
-            self.last_reading = eventtime
             for adc in self.pins:
                 value = self.values[adc.index]
                 if value is not None:

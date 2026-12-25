@@ -29,7 +29,7 @@ from afc_lib.boxturtle_usb.link import TurtleLink
 from afc_lib.boxturtle_usb.neck import TurtleNeck
 from afc_lib.boxturtle_usb.protocol import (LINE_MAX, PROTO, encode_line, led_hex, parse_turtle_led,
                                            split_fields)
-from extras.AFC_lane import (AFCLaneState, AFCMoveWarning, AssistActive, MoveDirection,
+from extras.AFC_lane import (AFCLane, AFCLaneState, AFCMoveWarning, AssistActive, MoveDirection,
                               SpeedMode)
 from extras.AFC_unit import afcUnit
 from tests.conftest import MockConfig, MockGCodeCommand, MockLogger, MockPrinter
@@ -141,6 +141,7 @@ class LinkUnit:
         self.saved_key: Optional[str] = None
         self.new_key: Optional[str] = "ab" * 16
         self.key_calls: List[bool] = []
+        self.bootloader = False
 
     def link_key(self, make):
         self.key_calls.append(make)
@@ -159,6 +160,9 @@ class LinkUnit:
     def pick_port(self, ports):
         self.picked = list(ports)
         return ports[0] if ports else None
+
+    def in_bootloader(self):
+        return self.bootloader
 
     def handle_link_down(self, reason, was_connected):
         self.link_down.append((reason, was_connected))
@@ -337,6 +341,7 @@ class FakeLink:
         self.port = "/dev/serial/by-id/usb-AFC_BoxTurtle_UID1-if00"
         self.info = {"fw": "fw1", "uid": "UID1", "reset": "power"}
         self.last_error = ""
+        self.bootloader = False
         self.sent: List[tuple] = []
         self.requests: List[tuple] = []
         self.replies: Dict[str, Any] = {}
@@ -599,6 +604,7 @@ class TestTurtleLinkInit:
         assert link.uid is None
         assert link.fd is None
         assert link.connected is False
+        assert link.bootloader is False
         assert reactor.timers[0]["cb"] == link._timer_cb
 
 
@@ -669,6 +675,23 @@ class TestTurtleLinkTimerCb:
         assert link._timer_cb(200.0) == 200.0 + TurtleLink.RETRY_TIME
         assert link.port == path
         assert link.fd is not None
+
+    def test_a_board_waiting_in_its_bootloader_is_noted(self, pty):
+        link, _, unit, _, _ = pty
+        link.port_cfg = "/dev/nope-turtle"
+        unit.bootloader = True
+        link._timer_cb(200.0)
+        assert link.bootloader is True
+        unit.bootloader = False
+        link._timer_cb(202.0)
+        assert link.bootloader is False
+
+    def test_a_board_that_opened_waits_in_no_bootloader(self, pty):
+        link, _, unit, _, _ = pty
+        unit.bootloader = link.bootloader = True
+        link._timer_cb(200.0)
+        assert link.fd is not None
+        assert link.bootloader is False
 
     def test_quiet_link_closes(self, pty):
         link, _, unit, reactor, path = pty
@@ -1967,7 +1990,7 @@ class TestAfcBoxTurtleUSBInit:
         assert unit.invert_dir is True
         assert unit.use_turtleneck is True
         assert (unit.multiplier_high, unit.multiplier_low) == (1.05, 0.95)
-        assert unit.assist_fault_mm == 0.0
+        assert unit.assist_fault_mm == 0.0 and unit.fault_mm == 0.0
         assert unit.espool_cycle_time == 0.1
         assert unit.switch_invert == {}
         assert unit.switch_debounce_ms is None
@@ -1976,6 +1999,7 @@ class TestAfcBoxTurtleUSBInit:
         assert unit.link.port_cfg == "auto"
         assert unit.sync == {} and unit.buffer_on == {} and unit.assist_mode == {}
         assert unit.e_last == {} and unit.e_sent == {}
+        assert unit.lane_current == {}
         handlers = unit.printer._event_handlers
         assert handlers["klippy:shutdown"] == [unit.link.stop]
         assert handlers["klippy:disconnect"] == [unit.link.stop]
@@ -2033,6 +2057,13 @@ class TestAfcBoxTurtleUSBInit:
     def test_sensitivity_sets_fault_distance(self):
         unit = make_unit({"filament_error_sensitivity": 8})
         assert unit.assist_fault_mm == 30.0
+        assert unit.fault_mm == 30.0
+
+    def test_microsteps_the_driver_does_not_have(self):
+        with pytest.raises(mod.error) as e:
+            make_unit({"microsteps": 20})
+        assert str(e.value) == ("Option 'microsteps' in section 'AFC_BoxTurtleUSB Turtle_1' must "
+                                "be 1, 2, 4, 8, 16, 32, 64, 128 or 256, not 20")
 
     def test_hotswap_needs_auto(self):
         with pytest.raises(mod.error, match="Turtle_1: hotswap needs serial_port: auto"):
@@ -2073,27 +2104,30 @@ class TestAfcBoxTurtleUSBLinkKey:
         unit.afc.VarFile = str(tmp_path / "AFC.var")
         return unit
 
+    def path(self, unit):
+        return hub_link.link_key_file(unit.afc.VarFile)
+
     def saved(self, unit):
-        with open(unit.link_key_file()) as f:
+        with open(self.path(unit)) as f:
             return json.load(f)
 
     def test_tcp_key_wins(self, unit):
         unit.tcp_key = HUB_KEY
         assert unit.link_key(make=True) == HUB_KEY
-        assert not os.path.exists(unit.link_key_file())
+        assert not os.path.exists(self.path(unit))
 
     def test_none_saved(self, unit):
         assert unit.link_key(make=False) is None
-        assert not os.path.exists(unit.link_key_file())
+        assert not os.path.exists(self.path(unit))
 
     def test_makes_and_saves(self, unit):
-        with open(unit.link_key_file(), "w") as f:
+        with open(self.path(unit), "w") as f:
             json.dump({"Turtle_2": "other"}, f)
         with patch.object(hub_link.secrets, "token_hex", return_value=HUB_KEY) as token:
             assert unit.link_key(make=True) == HUB_KEY
         token.assert_called_once_with(16)
         assert self.saved(unit) == {"Turtle_2": "other", "Turtle_1": HUB_KEY}
-        assert not os.path.exists(f"{unit.link_key_file()}.tmp")
+        assert not os.path.exists(f"{self.path(unit)}.tmp")
         assert unit.link_key(make=False) == HUB_KEY
 
     def test_made_key_is_one_the_hub_takes(self, unit):
@@ -2101,7 +2135,7 @@ class TestAfcBoxTurtleUSBLinkKey:
         assert check_link_key(key) and len(key) == 32
 
     def test_reads_the_saved_key(self, unit):
-        with open(unit.link_key_file(), "w") as f:
+        with open(self.path(unit), "w") as f:
             json.dump({"Turtle_1": HUB_KEY}, f)
         with patch.object(hub_link.secrets, "token_hex") as token:
             assert unit.link_key(make=True) == HUB_KEY
@@ -2110,7 +2144,7 @@ class TestAfcBoxTurtleUSBLinkKey:
     @pytest.mark.parametrize("text", ["not json", "[1, 2]", '{"Turtle_1": 5}',
                                       '{"Turtle_1": "has space"}'])
     def test_unusable_file_makes_a_new_key(self, unit, text):
-        with open(unit.link_key_file(), "w") as f:
+        with open(self.path(unit), "w") as f:
             f.write(text)
         with patch.object(hub_link.secrets, "token_hex", return_value=HUB_KEY):
             assert unit.link_key(make=True) == HUB_KEY
@@ -2118,7 +2152,7 @@ class TestAfcBoxTurtleUSBLinkKey:
 
     def test_cannot_save(self, unit, tmp_path):
         unit.afc.VarFile = str(tmp_path / "missing" / "AFC.var")
-        path = unit.link_key_file()
+        path = self.path(unit)
         unit.logger.messages.clear()
         assert unit.link_key(make=True) is None
         assert unit.logger.messages == [
@@ -2149,6 +2183,32 @@ class TestAfcBoxTurtleUSBReadLaneSettings:
             "rotation_distance": 4.65, "microsteps": 32, "invert_dir": True,
             "run_current": 0.8, "hold_current": None, "print_current": 0.5,
             "turtle_led": [(1, 2, 2)]}}
+
+    def test_microsteps_the_driver_does_not_have(self):
+        with pytest.raises(mod.error) as e:
+            make_unit(lane_sections=[("lane8", {"unit": "Turtle_1:1", "microsteps": 20})])
+        assert str(e.value) == ("Option 'microsteps' in section 'AFC_lane lane8' must be 1, 2, 4, "
+                                "8, 16, 32, 64, 128 or 256, not 20")
+
+
+class TestAfcBoxTurtleUSBReadMicrosteps:
+    def _read(self, values, default=16):
+        config = MockConfig(name="AFC_lane lane8", values=values)
+        return afcBoxTurtleUSB._read_microsteps(config, default)
+
+    def test_not_set(self):
+        assert self._read({}, default=32) == 32
+
+    @pytest.mark.parametrize("value", [1, 2, 4, 8, 16, 32, 64, 128, 256])
+    def test_every_value_of_the_driver(self, value):
+        assert self._read({"microsteps": value}) == value
+
+    @pytest.mark.parametrize("value", [3, 20, 255])
+    def test_any_other_value_is_refused(self, value):
+        with pytest.raises(mod.error) as e:
+            self._read({"microsteps": value})
+        assert str(e.value) == ("Option 'microsteps' in section 'AFC_lane lane8' must be 1, 2, 4, "
+                                f"8, 16, 32, 64, 128 or 256, not {value}")
 
 
 class TestAfcBoxTurtleUSBLaneLeds:
@@ -2279,6 +2339,13 @@ class TestAfcBoxTurtleUSBLaneCfg:
         lane = make_lane(unit)
         assert unit._lane_cfg(lane)["hold_current"] == 0.8
 
+    def test_the_current_in_force_goes_before_the_configured_one(self):
+        unit = make_unit(lane_sections=[("lane8", {"unit": "Turtle_1:1", "run_current": 0.6})])
+        lane = make_lane(unit)
+        unit.lane_current["lane8"] = 0.4
+        cfg = unit._lane_cfg(lane)
+        assert (cfg["run_current"], cfg["hold_current"]) == (0.4, 0.6)
+
 
 class TestAfcBoxTurtleUSBPulseSettings:
     def test_from_weight(self):
@@ -2336,19 +2403,6 @@ class TestAfcBoxTurtleUSBPulseSettings:
         assert unit.pulse_settings(lane) == (150.0, 0)
 
 
-class TestAfcBoxTurtleUSBLinkKeyFile:
-    def test_next_to_var_file(self, tmp_path):
-        unit = make_unit()
-        unit.afc.VarFile = str(tmp_path / "AFC.var")
-        assert unit.link_key_file() == str(tmp_path / "AFC.var.hub")
-
-    def test_expands_home(self):
-        unit = make_unit()
-        unit.afc.VarFile = "~/printer_data/config/AFC/AFC.var"
-        assert unit.link_key_file() == os.path.expanduser(
-            "~/printer_data/config/AFC/AFC.var.hub")
-
-
 # Link up and down
 
 class TestAfcBoxTurtleUSBHandleLinkUp:
@@ -2358,12 +2412,15 @@ class TestAfcBoxTurtleUSBHandleLinkUp:
         unit.link.replies["status"] = {"ok": True, "sw": {"prep1": 1, "load1": 0}}
         return unit, lane
 
+    def _switch_settings(self, unit):
+        return [fields for cmd, fields in unit.link.requests if cmd == "sw_cfg"]
+
     def test_sends_every_setting(self):
         unit, lane = self._unit(prep_invert=True, switch_debounce_ms=15, rgb2_chain_count=64)
         assert unit.handle_link_up({"fw": "fw1", "reset": "power"}) is True
         cmds = [c for c, _ in unit.link.requests]
         assert cmds == ["cfg", "cfg", "lane_cfg", "sw_cfg", "sw_cfg", "sw_cfg", "sw_cfg",
-                        "led_cfg", "led_cfg", "led_cfg", "led_cfg", "status"]
+                        "sw_cfg", "led_cfg", "led_cfg", "led_cfg", "led_cfg", "status"]
         # Through job_tries the first line is 251 bytes with a 7 digit id.
         assert unit.link.requests[0][1] == {
             "link_timeout_ms": 2000, "assist_high": 1.05, "assist_low": 0.95,
@@ -2372,27 +2429,34 @@ class TestAfcBoxTurtleUSBHandleLinkUp:
             "espool_cycle_us": 100000, "job_tries": 2}
         assert unit.link.requests[1][1] == {"job_backoff_mm": 20.0, "job_snag_backoff_mm": 30.0,
                                             "job_repush_mm": 10.0, "verify_mm": 20.0}
-        assert unit.link.requests[3][1] == {"sw": "prep1", "invert": True, "debounce_ms": 15}
+        assert self._switch_settings(unit) == [
+            {"sw": "prep1", "invert": True}, {"sw": "prep2", "invert": True},
+            {"sw": "prep3", "invert": True}, {"sw": "prep4", "invert": True}, {"debounce_ms": 15}]
         # Every header, an unused one with no LEDs so it goes dark.
         assert [f for c, f in unit.link.requests if c == "led_cfg"] == [
             {"strip": 1, "count": 4, "order": "GRBW"}, {"strip": 2, "count": 64, "order": "GRB"},
             {"strip": 3, "count": 0, "order": "GRB"}, {"strip": 4, "count": 0, "order": "GRB"}]
         assert unit.switches == {"prep1": 1, "load1": 0}
         assert lane.prep_state is True and lane._load_state is False
-        assert unit.ever_connected is True
         assert unit.logger.messages == [
             ("info", "Turtle_1: BoxTurtle firmware fw1 on "
                      "/dev/serial/by-id/usb-AFC_BoxTurtle_UID1-if00 (reset power)"),
             ("info", "Turtle_1: takes BoxTurtle UID1; this unit is kept for it until "
                      "AFC_TURTLE_FORGET UNIT=Turtle_1")]
 
-    def test_no_debounce_key(self):
-        unit, _ = self._unit(hub_invert=False)
+    @pytest.mark.parametrize("values, sent", [
+        ({"hub_invert": False}, [{"sw": "hub", "invert": False}]),
+        ({"switch_debounce_ms": 15}, [{"debounce_ms": 15}]),
+        ({}, []),
+    ])
+    def test_switch_settings_work_without_each_other(self, values, sent):
+        unit, _ = self._unit(**values)
         unit.handle_link_up({})
-        assert unit.link.requests[3][1] == {"sw": "hub", "invert": False}
+        assert self._switch_settings(unit) == sent
 
     def test_refused(self):
-        unit, _ = self._unit()
+        unit, lane = self._unit()
+        unit.sync["lane8"] = True
         unit.link.replies["cfg"] = {"ok": False, "err": "bad key"}
         assert unit.handle_link_up({"fw": "fw1", "reset": "power"}) is False
         assert unit.logger.messages == [
@@ -2400,26 +2464,43 @@ class TestAfcBoxTurtleUSBHandleLinkUp:
                      "/dev/serial/by-id/usb-AFC_BoxTurtle_UID1-if00 (reset power)"),
             ("error", "Turtle_1: board refused settings: cfg (bad key), cfg (bad key)")]
         assert "status" not in [c for c, _ in unit.link.requests]
-        assert unit.ever_connected is False
+        assert unit.link.sent == []
 
     def test_status_failed(self):
         unit, _ = self._unit()
+        unit.sync["lane8"] = True
         unit.link.replies["status"] = {"ok": False, "err": "timeout"}
         assert unit.handle_link_up({}) is False
-        assert unit.ever_connected is False
+        assert unit.link.sent == []
 
-    def test_reconnect_resumes(self):
-        unit, _ = self._unit()
-        unit.ever_connected = True
-        with patch.object(unit, "_resume_after_reconnect") as resume:
-            unit.handle_link_up({})
-        resume.assert_called_once_with()
+    def test_a_lane_synced_before_the_first_connect_gets_its_assist(self):
+        unit, lane = self._unit()
+        unit.link.connected = False
+        unit.set_sync(lane, True)
+        assert unit.e_timer["when"] == unit.reactor.NEVER
+        unit.link.sent.clear()
+        unit.link.connected = True
+        assert unit.handle_link_up({}) is True
+        assert unit.link.sent == [("assist", {"lane": 1, "on": True, "mode": "follow",
+                                              "espool_fwd": 0.6, "espool_rwd": 0.4,
+                                              "espool_kick": True})]
+        assert unit.e_timer["when"] == unit.reactor.NOW
 
-    def test_first_connect_does_not_resume(self):
-        unit, _ = self._unit()
-        with patch.object(unit, "_resume_after_reconnect") as resume:
-            unit.handle_link_up({})
-        resume.assert_not_called()
+    def test_a_reconnect_keeps_the_current_and_the_clog_check_in_force(self):
+        unit = make_unit({"filament_error_sensitivity": 5},
+                         lane_sections=[("lane8", {"unit": "Turtle_1:1", "print_current": 0.5})])
+        lane = make_lane(unit)
+
+        def connect_and_read():
+            unit.link.requests.clear()
+            assert unit.handle_link_up({}) is True
+            fields = {key: value for _, part in unit.link.requests for key, value in part.items()}
+            return fields["assist_fault_mm"], fields["run_current"]
+
+        assert connect_and_read() == (60.0, 0.8)
+        unit.set_current(lane, True)
+        unit.send_fault_mm(0.0)
+        assert connect_and_read() == (0.0, 0.5)
 
     def test_a_new_board_is_saved_and_the_claim_starts(self, tmp_path):
         unit, _ = hotswap_unit(tmp_path, lanes=("lane8",))
@@ -2694,6 +2775,39 @@ class TestAfcBoxTurtleUSBSwitchChanged:
             unit.switch_changed("prep1", 0, 5.0, gcmd="callback")
         removed.assert_called_once_with(lane, 5.0)
 
+    @staticmethod
+    def _glitch(unit):
+        """The prep switch opens and closes again, as the board reports it."""
+        for value in (0, 1):
+            unit.handle_event({"ev": "sw", "sw": "prep1", "v": value}, 5.0)
+            unit.reactor.callbacks.pop()(5.0)
+
+    def test_a_prep_glitch_in_a_print_starts_the_turtleneck_assist_again(self):
+        unit = make_unit()
+        lane = feeding_lane(unit)
+        unit.buffer_on["lane8"] = True
+        unit.set_sync(lane, True)
+        assist = unit.link.sent[-1]
+        assert (assist[0], assist[1]["on"], assist[1]["mode"]) == ("assist", True, "tn")
+        unit.link.sent.clear()
+        self._glitch(unit)
+        assert unit.link.sent == [assist]
+        unit.reactor.run_callbacks()
+        lane._start_runout.assert_not_called()
+
+    @pytest.mark.parametrize("buffer_on, synced, moving", [
+        (False, True, False), (True, False, False), (True, True, True)])
+    def test_a_prep_glitch_sends_nothing_when_no_assist_was_ended(self, buffer_on, synced, moving):
+        unit = make_unit()
+        lane = feeding_lane(unit)
+        unit.buffer_on["lane8"] = buffer_on
+        unit.set_sync(lane, synced)
+        if moving:
+            unit.moving.add("lane8")
+        unit.link.sent.clear()
+        self._glitch(unit)
+        assert unit.link.sent == []
+
     def test_unknown_lane(self):
         unit = make_unit()
         lane = make_lane(unit)
@@ -2795,26 +2909,17 @@ def feeding_lane(unit, **attrs):
 
 
 class TestAfcBoxTurtleUSBPrepRemoved:
-    def test_runout_to_next_lane(self):
-        unit = make_unit()
-        lane = feeding_lane(unit, runout_lane="lane9")
-        unit.switches["prep1"] = 0
-        unit.prep_removed(lane, 5.0)
-        assert lane.prep_state is False
-        assert unit.reactor.callback_times == [unit.reactor.now + unit.RUNOUT_CONFIRM]
-        lane._perform_infinite_runout.assert_not_called()
-        unit.reactor.run_callbacks()
-        lane._perform_infinite_runout.assert_called_once_with("callback")
-        lane.handle_prep_runout.assert_not_called()
-
-    def test_runout_pause(self):
+    def test_a_runout_starts_once_it_is_confirmed(self):
         unit = make_unit()
         lane = feeding_lane(unit)
         unit.switches["prep1"] = 0
         unit.prep_removed(lane, 5.0)
+        assert lane.prep_state is False
+        assert unit.reactor.callback_times == [unit.reactor.now + unit.RUNOUT_CONFIRM]
+        lane._start_runout.assert_not_called()
         unit.reactor.run_callbacks()
-        lane._perform_pause_runout.assert_called_once_with("callback")
-        lane._perform_infinite_runout.assert_not_called()
+        lane._start_runout.assert_called_once_with(gcmd="callback")
+        lane.handle_prep_runout.assert_not_called()
 
     def test_a_glitch_is_not_a_runout(self):
         unit = make_unit()
@@ -2823,8 +2928,7 @@ class TestAfcBoxTurtleUSBPrepRemoved:
         unit.prep_removed(lane, 5.0)
         unit.switches["prep1"] = 1
         unit.reactor.run_callbacks()
-        lane._perform_pause_runout.assert_not_called()
-        lane._perform_infinite_runout.assert_not_called()
+        lane._start_runout.assert_not_called()
 
     def test_no_runout_once_the_lane_stopped_feeding(self):
         unit = make_unit()
@@ -2833,7 +2937,7 @@ class TestAfcBoxTurtleUSBPrepRemoved:
         unit.prep_removed(lane, 5.0)
         unit.afc.current = "lane9"
         unit.reactor.run_callbacks()
-        lane._perform_pause_runout.assert_not_called()
+        lane._start_runout.assert_not_called()
 
     @pytest.mark.parametrize("change", [
         {"printer_state": "Printer is starting"},
@@ -2859,7 +2963,7 @@ class TestAfcBoxTurtleUSBPrepRemoved:
         unit.prep_removed(lane, 5.0)
         assert unit.reactor.callbacks == []
         lane.handle_prep_runout.assert_called_once_with(5.0, False)
-        lane._perform_pause_runout.assert_not_called()
+        lane._start_runout.assert_not_called()
 
 
 class TestAfcBoxTurtleUSBRunoutApplies:
@@ -2897,8 +3001,7 @@ class TestAfcBoxTurtleUSBConfirmRunout:
         lane = feeding_lane(unit)
         unit.switches["prep1"] = 1
         unit._confirm_runout(lane, gcmd=GCMD)
-        lane._perform_pause_runout.assert_not_called()
-        lane._perform_infinite_runout.assert_not_called()
+        lane._start_runout.assert_not_called()
         assert unit.logger.messages == [
             ("info", "lane8: prep switch was open for under 0.3 s, not a runout")]
 
@@ -2908,25 +3011,29 @@ class TestAfcBoxTurtleUSBConfirmRunout:
         unit.switches["prep1"] = 0
         unit.afc.current = "lane9"
         unit._confirm_runout(lane, gcmd=GCMD)
-        lane._perform_pause_runout.assert_not_called()
-        lane._perform_infinite_runout.assert_not_called()
+        lane._start_runout.assert_not_called()
         assert unit.logger.messages == []
 
-    def test_runs_out_to_the_next_lane(self):
-        unit = make_unit()
-        lane = feeding_lane(unit, runout_lane="lane9")
-        unit._confirm_runout(lane, gcmd=GCMD)
-        lane._perform_infinite_runout.assert_called_once_with(GCMD)
-        lane._perform_pause_runout.assert_not_called()
-        assert unit.logger.messages == []
-
-    def test_pauses_with_no_next_lane(self):
-        unit = make_unit()
-        lane = feeding_lane(unit)
+    def _run_out(self, finish_tail):
+        """A confirmed runout of a lane with a toolhead sensor, through AFC's own start."""
+        unit = make_unit({"finish_tail_on_runout": finish_tail})
+        lane = feeding_lane(unit, unit_obj=unit, tail_pending=False)
+        lane._tail_length.return_value = 0.0
+        lane.tail_sensor_usable.return_value = True
+        lane._start_runout.side_effect = lambda gcmd: AFCLane._start_runout(lane, gcmd)
         unit.switches["prep1"] = 0
         unit._confirm_runout(lane, gcmd=GCMD)
-        lane._perform_pause_runout.assert_called_once_with(GCMD)
-        lane._perform_infinite_runout.assert_not_called()
+        return lane
+
+    def test_a_confirmed_runout_is_handled(self):
+        lane = self._run_out(finish_tail=False)
+        lane._perform_runout.assert_called_once_with(gcmd=GCMD)
+        assert lane.tail_pending is False
+
+    def test_the_tail_is_used_up_first(self):
+        lane = self._run_out(finish_tail=True)
+        lane._perform_runout.assert_not_called()
+        assert lane.tail_pending is True
 
 
 class TestAfcBoxTurtleUSBFault:
@@ -3230,8 +3337,19 @@ class TestAfcBoxTurtleUSBStartMove:
         unit.link.replies["move"] = {"ok": False, "err": "bad lane"}
         assert unit._start_move(lane, {"lane": 1}, gcmd=GCMD) is None
         assert len(unit.link.requests) == 1
+        assert unit.link.sent == []
         unit.afc.error.AFC_error.assert_called_once_with(
             "lane8: BoxTurtle refused a move (bad lane)", pause=False, gcmd=GCMD)
+
+    def test_no_answer_stops_the_lane(self):
+        unit = make_unit()
+        lane = make_lane(unit)
+        unit.link.replies["move"] = {"ok": False, "err": "timeout"}
+        assert unit._start_move(lane, {"lane": 1}, gcmd=GCMD) is None
+        assert unit.link.requests == [("move", {"lane": 1})]
+        assert unit.link.sent == [("stop", {"lane": 1})]
+        unit.afc.error.AFC_error.assert_called_once_with(
+            "lane8: BoxTurtle refused a move (timeout)", pause=False, gcmd=GCMD)
 
     def test_always_busy(self):
         unit = make_unit()
@@ -3241,6 +3359,18 @@ class TestAfcBoxTurtleUSBStartMove:
         assert len(unit.link.requests) == 20
         unit.afc.error.AFC_error.assert_called_once_with(
             "lane8: BoxTurtle refused a move (lane busy)", pause=False, gcmd=GCMD)
+
+
+class TestAfcBoxTurtleUSBStopUnanswered:
+    @pytest.mark.parametrize("reply, sent", [
+        ({"ok": False, "err": "timeout"}, [("stop", {"lane": 2})]),
+        ({"ok": False, "err": "lane busy"}, []),
+        ({"ok": True}, [])])
+    def test_only_a_missing_answer_stops_the_lane(self, reply, sent):
+        unit = make_unit()
+        lane = make_lane(unit, "lane9", 2)
+        unit._stop_unanswered(lane, reply)
+        assert unit.link.sent == sent
 
 
 class TestAfcBoxTurtleUSBRunMove:
@@ -4242,9 +4372,11 @@ class TestAfcBoxTurtleUSBSendPulses:
 
 class TestAfcBoxTurtleUSBSendFaultMm:
     def test_sends(self):
-        unit = make_unit()
+        unit = make_unit({"filament_error_sensitivity": 8})
         unit.send_fault_mm(0.0)
         assert unit.link.sent == [("cfg", {"assist_fault_mm": 0.0})]
+        assert unit.fault_mm == 0.0
+        assert unit.assist_fault_mm == 30.0
 
 
 class TestAfcBoxTurtleUSBSetCurrent:
@@ -4253,12 +4385,14 @@ class TestAfcBoxTurtleUSBSetCurrent:
         lane = make_lane(unit)
         unit.set_current(lane, True)
         assert unit.link.sent == [("lane_cfg", {"lane": 1, "run_current": 0.5})]
+        assert unit.lane_current == {"lane8": 0.5}
 
     def test_no_print_current(self):
         unit = make_unit()
         lane = make_lane(unit)
         unit.set_current(lane, True)
         assert unit.link.sent == []
+        assert unit.lane_current == {}
 
     def test_run_current(self):
         unit = make_unit(lane_sections=[("lane8", {"unit": "Turtle_1:1", "run_current": 0.7,
@@ -4266,6 +4400,7 @@ class TestAfcBoxTurtleUSBSetCurrent:
         lane = make_lane(unit)
         unit.set_current(lane, False)
         assert unit.link.sent == [("lane_cfg", {"lane": 1, "run_current": 0.7})]
+        assert unit.lane_current == {"lane8": 0.7}
 
     def test_unit_run_current(self):
         unit = make_unit()
@@ -4404,24 +4539,35 @@ class TestAfcBoxTurtleUSBEStreamCb:
 class TestAfcBoxTurtleUSBWaitForBoard:
     def test_connected(self):
         unit = make_unit()
-        assert unit._wait_for_board() is True
+        lane = make_lane(unit)
+        assert unit._wait_for_board(lane) is True
         assert unit.reactor.now == 100.0
 
     def test_gives_up(self):
         unit = make_unit()
+        lane = make_lane(unit)
         unit.link.connected = False
-        assert unit._wait_for_board() is False
+        assert unit._wait_for_board(lane) is False
         assert unit.reactor.now >= 100.0 + unit.CONNECT_WAIT
+
+    def test_only_the_first_lane_waits(self):
+        unit = make_unit()
+        make_lane(unit)
+        second = make_lane(unit, "lane9", 2)
+        unit.link.connected = False
+        assert unit._wait_for_board(second) is False
+        assert unit.reactor.now == 100.0
 
     def test_board_comes_up_while_waiting(self):
         unit = make_unit()
+        lane = make_lane(unit)
         unit.link.connected = False
 
         def pump():
             if unit.reactor.now >= 100.5:
                 unit.link.connected = True
         unit.reactor.pumps.append(pump)
-        assert unit._wait_for_board() is True
+        assert unit._wait_for_board(lane) is True
         assert 100.5 <= unit.reactor.now < 100.0 + unit.CONNECT_WAIT
 
 
@@ -4430,16 +4576,30 @@ class TestAfcBoxTurtleUSBSystemTest:
         unit = make_unit()
         lane = make_lane(unit)
         unit.link.last_error = "cannot open"
-        with patch.object(unit, "_wait_for_board", return_value=False), \
+        with patch.object(unit, "_wait_for_board", return_value=False) as wait, \
                 patch.object(unit, "lane_fault") as fault, \
                 patch.object(afcBoxTurtle, "system_Test") as base:
             assert unit.system_Test(lane, 0, True, True, gcmd=GCMD) is False
+        wait.assert_called_once_with(lane)
         assert unit.logger.messages == [
             ("info", "lane8 <span class=error--text>Turtle_1: BoxTurtle not found on USB "
                      "(cannot open)</span>")]
         fault.assert_called_once_with(lane, gcmd=GCMD)
+        lane.send_lane_data.assert_called_once_with()
         lane.set_afc_prep_done.assert_called_once_with()
         base.assert_not_called()
+
+    @pytest.mark.parametrize("assign, commands", [(True, {"T4": "lane8"}), (False, {})])
+    def test_a_lane_has_its_t_command_with_the_board_away(self, assign, commands):
+        unit = make_unit()
+        lane = make_lane(unit)
+        lane.map = ["T4"]
+        unit.link.connected = False
+        unit.afc.tool_cmds = {}
+        unit.afc.function.TcmdAssign.side_effect = tcmd_assign(unit.afc)
+        with patch.object(unit, "lane_fault"):
+            assert unit.system_Test(lane, 0, assign, True, gcmd=GCMD) is False
+        assert unit.afc.tool_cmds == commands
 
     def test_no_board_no_error(self):
         unit = make_unit()
@@ -4570,6 +4730,33 @@ class TestAfcBoxTurtleUSBFwJob:
         lane = make_lane(unit)
         unit.link.replies["job"] = {"ok": False, "err": "lane busy"}
         assert unit.fw_job(lane, "feed", mm=100.0) == {"ok": False, "code": "lane busy"}
+        assert unit.link.sent == []
+
+    def test_no_answer_stops_the_lane(self):
+        unit = make_unit()
+        lane = make_lane(unit)
+        unit.link.replies["job"] = {"ok": False, "err": "timeout"}
+        assert unit.fw_job(lane, "feed", mm=100.0) == {"ok": False, "code": "timeout"}
+        assert unit.link.requests == [("job", {"job": "feed", "lane": 1, "seq": 1, "mm": 100.0})]
+        assert unit.link.sent == [("stop", {"lane": 1})]
+        assert unit.moving == set()
+
+    @pytest.mark.parametrize("reply, requests", [
+        ({"ok": True}, ["assist", "job", "status"]),
+        ({"ok": False, "err": "lane busy"}, ["assist", "job"])])
+    def test_the_assist_of_a_synced_lane_is_off_until_the_job_ends(self, reply, requests):
+        unit = make_unit()
+        lane = make_lane(unit)
+        unit.sync["lane8"] = True
+        unit.link.replies["job"] = reply
+        unit.link.events = [{"ev": "job_done", "lane": 1, "ok": True}]
+        seen = []
+        with patch.object(unit, "_send_assist",
+                          side_effect=lambda ln: seen.append((ln, len(unit.link.requests)))):
+            unit.fw_job(lane, "feed", mm=100.0)
+        assert [cmd for cmd, _ in unit.link.requests] == requests
+        assert unit.link.requests[0] == ("assist", {"lane": 1, "on": False})
+        assert seen == [(lane, len(requests))]
 
     def test_done(self):
         unit = make_unit()
@@ -4587,6 +4774,7 @@ class TestAfcBoxTurtleUSBFwJob:
         assert predicate({"ev": "move_done", "lane": 1, "seq": 1}) is False
         assert unit.printer.lookup_object("toolhead").calls == 1
         assert unit.moving == set()
+        assert unit.link.sent == []
 
     def test_switches_current_when_it_returns(self):
         # The job ended on the load switch before AFC ran its change.
@@ -4764,15 +4952,17 @@ class TestAfcBoxTurtleUSBGetStatus:
         with patch.object(afcBoxTurtle, "get_status", return_value={}):
             assert unit.get_status()["turtle"]["turtleneck"] is None
 
-    def test_bootloader_while_away(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("waiting", [True, False])
+    def test_bootloader_while_away(self, waiting):
         unit = make_unit()
         unit.link.connected = False
+        unit.link.bootloader = waiting
         unit.board = "UID1"
-        monkeypatch.setattr(mod, "KATAPULT_GLOB", str(tmp_path / "usb-katapult_x_{serial}-if00"))
-        with patch.object(afcBoxTurtle, "get_status", return_value={}):
-            assert unit.get_status()["turtle"]["bootloader"] is False
-            (tmp_path / "usb-katapult_x_UID1-if00").write_text("")
-            assert unit.get_status()["turtle"]["bootloader"] is True
+        with patch.object(afcBoxTurtle, "get_status", return_value={}), \
+                patch.object(mod.glob, "glob", return_value=[]) as look:
+            assert unit.get_status()["turtle"]["bootloader"] is waiting
+        # Klipper asks four times a second.
+        look.assert_not_called()
 
     def test_no_bootloader_key_while_connected(self):
         unit = make_unit()
@@ -4841,6 +5031,18 @@ class TestAfcBoxTurtleUSBCmdAfcTurtleSend:
         assert str(err.value).startswith("ARGS is not JSON: ")
         assert unit.link.requests == []
 
+    @pytest.mark.parametrize("args", ["[]", "5", "null", '{"cmd": "info"}', '{"timeout": 1}',
+                                      '{"lane": 1, "id": 2}', '{"self": 1}'])
+    def test_args_no_request_can_carry(self, args):
+        unit = make_unit()
+        gcmd = MockGCodeCommand({"CMD": "tmc_read", "ARGS": args})
+        gcmd.error = ValueError
+        with pytest.raises(ValueError) as err:
+            unit.cmd_AFC_TURTLE_SEND(gcmd)
+        assert str(err.value) == ("ARGS must be a JSON object with no field named cmd, id, "
+                                  "timeout or self")
+        assert unit.link.requests == []
+
 
 class TestAfcBoxTurtleUSBCmdAfcTurtleBootloader:
     def test_refused_while_printing(self):
@@ -4880,8 +5082,7 @@ def firmware(tmp_path, name="boxturtle.bin", version="0.2.0", proto=PROTO, vecto
 
 class TestReadFirmware:
     def test_good(self, tmp_path):
-        image, version = proto_mod.read_firmware(firmware(tmp_path))
-        assert version == "0.2.0" and len(image) == 108
+        assert proto_mod.read_firmware(firmware(tmp_path)) == "0.2.0"
 
     def test_no_manifest(self, tmp_path):
         path = firmware(tmp_path)
@@ -5518,6 +5719,18 @@ class TestAfcBoxTurtleUSBKatapultPort:
         assert unit._katapult_port() is None
 
 
+class TestAfcBoxTurtleUSBInBootloader:
+    def test_its_own_board_waits_there(self, tmp_path, monkeypatch):
+        unit = make_unit()
+        unit.link.connected = False
+        unit.board = "UID1"
+        monkeypatch.setattr(mod, "KATAPULT_GLOB", str(tmp_path / "kat_{serial}"))
+        (tmp_path / "kat_UID2").write_text("")
+        assert unit.in_bootloader() is False
+        (tmp_path / "kat_UID1").write_text("")
+        assert unit.in_bootloader() is True
+
+
 class TestLoadConfigPrefix:
     def test_builds_unit(self):
         printer = MockPrinter()
@@ -5892,74 +6105,6 @@ def waiting_stand_in(unit, tools):
     return stand_in
 
 
-def standalone_ext(name="extruder5", no_lanes=True, tc_lane=None, lanes=None):
-    """An extruder as _clear_standalone reads it."""
-    return SimpleNamespace(name=name, no_lanes=no_lanes, tc_lane=tc_lane, lanes=lanes or {})
-
-
-class TestAfcBoxTurtleUSBClearStandalone:
-    def test_leaves_standalone_and_drops_the_stand_ins_tools(self):
-        unit = make_unit()
-        stand_in = SimpleNamespace(name="extruder5", map=["T9", "T8"])
-        ext = standalone_ext(tc_lane=stand_in)
-        unit.lanes = {"lane8": SimpleNamespace(extruder_obj=ext),
-                      "lane9": SimpleNamespace(extruder_obj=ext)}
-        unit.afc.tool_cmds = {"T9": "extruder5", "T8": "lane1"}
-        with patch.object(unit.afc.gcode, "register_command") as register:
-            unit._clear_standalone()
-        assert ext.no_lanes is False
-        assert unit.afc.tool_cmds == {"T8": "lane1"}
-        register.assert_called_once_with("T9", None)
-        assert unit.logger.messages == [
-            ("debug", "Turtle_1: extruder5 left standalone mode (claimed lanes attached)")]
-
-    def test_no_stand_in(self):
-        unit = make_unit()
-        ext = standalone_ext()
-        unit.lanes = {"lane8": SimpleNamespace(extruder_obj=ext)}
-        unit.afc.tool_cmds = {"T9": "extruder5"}
-        with patch.object(unit.afc.gcode, "register_command") as register:
-            unit._clear_standalone()
-        assert ext.no_lanes is False
-        assert unit.afc.tool_cmds == {"T9": "extruder5"}
-        register.assert_not_called()
-        assert unit.logger.messages == [
-            ("debug", "Turtle_1: extruder5 left standalone mode (claimed lanes attached)")]
-
-    def test_stand_in_with_no_map(self):
-        unit = make_unit()
-        ext = standalone_ext(tc_lane=SimpleNamespace(name="extruder5", map=None))
-        unit.lanes = {"lane8": SimpleNamespace(extruder_obj=ext)}
-        unit._clear_standalone()
-        assert ext.no_lanes is False
-        assert len(unit.logger.messages) == 1
-
-    def test_an_extruder_not_standalone_is_left_alone(self):
-        unit = make_unit()
-        ext = standalone_ext(no_lanes=False)
-        unit.lanes = {"lane8": SimpleNamespace(extruder_obj=ext)}
-        unit._clear_standalone()
-        assert ext.no_lanes is False
-        assert unit.logger.messages == []
-
-    def test_an_extruder_still_holding_its_stand_in_stays_standalone(self):
-        unit = make_unit()
-        stand_in = SimpleNamespace(name="extruder5", map=["T9"])
-        ext = standalone_ext(tc_lane=stand_in, lanes={"extruder5": stand_in})
-        unit.lanes = {"lane8": SimpleNamespace(extruder_obj=ext)}
-        unit.afc.tool_cmds = {"T9": "extruder5"}
-        unit._clear_standalone()
-        assert ext.no_lanes is True
-        assert unit.afc.tool_cmds == {"T9": "extruder5"}
-        assert unit.logger.messages == []
-
-    def test_lanes_with_no_extruder(self):
-        unit = make_unit()
-        unit.lanes = {"lane8": SimpleNamespace(extruder_obj=None), "lane9": SimpleNamespace()}
-        unit._clear_standalone()
-        assert unit.logger.messages == []
-
-
 def claimed_slot(tmp_path):
     unit, lanes = hotswap_unit(tmp_path, lanes=("lane8", "lane9"), board="AB12",
                                records={"lane8": {"map": "T6"}})
@@ -6219,7 +6364,8 @@ class TestRestoreLane:
     def _lane(self):
         return SimpleNamespace(spool_id=None, filament_id="", material="", color="",
                                weight=0.0, bed_temp=None, extruder_temp=None, need_purge=False,
-                               runout_lane="lane9", loaded_to_hub=False, td1_data={})
+                               runout_lane="lane9", loaded_to_hub=False, td1_data={},
+                               multi_color=[], color_mode="")
 
     def test_no_record_changes_nothing(self):
         lane = self._lane()
@@ -6250,6 +6396,16 @@ class TestRestoreLane:
         afc.spool.set_spoolID.assert_not_called()
         assert (lane.spool_id, lane.material, lane.filament_density) == (7, "ABS", 1.04)
         assert lane.need_purge is True
+
+    @pytest.mark.parametrize("rec, colors, mode", [
+        ({"multi_color_hexes": ["FF0000", "00FF00"], "color_mode": "gradient"},
+         ["FF0000", "00FF00"], "gradient"),
+        ({"multi_color_hexes": None, "color_mode": None}, [], ""),
+        ({"color": "#FF0000"}, [], "")])
+    def test_the_colors_of_a_multi_color_spool(self, rec, colors, mode):
+        lane = self._lane()
+        lanes_mod.restore_lane(lane, rec, MagicMock(spoolman=None), gcmd=GCMD)
+        assert (lane.multi_color, lane.color_mode) == (colors, mode)
 
     @pytest.mark.parametrize("value, want", [
         ("", None), ("NONE", None), (215.0, 215.0), ("215", 215.0), (0, 0), ("hot", 0),
@@ -6404,16 +6560,16 @@ class TestAfcBoxTurtleUSBTurtles:
 
 
 class TestAfcBoxTurtleUSBTellSpare:
-    def test_with_no_unplugged_slot_it_says_to_add_one(self, tmp_path):
+    def test_each_spare_board_is_told_once(self, tmp_path):
         unit, _ = hotswap_unit(tmp_path, board="A1")
-        unit.link.connected = True
         ports = [port_of("A1"), "/dev/ttyACM0", port_of("C3"), port_of("C3")]
         unit._tell_spare(unit._turtles(), ports)
         unit._tell_spare(unit._turtles(), ports)
         assert unit.spare_told == {"C3"}
         assert unit.logger.messages == [
             ("warning", "BoxTurtle C3 is plugged in, but every BoxTurtle unit is kept for its own "
-                        "board; add an [AFC_BoxTurtleUSB] unit for it")]
+                        "board; AFC_TURTLE_FORGET UNIT=<unit> frees an unplugged one (Turtle_1) "
+                        "for it")]
 
     def test_an_unplugged_unit_is_named_for_a_spare_board(self, tmp_path):
         unit = plain_unit(tmp_path, board="A1")
@@ -6428,6 +6584,8 @@ class TestAfcBoxTurtleUSBTellSpare:
     def test_only_unplugged_units_kept_for_a_board_are_named(self, tmp_path):
         unit, _ = hotswap_unit(tmp_path, board="A1")
         hotswap_unit(tmp_path, name="Turtle_2", printer=unit.printer)
+        plugged, _ = hotswap_unit(tmp_path, name="Turtle_3", printer=unit.printer, board="B2")
+        plugged.link.connected = True
         unit.logger.messages.clear()
         unit._tell_spare(unit._turtles(), [port_of("C3")])
         assert unit.logger.messages == [

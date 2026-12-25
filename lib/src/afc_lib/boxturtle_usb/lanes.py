@@ -48,6 +48,8 @@ def restore_lane(lane: AFCLane, rec: Dict[str, Any], afc: Any, *, gcmd: AFCGcmd)
         for key, attr in RESTORE_FIELDS:
             if key in rec:
                 setattr(lane, attr, rec[key])
+        lane.multi_color = rec.get('multi_color_hexes') or []
+        lane.color_mode = rec.get('color_mode') or ""
         lane.need_purge = rec.get('need_purge', False)
         for attr in ("bed_temp", "extruder_temp", "weight"):
             value = getattr(lane, attr, None)

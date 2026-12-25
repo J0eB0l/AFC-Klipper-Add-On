@@ -23,7 +23,6 @@ PORT_SUFFIX = "-if00"
 # The AFC-Lite's LED headers, RGB1 to RGB4, and the color orders the board drives.
 LED_HEADERS = 4
 LED_ORDERS = ("GRB", "GRBW", "RGB", "RGBW")
-NUM_LANES = 4
 # Longest line the board reads, newline included.
 LINE_MAX = 255
 # Room for any request id when sizing a line before it gets its id.
@@ -132,7 +131,8 @@ def port_serial(port: Optional[str]) -> Optional[str]:
     :return str: The board's chip serial from its USB name, or None for any other path
     """
     name = os.path.basename(port or "")
-    if not (name.startswith(PORT_PREFIX) and name.endswith(PORT_SUFFIX)):
+    if not (name.startswith(PORT_PREFIX)
+            and name.endswith(PORT_SUFFIX)):
         return None
     return name[len(PORT_PREFIX):-len(PORT_SUFFIX)] or None
 
@@ -148,13 +148,13 @@ def find_flash_tool() -> Optional[str]:
     return None
 
 
-def read_firmware(path: str) -> tuple:
+def read_firmware(path: str) -> str:
     """
     Reads a firmware image and its manifest and checks they belong together, speak this AFC's
     protocol and start above the bootloader.
 
     :param path: The image; its manifest is path + ".json"
-    :return tuple: (image bytes, version)
+    :return str: The image's version
     :raises ValueError: Why the image can't be flashed (OSError when a file can't be read)
     """
     with open(path, "rb") as f:
@@ -182,7 +182,7 @@ def read_firmware(path: str) -> tuple:
         or not version):
         error_string = f"{os.path.basename(path)}.json names no version"
         raise ValueError(error_string)
-    return image, version
+    return version
 
 
 def board_file(var_file: str) -> str:

@@ -40,7 +40,8 @@ def port_serial(port: Optional[str]) -> Optional[str]:
     :return str: The board's chip serial from its USB name, or None for any other path
     """
     name = os.path.basename(port or "")
-    if not (name.startswith(PORT_PREFIX) and name.endswith(PORT_SUFFIX)):
+    if not (name.startswith(PORT_PREFIX)
+            and name.endswith(PORT_SUFFIX)):
         return None
     return name[len(PORT_PREFIX):-len(PORT_SUFFIX)] or None
 
@@ -65,6 +66,7 @@ class TN2RLink(TurtleLink):
     The board's USB link: TurtleLink's port handling, reconnect and pings, finding TN2R boards and
     checking their protocol.
     """
+    PROTO = PROTO
 
     def find_port(self) -> Optional[str]:
         """
@@ -78,29 +80,6 @@ class TN2RLink(TurtleLink):
         if self.uid:
             ports = [p for p in ports if self.uid in p]
         return self.unit.pick_port(ports)
-
-    def _handshake(self, eventtime: float) -> None:
-        """
-        Ends any half line in the board's buffer, asks for info and checks the protocol, then lets
-        the board object push its settings.
-
-        :param eventtime: Reactor time
-        """
-        self._write(b"\n")
-        reply = self.request("info", timeout=2.0)
-        if not reply.get("ok"):
-            self.close(f"no answer to info ({reply.get('err')})")
-            return
-        if reply.get("proto") != PROTO:
-            msg = (f"{self.unit.name}: board at {self.port} speaks "
-                   f"{reply.get('proto')}, not {PROTO}; flash the matching firmware")
-            self.close(msg)
-            return
-        self.info = reply
-        self.connected = True
-        self.last_error = ""
-        if not self.unit.handle_link_up(reply):
-            self.close("settings were refused")
 
 
 class TN2RAdc:

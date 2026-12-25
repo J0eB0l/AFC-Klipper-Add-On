@@ -492,7 +492,6 @@ class TestAFCTN2RInit:
         assert board.pins == []
         assert board.values == [None] * 6
         assert board.switches == {}
-        assert board.last_reading is None
         assert board.disconnects == 0
         assert board.led is None
         assert isinstance(board.link, TN2RLink)
@@ -655,6 +654,14 @@ class TestAFCTN2RPickPort:
         assert second.pick_port([self.A]) is None
 
 
+class TestAFCTN2RInBootloader:
+    def test_a_board_that_is_away_is_not_said_to_wait_there(self, tmp_path):
+        board = make_board({"serial_port": str(tmp_path / "tty")})
+        assert board.in_bootloader() is False
+        assert board.link._timer_cb(200.0) == 200.0 + TN2RLink.RETRY_TIME
+        assert board.link.bootloader is False
+
+
 class TestAFCTN2RHandleLinkUp:
     def test_handshake_sets_stream_switches_and_led(self, linked):
         board, fake, reactor = linked
@@ -782,7 +789,6 @@ class TestAFCTN2RHandleEvent:
         assert cb_psf.samples[-1][0][1] == pytest.approx(1.0)
         assert cb_es2.samples[-1][0][1] == pytest.approx(2048 / ADC_MAX)
         assert board.switches == {"trailing": 1, "advance": 0}
-        assert board.last_reading is not None
 
     def test_out_of_range_reading_is_clamped(self, linked):
         board, fake, reactor = linked
@@ -809,7 +815,6 @@ class TestAFCTN2RHandleEvent:
         board.handle_event({"ev": "adc", "v": [4095] * 7, "sw": [1, 1, 1]}, 7.0)
         assert board.values == [1.0] * 6
         assert board.switches == {"trailing": 1, "advance": 1}
-        assert board.last_reading == 7.0
 
     def test_no_readings_or_switches(self):
         board = make_board()
@@ -819,7 +824,6 @@ class TestAFCTN2RHandleEvent:
         board.handle_event({"ev": "adc"}, 7.0)
         assert board.values == [None] * 6
         assert board.switches == {}
-        assert board.last_reading == 7.0
         assert cb.samples == []
 
     def test_pin_without_a_reading_gets_nothing(self):
@@ -837,14 +841,12 @@ class TestAFCTN2RHandleEvent:
         board.switches["trailing"] = 1
         board.handle_event({"ev": "sw", "sw": "trailing"}, 7.0)
         assert board.switches == {"trailing": 0}
-        assert board.last_reading is None
 
     def test_other_events_are_ignored(self):
         board = make_board()
         board.handle_event({"ev": "log", "v": [4095], "sw": "trailing"}, 7.0)
         assert board.values == [None] * 6
         assert board.switches == {}
-        assert board.last_reading is None
 
 
 class TestAFCTN2RCmdAfcTurtleneckStatus:

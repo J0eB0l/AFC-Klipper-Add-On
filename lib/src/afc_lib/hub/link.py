@@ -76,7 +76,8 @@ def parse_tcp(spec: str) -> Tuple[str, int]:
     if rest.startswith("["):
         host, _, tail = rest[1:].partition("]")
         sep, port = tail[:1], tail[1:]
-        bad = tail and sep != ":"
+        bad = (tail
+               and sep != ":")
     elif rest.count(":") == 1:
         host, sep, port = rest.partition(":")
         bad = False
@@ -106,7 +107,8 @@ def check_link_key(key: str) -> bool:
     :return bool: True if the hub takes it
     """
     return (0 < len(key) <= LINK_KEY_MAX
-            and all("!" <= c <= "~" and c not in "\\\"" for c in key))
+            and all(("!" <= c <= "~"
+                     and c not in "\\\"") for c in key))
 
 
 def bad_tcp_key(key: Optional[str]) -> Optional[str]:
@@ -242,7 +244,8 @@ def is_auth(msg: Any) -> bool:
     :param msg: A parsed line
     :return bool: True for one of the hub's link key lines
     """
-    return isinstance(msg, dict) and msg.get("evt") == "auth"
+    return (isinstance(msg, dict)
+            and msg.get("evt") == "auth")
 
 
 class HubSocket:

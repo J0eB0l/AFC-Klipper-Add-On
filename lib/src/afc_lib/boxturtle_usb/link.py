@@ -35,6 +35,7 @@ class TurtleLink:
     reads JSON lines in a reactor fd handler, matches replies to requests by id, and keeps the
     board's link-loss timer fed with pings.
     """
+    PROTO = PROTO
     PING_TIME = 0.5
     RX_TIMEOUT = 3.0
     # A BridgeHub's greeting and its answer to a key (afc_lib.hub.link).
@@ -65,6 +66,8 @@ class TurtleLink:
         self.connected = False
         self.info: Dict[str, Any] = {}
         self.last_error = ""
+        # The board waited in its bootloader when it was last looked for.
+        self.bootloader = False
         self._rx = b""
         self._tx = b""
         self._next_id = 1
@@ -120,6 +123,8 @@ class TurtleLink:
             port = self.find_port()
             if port is not None:
                 self.open(port)
+            self.bootloader = (self.fd is None
+                               and self.unit.in_bootloader())
             if self.connecting:
                 return eventtime + self.CONNECT_POLL_TIME
             return eventtime + self.retry_time(eventtime)
@@ -276,9 +281,9 @@ class TurtleLink:
         if not reply.get("ok"):
             self.close(f"no answer to info ({reply.get('err')})")
             return
-        if reply.get("proto") != PROTO:
+        if reply.get("proto") != self.PROTO:
             msg = (f"{self.unit.name}: board at {self.port} speaks "
-                   f"{reply.get('proto')}, not {PROTO}; flash the matching firmware")
+                   f"{reply.get('proto')}, not {self.PROTO}; flash the matching firmware")
             self.close(msg)
             return
         self.info = reply

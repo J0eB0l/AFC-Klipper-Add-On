@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import runpy
+import signal
 import socket
 import subprocess
 import sys
@@ -556,6 +557,27 @@ class TestFlash:
         ]
         assert hub.received == b'\n{"id": 1, "cmd": "bootloader"}\nPING'
 
+    def test_a_lost_hub_ends_flashtool_too(self, pair, stub, fast, ttys, capsys, monkeypatch):
+        a, b = pair
+        FakeHub(b, {"bootloader": ok}).start()
+        procs = []
+
+        def lost(sock, master, proc):
+            procs.append(proc)
+            raise socket.timeout("timed out")
+        monkeypatch.setattr(hk, "relay", lost)
+        with pytest.raises(socket.timeout):
+            hk.flash(a, stub, "fw.bin")
+        assert procs[0].wait(5) == -signal.SIGKILL
+        master, path = ttys[0]
+        with pytest.raises(OSError):
+            os.fstat(master)
+        assert lines(capsys) == [
+            'hub: < {"id": 1, "ok": true}',
+            "hub: the unit is restarting into Katapult",
+            f"hub: flashtool on {path}",
+        ]
+
     def test_new_build_silent(self, pair, stub, fast, ttys, capsys):
         a, b = pair
         hub = FakeHub(b, {"bootloader": ok})
@@ -693,16 +715,21 @@ class TestMain:
         assert lines(capsys) == [f"hub: connected to 127.0.0.1:{port}",
                                  "hub: the hub refused the link key"]
 
-    def test_connection_lost(self, files, listener, fast, monkeypatch, capsys):
+    @pytest.mark.parametrize("error", [
+        ConnectionError("the hub closed the connection"),
+        socket.timeout("timed out"),
+        OSError(errno.EHOSTUNREACH, "No route to host"),
+    ])
+    def test_connection_lost(self, files, listener, fast, monkeypatch, capsys, error):
         fw, tool = files
         port = listener.getsockname()[1]
 
         def lost(sock, flashtool, firmware):
-            raise ConnectionError("the hub closed the connection")
+            raise error
         monkeypatch.setattr(hk, "flash", lost)
         assert hk.main([f"127.0.0.1:{port}", fw, "--flashtool", tool]) == 1
         assert lines(capsys) == [f"hub: connected to 127.0.0.1:{port}",
-                                 "hub: the hub closed the connection"]
+                                 f"hub: the flash did not finish: {error}. Run it again."]
 
     def test_run_as_script(self):
         res = subprocess.run([sys.executable, str(TOOL), "hub:x", "fw.bin"],
