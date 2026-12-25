@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import math
 import string
 import threading
+import traceback
 import chelper
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
@@ -27,14 +27,18 @@ if TYPE_CHECKING:
 TEMP_CHOICES = (40, 45, 50, 55, 60, 65, 70, 75, 80, 85)
 # Both vendors' commands take minutes.
 TIME_CHOICES = tuple((h * 60, f"{h} h") for h in range(1, 13))
+# The longest cycle a request can ask for.
+MAX_MINUTES = 1440
+# The largest request body in bytes, the page's own takes about 100.
+MAX_BODY = 4096
 
 
 def _css_color(value: Any) -> str:
     """
-    Normalise a vendor's spool colour into something CSS can use.
+    Normalize a vendor's spool color into something CSS can use.
 
-    :param value: vendor colour field
-    :return str: a CSS colour, or "" when there isn't a usable one
+    :param value: vendor color field
+    :return str: a CSS color, or "" when there isn't a usable one
     """
     if (isinstance(value, (list, tuple))
         and len(value) >= 3):
@@ -53,52 +57,40 @@ def _css_color(value: Any) -> str:
     return ""
 
 
-def _lane_bays(unit: Any, nslots: int) -> List[Dict[str, str]]:
+def _lane_bays(unit: Any, nslots: int) -> List[Dict[str, Any]]:
     """
-    Read spool colour and material per bay from the unit's AFC lanes.
+    Read spool color, material and the tooltip's details per bay from the unit's AFC lanes.
 
     :param unit: the AFC unit object
     :param nslots: how many bays the unit exposes
     :return list: per-bay {"color", "material"}, blank where unknown
     """
-    bays: List[Dict[str, str]] = [{"color": "", "material": ""}
+    bays: List[Dict[str, Any]] = [{"color": "", "material": ""}
                                   for _ in range(nslots)]
-    # The rest is for the hover tooltip, the same data Mainsail shows for the spool.
-    lanes = getattr(unit, "lanes", None) or {}
-    slot_map = getattr(unit, "_slot_map", None) or {}
-    for name, lane in lanes.items():
-        slot = slot_map.get(name)
-        if slot is None:
-            try:
-                slot = int(getattr(lane, "index", 0)) - 1
-            except (TypeError, ValueError):
-                continue
+    for name, lane in unit.lanes.items():
+        slot = lane.index - 1
         if not 0 <= slot < nslots:
             continue
-        weight = getattr(lane, "weight", 0) or 0
-        try:
-            weight = float(weight)
-        except (TypeError, ValueError):
-            weight = 0.0
         bays[slot] = {
-            "color": _css_color(getattr(lane, "color", "") or ""),
-            "material": str(getattr(lane, "material", "") or ""),
-            "lane": str(name),
+            "color": _css_color(lane.color),
+            "material": lane.material or "",
+            # The rest is for the hover tooltip, the same data Mainsail shows for the spool.
+            "lane": name,
             # sub_type is the tag/Spoolman variant ("Matte").
-            "filament": str(getattr(lane, "filament_name", "") or ""),
-            "sub_type": str(getattr(lane, "sub_type", "") or ""),
-            "vendor": str(getattr(lane, "spool_vendor", "") or ""),
-            "spool_id": getattr(lane, "spool_id", None),
+            "filament": lane.filament_name or "",
+            "sub_type": lane.sub_type or "",
+            "vendor": lane.spool_vendor or "",
+            "spool_id": lane.spool_id,
             # 0 means "not tracked", not empty.
-            "weight": round(weight, 1) if weight > 0 else None,
-            "temp": getattr(lane, "extruder_temp", None),
+            "weight": round(lane.weight, 1) if lane.weight > 0 else None,
+            "temp": lane.extruder_temp,
         }
     return bays
 
 
 def _merge_bays(vendor: List[Dict[str, Any]], lane: List[Dict[str, str]]) -> List[Dict[str, Any]]:
     """
-    Overlay AFC lane colour/material onto the vendor's presence data.
+    Overlay AFC lane color/material onto the vendor's presence data.
 
     :param vendor: per-bay dicts from the backend (authoritative for presence)
     :param lane: per-bay dicts from _lane_bays
@@ -154,7 +146,8 @@ def _reading(value: Any) -> Optional[float]:
         reading = float(value)
     except (TypeError, ValueError):
         return None
-    return reading if reading and math.isfinite(reading) else None
+    return reading if (reading
+                       and math.isfinite(reading)) else None
 
 
 class _Backend:
@@ -162,7 +155,7 @@ class _Backend:
     One vendor's dryers.
     """
 
-    #: Klipper object prefixes to enumerate, e.g.
+    #: Klipper object prefixes to enumerate, such as "AFC_BambuAMS".
     object_prefixes = ()
     #: Short tag used by the page to pick artwork.
     kind = ""
@@ -172,15 +165,10 @@ class _Backend:
         Every unit this backend claims.
 
         :param printer: The Klipper printer object
-        :return list: unit objects, possibly with duplicates
+        :return List[Any]: unit objects
         """
-        found: List[Any] = []
-        for prefix in self.object_prefixes:
-            try:
-                found.extend(u for _, u in printer.lookup_objects(prefix))
-            except Exception:
-                continue
-        return found
+        return [unit for prefix in self.object_prefixes
+                for _, unit in printer.lookup_objects(prefix)]
 
     def has_heater(self, unit: Any) -> bool:
         """
@@ -212,7 +200,7 @@ class _Backend:
 
     def slots(self, unit: Any, st: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
-        Per-bay spool presence and colour, for the artwork.
+        Per-bay spool presence and color, for the artwork.
 
         :param unit: an AFC unit object claimed by this backend
         :param st: that unit's get_status() dict
@@ -261,7 +249,7 @@ class _BambuBackend(_Backend):
         :param unit: an AFC_BambuAMS unit object
         :return bool: True when the unit reports a drying heater
         """
-        return bool(getattr(unit, "has_heater", False))
+        return unit.has_heater
 
     def describe(self, unit: Any) -> Dict[str, Any]:
         """
@@ -270,13 +258,12 @@ class _BambuBackend(_Backend):
         :param unit: an AFC_BambuAMS unit object
         :return Dict[str, Any]: model/label/max_temp/slots for the page
         """
-        model = str(getattr(unit, "ams_model", "ams2") or "ams2").lower()
         return {
-            "model": model,
+            "model": unit.ams_model,
             "label": {"ht": "AMS HT", "ams2": "AMS 2 Pro",
-                      "lite": "AMS Lite"}.get(model, "AMS"),
-            "max_temp": int(getattr(unit, "dry_max_temp", 65)),
-            "slots": int(getattr(unit, "unit_slots", 4)),
+                      "lite": "AMS Lite"}.get(unit.ams_model, "AMS"),
+            "max_temp": unit.dry_max_temp,
+            "slots": unit.unit_slots,
         }
 
     def snapshot(self, unit: Any, st: Dict[str, Any]) -> Dict[str, Any]:
@@ -303,18 +290,15 @@ class _BambuBackend(_Backend):
 
     def slots(self, unit: Any, st: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
-        Per-bay presence and colour from the unit's slot records.
+        Per-bay presence and color from the unit's slot records.
 
         :param unit: an AFC_BambuAMS unit object
         :param st: that unit's get_status() dict
         :return List[Dict[str, Any]]: per-bay present/color/material
         """
-        out = []
-        for s in (st.get("slots") or []):
-            s = s or {}
-            out.append({"present": bool(s.get("present")), "color": _css_color(s.get("color")),
-                        "material": s.get("material") or ""})
-        return out
+        return [{"present": bool(s.get("present")), "color": _css_color(s.get("color")),
+                 "material": s.get("material") or ""}
+                for s in st["slots"]]
 
     def start_script(self, name: str, temp: int, minutes: int, rotate: int) -> str:
         """
@@ -358,7 +342,7 @@ class _AceBackend(_Backend):
         :param unit: an AFC ACE unit object
         :return bool: True when the ceiling is above zero
         """
-        return float(getattr(unit, "max_dryer_temperature", 55.0)) > 0
+        return unit.max_dryer_temperature > 0
 
     @staticmethod
     def _is_v2(unit: Any) -> bool:
@@ -390,8 +374,8 @@ class _AceBackend(_Backend):
         return {
             "model": "ace",
             "label": "ACE 2" if self._is_v2(unit) else "ACE",
-            "max_temp": int(float(getattr(unit, "max_dryer_temperature", 55.0))),
-            "slots": int(getattr(unit, "SLOTS_PER_UNIT", 4)),
+            "max_temp": int(unit.max_dryer_temperature),
+            "slots": unit.SLOTS_PER_UNIT,
         }
 
     def snapshot(self, unit: Any, st: Dict[str, Any]) -> Dict[str, Any]:
@@ -430,15 +414,14 @@ class _AceBackend(_Backend):
 
     def slots(self, unit: Any, st: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
-        Per-bay presence and colour from the ACE's slot records.
+        Per-bay presence and color from the ACE's slot records.
 
         :param unit: an AFC ACE unit object
         :param st: that unit's get_status() dict
         :return List[Dict[str, Any]]: per-bay present/color/material
         """
         out = []
-        for s in (st.get("ace_slots") or []):
-            s = s or {}
+        for s in st["ace_slots"]:
             status = str(s.get("status") or "").lower()
             out.append({
                 "present": status not in ("", "empty"),
@@ -477,29 +460,19 @@ def _env_reading(unit: Any) -> Dict[str, Optional[float]]:
     :param unit: an AFC unit object
     :return Dict[str, Optional[float]]: {"temperature": .., "humidity": ..}
     """
-    empty = {"temperature": None, "humidity": None}
-    printer = getattr(unit, "printer", None)
-    if printer is None:
-        return empty
-    names = [n for n in (getattr(unit, "environment_sensor", None),
-                         getattr(unit, "oams_name", None), getattr(unit, "name", None)) if n]
-    try:
-        objects = list(printer.lookup_objects())
-    except Exception:
-        return empty
-    for want in names:
+    # A heater works its answer out from the event time.
+    eventtime = unit.reactor.monotonic()
+    objects = [(name.split(" ", 1)[1].lower(), obj) for name, obj in unit.printer.lookup_objects()
+               if (" " in name
+                   and hasattr(obj, "get_status"))]
+    for want in (unit.environment_sensor, getattr(unit, "oams_name", None), unit.name):
+        if not want:
+            continue
         fallback = None
-        for oname, obj in objects:
-            part = str(oname).split(" ", 1)
-            if (len(part) != 2
-                or part[1].lower() != str(want).lower()):
+        for name, obj in objects:
+            if name != want.lower():
                 continue
-            try:
-                st = obj.get_status(None)
-            except Exception:
-                continue
-            if not st:
-                continue
+            st = obj.get_status(eventtime)
             # A driver that is present but has not read yet reports 0.0 for both.
             temp = _reading(st.get("temperature"))
             hum = _reading(st.get("humidity"))
@@ -510,7 +483,7 @@ def _env_reading(unit: Any) -> Dict[str, Optional[float]]:
                 fallback = {"temperature": temp, "humidity": None}
         if fallback is not None:
             return fallback
-    return empty
+    return {"temperature": None, "humidity": None}
 
 
 class _GenericBackend(_Backend):
@@ -532,11 +505,8 @@ class _GenericBackend(_Backend):
         :param printer: The Klipper printer object
         :return List[Any]: unit objects, tool-changers excluded
         """
-        afc = printer.lookup_object("AFC", None)
-        units = getattr(afc, "units", None) if afc is not None else None
-        if not units:
-            return []
-        return [u for u in units.values() if not self._is_excluded(u)]
+        return [unit for unit in printer.lookup_object("AFC").units.values()
+                if not self._is_excluded(unit)]
 
     def _is_excluded(self, unit: Any) -> bool:
         """
@@ -565,14 +535,12 @@ class _GenericBackend(_Backend):
         :param unit: an AFC unit object
         :return Dict[str, Any]: model/label/max_temp/slots for the page
         """
-        # Strip underscores as the rest of AFC does (Box_Turtle -> BoxTurtle).
-        declared = str(getattr(unit, "type", "") or "")
-        label = declared.replace("_", "") if declared else type(unit).__name__
         return {
             "model": "generic",
-            "label": label,
+            # Strip underscores as the rest of AFC does (Box_Turtle -> BoxTurtle).
+            "label": unit.type.replace("_", "") or type(unit).__name__,
             "max_temp": 0,
-            "slots": len(getattr(unit, "lanes", {}) or {}),
+            "slots": len(unit.lanes),
         }
 
     def snapshot(self, unit: Any, st: Dict[str, Any]) -> Dict[str, Any]:
@@ -584,7 +552,8 @@ class _GenericBackend(_Backend):
         :return Dict[str, Any]: online/readings plus the monitor-only note
         """
         env = _env_reading(unit)
-        has_env = env["temperature"] is not None or env["humidity"] is not None
+        has_env = (env["temperature"] is not None
+                   or env["humidity"] is not None)
         return {
             "online": True,
             "drying": False,
@@ -597,20 +566,15 @@ class _GenericBackend(_Backend):
 
     def slots(self, unit: Any, st: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
-        Per-bay presence and colour from the unit's own lanes.
+        Per-bay presence and color from the unit's own lanes.
 
         :param unit: an AFC unit object
         :param st: that unit's get_status() dict (unused here)
         :return List[Dict[str, Any]]: per-bay present/color/material
         """
-        out = []
-        for lane in (getattr(unit, "lanes", {}) or {}).values():
-            out.append({
-                "present": bool(getattr(lane, "load_state", False)),
-                "color": _css_color(getattr(lane, "color", None)),
-                "material": getattr(lane, "material", "") or "",
-            })
-        return out
+        return [{"present": lane.load_state, "color": _css_color(lane.color),
+                 "material": lane.material or ""}
+                for lane in unit.lanes.values()]
 
     def start_script(self, name: str, temp: int, minutes: int, rotate: int) -> str:
         """
@@ -650,7 +614,8 @@ class AFCDryer:
         """
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
-        self.logger = logging.getLogger("afc_dryer")
+        self.afc = self.printer.load_object(config, "AFC")
+        self.logger = self.afc.logger
         self.port = config.getint("port", 8093, minval=1, maxval=65535)
         self.bind = config.get("bind", "0.0.0.0")
         self.poll = config.getfloat("poll", 2.0, minval=0.5)
@@ -660,11 +625,14 @@ class AFCDryer:
         self._thread: Optional[threading.Thread] = None
         self._timer = None
         self._lock = threading.Lock()
-        self._units: List[Dict[str, Any]] = []
+        # Each unit the panel can show, with its vendor's backend.
+        self._units: List[Tuple[_Backend, Any]] = []
+        # The last failed status read of each unit, so that it is logged once.
+        self._faults: Dict[str, str] = {}
         self._state: Dict[str, Any] = {"units": [], "ready": False}
 
-        self.printer.lookup_object("gcode").register_command(
-            "AFC_DRYER_STATUS", self.cmd_STATUS, desc="Show the AFC Unit Heaters panel status")
+        self.printer.lookup_object("gcode").register_command("AFC_DRYER_STATUS", self.cmd_STATUS,
+                                                             desc=self.cmd_STATUS_help)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler("klippy:disconnect", self._handle_disconnect)
 
@@ -672,10 +640,6 @@ class AFCDryer:
         """
         Discover units, start the snapshot timer and the HTTP server.
         """
-        # The stdlib logger from __init__ covers the window before AFC exists.
-        afc_log = getattr(self.printer.lookup_object("AFC", None), "logger", None)
-        if afc_log is not None:
-            self.logger = afc_log
         self._discover()
         if not self._units:
             self.logger.warning("afc_dryer: no units with a drying heater found; the panel "
@@ -689,57 +653,33 @@ class AFCDryer:
         Shut the server down so a Klipper restart can rebind the port.
         """
         if self._server is not None:
-            try:
-                self._server.shutdown()
-                self._server.server_close()
-            except Exception:
-                pass
+            self._server.shutdown()
+            self._server.server_close()
             self._server = None
 
     def _discover(self) -> None:
         """
-        Resolve every unit's static descriptor once, from config.
+        Find every unit the panel can show, once, each with its vendor's backend.
         """
-        units: List[Dict[str, Any]] = []
+        found: List[Tuple[_Backend, Any]] = []
         seen = set()
         for backend in _BACKENDS:
-            try:
-                found = backend.find(self.printer)
-            except Exception as e:
-                self.logger.warning(f"afc_dryer: could not enumerate {backend.kind} units: {e}")
-                continue
-            for unit in found:
-                # A subclass matches its parent's prefix too, so the same object can come back from
-                # more than one lookup.
+            for unit in backend.find(self.printer):
+                # AFC's registry holds the Bambu and ACE units too.
                 if id(unit) in seen:
                     continue
                 seen.add(id(unit))
-                try:
-                    heated = backend.has_heater(unit)
-                    # A pool unit's heater is provisional until an AMS 2 claims it.
-                    pooled = bool(getattr(unit, "pool", False))
-                    if (not heated
-                        and not pooled
-                        and not self.show_heaterless):
-                        continue
-                    desc = backend.describe(unit)
-                except Exception as e:
-                    self.logger.warning(f"afc_dryer: skipping a {backend.kind} unit: {e}")
-                    continue
-                desc.update({
-                    "name": getattr(unit, "name", "?"),
-                    "kind": backend.kind,
-                    "has_heater": heated,
-                    "rotate": backend.supports_rotate,
-                    "_obj": unit,
-                    "_backend": backend,
-                })
-                units.append(desc)
-        units.sort(key=lambda u: (u["kind"], u["name"]))
-        self._units = units
-        named = ", ".join(f"{u['name']} ({u['label']})"
-                          for u in units) or "none"
-        self.logger.info(f"afc_dryer: {len(units)} dryer(s): {named}")
+                # A Bambu pool slot's heater is provisional until an AMS claims it.
+                pooled = (backend.kind == "bambu"
+                          and unit.pool)
+                if (backend.has_heater(unit)
+                    or pooled
+                    or self.show_heaterless):
+                    found.append((backend, unit))
+        self._units = sorted(found, key=lambda pair: (pair[0].kind, pair[1].name))
+        named = ", ".join(f"{unit.name} ({backend.describe(unit)['label']})"
+                          for backend, unit in self._units) or "none"
+        self.logger.info(f"afc_dryer: {len(self._units)} dryer(s): {named}")
 
     def _start_server(self) -> None:
         """
@@ -748,6 +688,7 @@ class AFCDryer:
         try:
             self._server = ThreadingHTTPServer((self.bind, self.port), _make_handler(self))
             self._server.daemon_threads = True
+
             def _serve() -> None:
                 """
                 Name the thread, then run the HTTP server; serve_forever is a bound method.
@@ -767,7 +708,8 @@ class AFCDryer:
                              f"http://<printer-host>:{self.port}/")
         except Exception as e:
             self.logger.error(f"afc_dryer: failed to start HTTP server on "
-                              f"{self.bind}:{self.port}: {e}")
+                              f"{self.bind}:{self.port}: {e}",
+                              traceback=traceback.format_exc())
             # A thread failure comes after the bind, so release the port now.
             if self._server is not None:
                 self._server.server_close()
@@ -781,34 +723,28 @@ class AFCDryer:
         :return float: next firing time
         """
         units = []
-        for desc in self._units:
-            unit, backend = desc["_obj"], desc["_backend"]
-            # A Bambu pool unit is inert until it claims a physical AMS.
+        for backend, unit in self._units:
+            # A pool unit is inert until a physical unit claims it.
             if getattr(unit, "pool", False):
                 continue
+            # Read every time: a claim changes a pool unit's model, ceiling, bays and heater.
+            row = {"name": unit.name, "kind": backend.kind, **backend.describe(unit),
+                   "has_heater": backend.has_heater(unit), "rotate": backend.supports_rotate}
+            if (not row["has_heater"]
+                and not self.show_heaterless):
+                continue
             try:
-                st = unit.get_status(eventtime) or {}
+                st = unit.get_status(eventtime)
                 view = backend.snapshot(unit, st)
                 # Vendor data decides which bays are occupied.
-                slots = _merge_bays(backend.slots(unit, st), _lane_bays(unit, desc["slots"]))
+                slots = _merge_bays(backend.slots(unit, st), _lane_bays(unit, row["slots"]))
+                self._faults.pop(unit.name, None)
             except Exception as e:
-                self.logger.debug(f"afc_dryer: status failed for {desc['name']}: {e}")
+                self._log_fault(unit.name, e)
                 view, slots = {"online": False, "drying": False}, []
-            slots = slots[:desc["slots"]]
-            while len(slots) < desc["slots"]:
+            slots = slots[:row["slots"]]
+            while len(slots) < row["slots"]:
                 slots.append({"present": False, "color": "", "material": ""})
-            row = {k: desc[k] for k in
-                   ("name", "kind", "model", "label", "max_temp", "slots",
-                    "has_heater", "rotate")}
-            # A Bambu pool slot changes model, ceiling and heater when an AMS claims it.
-            try:
-                fresh = backend.describe(unit)
-                row["model"] = fresh.get("model", row["model"])
-                row["label"] = fresh.get("label", row["label"])
-                row["max_temp"] = fresh.get("max_temp", row["max_temp"])
-                row["has_heater"] = bool(backend.has_heater(unit))
-            except Exception:
-                pass
             row.update({
                 "online": bool(view.get("online")),
                 "drying": bool(view.get("drying")),
@@ -825,6 +761,19 @@ class AFCDryer:
         with self._lock:
             self._state = {"units": units, "ready": True}
         return eventtime + self.poll
+
+    def _log_fault(self, name: str, error: Exception) -> None:
+        """
+        Log a failed status read with its traceback, once while it stays the same: the panel asks
+        every unit again each poll.
+
+        :param name: the unit's name
+        :param error: what its status read raised
+        """
+        fault = f"afc_dryer: status failed for {name}: {error}"
+        if self._faults.get(name) != fault:
+            self._faults[name] = fault
+            self.logger.debug(fault, traceback=traceback.format_exc())
 
     def get_state(self) -> Dict[str, Any]:
         """
@@ -850,31 +799,24 @@ class AFCDryer:
         :return str: the G-code queued
         :raises ValueError: if the request does not name a real dryer
         """
-        desc = next((u for u in self._units if u["name"] == name), None)
-        if desc is None:
+        found = next((pair for pair in self._units if pair[1].name == name), None)
+        if found is None:
             error_str = f"unknown unit {name!r}"
             raise ValueError(error_str)
-        backend = desc["_backend"]
-        has_heater, max_temp = desc["has_heater"], desc["max_temp"]
-        if desc["kind"] == "bambu":
-            # A Bambu unit's heater and ceiling can change after _discover, so check the same live
-            # attribute reads _snapshot shows.
-            try:
-                has_heater = bool(backend.has_heater(desc["_obj"]))
-                max_temp = int(backend.describe(desc["_obj"])["max_temp"])
-            except Exception:
-                pass
-        if not has_heater:
+        backend, unit = found
+        # A claim can change a Bambu unit's heater and ceiling, so read both now.
+        if not backend.has_heater(unit):
             error_str = f"{name} has no drying heater"
             raise ValueError(error_str)
         if action == "stop":
-            script = backend.stop_script(desc["name"])
+            script = backend.stop_script(name)
         elif action == "start":
             # Clamp here as well as in the unit.
-            temp = max(0, min(int(temp), max_temp))
-            minutes = max(0, min(int(minutes), 65535))
-            rot = 1 if (int(rotate) and desc["rotate"]) else 0
-            script = backend.start_script(desc["name"], temp, minutes, rot)
+            temp = max(0, min(int(temp), backend.describe(unit)["max_temp"]))
+            minutes = max(1, min(int(minutes), MAX_MINUTES))
+            rot = 1 if (int(rotate)
+                        and backend.supports_rotate) else 0
+            script = backend.start_script(name, temp, minutes, rot)
         else:
             error_str = f"unknown action {action!r}"
             raise ValueError(error_str)
@@ -889,10 +831,12 @@ class AFCDryer:
         :param gcmd: command context the g-code runs through
         """
         try:
-            self.printer.lookup_object("AFC").run_script(script, gcmd)
+            self.afc.run_script(script, gcmd)
         except Exception as e:
-            self.logger.error(f"afc_dryer: {script!r} failed: {e}")
+            self.logger.error(f"afc_dryer: {script!r} failed: {e}",
+                              traceback=traceback.format_exc())
 
+    cmd_STATUS_help = "Show the AFC Unit Heaters panel status"
     def cmd_STATUS(self, gcmd: Any) -> None:
         """
         Report where the AFC Unit Heaters panel is served and the dryers it found, with the state of
@@ -908,7 +852,7 @@ class AFCDryer:
         AFC_DRYER_STATUS
         ```
         """
-        units = self.get_state().get("units", [])
+        units = self.get_state()["units"]
         running = "running" if self._server else "NOT running"
         states = []
         for u in units:
@@ -927,7 +871,7 @@ class AFCDryer:
         return {
             "running": self._server is not None,
             "port": self.port,
-            "units": self.get_state().get("units", []),
+            "units": self.get_state()["units"],
         }
 
 
@@ -965,33 +909,21 @@ def _make_handler(panel: AFCDryer) -> type:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            # The page is embedded via an iframe on another origin, so it needs CORS.
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             try:
                 self.wfile.write(body)
-            except Exception:
+            except OSError:
                 pass          # client navigated away mid-response
 
         def _json(self, code: int, obj: Any) -> None:
             """
-            Serialise and send a JSON response.
+            Serialize and send a JSON response.
 
             :param code: HTTP status code
             :param obj: any json.dumps-able value
             """
             self._send(code, json.dumps(obj), "application/json")
-
-        def do_OPTIONS(self) -> None:
-            """
-            Answer the CORS preflight the iframe's fetches trigger.
-            """
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.end_headers()
 
         def do_GET(self) -> None:
             """
@@ -1018,17 +950,22 @@ def _make_handler(panel: AFCDryer) -> type:
             if path != "/api/dry":
                 self._json(404, {"error": "not found"})
                 return
+            # A page on another site can only send this type after a preflight, which fails here,
+            # so it can't start a dryer.
+            if self.headers.get_content_type() != "application/json":
+                self._json(415, {"error": "send the request as application/json"})
+                return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 # read(-1) would block until the client closes the socket.
-                if n < 0:
-                    error_str = f"negative Content-Length {n}"
+                if not 0 <= n <= MAX_BODY:
+                    error_str = f"Content-Length {n} is not 0 to {MAX_BODY}"
                     raise ValueError(error_str)
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if not isinstance(body, dict):
                     error_str = f"expected a JSON object, got {type(body).__name__}"
                     raise ValueError(error_str)
-            except Exception as e:
+            except (ValueError, RecursionError) as e:
                 self._json(400, {"error": f"bad request body: {e}"})
                 return
             try:
@@ -1127,7 +1064,7 @@ _PAGE_TEMPLATE = r"""<!doctype html>
 "use strict";
 var OPTS = {temps:[], times:[]};
 
-// A loaded spool with no known colour draws black, AFC's own fallback. The bay
+// A loaded spool with no known color draws black, AFC's own fallback. The bay
 // ring is drawn in --line so a black spool still reads on a dark theme.
 function bay(cx, cy, r, s, hub){
   var fill = s.present ? (s.color || '#000000') : 'transparent';
@@ -1227,10 +1164,6 @@ function pad2(n){ return (n < 10 ? '0' : '') + n; }
 
 function num(v, suffix){ return (v == null) ? '-' : (Math.round(v*10)/10) + suffix; }
 function idOf(name){ return 'u' + name.replace(/[^A-Za-z0-9]/g,'_'); }
-function esc(s){
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
-                  .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
 // Display only: the real underscore name still goes out in data-unit, which is
 // what the server matches a request against.
 function pretty(name){ return String(name).replace(/_/g, ' '); }
@@ -1280,7 +1213,7 @@ function update(u){
   setCls(document.getElementById(id+'-dot'),
          'dot ' + (busy ? 'hot' : (u.online ? 'on' : '')));
   // The artwork is a string; only touch the DOM when it actually differs, or
-  // the spool-colour transition restarts on every poll.
+  // the spool color's transition restarts on every poll.
   var a = document.getElementById(id+'-art'), svg = art(u);
   if (a && a.dataset.svg !== svg){ a.dataset.svg = svg; a.innerHTML = svg; }
   setText(document.getElementById(id+'-temp'), num(u.temperature,'°C'));
@@ -1328,9 +1261,10 @@ function render(state){
     }
     return;
   }
-  // Rebuild only when the set of units changes (a unit added, removed or
-  // renamed). Steady state never touches the grid's structure.
-  var key = state.units.map(function(u){ return u.name + ':' + u.max_temp; }).join('|');
+  // Rebuild only when something card() draws changes: a unit added or removed,
+  // or its model known after a claim. Steady state never touches the structure.
+  var key = state.units.map(function(u){
+    return [u.name, u.label, u.max_temp, u.has_heater, u.rotate].join(':'); }).join('|');
   if (key !== built){
     built = key;
     g.innerHTML = state.units.map(card).join('');
