@@ -4479,6 +4479,9 @@ class TestCmdHubLoadMoveLimit:
         lane.unit_obj.move_to_hub.assert_not_called()
         assert lane.status == AFCLaneState.NONE
         lane.do_enable.assert_called_once_with(False)
+        # The lane in the toolhead gets the selector back.
+        lane.unit_obj.return_to_home.assert_called_once_with(gcmd=gcmd)
+        obj.function.select_loaded_lane.assert_called_once_with(gcmd=gcmd)
         assert obj.error.AFC_error.call_args_list == [
             call(self.MESSAGE.format("load"), pause=False, gcmd=gcmd)]
         obj.save_vars.assert_not_called()
@@ -4492,6 +4495,8 @@ class TestCmdHubLoadMoveLimit:
         lane.move_to.assert_not_called()
         assert lane.status == AFCLaneState.NONE
         lane.do_enable.assert_called_once_with(False)
+        lane.unit_obj.return_to_home.assert_called_once_with(gcmd=gcmd)
+        obj.function.select_loaded_lane.assert_called_once_with(gcmd=gcmd)
         assert obj.error.AFC_error.call_args_list == [
             call(self.MESSAGE.format("hub"), pause=False, gcmd=gcmd)]
         obj.save_vars.assert_not_called()

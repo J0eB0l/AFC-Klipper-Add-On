@@ -328,9 +328,7 @@ class AFCBuffer:
                 msg += '\nCLOG DETECTED'
             if self.last_state == ADVANCING_STATE_NAME:
                 msg += '\nAFC NOT FEEDING'
-            # Only a print can be paused; a PAUSE outside one raises on some printers
-            # (Snapmaker U1), and from this timer that shuts Klipper down
-            self.afc.error.AFC_error( msg, self.afc.function.in_print(), gcmd=gcmd)
+            self.afc.error.AFC_error( msg, True, gcmd=gcmd)
 
     def enable_buffer(self, lane: AFCLane) -> None:
         """
@@ -1576,9 +1574,8 @@ def load_config_prefix(config: ConfigWrapper) -> AFCBuffer:
         return AFCFPSBuffer(config)
 
     if buffer_type == "bambu":
-        # Bambu AMS buffer (AFC_BambuAMS_buffer.py): an FPS buffer that also
-        # gates on the AMS odometer. Imported here because it subclasses
-        # AFCFPSBuffer from this module.
+        # Bambu AMS buffer: an FPS buffer that also gates on the AMS odometer.
+        # Imported here because it subclasses AFCFPSBuffer from this module.
         from extras.AFC_BambuAMS_buffer import AFCBambuBuffer
         return AFCBambuBuffer(config)
 

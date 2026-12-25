@@ -1617,6 +1617,9 @@ class afc:
         """
         cur_lane.status = AFCLaneState.NONE
         cur_lane.do_enable(False)
+        cur_lane.unit_obj.return_to_home(gcmd=gcmd)
+        # Put CAM back to lane if its loaded to toolhead
+        self.function.select_loaded_lane(gcmd=gcmd)
         self.error.AFC_error(f"{cur_lane.name} did not reach its {sensor} sensor during HUB_LOAD, "
                              "check the filament path", pause=False, gcmd=gcmd)
 
