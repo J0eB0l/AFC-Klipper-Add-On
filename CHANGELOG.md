@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [12-24-2026]
+### Fixed
+- ACE 2 Pro commands and heartbeat polls going out while the unit was still answering a previous one on the half-duplex RS-485 link, corrupting or losing the reply and causing `feed_filament` timeouts and pauses. Requests are now sent one at a time, waiting for each reply before the next goes out.
+
+## [12-20-2026]
+### Added
+- `SET_SPOOL_ID` accepts a `TAG_UID` to look up and assign the spool linked to an RFID/NFC tag UID in Spoolman, falling back to `SPOOL_ID` if no spool is linked to the tag. Tag lookup requires Spoolman 0.27.0 or newer; on older Spoolman, `SPOOL_ID` is applied directly instead, and an error is logged if `SPOOL_ID` wasn't also given.
+
+## [12-13-2026]
+### Fixed
+- Updating Snapmaker purge logic to break purge lengths into smaller segements to not exceede extruders max_extrude_only_distance value.
+
 ## [12-09-2026]
 ### Added
 - `finish_tail_on_runout`, `tail_size` and `purge_tail` options, set in `[AFC]` or per unit.
@@ -12,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changing to the runout lane or pausing. It pauses right away when there is no usable
   toolhead sensor and the tail length is unknown.
 
+### Fixed
+- Issue where homing is successful but sensors are not reading triggered after homing and end of failing after the retries
+
+## [12-06-2026]
+### Fixed
+- Fixed issue with toolchanger cartesian moves introduced in klipper(f7e0207c4)
 ## [12-05-2026]
 ### Fixed
 - Fixed breaking change from klipper(f7e0207c4)

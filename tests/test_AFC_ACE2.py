@@ -1889,13 +1889,23 @@ class TestACE2ConnectionBusPump:
         conn._bus_queue.append((1, b"cmd", None))
         conn._bus_pump()
         timer = conn._bus_timer
+        first_deadline = timer.waketime
         conn._handle_response({"id": 1, "result": {}})
+        # The bus is idle now and the timer is stale, past its old deadline.
+        printer.reactor.now = first_deadline + 5.0
         conn._bus_queue.append((2, b"cmd2", None))
+        conn._bus_queue.append((3, b"cmd3", None))
 
         conn._bus_pump()
 
+        # Reused, not re-registered, but rearmed to the new send's deadline
+        # and the waiting request actually sent, not just left queued.
         assert conn._bus_timer is timer
         assert len(printer.reactor.timers) == 1
+        assert timer.waketime == conn._bus_deadline
+        assert timer.waketime > first_deadline
+        assert conn._serial.frames == [b"cmd", b"cmd2"]
+        assert list(conn._bus_queue) == [(3, b"cmd3", None)]
 
     def test_write_failure_for_a_pending_command_is_recorded_without_logging(self):
         printer, conn = ace2_link(serial=FakeSerial(write_error=OSError("cable")))
@@ -1993,6 +2003,25 @@ class TestACE2ConnectionHandleResponse:
 
         assert conn._bus_request_id == 5
         assert conn._serial.frames == []
+
+    def test_matching_id_with_mismatched_opcode_leaves_the_bus_busy(self):
+        # A stale reply from a reused wire id: the id matches but the opcode
+        # doesn't, so the base handler (_response_matches_pending) will drop
+        # it. The bus must stay held for the request actually on the wire.
+        printer, conn = ace2_link()
+        completion = printer.reactor.completion()
+        conn._pending[5] = completion
+        conn._pending_cmd[5] = 6
+        conn._bus_request_id = 5
+        conn._bus_deadline = printer.reactor.now + 10
+        conn._bus_queue.append((6, b"next", None))
+
+        conn._handle_response({"id": 5, "_cmd": 8, "result": {}})
+
+        assert conn._bus_request_id == 5
+        assert conn._serial.frames == []
+        assert completion.done is False
+        assert printer.logger.messages == [("debug", "ACE dropping mismatched reply for id=5")]
 
 
 class TestACE2ConnectionDisconnect:
@@ -4388,6 +4417,21 @@ class TestAfcACE2WaitForFeedComplete:
         assert unit.logger.messages == [
             ("debug", "ACE wait: slot 3 never reported motion after its feed command")]
 
+    @pytest.mark.parametrize("tool_start, line", [
+        ("tool_start_pin", "ACE wait: slot 3 never reported motion after feed/unwind command, "
+                           "motor may not have started"),
+        ("buffer", "ACE wait: slot 3 never reported motion after its feed command")])
+    def test_short_feed_with_its_reply_lost_is_not_done(self, tool_start, line):
+        unit, lane, buf = ace2_ram_unit()
+        lane.extruder_obj.tool_start = tool_start
+        Ace2GearsRun(unit, starts=False)
+        unit._ace.feed_filament(3, 50.0, 80.0)
+
+        assert unit._wait_for_feed_complete(3, 50.0, 80.0, lane, command_timed_out=True) is False
+
+        assert unit._last_move_error is None
+        assert unit.logger.messages == [("debug", line)]
+
     @pytest.mark.parametrize("max_extra_length", [150.0, 30.0])
     def test_stall_near_the_end_of_the_feed_is_the_extruder(self, max_extra_length):
         # The gears stop the filament at 1000mm; the next read, at 1010mm, shows it.
@@ -4593,6 +4637,26 @@ class TestAfcACE2WatchFeed:
         assert unit.logger.messages == [
             ("debug", f"ACE wait: slot 3 short feed ({int(length)}mm) completed before motion "
                       f"was observed, treating as done")]
+
+    def test_short_feed_with_its_reply_lost_fails(self):
+        unit, lane, buf = ace2_ram_unit()
+        Ace2GearsRun(unit, starts=False)
+        unit._ace.feed_filament(3, 20.0, 80.0)
+
+        assert unit._watch_feed(3, 20.0, 80.0, buf, command_timed_out=True) == (False, None)
+
+        assert unit._last_move_error is None
+        assert unit.logger.messages == [
+            ("debug", "ACE wait: slot 3 never reported motion after its feed command")]
+
+    def test_short_feed_seen_moving_is_done_with_its_reply_lost(self):
+        unit, lane, buf = ace2_ram_unit()
+        Ace2GearsRun(unit)
+        unit._ace.feed_filament(3, 100.0, 80.0)
+
+        assert unit._watch_feed(3, 100.0, 80.0, buf, command_timed_out=True) == (True, None)
+
+        assert unit.logger.messages == []
 
     def test_short_feed_with_the_slot_in_error_fails(self):
         unit, lane, buf = ace2_ram_unit()
