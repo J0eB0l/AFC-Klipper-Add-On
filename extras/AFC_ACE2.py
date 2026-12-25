@@ -32,6 +32,7 @@ import logging
 import os
 import struct
 import time
+import traceback
 
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
 
@@ -1619,6 +1620,52 @@ class afcACE2(afcACE):
                                   f"feed command")
                 return False, None
             reactor.pause(now + buf.poll_interval)
+
+    def _smart_load_retry(self, cur_lane: AFCLane, slot: int, feed_dist: float, speed: float,
+                          max_retries: int = 3) -> bool:
+        """
+        Resend a load feed that never ran. A lane whose toolhead sensor is the
+        unit's buffer only reads as loaded once `_ram_to_buffer` has brought it
+        to the extruder. So its resend stops as far short of the extruder as
+        the first feed does, and the first one that runs is enough. One that
+        ends in a feed error is sent on for what it has left.
+
+        :param cur_lane: Lane being loaded.
+        :param slot: 0-based ACE slot index.
+        :param feed_dist: Distance in mm to the extruder.
+        :param speed: Feed speed in mm/s of the stage whose attempt failed.
+        :param max_retries: Maximum number of feed retries.
+        :return bool: True once the filament is where `_ram_to_buffer` or the
+            toolhead sensor takes over, else False.
+        """
+        buf = self._ram_buffer(cur_lane)
+        if buf is None:
+            return super()._smart_load_retry(cur_lane, slot, feed_dist, speed, max_retries)
+        dist = feed_dist - max(self.load_approach_length, buf.approach_length)
+        for attempt in range(max_retries):
+            self.logger.info(f"Feed retry {attempt + 1}/{max_retries} for {cur_lane.name} "
+                             f"({dist:.0f}mm)")
+            errored = False
+            try:
+                errored, success = self._ace_feed_attempt(slot, dist, speed, cur_lane)
+                if (success
+                    and (not errored
+                         or attempt + 1 == max_retries)):
+                    return True
+            except Exception as e:
+                self.logger.debug(f"ACE {self.name}: feed retry {attempt + 1} for "
+                                  f"{cur_lane.name} failed: {e}",
+                                  traceback=traceback.format_exc())
+            if errored:
+                fed = self._last_feed_length(slot)
+                if (fed is not None
+                    and 0 < fed < dist):
+                    dist -= fed
+                if dist < 0.5:
+                    return True
+                self._clear_tip_snag(slot, cur_lane)
+            self.afc.reactor.pause(self.afc.reactor.monotonic() + 1.0)
+        return False
 
     def _ram_to_buffer(self, slot: int, cur_lane: AFCLane, approach: float) -> str:
         """
