@@ -3,7 +3,8 @@
 Write Bambu's own firmware into a Bambu AMS 1, AMS 2 Pro or AMS HT through the
 BridgeBox: no Bambu printer, no cable to the AMS, and Klipper keeps running.
 You pick the unit and the version from a menu, and the image comes straight
-from Bambu.
+from Bambu. A BMCU takes none of Bambu's firmware; its own is in
+[BMCU](../BMCU/README.md).
 
 Where the firmware comes from: this repository doesn't host, bundle or
 redistribute any Bambu Lab firmware. The updater only carries a list of the

@@ -29,6 +29,8 @@ import zipfile
 
 import pytest
 
+from extras.AFC_BridgeBox import afcBridgeBox
+
 
 AMS_FLASH_DIR = Path(__file__).resolve().parents[1] / "firmwares" / "Bambu_AMS"
 
@@ -341,6 +343,7 @@ class _Moon:
 
     def __init__(self, units: Dict[str, Any]) -> None:
         self.units = units
+        self.chains: Dict[str, Dict[str, Any]] = {}
         self.print_state: Any = "standby"
         self.config: Any = {}
         self.klippy = "ready"
@@ -354,10 +357,12 @@ class _Moon:
             if self.on_print_stats is not None:
                 self.on_print_stats()
             return {"state": _raised(self.print_state)}
+        if obj in self.chains:
+            return self.chains[obj]
         return _raised(self.units[obj.split(" ", 1)[1]])
 
     def objects(self) -> List[str]:
-        return [f"AFC_BambuAMS {name}" for name in self.units] + ["toolhead"]
+        return [f"AFC_BambuAMS {name}" for name in self.units] + ["toolhead", *self.chains]
 
     def settings(self) -> Any:
         return _raised(self.config)
@@ -599,7 +604,7 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
 
 #: What Klipper is asked over a default update.
-RESPOND = ('RESPOND MSG="AMS update: Bambu_AMS_1 to 01.02.03.04. The units on its bridge read '
+RESPOND = ('RESPOND MSG="AMS update: Bambu_AMS_1 to 01.02.03.04. The units on its BridgeBox read '
            'offline until it is done."')
 HOLD = "AFC_BAMBU_FIRMWARE UNIT=Bambu_AMS_1 HOLD=1800"
 BACK = "AFC_BAMBU_FIRMWARE UNIT=Bambu_AMS_1 HOLD=0"
@@ -611,6 +616,9 @@ FLASHED_BUS = ["cmd1 0x00", "flash", "status", "version? 0x00", "fwreplay off", 
                "close"]
 #: A live link handed back.
 RELEASED = ["fwreplay off", "sniff off", "close"]
+#: What a BMCU is told.
+BMCU_REFUSED = ("Bambu_AMS_1 is a BMCU, which takes none of Bambu's firmware; "
+                "firmwares/BMCU/README.md says how to flash one")
 
 
 class _Said:
@@ -692,17 +700,20 @@ class TestBoardOfCode:
         assert ams_flash.board_of_code(code) == ""
 
 
-class TestModelOfBoard:
-    """model_of_board: the model key a board belongs to."""
+class TestRefuseBmcu:
+    """refuse_bmcu: a BMCU takes none of Bambu's images."""
 
-    @pytest.mark.parametrize("board,model", [("n3f_rev5", "ams2"), ("n3s_rev5", "ht"),
-                                             ("ams_rev8", "ams1"), ("n3f", "ams2")])
-    def test_the_boards_family_names_its_model(self, board: str, model: str) -> None:
-        assert ams_flash.model_of_board(board) == model
+    @pytest.mark.parametrize("version", ["10.00.00.00", "11.00.00.06", "00.00.00.00"])
+    def test_a_bmcu_is_refused(self, version: str) -> None:
+        with pytest.raises(ams_flash.Abort) as exc:
+            ams_flash.refuse_bmcu("Bambu_AMS_1", version, "AMS08")
+        assert str(exc.value) == BMCU_REFUSED
 
-    @pytest.mark.parametrize("board", ["x1c_rev1", "rev5_n3f", "", None])
-    def test_an_unknown_board_has_no_model(self, board: Optional[str]) -> None:
-        assert ams_flash.model_of_board(board) == ""
+    @pytest.mark.parametrize("version,code", [
+        ("00.00.06.49", "AMS08"), ("11.00.00.06", "AMS07"), ("00.00.00.00", "N3F05"), ("", "")],
+        ids=["ams1", "ams1-other-board", "ams2", "not-read"])
+    def test_any_other_unit_passes(self, version: str, code: str) -> None:
+        ams_flash.refuse_bmcu("Bambu_AMS_1", version, code)
 
 
 class TestDescribe:
@@ -2786,9 +2797,9 @@ class TestDoFlash:
             self.OPENING,
             "    the bridge link is gone and did not come back (port gone)\n"
             "    out of attempts: the loader never verified success!. The unit is left "
-            "in its loader (recoverable) -- do not power it off; run the same command "
-            "with MODE=go again. If every pass acks but reports chunk hash error, the "
-            "bus/link is dropping bytes.\n")
+            "in its loader (recoverable) -- do not power it off; run the update again to "
+            "finish it. If every pass acks but reports chunk hash error, the bus/link is "
+            "dropping bytes.\n")
 
     def test_an_image_the_loader_refuses_is_not_sent_again(
             self, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2832,9 +2843,9 @@ class TestDoFlash:
             "    attempt 1: stall -- resending the full flash\n"
             "    attempt 2: link stall -- txbuf not acked at off 0/49\n"
             "    out of attempts: the loader never verified success!. The unit is left "
-            "in its loader (recoverable) -- do not power it off; run the same command "
-            "with MODE=go again. If every pass acks but reports chunk hash error, the "
-            "bus/link is dropping bytes.\n")
+            "in its loader (recoverable) -- do not power it off; run the update again to "
+            "finish it. If every pass acks but reports chunk hash error, the bus/link is "
+            "dropping bytes.\n")
 
 
 #: A Moonraker that is not there, by a name that cannot resolve.
@@ -2986,7 +2997,6 @@ class TestHoldBridge:
         assert moon.scripts == [f"AFC_BAMBU_FIRMWARE UNIT=Bambu_AMS_1 HOLD={seconds}"]
 
 
-
 class TestRelaunchDetached:
     """relaunch_detached: the same command line again, marked detached, in its own session."""
 
@@ -2998,6 +3008,7 @@ class TestRelaunchDetached:
         [(cmd, kw)] = started
         assert cmd[1:] == [os.path.abspath(str(ams_flash.__file__)), *DETACHED]
         assert (kw["start_new_session"], kw["stdout"]) == (True, subprocess.DEVNULL)
+
 
 class TestConfigRoot:
     def test_the_folder_holding_printer_cfg(self, tmp_path: Path) -> None:
@@ -3018,104 +3029,92 @@ class TestConfigRoot:
         assert ams_flash.config_root("/srv") == "/srv"
 
 
-class TestFindInCfg:
-    def test_the_first_value_without_its_comment(self, tmp_path: Path) -> None:
-        (tmp_path / "printer.cfg").write_text("[mcu]\n  serial: /dev/ttyACM0  # the board\n")
-        assert ams_flash.find_in_cfg(str(tmp_path), "serial") == "/dev/ttyACM0"
-
-    def test_a_semicolon_comment_is_dropped_too(self, tmp_path: Path) -> None:
-        (tmp_path / "printer.cfg").write_text("tcp_key: abc;old\n")
-        assert ams_flash.find_in_cfg(str(tmp_path), "tcp_key") == "abc"
-
-    def test_an_empty_value_is_passed_over(self, tmp_path: Path) -> None:
-        (tmp_path / "a.cfg").write_text("serial:   # none yet\n")
-        sub = tmp_path / "sub"
-        sub.mkdir()
-        (sub / "b.cfg").write_text("serial: /dev/ttyACM1\n")
-        assert ams_flash.find_in_cfg(str(tmp_path), "serial") == "/dev/ttyACM1"
-
-    def test_files_that_are_not_cfg_are_not_read(self, tmp_path: Path) -> None:
-        (tmp_path / "notes.txt").write_text("serial: /dev/ttyACM0\n")
-        assert ams_flash.find_in_cfg(str(tmp_path), "serial") is None
-
-    def test_a_file_that_cannot_be_read_is_passed_over(self, tmp_path: Path) -> None:
-        (tmp_path / "broken.cfg").mkdir()
-        assert ams_flash.find_in_cfg(str(tmp_path), "serial") is None
-
-    def test_a_cfg_that_cannot_be_opened_is_passed_over(self, tmp_path: Path) -> None:
-        (tmp_path / "dangling.cfg").symlink_to(tmp_path / "missing")
-        (tmp_path / "printer.cfg").write_text("serial: /dev/ttyACM2\n")
-        assert ams_flash.find_in_cfg(str(tmp_path), "serial") == "/dev/ttyACM2"
-
-
 class TestCleanKey:
     @pytest.mark.parametrize("value, key", [(None, None), ("", None), ("  None ", None),
-                                            ("none", None), (" k3y ", "k3y"), (1234, "1234")])
+                                            ("none", None), (" k3y ", "k3y"), (1234, "1234"),
+                                            ("k3y  -store", "k3y"), ("-store", None),
+                                            ("k3y-store", "k3y-store")])
     def test_a_published_key(self, value, key) -> None:
         assert ams_flash._clean_key(value) == key
 
 
-class TestBridgeKeys:
-    """bridge_keys: every Bambu bridge in the live config, with its link key."""
+class TestChainState:
+    """chain_state: what a BridgeBox chain keeps for the updater in its state file."""
 
-    def test_the_bridgebox_sections_own_key_wins(self) -> None:
-        settings = {"afc_bambuams bambu_ams_1": {"serial_port": "tcp://h:8888",
-                                                 "tcp_key": "stale"},
-                    "afc_bridgebox chain1": {"serial_port": "tcp://h:8888",
-                                             "tcp_key": "real"}}
-        assert ams_flash.bridge_keys(settings) == {"tcp://h:8888": "real"}
+    def test_the_chains_own_section_below_the_mark(self, tmp_path: Path) -> None:
+        path = tmp_path / "AFC_BridgeBox_1.cfg"
+        path.write_text("[AFC_BridgeBox Chain_1]\nserial_port: auto\n#~# [AFC_BridgeBox Chain_1]\n"
+                        f"#~# usb_port : /dev/old\n{ams_flash.STATE_MARK}\n"
+                        "#~# [AFC_BridgeBox Chain_1]\n#~# usb_port : /dev/made-up-1\n"
+                        "#~# wifi_key = made-up-key\n#~# \n# a note\n"
+                        "#~# [AFC_BridgeBox Chain_2]\n#~# usb_port : /dev/made-up-2\n")
+        assert ams_flash.chain_state(str(path), "AFC_BridgeBox Chain_1") == {
+            "usb_port": "/dev/made-up-1", "wifi_key": "made-up-key"}
 
-    def test_a_bridgebox_section_without_a_key_keeps_the_units_key(self) -> None:
-        settings = {"afc_bambuams bambu_ams_1": {"serial_port": "tcp://h:8888",
-                                                 "tcp_key": "k"},
-                    "afc_bridgebox chain1": {"serial_port": "tcp://h:8888"}}
-        assert ams_flash.bridge_keys(settings) == {"tcp://h:8888": "k"}
+    def test_the_mark_is_the_one_a_chain_writes(self) -> None:
+        assert ams_flash.STATE_MARK == afcBridgeBox._STATE_MARK
 
-    def test_serial_port_auto_names_no_bridge(self) -> None:
-        # A chain on auto writes auto:<chain> into the unit sections it builds.
-        settings = {"afc_bridgebox chain0": {"serial_port": "auto"},
-                    "afc_bambuams bambu_ams_1": {"serial_port": "auto:chain0"},
-                    "afc_bridgebox chain1": {"serial_port": "/dev/made-up-1"}}
-        assert ams_flash.bridge_keys(settings) == {"/dev/made-up-1": None}
+    @pytest.mark.parametrize("text", [
+        "", "[AFC_BridgeBox Chain_1]\nserial_port: auto\n",
+        f"{ams_flash.STATE_MARK}\n#~# [AFC_BridgeBox Chain_2]\n#~# usb_port : /dev/made-up-2\n",
+        f"{ams_flash.STATE_MARK}\n#~# no section header here\n",
+    ], ids=["empty", "no-block", "another-chain", "damaged"])
+    def test_a_file_without_it(self, tmp_path: Path, text: str) -> None:
+        path = tmp_path / "AFC_BridgeBox_1.cfg"
+        path.write_text(text)
+        assert ams_flash.chain_state(str(path), "AFC_BridgeBox Chain_1") == {}
+
+    def test_no_file(self, tmp_path: Path) -> None:
+        assert ams_flash.chain_state(str(tmp_path / "gone.cfg"), "AFC_BridgeBox Chain_1") == {}
 
 
-class TestBridgeFromSettings:
-    """bridge_from_settings: the one bridge in the live config."""
+class TestBridgeRows:
+    """bridge_rows: the bridges of Klipper's config, by every name they go by."""
 
-    def test_the_bridge_comes_from_the_live_config(self) -> None:
-        settings = {
-            "afc_bridgebox chain1": {"serial_port": "/dev/serial/by-id/usb-Pico",
-                                     "tcp_key": None},
-            "mcu": {"serial": "/dev/ttyACM0"},
-        }
-        assert ams_flash.bridge_from_settings(settings) == (
-            "/dev/serial/by-id/usb-Pico", None)
-        settings = {"afc_bambuams bambu_ams_1": {"serial_port": "tcp://h:8888",
-                                                 "tcp_key": "k"}}
-        assert ams_flash.bridge_from_settings(settings) == ("tcp://h:8888", "k")
-        assert ams_flash.bridge_from_settings({"mcu": {}}) == (None, None)
+    @staticmethod
+    def _chain(tmp_path: Path, moon: _Moon, saved: str, **opts: Any) -> None:
+        """A chain Klipper runs, with `opts` in its section and `saved` in its state file."""
+        path = tmp_path / "AFC_BridgeBox_1.cfg"
+        path.write_text(f"{ams_flash.STATE_MARK}\n#~# [AFC_BridgeBox Chain_1]\n{saved}")
+        moon.chains["AFC_BridgeBox Chain_1"] = {"units": [], "state_file": str(path)}
+        moon.config["afc_bridgebox chain_1"] = opts
 
-    def test_a_missing_key_published_as_the_string_none_is_no_key(self) -> None:
-        # AFC_BridgeBox writes str(None) into the unit sections it builds, and Klipper publishes
-        # that.
-        settings = {"afc_bridgebox chain1": {"serial_port": "tcp://h:8888"},
-                    "afc_bambuams bambu_ams_1": {"serial_port": "tcp://h:8888",
-                                                 "tcp_key": "None"}}
-        assert ams_flash.bridge_from_settings(settings) == ("tcp://h:8888", None)
+    def test_a_chain_on_wifi_and_the_unit_it_built(self, tmp_path: Path) -> None:
+        moon = _Moon({"Bambu_AMS_1": {}})
+        self._chain(tmp_path, moon, "#~# wifi_key : made-up-key\n#~# usb_port : /dev/made-up-1\n"
+                                    "#~# wifi_addr : tcp://bridge.invalid:8888\n",
+                    serial_port="auto", tcp_key=None)
+        moon.config["afc_bambuams bambu_ams_1"] = {"serial_port": "auto:Chain_1"}
+        moon.config["mcu"] = {"serial": "/dev/made-up-3"}
+        assert ams_flash.bridge_rows(moon) == [
+            {"ports": ("auto:Chain_1", None, None), "wifi": None, "key": None},
+            {"ports": ("auto", "/dev/made-up-1", "tcp://bridge.invalid:8888"),
+             "wifi": "tcp://bridge.invalid:8888", "key": "made-up-key"}]
 
-    def test_two_bridges_in_the_config_do_not_guess(self) -> None:
-        settings = {"afc_bridgebox a": {"serial_port": "tcp://a:8888"},
-                    "afc_bridgebox b": {"serial_port": "/dev/ttyACM1"}}
-        with pytest.raises(ValueError) as raised:
-            ams_flash.bridge_from_settings(settings)
-        assert str(raised.value) == (
-            "more than one bridge in the config (/dev/ttyACM1, tcp://a:8888); name the "
-            "one to use with --target")
+    def test_a_key_in_the_config_is_the_one_a_chain_uses(self, tmp_path: Path) -> None:
+        moon = _Moon({})
+        self._chain(tmp_path, moon, "#~# wifi_key : an-older-key\n",
+                    serial_port="tcp://bridge.invalid:8888", tcp_key="made-up-key -store")
+        assert ams_flash.bridge_rows(moon) == [
+            {"ports": ("tcp://bridge.invalid:8888", None, None), "wifi": None,
+             "key": "made-up-key"}]
 
-    def test_a_chain_on_auto_is_not_a_second_bridge(self) -> None:
-        settings = {"afc_bridgebox chain0": {"serial_port": "auto"},
-                    "afc_bambuams bambu_ams_1": {"serial_port": "auto:chain0"}}
-        assert ams_flash.bridge_from_settings(settings) == (None, None)
+    def test_a_chain_that_left_wifi(self, tmp_path: Path) -> None:
+        # Forgetting a board leaves its address empty.
+        moon = _Moon({})
+        self._chain(tmp_path, moon, "#~# usb_port : \n#~# wifi_addr : \n", serial_port="auto")
+        assert ams_flash.bridge_rows(moon) == [
+            {"ports": ("auto", "", ""), "wifi": None, "key": None}]
+
+    def test_a_model_section_and_a_unit_with_a_bridge_of_its_own(self) -> None:
+        moon = _Moon({"Unit_1": {}})
+        moon.chains["AFC_BridgeBox ht"] = {}
+        moon.config["afc_bambuams unit_1"] = {"serial_port": "tcp://bridge.invalid:8888",
+                                              "tcp_key": "made-up-key"}
+        assert ams_flash.bridge_rows(moon) == [
+            {"ports": ("tcp://bridge.invalid:8888", None, None), "wifi": None,
+             "key": "made-up-key"},
+            {"ports": (None, None, None), "wifi": None, "key": None}]
 
 
 class TestUnitRows:
@@ -3470,59 +3469,10 @@ class TestGetImage:
         assert not (here / AMS2_FILE).exists()
 
 
-class TestWifiBridge:
-    @staticmethod
-    def _state(usb_port: str, addr: str, key: str = "made-up-key") -> str:
-        return (f"[AFC_BridgeBox Chain_1]\n{ams_flash.STATE_MARK}\n"
-                f"#~# [AFC_BridgeBox Chain_1]\n#~# wifi_key = {key}\n"
-                f"#~# usb_port : {usb_port}\n#~# wifi_addr : {addr}\n")
-
-    def test_the_chain_on_this_usb_port(self, tmp_path: Path) -> None:
-        (tmp_path / "AFC_BridgeBox.cfg").write_text(
-            self._state("/dev/ttyACM0", "tcp://192.0.2.5:8888"))
-        assert ams_flash.wifi_bridge(str(tmp_path), {}, "/dev/ttyACM0") == (
-            "tcp://192.0.2.5:8888", "made-up-key")
-
-    def test_a_state_file_named_by_the_chain(self, tmp_path: Path) -> None:
-        cfg, elsewhere = tmp_path / "cfg", tmp_path / "state"
-        cfg.mkdir()
-        elsewhere.mkdir()
-        (elsewhere / "chain.state").write_text(
-            self._state("/dev/ttyACM0", "tcp://192.0.2.5:8888", key="none"))
-        settings = {"afc_bridgebox chain_1": {"state_file": str(elsewhere / "chain.state")},
-                    "afc_bridgebox chain_2": {}, "mcu": {"state_file": "x"}}
-        assert ams_flash.wifi_bridge(str(cfg), settings, "/dev/ttyACM0") == (
-            "tcp://192.0.2.5:8888", None)
-
-    def test_another_ports_chain(self, tmp_path: Path) -> None:
-        (tmp_path / "AFC_BridgeBox.cfg").write_text(
-            self._state("/dev/ttyACM1", "tcp://192.0.2.5:8888"))
-        assert ams_flash.wifi_bridge(str(tmp_path), None, "/dev/ttyACM0") == (None, None)
-
-    def test_a_chain_not_on_wifi(self, tmp_path: Path) -> None:
-        (tmp_path / "AFC_BridgeBox.cfg").write_text(self._state("/dev/ttyACM0", "usb"))
-        assert ams_flash.wifi_bridge(str(tmp_path), {}, "/dev/ttyACM0") == (None, None)
-
-    def test_files_without_a_state_block_or_unreadable(self, tmp_path: Path) -> None:
-        (tmp_path / "printer.cfg").write_text("[mcu]\n")
-        settings = {"afc_bridgebox chain_1": {"state_file": str(tmp_path / "missing.cfg")}}
-        assert ams_flash.wifi_bridge(str(tmp_path), settings, "/dev/ttyACM0") == (None, None)
-
-    def test_a_damaged_state_block(self, tmp_path: Path) -> None:
-        (tmp_path / "AFC_BridgeBox.cfg").write_text(
-            f"{ams_flash.STATE_MARK}\n#~# no section header here\n")
-        assert ams_flash.wifi_bridge(str(tmp_path), {}, "/dev/ttyACM0") == (None, None)
-
-
 class TestBridgeOf:
     """bridge_of: the port and link key of the bridge a unit is on."""
 
-    @pytest.fixture
-    def cfg(self, tmp_path: Path) -> Path:
-        cfg = tmp_path / "config"
-        cfg.mkdir()
-        (cfg / "printer.cfg").write_text("")
-        return cfg
+    WIFI = "tcp://bridge.invalid:8888"
 
     @pytest.fixture
     def port(self, tmp_path: Path) -> str:
@@ -3531,154 +3481,100 @@ class TestBridgeOf:
         return str(path)
 
     @staticmethod
-    def _of(cfg: Path, port: Optional[str], settings: Any = None, target: Optional[str] = None,
+    def _of(port: Optional[str], *bridges: Dict[str, Any], target: Optional[str] = None,
             key: Optional[str] = None) -> Tuple[str, str]:
-        a = argparse.Namespace(target=target, key=key, cfg_dir=str(cfg))
-        return ams_flash.bridge_of(a, {"name": "Bambu_AMS_1", "port": port}, settings)
+        a = argparse.Namespace(target=target, key=key)
+        return ams_flash.bridge_of(a, {"name": "Bambu_AMS_1", "port": port}, list(bridges))
 
     @staticmethod
-    def _bridge(port: str, key: Optional[str] = None) -> Dict[str, Any]:
-        """Live settings naming one bridge."""
-        return {"afc_bridgebox chain1": {"serial_port": port, "tcp_key": key}}
+    def _bridge(*ports: str, wifi: Optional[str] = None,
+                key: Optional[str] = "made-up-key") -> Dict[str, Any]:
+        """A bridge of the config, as bridge_rows lists it."""
+        return {"ports": ports, "wifi": wifi, "key": key}
 
-    def test_the_units_own_serial_port_takes_no_key(self, cfg: Path, port: str) -> None:
-        assert self._of(cfg, port, self._bridge(port, "made-up-key")) == (port, "")
+    def test_the_units_own_serial_port_takes_no_key(self, port: str) -> None:
+        assert self._of(port, self._bridge(port)) == (port, "")
 
-    def test_a_target_given_wins_over_the_units_port(self, cfg: Path, port: str,
-                                                     tmp_path: Path) -> None:
+    def test_a_target_given_wins_over_the_units_port(self, port: str, tmp_path: Path) -> None:
         other = tmp_path / "other-port"
         other.write_text("")
-        assert self._of(cfg, port, {}, target=str(other)) == (str(other), "")
+        assert self._of(port, target=str(other)) == (str(other), "")
 
-    def test_a_network_bridge_takes_its_key_from_the_live_config(self, cfg: Path) -> None:
-        target = "tcp://bridge.invalid:8888"
-        assert self._of(cfg, target, self._bridge(target, "made-up-key")) == (target,
-                                                                              "made-up-key")
+    def test_a_network_bridge_takes_its_chains_key(self) -> None:
+        others = [self._bridge("tcp://other.invalid:8888", key="another-key"),
+                  self._bridge(self.WIFI, key=None)]
+        assert self._of(self.WIFI, *others, self._bridge("auto", self.WIFI)) == (self.WIFI,
+                                                                                 "made-up-key")
+
+    def test_a_target_on_the_network_takes_its_chains_key_too(self, port: str) -> None:
+        assert self._of(port, self._bridge("auto", port, self.WIFI, wifi=self.WIFI),
+                        target=self.WIFI) == (self.WIFI, "made-up-key")
 
     @pytest.mark.parametrize("key", ["", "another-made-up-key"])
-    def test_a_key_given_wins(self, cfg: Path, key: str) -> None:
-        target = "tcp://bridge.invalid:8888"
-        assert self._of(cfg, target, self._bridge(target, "made-up-key"), key=key) == (target,
-                                                                                       key)
+    def test_a_key_given_wins(self, key: str) -> None:
+        assert self._of(self.WIFI, self._bridge(self.WIFI), key=key) == (self.WIFI, key)
 
-    @pytest.mark.parametrize("settings", [None, {}], ids=["no-live-config", "no-key-there"])
-    def test_otherwise_the_key_comes_from_the_config_files(self, cfg: Path,
-                                                           settings: Any) -> None:
-        (cfg / "bridge.cfg").write_text("tcp_key: made-up-key  # made up\n")
-        target = "tcp://bridge.invalid:8888"
-        assert self._of(cfg, target, settings) == (target, "made-up-key")
-
-    @pytest.mark.parametrize("text", ["tcp_key: None\n", ""], ids=["none", "no-key"])
-    def test_a_bridge_without_a_key_has_an_empty_one(self, cfg: Path, text: str) -> None:
-        (cfg / "bridge.cfg").write_text(text)
-        target = "tcp://bridge.invalid:8888"
-        assert self._of(cfg, target, None) == (target, "")
+    def test_a_bridge_without_a_key_has_an_empty_one(self) -> None:
+        assert self._of(self.WIFI, self._bridge(self.WIFI, key=None)) == (self.WIFI, "")
 
     @pytest.mark.parametrize("unit_port", [None, "made-up-port"], ids=["none", "not-a-path"])
-    def test_a_unit_without_a_usable_port_uses_the_one_bridge_in_the_config(
-            self, cfg: Path, port: str, unit_port: Optional[str]) -> None:
-        assert self._of(cfg, unit_port, self._bridge(port)) == (port, "")
-
-    def test_two_bridges_in_the_config_are_not_guessed_between(self, cfg: Path) -> None:
-        settings = {"afc_bridgebox a": {"serial_port": "tcp://bridge-a.invalid:8888"},
-                    "afc_bridgebox b": {"serial_port": "/dev/made-up-b"}}
+    def test_a_unit_without_a_usable_port_is_refused(self, port: str,
+                                                     unit_port: Optional[str]) -> None:
         with pytest.raises(ams_flash.Abort) as raised:
-            self._of(cfg, None, settings)
-        assert str(raised.value) == (
-            "more than one bridge in the config (/dev/made-up-b, tcp://bridge-a.invalid:8888); "
-            "name the one to use with --target")
+            self._of(unit_port, self._bridge(port))
+        assert str(raised.value) == "no bridge found for Bambu_AMS_1; name it with --target"
 
-    @pytest.mark.parametrize("unit_port", ["auto:chain0", "AUTO"], ids=["auto-key", "auto"])
-    def test_a_unit_on_auto_is_never_guessed_from_the_config(self, cfg: Path, port: str,
-                                                             unit_port: str) -> None:
-        # A config file can name an old board, or another chain's.
-        (cfg / "old.cfg").write_text(f"serial_port: {port}\n")
-        settings = {"afc_bridgebox chain0": {"serial_port": "auto"},
-                    "afc_bambuams bambu_ams_1": {"serial_port": "auto:chain0"}}
+    @pytest.mark.parametrize("unit_port", ["auto:Chain_1", "AUTO"], ids=["auto-key", "auto"])
+    def test_a_unit_on_auto_with_no_board_found_is_refused(self, port: str,
+                                                           unit_port: str) -> None:
         with pytest.raises(ams_flash.Abort) as raised:
-            self._of(cfg, unit_port, settings)
+            self._of(unit_port, self._bridge(port))
         assert str(raised.value) == (
             "Bambu_AMS_1's bridge is on serial_port: auto, and Klipper names no USB port for "
             "it; name the port with --target")
 
-    def test_a_target_given_wins_over_auto(self, cfg: Path, port: str) -> None:
-        assert self._of(cfg, "auto:chain0", {}, target=port) == (port, "")
+    def test_a_target_given_wins_over_auto(self, port: str) -> None:
+        assert self._of("auto:Chain_1", target=port) == (port, "")
 
-    @pytest.mark.parametrize("settings", [None, {}], ids=["no-live-config", "no-bridge-there"])
-    def test_without_a_live_bridge_the_port_comes_from_the_config_files(
-            self, cfg: Path, port: str, settings: Any) -> None:
-        (cfg / "bridge.cfg").write_text(f"serial_port: {port}  ; made up\n")
-        assert self._of(cfg, None, settings) == (port, "")
-
-    def test_no_bridge_anywhere_is_refused(self, cfg: Path) -> None:
-        with pytest.raises(ams_flash.Abort) as raised:
-            self._of(cfg, None, {})
-        assert str(raised.value) == "no bridge found for Bambu_AMS_1; name it with --target"
-
-    def test_a_serial_port_that_is_gone_is_refused(self, cfg: Path, tmp_path: Path) -> None:
+    def test_a_serial_port_that_is_gone_is_refused(self, tmp_path: Path) -> None:
         gone = str(tmp_path / "gone")
         with pytest.raises(ams_flash.Abort) as raised:
-            self._of(cfg, gone, {})
+            self._of(gone, self._bridge(gone))
         assert str(raised.value) == (f"bridge port {gone} does not exist; name the port with "
                                      f"--target")
 
-    @staticmethod
-    def _wifi_state(usb_port: str, addr: str = "tcp://bridge.invalid:8888") -> str:
-        """A chain on connection: wifi as its #~# block saves it."""
-        return ("[AFC_BridgeBox Chain_1]\nserial_port: auto\nconnection: wifi\n\n"
-                f"{ams_flash.STATE_MARK}\n#~# [AFC_BridgeBox Chain_1]\n"
-                "#~# wifi_key = made-up-key\n#~# lane_base : 12\n"
-                f"#~# usb_port : {usb_port}\n#~# wifi_addr : {addr}\n#~# \n")
-
-    def test_a_wifi_bridge_off_usb_is_reached_at_its_saved_address(self, cfg: Path,
-                                                                   tmp_path: Path) -> None:
+    def test_a_wifi_bridge_off_usb_is_reached_at_its_saved_address(self, tmp_path: Path) -> None:
         gone = str(tmp_path / "gone")
-        (cfg / "AFC_BridgeBox_1.cfg").write_text(self._wifi_state(gone))
-        assert self._of(cfg, gone, {}) == ("tcp://bridge.invalid:8888", "made-up-key")
+        assert self._of(gone, self._bridge(gone, wifi=None),
+                        self._bridge("auto", gone, self.WIFI, wifi=self.WIFI)) == (
+            self.WIFI, "made-up-key")
 
-    def test_a_wifi_bridge_in_a_state_file_is_found_too(self, cfg: Path, tmp_path: Path) -> None:
-        gone = str(tmp_path / "gone")
-        state = tmp_path / "bridge.state"
-        state.write_text(self._wifi_state(gone))
-        settings = {"afc_bridgebox chain_1": {"serial_port": "auto", "state_file": str(state)}}
-        assert self._of(cfg, gone, settings) == ("tcp://bridge.invalid:8888", "made-up-key")
+    def test_a_wifi_bridge_on_usb_keeps_its_usb_port(self, port: str) -> None:
+        assert self._of(port, self._bridge("auto", port, self.WIFI, wifi=self.WIFI)) == (port, "")
 
-    def test_a_key_given_wins_over_the_saved_one(self, cfg: Path, tmp_path: Path) -> None:
-        gone = str(tmp_path / "gone")
-        (cfg / "AFC_BridgeBox_1.cfg").write_text(self._wifi_state(gone))
-        assert self._of(cfg, gone, {}, key="") == ("tcp://bridge.invalid:8888", "")
-
-    def test_a_wifi_bridge_on_usb_keeps_its_usb_port(self, cfg: Path, port: str) -> None:
-        (cfg / "AFC_BridgeBox_1.cfg").write_text(self._wifi_state(port))
-        assert self._of(cfg, port, {}) == (port, "")
-
-    def test_another_bridges_saved_address_is_not_taken(self, cfg: Path, tmp_path: Path) -> None:
-        gone = str(tmp_path / "gone")
-        (cfg / "AFC_BridgeBox_1.cfg").write_text(self._wifi_state(str(tmp_path / "other")))
+    def test_another_bridges_saved_address_is_not_taken(self, tmp_path: Path) -> None:
+        other = str(tmp_path / "other")
         with pytest.raises(ams_flash.Abort, match="does not exist"):
-            self._of(cfg, gone, {})
+            self._of(str(tmp_path / "gone"), self._bridge("auto", other, wifi=self.WIFI))
 
-    def test_a_target_given_is_not_swapped_for_a_saved_address(self, cfg: Path,
-                                                              tmp_path: Path) -> None:
+    def test_a_target_given_is_not_swapped_for_a_saved_address(self, tmp_path: Path) -> None:
         gone = str(tmp_path / "gone")
-        (cfg / "AFC_BridgeBox_1.cfg").write_text(self._wifi_state(gone))
         with pytest.raises(ams_flash.Abort, match="does not exist"):
-            self._of(cfg, None, {}, target=gone)
+            self._of(None, self._bridge(gone, wifi=self.WIFI), target=gone)
 
     @pytest.mark.parametrize("target", ["tcp://bridge.invalid", "tcp://bridge.invalid:1",
                                         "tcp://bridge.invalid:65535"],
                              ids=["default-port", "lowest", "highest"])
-    def test_a_network_bridge_address_is_checked(self, cfg: Path, target: str) -> None:
-        assert self._of(cfg, target, {}) == (target, "")
+    def test_a_network_bridge_address_is_checked(self, target: str) -> None:
+        assert self._of(target) == (target, "")
 
     @pytest.mark.parametrize("target", ["tcp://:8888", "tcp://bridge.invalid:0",
                                         "tcp://bridge.invalid:65536",
                                         "tcp://bridge.invalid:port"],
                              ids=["no-host", "port-0", "port-too-high", "port-not-a-number"])
-    def test_a_network_bridge_address_that_is_not_one_is_refused(self, cfg: Path,
-                                                                 target: str) -> None:
+    def test_a_network_bridge_address_that_is_not_one_is_refused(self, target: str) -> None:
         with pytest.raises(ams_flash.Abort) as raised:
-            self._of(cfg, target, {})
+            self._of(target)
         assert str(raised.value) == f"bridge target {target} is not tcp://host:port"
 
 
@@ -3728,7 +3624,7 @@ class TestUpdate:
                               "to": "01.02.03.05",
                               "message": "Bambu_AMS_HT_1 now runs 01.02.03.05 (was 01.02.03.00)."}
         assert rig.moon.scripts == [
-            'RESPOND MSG="AMS update: Bambu_AMS_HT_1 to 01.02.03.05. The units on its bridge '
+            'RESPOND MSG="AMS update: Bambu_AMS_HT_1 to 01.02.03.05. The units on its BridgeBox '
             'read offline until it is done."',
             "AFC_BAMBU_FIRMWARE UNIT=Bambu_AMS_HT_1 HOLD=1800",
             "AFC_BAMBU_FIRMWARE UNIT=Bambu_AMS_HT_1 HOLD=0"]
@@ -3797,6 +3693,13 @@ class TestUpdate:
         assert (rig.out, rig.err) == (_Said.START + "[2] the unit\n", "")
         assert rig.result["unit"] == "Bambu_AMS_1"
 
+    def test_a_bmcu_is_refused_before_an_image_is_looked_for(self, rig: _Rig) -> None:
+        rig.moon.units["Bambu_AMS_1"].update(ams_model="ams1", fw_version="11.00.00.06",
+                                             fw_model="AMS08")
+        assert rig.update(rig.args()) == ("abort", BMCU_REFUSED)
+        assert (rig.out, rig.err) == (_Said.START + "[2] the unit\n", "")
+        assert (rig.moon.scripts, rig.bus.log) == ([], [])
+
     def test_a_unit_without_a_chain_index_is_refused(self, rig: _Rig) -> None:
         rig.moon.units["Bambu_AMS_1"]["ams_index"] = None
         assert rig.update(rig.args()) == ("abort", "Klipper has no chain index for Bambu_AMS_1")
@@ -3829,13 +3732,26 @@ class TestUpdate:
         assert rig.update(rig.args(mode="check")) == ("rc", 0)
         assert (rig.out, rig.err) == (_Said.checks(rig) + _Said.CHECKED, "")
 
-    def test_without_live_settings_the_bridge_comes_from_the_config_files(self,
-                                                                         rig: _Rig) -> None:
+    def test_settings_that_cannot_be_read_stop_it(self, rig: _Rig) -> None:
         rig.moon.config = OSError("Moonraker is down")
-        rig.moon.units["Bambu_AMS_1"]["bridge_port"] = None
-        (rig.cfg / "bridge.cfg").write_text(f"serial_port: {rig.port}\n")
-        assert rig.update(rig.args(mode="check")) == ("rc", 0)
-        assert (rig.out, rig.err) == (_Said.checks(rig) + _Said.CHECKED, "")
+        assert rig.update(rig.args(mode="check")) == (
+            "abort", "cannot read the bridge's settings (Moonraker is down)")
+        assert (rig.out, rig.err) == (_Said.START + "[2] the unit\n" + _Said.ROW, "")
+
+    def test_a_chain_on_wifi_alone_lends_its_saved_key(self, rig: _Rig, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+        keys: List[str] = []
+        monkeypatch.setattr(ams_flash, "authenticate",
+                            lambda link, key: not keys.append(key))
+        rig.port = "tcp://bridge.invalid:8888"
+        state = tmp_path / "AFC_BridgeBox_1.cfg"
+        state.write_text(f"{ams_flash.STATE_MARK}\n#~# [AFC_BridgeBox Chain_1]\n"
+                         "#~# wifi_key : made-up-key\n")
+        rig.moon.units["Bambu_AMS_1"]["bridge_port"] = rig.port
+        rig.moon.chains["AFC_BridgeBox Chain_1"] = {"state_file": str(state)}
+        rig.moon.config = {"afc_bridgebox chain_1": {"serial_port": rig.port}}
+        assert rig.update(rig.args()) == ("rc", 0)
+        assert (rig.opened, keys) == ([rig.port], ["made-up-key"])
 
     @pytest.mark.parametrize("status,board,was,row,said", [
         ({}, "n3f_rev7", "01.02.03.00", _Said.ROW, "AMS 2 Pro (n3f_rev7)"),
@@ -3964,8 +3880,8 @@ class TestUpdate:
             _Said.checks(rig, image=image) + "launched detached; progress in logs/ams_flash.log\n",
             "")
         running = {"unit": "Bambu_AMS_1", "ok": False, "from": "01.02.03.00", "to": "01.02.03.04",
-                   "message": "Updating Bambu_AMS_1. The units on its bridge read offline until "
-                              "it is done.", "running": True}
+                   "message": "Updating Bambu_AMS_1. The units on its BridgeBox read offline "
+                              "until it is done.", "running": True}
         assert rig.result == running
         assert rig.saved_result() == dict(running, when="2000-01-02 03:04")
         assert rig.relaunched == 1
@@ -4000,7 +3916,7 @@ class TestUpdate:
 
     def test_a_refused_hold_stops_it_and_still_gives_the_link_back(self, rig: _Rig) -> None:
         rig.moon.answers[HOLD] = [False]
-        assert rig.update(rig.args()) == ("abort", "Klipper would not let go of the bridge link")
+        assert rig.update(rig.args()) == ("abort", "Klipper would not let go of the BridgeBox")
         assert (rig.out, rig.err) == (_Said.checks(rig) + _Said.BUS, "")
         assert rig.moon.scripts == [RESPOND, HOLD, BACK]
         assert (rig.opened, rig.bus.log) == ([], [])
@@ -4013,7 +3929,8 @@ class TestUpdate:
 
     def test_a_bridge_link_that_will_not_open_stops_it(self, rig: _Rig) -> None:
         rig.open_errors = [OSError("port busy")] * 5
-        assert rig.update(rig.args()) == ("abort", "the bridge link failed (port busy)")
+        assert rig.update(rig.args()) == (
+            "abort", "the link to the BridgeBox failed (port busy)")
         assert (rig.out, rig.err) == (_Said.checks(rig) + _Said.BUS, "")
         assert rig.opened == [rig.port] * 5
         assert rig.clock.slept == [1.0] * 4
@@ -4032,7 +3949,7 @@ class TestUpdate:
     def test_a_bridge_that_does_not_answer_stops_it(self, rig: _Rig) -> None:
         rig.bus.mute = True
         assert rig.update(rig.args()) == (
-            "abort", "the bridge link failed (bridge did not answer fwreplay off)")
+            "abort", "the link to the BridgeBox failed (bridge did not answer fwreplay off)")
         assert (rig.out, rig.err) == (_Said.checks(rig) + _Said.BUS, "")
         assert rig.bus.log == ["open", "fwreplay off"] + RELEASED
         assert rig.moon.scripts == [RESPOND, HOLD, BACK]
@@ -4072,6 +3989,16 @@ class TestUpdate:
         assert rig.bus.log == ["open", "fwreplay off", "sniff off", "status",
                                "version? 0x00"] + RELEASED
         assert rig.moon.scripts == [RESPOND, HOLD, BACK]
+
+    def test_a_bmcu_klipper_has_not_read_yet_is_refused_on_the_bus(self, rig: _Rig) -> None:
+        rig.moon.units["Bambu_AMS_1"].update(ams_model="ams1", fw_version="", fw_model="")
+        rig.unit.version, rig.unit.code = "11.00.00.06", "AMS08"
+        (rig.here / AMS1_FILE).write_bytes(AMS1_IMAGE)
+        assert rig.update(rig.args(version=None, file=AMS1_FILE)) == ("abort", BMCU_REFUSED)
+        assert rig.bus.log == ["open", "fwreplay off", "sniff off", "status",
+                               "version? 0x00"] + RELEASED
+        assert rig.moon.scripts[1:] == [HOLD, BACK]
+        assert rig.state() is None
 
     def test_the_version_a_unit_runs_is_written_again(self, rig: _Rig) -> None:
         rig.unit.version = "01.02.03.04"
@@ -4475,7 +4402,7 @@ class TestMain:
         assert (rig.out, rig.err, rig.log) == (expected, "", expected)
         assert rig.saved_result() == {
             "unit": "Bambu_AMS_1", "ok": False, "from": "01.02.03.00", "to": "01.02.03.04",
-            "message": "Updating Bambu_AMS_1. The units on its bridge read offline until it is "
+            "message": "Updating Bambu_AMS_1. The units on its BridgeBox read offline until it is "
                        "done.", "running": True, "when": "2000-01-02 03:04"}
         assert rig.relaunched == 1
         assert (rig.moon.scripts, rig.moon.state_calls) == ([], 0)

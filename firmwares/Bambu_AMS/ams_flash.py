@@ -51,6 +51,8 @@ BADIMG = 3                      # do_flash: the loader refused the image itself
 STATE_NAME = "ams_flash_state.json"    # the unit this run sent into its loader
 RESULT_NAME = "ams_flash_result.json"  # how the last run ended, for the Flash AMS menu
 CATALOG_NAME = "ams_firmware.json"     # Bambu's images and where Bambu serves them
+#: The line above what a BridgeBox chain saves in its state file.
+STATE_MARK = "#~# --- AFC_BridgeBox managed state -- everything below is auto-written ---"
 ONLINE_SETTLE_S = 3.5           # two of the bridge's 1.5 s online timeouts
 REJOIN_S = 90                   # a flashed unit boots its new firmware and answers again
 #: How long Klipper lends this run the bridge link at most; it takes it back sooner when told.
@@ -109,12 +111,20 @@ def board_of_code(code: str) -> str:
     return f"{m.group(1).lower()}_rev{int(m.group(2))}" if m else ""
 
 
-def model_of_board(board: str) -> str:
+def refuse_bmcu(unit: str, version: str, code: str) -> None:
     """
-    The model key (ams1, ams2 or ht) a board belongs to, or ''.
+    Stop the update of a BMCU. It answers with an AMS 1's model code, on 10.00.00.00 or later, or on
+    00.00.00.00 with the BMCU370x firmware; Bambu's own AMS 1 images are 00.00.06.xx.
+
+    :param unit: the unit
+    :param version: the version it answered, '' when it is not read yet
+    :param code: the model code it answered
     """
-    fam = FAMILIES.get((board or "").split("_", 1)[0])
-    return fam[0] if fam else ""
+    if (code == "AMS08"
+        and (version == "00.00.00.00"
+             or not version.startswith("0"))):
+        raise Abort(f"{unit} is a BMCU, which takes none of Bambu's firmware; "
+                    f"firmwares/BMCU/README.md says how to flash one")
 
 
 def describe(board: str) -> str:
@@ -133,7 +143,8 @@ def parse_image(data: bytes) -> dict:
     :return dict: name, board, model, version and hlen (the container header's length)
     :raises ValueError: when it is not a whole AMS image
     """
-    if len(data) < 0x80 or data[:4] != b"BIMH":
+    if (len(data) < 0x80
+        or data[:4] != b"BIMH"):
         raise ValueError("not a Bambu AMS image (no BIMH header)")
 
     def u32(off: int) -> int:
@@ -144,7 +155,8 @@ def parse_image(data: bytes) -> dict:
         raise ValueError(f"the file is {len(data)} bytes but its header says {u32(8)}; "
                          f"it is cut short or damaged")
     hlen = u32(0x20)
-    if not 0x80 <= hlen < len(data) or u32(0x28) != len(data) - hlen:
+    if (not 0x80 <= hlen < len(data)
+        or u32(0x28) != len(data) - hlen):
         raise ValueError("the image's header lengths do not add up")
     name = data[0x30:0x80].split(b"\0", 1)[0].decode("ascii", "replace")
     m = IMAGE_NAME.match(name)
@@ -197,8 +209,11 @@ def load_catalog(here: str) -> list:
     except (OSError, ValueError, AttributeError):
         return []
     return [e for e in images
-            if isinstance(e, dict) and e.get("board") and e.get("version")
-            and e.get("file") and e.get("url")]
+            if (isinstance(e, dict)
+                and e.get("board")
+                and e.get("version")
+                and e.get("file")
+                and e.get("url"))]
 
 
 def md5_of(path: str) -> str:
@@ -231,11 +246,14 @@ class RemoteFile(io.RawIOBase):
                                                          "User-Agent": USER_AGENT})
         with self._open(req, timeout=self.timeout) as r:
             m = re.match(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range") or "")
-            if getattr(r, "status", None) != 206 or not m or int(m.group(1)) != start:
+            if (getattr(r, "status", None) != 206
+                or not m
+                or int(m.group(1)) != start):
                 raise IOError("the server will not send part of the package; download the "
                               "image (.bin.sig) yourself and put it beside ams_flash.py")
             data = r.read()
-        if int(m.group(2)) != end or len(data) != end - start + 1:
+        if (int(m.group(2)) != end
+            or len(data) != end - start + 1):
             raise IOError("part of the package arrived cut short")
         return data, int(m.group(3))
 
@@ -262,7 +280,8 @@ class RemoteFile(io.RawIOBase):
     def readinto(self, b) -> int:
         view = memoryview(b).cast("B")
         n = 0
-        while n < len(view) and self._pos < self.size:
+        while (n < len(view)
+               and self._pos < self.size):
             i, off = divmod(self._pos, self.BLOCK)
             chunk = self._block(i)[off:off + len(view) - n]
             view[n:n + len(chunk)] = chunk
@@ -283,7 +302,9 @@ def download_image(entry: dict, here: str, opener=None) -> str:
     """
     path = os.path.join(here, os.path.basename(entry["file"]))
     want = (entry.get("md5") or "").lower()
-    if os.path.exists(path) and (not want or md5_of(path) == want):
+    if (os.path.exists(path)
+        and (not want
+             or md5_of(path) == want)):
         return path
     url = entry["url"]
     if urllib.parse.urlparse(url).path.lower().endswith(".zip"):
@@ -294,7 +315,8 @@ def download_image(entry: dict, here: str, opener=None) -> str:
         with (opener or urllib.request.urlopen)(req, timeout=60) as r:
             data = r.read()
     got = hashlib.md5(data).hexdigest()
-    if want and got != want:
+    if (want
+        and got != want):
         raise IOError(f"{os.path.basename(path)} arrived damaged (MD5 {got}, "
                       f"expected {want})")
     tmp = path + ".part"
@@ -317,7 +339,10 @@ def image_from_file(path: str, board: str = "", version: str = "") -> tuple:
             pick = []
             for n in names:
                 m = IMAGE_NAME.match(os.path.basename(n))
-                if (not board or m.group(1) == board) and (not version or m.group(4) == version):
+                if ((not board
+                     or m.group(1) == board)
+                    and (not version
+                         or m.group(4) == version)):
                     pick.append(n)
             if len(pick) != 1:
                 want = " ".join(x for x in (board, version) if x) or "this unit"
@@ -363,7 +388,9 @@ def build_cmd1(target: int, ams_id: int, counter: int = 0x0077) -> bytes:
     f[19] = ams_id & 0xFF
     c = crc16(bytes(f[:47]))
     f[47] = c & 0xFF; f[48] = (c >> 8) & 0xFF
-    assert f[11] == 0x06 and f[12] == 0x01 and f[13] == 0x01, "not a cmd1 frame"
+    assert (f[11] == 0x06
+            and f[12] == 0x01
+            and f[13] == 0x01), "not a cmd1 frame"
     return bytes(f)
 
 
@@ -571,7 +598,8 @@ def authenticate(link: Link, key: str, timeout: float = 8.0) -> bool:
     deadline = time.time() + max(timeout, 2.0)
     sock.settimeout(0.2)
     buf = b""
-    while time.time() < deadline and b"\n" not in buf:
+    while (time.time() < deadline
+           and b"\n" not in buf):
         try:
             c = sock.recv(256)
         except (socket.timeout, TimeoutError):
@@ -593,7 +621,8 @@ def authenticate(link: Link, key: str, timeout: float = 8.0) -> bool:
     mac = hmac.new(key.encode(), nonce, hashlib.sha512).digest()[:32]
     sock.sendall(f'{{"cmd":"auth","mac":"{mac.hex()}"}}\n'.encode())
     reply = buf.split(b"\n", 1)[1]
-    while time.time() < deadline and b"\n" not in reply:
+    while (time.time() < deadline
+           and b"\n" not in reply):
         try:
             c = sock.recv(256)
         except (socket.timeout, TimeoutError):
@@ -610,7 +639,8 @@ def authenticate(link: Link, key: str, timeout: float = 8.0) -> bool:
 def _await(link: Link, evt: str, timeout: float = 8.0):
     t0 = time.time()
     for line in link.lines():
-        if line and f'"{evt}"' in line:
+        if (line
+            and f'"{evt}"' in line):
             return line
         if time.time() - t0 > timeout:
             return None
@@ -624,7 +654,8 @@ def _await_evt(link: Link, evt: str, timeout: float = 8.0):
     tag = f'"evt":"{evt}"'
     t0 = time.time()
     for line in link.lines():
-        if line and tag in line.replace(" ", ""):
+        if (line
+            and tag in line.replace(" ", "")):
             return line
         if time.time() - t0 > timeout:
             return None
@@ -695,7 +726,8 @@ def frames(raw: bytes):
     out = []
     i, n = 0, len(raw)
     while i + 7 <= n:
-        if raw[i] == 0x3D and crc8(raw[i:i + 6]) == raw[i + 6]:
+        if (raw[i] == 0x3D
+            and crc8(raw[i:i + 6]) == raw[i + 6]):
             end = i + (raw[i + 4] | (raw[i + 5] << 8))
             if i + 9 <= end <= n and \
                     crc16(raw[i:end - 2]) == (raw[end - 2] | (raw[end - 1] << 8)):
@@ -714,7 +746,8 @@ def loader_hits(hexstr: str):
     out = []
     for name, pat in SIGS.items():
         i = h.find(pat)
-        while i >= 0 and i % 2:
+        while (i >= 0
+               and i % 2):
             i = h.find(pat, i + 1)
         if i >= 0:
             out.append(name)
@@ -723,8 +756,9 @@ def loader_hits(hexstr: str):
     except ValueError:
         raw = b""
     for f in frames(raw):
-        if len(f) >= 13 and f[11:13] == b"\x06\x01" \
-                and (f[9] | (f[10] << 8)) != 0x0900:
+        if (len(f) >= 13
+            and f[11:13] == b"\x06\x01"
+            and (f[9] | (f[10] << 8)) != 0x0900):
             out.append("ams-origin/op0601")
             break
     return out
@@ -754,8 +788,10 @@ def version_answer(raw: bytes, unit_id: int):
     """
     dev = device_of(unit_id)
     for f in frames(raw):
-        if (len(f) >= 36 and f[11:13] == b"\x03\x01"
-                and int.from_bytes(f[9:11], "little") == dev and f[33] == unit_id):
+        if (len(f) >= 36
+            and f[11:13] == b"\x03\x01"
+            and int.from_bytes(f[9:11], "little") == dev
+            and f[33] == unit_id):
             code = f[17:33].split(b"\0", 1)[0].decode("ascii", "replace")
             return "%02d.%02d.%02d.%02d" % tuple(reversed(f[13:17])), code
     return None
@@ -848,11 +884,14 @@ def loader_on_bus(link: Link, watch_s: float = 6.0, exclude=None) -> bool:
     t0 = time.time()
     try:
         for line in link.lines():
-            if line and '"evt":"sniff"' in line.replace(" ", ""):
+            if (line
+                and '"evt":"sniff"' in line.replace(" ", "")):
                 m = re.search(r'"hex"\s*:\s*"([0-9A-Fa-f]*)"', line)
-                if m and loader_hits(m.group(1)):
+                if (m
+                    and loader_hits(m.group(1))):
                     raw = bytes.fromhex(m.group(1)[:len(m.group(1)) & ~1])
-                    if not (exclude and loader_answer(raw, *exclude)):
+                    if not (exclude
+                            and loader_answer(raw, *exclude)):
                         heard = True
                         break
             if time.time() - t0 > watch_s:
@@ -869,8 +908,10 @@ def loader_answer(raw: bytes, dev: int, ams_id: int) -> bool:
     Whether a capture holds the ADDRESSED unit's loader answering cmd1.
     """
     for f in frames(raw):
-        if len(f) > 19 and f[11:13] == b"\x06\x01" \
-                and (f[9] | (f[10] << 8)) == dev and f[19] == ams_id:
+        if (len(f) > 19
+            and f[11:13] == b"\x06\x01"
+            and (f[9] | (f[10] << 8)) == dev
+            and f[19] == ams_id):
             return True
     text = "".join(chr(b) if 32 <= b < 127 else " " for b in raw)
     n = str(ams_id)
@@ -886,7 +927,8 @@ def enter_loader(link: Link, art, tries: int = 6) -> bool:
     cmd1 = build_cmd1(dev, ams_id)
     for i in range(tries):
         rx = send_frame(link, cmd1, window_us=600000)
-        if rx and loader_answer(rx, dev, ams_id):
+        if (rx
+            and loader_answer(rx, dev, ams_id)):
             print(f"    loader confirmed after cmd1 #{i + 1}")
             return True
     return False
@@ -904,7 +946,8 @@ def probe_cmd1(link: Link, art, tries: int = 4) -> bool:
         if line is None:
             raise IOError("bridge did not answer raw")
         rx = _rx_of(line)
-        if rx and loader_answer(rx, dev, ams_id):
+        if (rx
+            and loader_answer(rx, dev, ams_id)):
             print(f"    loader confirmed after cmd1 #{i + 1}")
             return True
     return False
@@ -988,7 +1031,8 @@ def _one_pass(link: Link, art, steps) -> str:
                           f"resending the whole pass", file=sys.stderr)
                     return "badimage"
                 want = nxt
-            if want and want % 24 == 0:
+            if (want
+                and want % 24 == 0):
                 print(f"    at block {want}/{nblk - 1}")
 
         # All blocks accepted.
@@ -1025,7 +1069,8 @@ def do_flash(link: Link, art, retries: int = FLASH_RETRIES,
     print(f"    up to {retries + 1} attempt(s); only a loader 'success!' ends it.")
     for attempt in range(1, retries + 2):
         print(f"    == flash attempt {attempt}/{retries + 1} ==")
-        if getattr(link, "dead", False) and reconnect is not None:
+        if (getattr(link, "dead", False)
+            and reconnect is not None):
             try:
                 reconnect()
                 print("    link reopened")
@@ -1036,7 +1081,7 @@ def do_flash(link: Link, art, retries: int = FLASH_RETRIES,
         try:
             verdict = _one_pass(link, art, steps)
         except OSError as e:
-            # A staging/link stall (e.g.
+            # A staging or link stall, such as a full write buffer.
             print(f"    attempt {attempt}: link stall -- {e}", file=sys.stderr)
             verdict = "stall"
         if verdict == "success":
@@ -1056,8 +1101,8 @@ def do_flash(link: Link, art, retries: int = FLASH_RETRIES,
                   file=sys.stderr)
     print("    out of attempts: the loader never verified success!. The unit is "
           "left in its loader (recoverable) -- do not power it off; run the "
-          "same command with MODE=go again. If every pass acks but reports "
-          "chunk hash error, the bus/link is dropping bytes.",
+          "update again to finish it. If every pass acks but reports chunk "
+          "hash error, the bus/link is dropping bytes.",
           file=sys.stderr)
     return 1
 
@@ -1143,71 +1188,47 @@ def config_root(start: str) -> str:
     return start
 
 
-def find_in_cfg(cfg_dir: str, key: str):
-    for root, _dirs, files in os.walk(cfg_dir):
-        for fn in files:
-            if not fn.endswith(".cfg"):
-                continue
-            try:
-                for ln in open(os.path.join(root, fn), errors="replace"):
-                    s = ln.strip()
-                    if s.startswith(key + ":"):
-                        v = s.split(":", 1)[1]
-                        # Drop a Klipper inline comment (# or ;) and take the first token.
-                        v = v.split("#", 1)[0].split(";", 1)[0].strip()
-                        v = v.split()[0] if v.split() else ""
-                        if v:
-                            return v
-            except Exception:
-                pass
-    return None
-
-
 def _clean_key(v):
     """
-    A tcp_key as Klipper publishes it, or None for no key.
+    A tcp_key as Klipper publishes it, without its -store flag, or None for no key.
     """
-    s = str(v).strip() if v is not None else ""
+    s = re.sub(r"(^|\s+)-store$", "", str(v or "").strip())
     return None if s.lower() in ("", "none") else s
 
 
-def bridge_keys(settings):
+def chain_state(path, chain: str) -> dict:
     """
-    {serial_port: tcp_key or None} for every Bambu bridge in the live config, read from
-    [AFC_BridgeBox ...] and [AFC_BambuAMS ...] sections. serial_port: auto names no port, so
-    it is left out.
+    What a BridgeBox chain saved in the #~# block of its state file, {} for nothing.
     """
-    found, master = {}, {}
-    for sec, opts in (settings or {}).items():
-        if not sec.startswith(("afc_bridgebox", "afc_bambuams")):
-            continue
-        opts = opts or {}
-        port = str(opts.get("serial_port") or "").strip()
-        if not port.startswith(("tcp://", "/")):
-            continue
-        key = _clean_key(opts.get("tcp_key"))
-        if sec.startswith("afc_bridgebox") and key:
-            master[port] = key
-        if key and not found.get(port):
-            found[port] = key
-        else:
-            found.setdefault(port, None)
-    found.update(master)
-    return found
+    cp = configparser.RawConfigParser(delimiters=(":", "="))
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            block = f.read().partition(STATE_MARK)[2]
+        cp.read_string("\n".join(ln[4:] for ln in block.splitlines() if ln.startswith("#~# ")))
+        return dict(cp.items(chain))
+    except (OSError, configparser.Error):
+        return {}
 
 
-def bridge_from_settings(settings):
+def bridge_rows(moon) -> list:
     """
-    (serial_port, tcp_key) of the one Bambu bridge in the live config.
+    The bridges in Klipper's config, from its [AFC_BridgeBox ...] and [AFC_BambuAMS ...] sections:
+    the ports each goes by (serial_port, and the USB port and WiFi address its chain saved), that
+    address and the link key.
     """
-    found = bridge_keys(settings)
-    if len(found) > 1:
-        raise ValueError("more than one bridge in the config ("
-                         + ", ".join(sorted(found)) + "); name the one to "
-                         "use with --target")
-    if not found:
-        return None, None
-    return next(iter(found.items()))
+    settings = moon.settings()
+    rows = []
+    for obj in moon.objects():
+        if not obj.startswith(("AFC_BridgeBox ", "AFC_BambuAMS ")):
+            continue
+        opts = settings.get(obj.lower()) or {}
+        path = moon.q(obj).get("state_file") if obj.startswith("AFC_BridgeBox ") else None
+        saved = chain_state(path, obj) if path else {}
+        rows.append({"ports": (opts.get("serial_port"), saved.get("usb_port"),
+                               saved.get("wifi_addr")),
+                     "wifi": saved.get("wifi_addr") or None,
+                     "key": _clean_key(opts.get("tcp_key")) or _clean_key(saved.get("wifi_key"))})
+    return rows
 
 
 def unit_rows(moon):
@@ -1216,11 +1237,13 @@ def unit_rows(moon):
     firmware version and model code once read, and whether it is drying.
     """
     names = [o.split(" ", 1)[1] for o in moon.objects()
-             if o.startswith("AFC_BambuAMS ") and " " in o]
+             if (o.startswith("AFC_BambuAMS ")
+                 and " " in o)]
     rows = []
     for n in names:
         st = moon.q(f"AFC_BambuAMS {n}")
-        if not isinstance(st, dict) or not st:
+        if (not isinstance(st, dict)
+            or not st):
             raise IOError(f"no status for AFC_BambuAMS {n}")
         idx = st.get("ams_index")
         rows.append({"name": n,
@@ -1242,7 +1265,8 @@ def read_state(path):
     try:
         with open(path) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) and d.get("unit") else None
+        return d if (isinstance(d, dict)
+                     and d.get("unit")) else None
     except (OSError, ValueError):
         return None
 
@@ -1304,9 +1328,12 @@ def get_image(a, here: str, board: str, state, fetch: bool) -> tuple:
 
     :return tuple: (the image, or None while it is still to be downloaded; a label; its path)
     """
-    if a.file or (state and not a.version):
+    if (a.file
+        or (state
+            and not a.version)):
         name = a.file or state.get("file") or ""
-        path = name if os.path.isabs(name) or os.sep in name else os.path.join(here, name)
+        path = name if (os.path.isabs(name)
+                        or os.sep in name) else os.path.join(here, name)
         if not os.path.isfile(path):
             raise Abort(f"there is no file {name} beside ams_flash.py")
         version = a.version or ("" if a.file else state.get("version", ""))
@@ -1319,7 +1346,9 @@ def get_image(a, here: str, board: str, state, fetch: bool) -> tuple:
         raise Abort("say which image to write: --version (one ams_firmware.json lists) or "
                     "--file")
     listed = [e for e in load_catalog(here)
-              if e["version"] == a.version and (not board or e["board"] == board)]
+              if (e["version"] == a.version
+                  and (not board
+                       or e["board"] == board))]
     if not listed:
         raise Abort(f"{CATALOG_NAME} lists no {a.version} for "
                     f"{describe(board) if board else 'this unit'}")
@@ -1329,7 +1358,9 @@ def get_image(a, here: str, board: str, state, fetch: bool) -> tuple:
     entry = listed[0]
     path = os.path.join(here, os.path.basename(entry["file"]))
     want = (entry.get("md5") or "").lower()
-    if not (os.path.isfile(path) and (not want or md5_of(path) == want)):
+    if not (os.path.isfile(path)
+            and (not want
+                 or md5_of(path) == want)):
         if not fetch:
             return (None, f"{entry['version']} for {describe(entry['board'])}: downloaded "
                           f"from Bambu when the update starts", path)
@@ -1343,77 +1374,38 @@ def get_image(a, here: str, board: str, state, fetch: bool) -> tuple:
         return f.read(), os.path.basename(path), path
 
 
-STATE_MARK = "#~# --- AFC_BridgeBox managed state -- everything below is auto-written ---"
-
-
-def wifi_bridge(cfg_dir: str, settings, usb_port: str) -> tuple:
-    """
-    (address, link key) a chain on connection: wifi saved for its bridge, found by the bridge's
-    USB port in the chain's #~# state block, or (None, None).
-    """
-    files = [str(opts.get("state_file")) for sec, opts in (settings or {}).items()
-             if sec.startswith("afc_bridgebox") and (opts or {}).get("state_file")]
-    for root, _dirs, names in os.walk(cfg_dir):
-        files += [os.path.join(root, n) for n in names if n.endswith(".cfg")]
-    for path in files:
-        try:
-            with open(os.path.expanduser(path), errors="replace") as f:
-                text = f.read()
-        except OSError:
-            continue
-        if STATE_MARK not in text:
-            continue
-        cp = configparser.RawConfigParser(delimiters=(":", "="))
-        try:
-            cp.read_string("\n".join(ln[4:] for ln in text.split(STATE_MARK, 1)[1].splitlines()
-                                     if ln.startswith("#~# ")))
-        except configparser.Error:
-            continue
-        for sec in cp.sections():
-            addr = cp.get(sec, "wifi_addr", fallback="").strip()
-            if cp.get(sec, "usb_port", fallback="").strip() == usb_port and addr.startswith("tcp://"):
-                return addr, _clean_key(cp.get(sec, "wifi_key", fallback=None))
-    return None, None
-
-
-def bridge_of(a, row: dict, settings) -> tuple:
+def bridge_of(a, row: dict, bridges: list) -> tuple:
     """
     (port, link key) of the bridge a unit is on.
     """
-    port = a.target or row["port"]
-    if str(port or "").lower().startswith("auto"):
+    port = str(a.target or row["port"] or "")
+    if port.lower().startswith("auto"):
         # The config files can't say which board auto took.
         error_str = (f"{row['name']}'s bridge is on serial_port: auto, and Klipper names no "
                      f"USB port for it; name the port with --target")
         raise Abort(error_str)
-    if not port or not str(port).startswith(("tcp://", "/")):
-        try:
-            port = bridge_from_settings(settings)[0]
-        except ValueError as e:
-            raise Abort(str(e))
-        port = port or find_in_cfg(a.cfg_dir, "serial_port")
-    if not port:
+    if not port.startswith(("tcp://", "/")):
         raise Abort(f"no bridge found for {row['name']}; name it with --target")
-    key = a.key if a.key is not None else (
-        (bridge_keys(settings).get(port) if settings is not None else None)
-        or _clean_key(find_in_cfg(a.cfg_dir, "tcp_key")) or "")
-    if not a.target and not port.startswith("tcp://") and not os.path.exists(port):
+    known = [b for b in bridges if port in b["ports"]]
+    if (not a.target
+        and port.startswith("/")
+        and not os.path.exists(port)):
         # A bridge on connection: wifi keeps its USB name as its port, unplugged or not.
-        addr, saved = wifi_bridge(a.cfg_dir, settings, port)
-        if addr:
-            port, key = addr, a.key if a.key is not None else (saved or "")
-    if not port.startswith("tcp://"):
-        key = ""        # the link key is a network feature.
+        port = next((b["wifi"] for b in known if b["wifi"]), port)
+    if port.startswith("/"):
         if not os.path.exists(port):
             raise Abort(f"bridge port {port} does not exist; name the port with --target")
-    else:
-        host, _s, num = port[6:].partition(":")
-        try:
-            if not host or not 0 < int(num or 8888) < 65536:
-                raise ValueError
-        except ValueError:
-            raise Abort(f"bridge target {port} is not tcp://host:port")
-    return port, key
+        return port, ""         # the link key is a network feature
+    host, _s, num = port[6:].partition(":")
+    try:
+        if (not host
+            or not 0 < int(num or 8888) < 65536):
+            raise ValueError
+    except ValueError:
+        raise Abort(f"bridge target {port} is not tcp://host:port")
+    if a.key is not None:
+        return port, a.key
+    return port, next((b["key"] for b in known if b["key"]), "")
 
 
 def update(a, here: str, moon, result: dict) -> int:
@@ -1447,8 +1439,10 @@ def update(a, here: str, moon, result: dict) -> int:
         raise Abort(f"there is no unit {want} (units: "
                     f"{', '.join(r['name'] for r in rows) or 'none'})")
     unit = result["unit"] = row["name"]
-    resuming = bool(state) and state.get("unit") == unit
-    if state and not resuming:
+    resuming = (bool(state)
+                and state.get("unit") == unit)
+    if (state
+        and not resuming):
         # One record at a time: this run must not replace one that still has a unit to finish.
         other = next((r for r in rows if r["name"] == state["unit"]), None)
         if other is None:
@@ -1460,6 +1454,7 @@ def update(a, here: str, moon, result: dict) -> int:
     if row["model"] not in ("ams1", "ams2", "ht", "boxed"):
         raise Abort(f"{unit} is ams_model {row['model'] or 'unset'}; only an AMS 1, AMS 2 Pro "
                     f"or AMS HT updates here")
+    refuse_bmcu(unit, row["version"], row["code"])
     if resuming:
         unit_id = int(state.get("unit_id") or 0)
     elif row["index"] is None:
@@ -1474,16 +1469,16 @@ def update(a, here: str, moon, result: dict) -> int:
               f"bootloader")
     elif not row["online"]:
         raise Abort(f"{unit} is offline. Power it, wait until it shows online, and retry.")
-    drying = [r["name"] for r in rows if r["drying"] and r["port"] == row["port"]]
+    drying = [r["name"] for r in rows if (r["drying"]
+                                          and r["port"] == row["port"])]
     if drying:
         raise Abort(f"{', '.join(drying)} {'is' if len(drying) == 1 else 'are'} drying on the "
                     f"same bridge; stop the dry and retry")
-    settings = None
     try:
-        settings = moon.settings()
-    except Exception:
-        pass
-    port, key = bridge_of(a, row, settings)
+        bridges = bridge_rows(moon)
+    except Exception as e:
+        raise Abort(f"cannot read the bridge's settings ({e})")
+    port, key = bridge_of(a, row, bridges)
     print(f"    bridge: {port}")
     board = (a.board or (state.get("board") if resuming else "")
              or board_of_code(row["code"]) or DEFAULT_BOARD.get(row["model"], ""))
@@ -1497,7 +1492,8 @@ def update(a, here: str, moon, result: dict) -> int:
 
     print("[4] the image")
     image, label, path = get_image(a, here, board, state if resuming else None,
-                                   fetch=a.mode == "check" or a.detached)
+                                   fetch=(a.mode == "check"
+                                          or a.detached))
     print(f"    {label}")
     info = None
     if image is None:
@@ -1513,7 +1509,8 @@ def update(a, here: str, moon, result: dict) -> int:
         if info["model"] not in fits:
             raise Abort(f"{label} is for an {describe(info['board'])}, but {unit} is set up as "
                         f"ams_model {row['model']}")
-        if board and info["board"] != board:
+        if (board
+            and info["board"] != board):
             raise Abort(f"{label} is for {describe(info['board'])}, but {unit} is "
                         f"{describe(board)}")
         result["to"] = info["version"]
@@ -1525,7 +1522,7 @@ def update(a, here: str, moon, result: dict) -> int:
 
     if not a.detached:
         # The update outlasts the shell command that started it.
-        result.update(running=True, message=f"Updating {unit}. The units on its bridge read "
+        result.update(running=True, message=f"Updating {unit}. The units on its BridgeBox read "
                                              f"offline until it is done.")
         write_result(here, **result)
         try:
@@ -1562,14 +1559,14 @@ def update(a, here: str, moon, result: dict) -> int:
     art = pack(image, unit_id)
     dev = device_of(unit_id)
     n = row["index"]
-    moon.gcode(f'RESPOND MSG="AMS update: {unit} to {info["version"]}. The units on its bridge '
-               f'read offline until it is done."')
+    moon.gcode(f'RESPOND MSG="AMS update: {unit} to {info["version"]}. The units on its '
+               f'BridgeBox read offline until it is done."')
     print("[5] the bus (Klipper lends this run the bridge link; a bridge takes one client)")
     rc = 1
     link = None
     try:
         if not hold_bridge(moon, unit, HOLD_S):
-            raise Abort("Klipper would not let go of the bridge link")
+            raise Abort("Klipper would not let go of the BridgeBox")
         try:
             link = open_link(port)
             if not authenticate(link, key):
@@ -1582,7 +1579,9 @@ def update(a, here: str, moon, result: dict) -> int:
             if drying:
                 # A boxed dry deafens the bridge's receiver.
                 raise Abort("a dry cycle is running on this bridge; stop it and retry")
-            if resuming and n in wire and read_version(link, unit_id):
+            if (resuming
+                and n in wire
+                and read_version(link, unit_id)):
                 print(f"    {unit} runs its firmware again, so the record of it waiting in its "
                       f"bootloader is stale")
                 clear_state(state_path)
@@ -1600,6 +1599,7 @@ def update(a, here: str, moon, result: dict) -> int:
                 ver, code = got
                 result["from"] = ver
                 print(f"    {unit}: firmware {ver}, model code {code}")
+                refuse_bmcu(unit, ver, code)
                 if board_of_code(code) != info["board"]:
                     raise Abort(f"{unit} is {describe(board_of_code(code) or code)}, and "
                                 f"{label} is for {describe(info['board'])}")
@@ -1655,7 +1655,8 @@ def update(a, here: str, moon, result: dict) -> int:
             print("[8] the unit boots its new firmware")
             got = None
             t0 = time.time()
-            while got is None and time.time() - t0 < REJOIN_S:
+            while (got is None
+                   and time.time() - t0 < REJOIN_S):
                 if n in wire_online(link):
                     got = read_version(link, unit_id)
                 if got is None:
@@ -1674,7 +1675,7 @@ def update(a, here: str, moon, result: dict) -> int:
             print(f"\n==> DONE. {result['message']}")
             rc = 0
         except OSError as e:
-            raise Abort(f"the bridge link failed ({e})")
+            raise Abort(f"the link to the BridgeBox failed ({e})")
         finally:
             if link is not None:
                 if not link.dead:
@@ -1710,7 +1711,7 @@ def main() -> int:
                     "location)")
     ap.add_argument("--target", default=None,
                     help="bridge tcp://host:port or USB serial path (default: the unit's own)")
-    ap.add_argument("--key", default=None, help="link key (default: tcp_key from config)")
+    ap.add_argument("--key", default=None, help="the bridge's link key (default: its chain's)")
     ap.add_argument("--detached", action="store_true",
                     help=argparse.SUPPRESS)   # internal: set on the relaunched copy
     a = ap.parse_args()
@@ -1755,9 +1756,11 @@ def main() -> int:
         if a.mode == "go":
             write_result(here, **{**result, "message": f"The update was {e}; run it again."})
         raise
-    if a.mode == "go" and not result.get("running"):
+    if (a.mode == "go"
+        and not result.get("running")):
         write_result(here, **result)
-        if a.detached and moon.state() == "ready":
+        if (a.detached
+            and moon.state() == "ready"):
             moon.gcode("AFC_BAMBU_FIRMWARE SHOW=RESULT")
     return rc
 
