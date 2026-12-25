@@ -224,13 +224,11 @@ class afcInstaller:
         self.printer.register_event_handler("klippy:disconnect", self._handle_disconnect)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("AFC_INSTALLER", self.cmd_AFC_INSTALLER,
-                               desc="Start AFC's updater or installer for a panel to answer: "
-                                    "AFC_INSTALLER MODE=<UPDATE|INSTALL> [BRANCH=<branch>]")
+                               desc=self.cmd_AFC_INSTALLER_help)
         gcode.register_command("AFC_INSTALLER_ANSWER", self.cmd_AFC_INSTALLER_ANSWER,
-                               desc="Answer the running AFC installer: "
-                                    "AFC_INSTALLER_ANSWER HEX=<answer as hex>")
+                               desc=self.cmd_AFC_INSTALLER_ANSWER_help)
         gcode.register_command("AFC_INSTALLER_STOP", self.cmd_AFC_INSTALLER_STOP,
-                               desc="Stop the running AFC installer")
+                               desc=self.cmd_AFC_INSTALLER_STOP_help)
         webhooks = self.printer.lookup_object("webhooks")
         webhooks.register_endpoint("afc/installer_password", self._handle_password)
 
@@ -314,7 +312,8 @@ class afcInstaller:
         """
         master, slave = pty.openpty()
         try:
-            log = open(self.log_path, "wb")
+            # Unbuffered, so a full disk fails the write and not the close.
+            log = open(self.log_path, "wb", buffering=0)
             try:
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
                 proc = subprocess.Popen(argv, cwd=self.repo, stdin=slave, stdout=slave,
@@ -350,7 +349,8 @@ class afcInstaller:
 
     def _read_once(self, eventtime: float) -> bool:
         """
-        Read the terminal once; at its end, close it.
+        Read the terminal once; at its end, close it. A log that cannot be written is closed and
+        the terminal read on, since a session whose terminal nobody reads would hang.
 
         :param eventtime: reactor time
         :return bool: True when something was read
@@ -364,9 +364,13 @@ class afcInstaller:
         if not data:
             self._close_terminal()
             return False
-        self._log.write(data)
-        self._log.flush()
-        self.size += len(data)
+        if self._log is not None:
+            try:
+                self.size += self._log.write(data)
+            except OSError as e:
+                self.logger.error(f"AFC {self.mode} runs on, but its output is no longer shown, "
+                                  f"since {self.log_path} could not be written: {e}")
+                self._close_log()
         self._active = eventtime
         return True
 
@@ -460,6 +464,8 @@ class afcInstaller:
         """
         return self.afc.function.is_printing() or self.afc.function.is_paused()
 
+    cmd_AFC_INSTALLER_help = ("Start AFC's updater or installer for a panel to answer: "
+                              "AFC_INSTALLER MODE=<UPDATE|INSTALL> [BRANCH=<branch>]")
     def cmd_AFC_INSTALLER(self, gcmd: Any) -> None:
         """
         Start AFC's updater or installer for a panel to answer.
@@ -514,6 +520,8 @@ class afcInstaller:
         on = f" on branch {branch}" if branch else ""
         self.logger.info(f"AFC {mode} started{on} (session {self.session})")
 
+    cmd_AFC_INSTALLER_ANSWER_help = ("Answer the running AFC installer: AFC_INSTALLER_ANSWER "
+                                     "HEX=<answer as hex>")
     def cmd_AFC_INSTALLER_ANSWER(self, gcmd: Any) -> None:
         """
         Answer the running AFC installer's question or menu: the answer and Enter.
@@ -586,6 +594,7 @@ class afcInstaller:
         self._active = self.reactor.monotonic()
         web_request.send({"sent": True})
 
+    cmd_AFC_INSTALLER_STOP_help = "Stop the running AFC installer"
     def cmd_AFC_INSTALLER_STOP(self, gcmd: Any) -> None:
         """
         Stop the running AFC installer: interrupted as CTRL+C would, killed if it has not ended
