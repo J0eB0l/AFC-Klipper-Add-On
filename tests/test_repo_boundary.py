@@ -34,6 +34,7 @@ class TestRepoLayout:
     #: firmwares/ tools whose own tests may reach across: module name ->
     #: its path under the repo root.
     TOOLS = {"ams_flash": pathlib.Path(PRIVATE, "Bambu_AMS", "ams_flash.py"),
+             "bridgebox_flash": pathlib.Path(PRIVATE, "BridgeBox", "bridgebox_flash.cfg"),
              "hub_katapult": pathlib.Path(PRIVATE, "BridgeHub", "hub_katapult.py")}
 
     HT_UID = "0123456789ABCDEF00003331"

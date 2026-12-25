@@ -837,9 +837,21 @@ class TestAfcInstallerReadOnce:
         os.write(slave, b"U. Update AFC Klipper Add-On\n")
         assert inst._read_once(150.0) is True
         os.close(slave)
-        inst._log.flush()
         assert pathlib.Path(inst.log_path).read_bytes() == b"U. Update AFC Klipper Add-On\r\n"
         assert inst.size == 30 and inst._active == 150.0
+
+    def test_a_full_disk_is_said_once_and_the_session_read_on(self, tmp_path, monkeypatch):
+        inst = make_installer(tmp_path, monkeypatch)
+        inst.log_path, inst.mode = "/dev/full", "update"
+        slave = open_slave(run_started(inst, monkeypatch))
+        for eventtime in (150.0, 160.0):
+            os.write(slave, b"Installing\n")
+            assert inst._read_once(eventtime) is True
+        os.close(slave)
+        assert inst._log is None and inst.size == 0 and inst._active == 160.0
+        assert inst.logger.messages == [
+            ("error", "AFC update runs on, but its output is no longer shown, since /dev/full "
+                      "could not be written: [Errno 28] No space left on device")]
 
     def test_nothing_waiting(self, tmp_path, monkeypatch):
         inst = make_installer(tmp_path, monkeypatch)
