@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import json
 import os
+import queue
 import types
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -12,6 +13,7 @@ import pytest
 
 from afc_lib.rfid.core import sync_rfid_to_spoolman
 from afc_lib.rfid.u1 import AFC_U1_RFID
+import afc_lib.rfid.core as core_mod
 import afc_lib.rfid.u1 as u1_mod
 from extras.AFC_RFID import AFC_RFID
 from tests.conftest import MockGCodeCommand
@@ -20,10 +22,12 @@ from tests.bambu_helpers import (
     BambuPrinter,
     FakeIdleTimeout,
     FakeMutex,
+    fault_lines,
     LogLine,
     make_afc_spool,
     Recorder,
 )
+from tests.rfid_helpers import RfidSpoolmanMoonraker
 
 
 #: The wall clock the reader's ``time`` module reads where a test pins it.
@@ -125,16 +129,14 @@ class U1Extruder:
 class U1Lane:
     """
     An AFC lane with the attributes the reader, AFC_RFID's lane helpers and
-    AFC_spool's ``clear_values`` read and write.
+    AFC_spool read and write.
     """
 
     def __init__(self, name: str, *, extruder_obj: Any = None,
                  unit_obj: Any = None,
                  status: str = "", spool_id: Any = None,
                  tool_loaded: bool = False, material: str = "",
-                 color: str = "",
-                 send_raises: Optional[BaseException] = None,
-                 clear_raises: Optional[BaseException] = None) -> None:
+                 color: str = "") -> None:
         """
         :param name: the lane name
         :param extruder_obj: its AFC_extruder
@@ -144,8 +146,6 @@ class U1Lane:
         :param tool_loaded: loaded into the toolhead
         :param material: its material
         :param color: its color
-        :param send_raises: raised by send_lane_data
-        :param clear_raises: raised by clear_lane_data
         """
         self.name = name
         self.extruder_obj = extruder_obj
@@ -164,9 +164,11 @@ class U1Lane:
         self.sub_type = ""
         self.filament_density: Optional[float] = None
         self.remember_spool = False
+        self.load_state = False
         self.auto_switch_triggered = False
-        self.send_lane_data = Recorder(raises=send_raises)
-        self.clear_lane_data = Recorder(raises=clear_raises)
+        self.espooler = types.SimpleNamespace(espooler_values=types.SimpleNamespace())
+        self.send_lane_data = Recorder()
+        self.clear_lane_data = Recorder()
 
 
 class U1Clock:
@@ -270,6 +272,7 @@ class TestAFCU1RFIDInit:
         assert reader._fd_cb_registered is False
         assert reader._pending_confirm == {}
         assert reader._webhook_channels_seen == set()
+        assert reader._webhook_info == {}
         assert reader._pending_defer == {}
         assert webhooks.endpoints == [("afc/u1_rfid", reader._handle_webhook_scan)]
         assert printer._event_handlers == {"klippy:ready": [reader._handle_ready]}
@@ -340,8 +343,8 @@ class TestAFCU1RFIDInit:
         reader = make_u1_reader(printer=printer, webhooks=webhooks)
         assert webhooks.endpoints == []
         assert printer._event_handlers == {"klippy:ready": [reader._handle_ready]}
-        assert reader.logger.messages == [
-            ("warning", "AFC_U1_rfid: failed to register webhook endpoint: boom")]
+        assert reader.logger.messages == fault_lines(
+            "AFC_U1_rfid: failed to register webhook endpoint: boom")
 
 
 class TestAFCU1RFIDHandleReady:
@@ -964,6 +967,20 @@ class TestAFCU1RFIDOpenrfidWrite:
         assert os.listdir(write_dir) == []
         assert reader.logger.messages == []
 
+    @pytest.mark.parametrize("results, left", [
+        (['{"ok": true, "uid": "04"}'], {1: {"CARD_UID": "05"}}),
+        # A write that failed halfway may have changed the tag too.
+        (['{"ok": false, "error": "read back differs"}'], {1: {"CARD_UID": "05"}}),
+        ([], {0: {"CARD_UID": "04"}, 1: {"CARD_UID": "05"}}),
+    ], ids=["written", "failed", "no answer"])
+    def test_a_written_tags_webhook_record_is_dropped(self, tmp_path, monkeypatch, results, left):
+        daemon = self._Daemon(str(tmp_path), results)
+        reader, _clock = self._reader(monkeypatch, str(tmp_path), daemon.poll)
+        reader._webhook_info = {0: {"CARD_UID": "04"}, 1: {"CARD_UID": "05"}}
+        reader._openrfid_write(0, bytes(4))
+        assert reader._webhook_info == left
+        assert reader.logger.messages == []
+
     def test_an_unreachable_write_directory_is_reported(self, tmp_path,
                                                         monkeypatch):
         (tmp_path / "printer.cfg").write_text("")
@@ -1102,7 +1119,7 @@ class TestAFCU1RFIDRegisterFdCallback:
         assert cb_list == [reader._on_filament_info_update]
         assert reader._fd_cb_registered is True
         assert reader.logger.messages == [
-            ("warning", "U1 RFID: failed to register info callback: nope"),
+            *fault_lines("U1 RFID: failed to register info callback: nope"),
             ("info", "U1 RFID: push callback registered via "
                      "_notify_data_update_cb"),
         ]
@@ -1174,8 +1191,8 @@ class TestAFCU1RFIDOnFilamentInfoUpdate:
         reader._on_filament_info_update(1, {"CARD_UID": U1_UID})
         assert reader._check_channel.calls == [
             (("lane1", 1), {"info": {"CARD_UID": U1_UID}, "gcmd": "callback"})]
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: _on_filament_info_update error ch1: bad")]
+        assert reader.logger.messages == fault_lines(
+            "U1 RFID: _on_filament_info_update error ch1: bad")
 
     def test_short_args_fall_back_to_lane_loop(self):
         reader = self._reader()
@@ -1205,9 +1222,8 @@ class TestAFCU1RFIDOnFilamentInfoUpdate:
         assert reader._check_channel.calls == [(("lane1", 1), {"gcmd": "callback"}),
                                                (("lane2", 2), {"gcmd": "callback"})]
         assert reader.logger.messages == [
-            ("warning", "U1 RFID: _on_filament_info_update error lane1: oops"),
-            ("warning", "U1 RFID: _on_filament_info_update error lane2: oops"),
-        ]
+            *fault_lines("U1 RFID: _on_filament_info_update error lane1: oops"),
+            *fault_lines("U1 RFID: _on_filament_info_update error lane2: oops")]
 
 
 class TestAFCU1RFIDStop:
@@ -1294,16 +1310,16 @@ class TestAFCU1RFIDTriggerChannelUpdate:
         assert reader._gcode.scripts == ["FILAMENT_DT_UPDATE CHANNEL=3"]
         assert update.calls == [((3,), {})]
         assert request.calls == []
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: FILAMENT_DT_UPDATE failed ch3: m400")]
+        assert reader.logger.messages == fault_lines(
+            "U1 RFID: FILAMENT_DT_UPDATE failed ch3: m400")
 
     def test_fallback_to_request_update(self):
         request = Recorder()
         reader = self._reader(U1KlipperObject(request_update=request), busy=True)
         assert reader._trigger_channel_update(4, "callback") is True
         assert request.calls == [((4,), {})]
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: FILAMENT_DT_UPDATE failed ch4: m400")]
+        assert reader.logger.messages == fault_lines(
+            "U1 RFID: FILAMENT_DT_UPDATE failed ch4: m400")
 
     def test_all_paths_fail_returns_false(self):
         update = Recorder(raises=RuntimeError("x"))
@@ -1314,15 +1330,15 @@ class TestAFCU1RFIDTriggerChannelUpdate:
         assert reader._trigger_channel_update(5, "callback") is False
         assert update.calls == [((5,), {})]
         assert request.calls == [((5,), {})]
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: FILAMENT_DT_UPDATE failed ch5: m400")]
+        assert reader.logger.messages == fault_lines(
+            "U1 RFID: FILAMENT_DT_UPDATE failed ch5: m400")
 
     def test_no_fallback_api_returns_false(self):
         reader = self._reader(U1KlipperObject(), busy=True)
         assert reader._trigger_channel_update(6, "callback") is False
         assert reader._gcode.scripts == ["FILAMENT_DT_UPDATE CHANNEL=6"]
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: FILAMENT_DT_UPDATE failed ch6: m400")]
+        assert reader.logger.messages == fault_lines(
+            "U1 RFID: FILAMENT_DT_UPDATE failed ch6: m400")
 
 
 class TestAFCU1RFIDPollCb:
@@ -1421,17 +1437,15 @@ class TestAFCU1RFIDPollCb:
         assert reader._check_channel.calls == [((None, 0), {"gcmd": "callback"}),
                                                (("lane1", 1), {"gcmd": "callback"})]
         assert reader.logger.messages == [
-            ("warning", "U1 RFID: poll error on scanner ch0: boom"),
-            ("warning", "U1 RFID: poll error on lane1 ch1: boom"),
-        ]
+            *fault_lines("U1 RFID: poll error on scanner ch0: boom"),
+            *fault_lines("U1 RFID: poll error on lane1 ch1: boom")]
 
     def test_lane_poll_error_logs_warning(self):
         reader = self._reader()
         reader.register_lane(U1Lane("lane1"), 2)
         reader._check_channel = Recorder(raises=RuntimeError("bad"))
         assert reader._poll_cb(0.0) == 2.0
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: poll error on lane1 ch2: bad")]
+        assert reader.logger.messages == fault_lines("U1 RFID: poll error on lane1 ch2: bad")
 
     def test_backoff_reset_after_reset_cycles(self):
         reader = self._reader(trigger_ok=False)
@@ -1495,14 +1509,6 @@ class TestAFCU1RFIDSendLaneData:
         reader._send_lane_data(lane)
         assert lane.send_lane_data.calls == [((), {})]
         assert reader.logger.messages == []
-
-    def test_push_failure_logs_debug(self):
-        reader = self._reader()
-        lane = U1Lane("lane9", send_raises=RuntimeError("nope"))
-        reader._send_lane_data(lane)
-        assert lane.send_lane_data.calls == [((), {})]
-        assert reader.logger.messages == [
-            ("debug", "U1 RFID: send_lane_data skipped for lane9: nope")]
 
 
 class TestAFCU1RFIDHandleWebhookScan:
@@ -1568,10 +1574,14 @@ class TestAFCU1RFIDHandleWebhookScan:
         info.update(over)
         return info
 
-    def test_missing_channel_returns(self):
+    @pytest.mark.parametrize("body, refused", [
+        ({"type": "PLA"}, "Missing Argument [channel]"),
+        ({"channel": "0"}, "Invalid Argument Type [channel]")])
+    def test_a_request_without_a_channel_is_refused(self, body, refused):
         reader = self._reader()
-        reader._handle_webhook_scan(self._WebRequest({"type": "PLA"}))
-        reader._handle_webhook_scan(self._WebRequest({"channel": "0"}))
+        with pytest.raises(ValueError) as raised:
+            reader._handle_webhook_scan(self._WebRequest(body))
+        assert str(raised.value) == refused
         assert reader._check_channel.calls == []
         assert reader._webhook_channels_seen == set()
         assert reader.logger.messages == []
@@ -1581,6 +1591,7 @@ class TestAFCU1RFIDHandleWebhookScan:
         reader._handle_webhook_scan(self._WebRequest({"channel": 3}))
         assert reader._check_channel.calls == []
         assert reader._webhook_channels_seen == set()
+        assert reader._webhook_info == {}
         assert reader.logger.messages == []
 
     def test_full_payload_builds_info(self):
@@ -1647,12 +1658,31 @@ class TestAFCU1RFIDHandleWebhookScan:
                             "gcmd": "callback"})]
         assert reader.logger.messages == []
 
+    def test_the_last_tag_of_a_channel_is_kept(self):
+        reader = self._reader()
+        reader._handle_webhook_scan(self._WebRequest({"channel": 0, "card_uid": "04"}))
+        reader._handle_webhook_scan(self._WebRequest({"channel": 0, "card_uid": "05"}))
+        assert reader._webhook_info == {0: self._bare_info(CARD_UID="05")}
+        assert reader.logger.messages == []
+
     def test_check_channel_error_logs_warning(self):
         reader = self._reader(check=Recorder(raises=RuntimeError("x")))
         reader._handle_webhook_scan(self._WebRequest({"channel": 0}))
         assert reader._webhook_channels_seen == {0}
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: webhook scan error ch0: x")]
+        assert reader.logger.messages == fault_lines("U1 RFID: webhook scan error ch0: x")
+
+
+class TestAFCU1RFIDHoldsFilament:
+    @pytest.mark.parametrize("info, holds", [
+        ({"MAIN_TYPE": "PLA"}, True),
+        ({"MAIN_TYPE": "NONE"}, False),
+        ({"MAIN_TYPE": "none"}, False),
+        ({"MAIN_TYPE": ""}, False),
+        ({"MAIN_TYPE": None}, False),
+        ({}, False),
+    ])
+    def test_a_tag_with_a_material_holds_filament(self, info, holds):
+        assert AFC_U1_RFID._holds_filament(info) is holds
 
 
 class TestAFCU1RFIDCheckChannel:
@@ -1665,7 +1695,7 @@ class TestAFCU1RFIDCheckChannel:
                              "'PLA', 'SUB_TYPE': 'Matte', 'RGB_1': 4294901760, "
                              "'HOTEND_MIN_TEMP': 190, 'HOTEND_MAX_TEMP': 230, "
                              "'BED_TEMP': 60}")
-    LANE_TAG_PARSED = ("debug", "U1 RFID: parsed 1 colour(s) ['ff0000'] from RGB "
+    LANE_TAG_PARSED = ("debug", "U1 RFID: parsed 1 color(s) ['ff0000'] from RGB "
                                 "slots ['ff0000'] (no tag count field; "
                                 "white-sentinel heuristic)")
     #: The slot info LANE_TAG maps to.
@@ -1675,6 +1705,7 @@ class TestAFCU1RFIDCheckChannel:
                  "extruder_temp": 210, "bed_temp": 60, "mfg_date": None,
                  "uid": "56A36AEA", "extruder_temp_min": 190,
                  "extruder_temp_max": 230}
+    LANE_DETECTED = ("info", "U1 RFID: tag detected on lane1: Snapmaker PLA (#ff0000)")
     LANE_LOADED = ("respond_info", "Spool loaded on lane1:\n"
                                    "  Name: Snapmaker PLA Matte\n"
                                    "  Brand: Snapmaker\n"
@@ -1692,7 +1723,7 @@ class TestAFCU1RFIDCheckChannel:
     #: A scanner tag: material only.
     SCAN_TAG = {"CARD_UID": U1_UID, "MAIN_TYPE": "PLA"}
     SCAN_TAG_OTHER = {"CARD_UID": U1_UID_OTHER, "MAIN_TYPE": "PLA"}
-    NO_COLOUR_PARSED = ("debug", "U1 RFID: parsed 0 colour(s) [] from RGB slots "
+    NO_COLOUR_PARSED = ("debug", "U1 RFID: parsed 0 color(s) [] from RGB slots "
                                  "[] (no tag count field; white-sentinel "
                                  "heuristic)")
     #: The slot info SCAN_TAG maps to.
@@ -1708,10 +1739,16 @@ class TestAFCU1RFIDCheckChannel:
                    "uid": "56A36AEA", "decoded": True,
                    "scan_time": 1700000000.0}
 
+    #: The spool Spoolman has for LANE_TAG.
+    SPOOL = {"id": 42, "remaining_weight": 412.5, "extra": {"card_uids": '"56A36AEA"'},
+             "filament": {"id": 8, "name": "Matte Red", "material": "PLA", "density": 1.24,
+                          "diameter": 1.75, "color_hex": "ff0000", "settings_extruder_temp": 220,
+                          "settings_bed_temp": 65}}
+
     class _SyncSpy:
-        """sync_rfid_to_spoolman as the reader calls it: each call is
-        recorded, then the real one runs (with no Spoolman it calls
-        on_done)."""
+        """sync_rfid_to_spoolman as a scanner's read calls it, and as a lane's
+        read does through put_tag_on_lane: each call is recorded, then the real
+        one runs (with no Spoolman it calls on_done)."""
 
         def __init__(self) -> None:
             """Start with no calls."""
@@ -1727,6 +1764,7 @@ class TestAFCU1RFIDCheckChannel:
         """:return _SyncSpy: the spy, installed; the wall clock is pinned"""
         spy = self._SyncSpy()
         monkeypatch.setattr(u1_mod, "sync_rfid_to_spoolman", spy)
+        monkeypatch.setattr(core_mod, "sync_rfid_to_spoolman", spy)
         monkeypatch.setattr(u1_mod, "time", U1Clock())
         return spy
 
@@ -1747,6 +1785,26 @@ class TestAFCU1RFIDCheckChannel:
             reader.register_lane(lane, 0)
         return reader
 
+    @classmethod
+    def _use_spoolman(cls, reader: AFC_U1_RFID, spools: List[Dict[str, Any]]) -> "queue.Queue":
+        """
+        Give AFC a Spoolman that is asked on Moonraker's writer thread.
+
+        :param reader: the reader
+        :param spools: Spoolman's spools
+        :return Queue: the writer thread's jobs, as (function, arguments)
+        """
+        routes: Dict[Tuple[str, str], Any] = {
+            ("GET", "/v1/info"): {"version": "0.22.1"}, ("GET", "/v1/spool"): spools,
+            ("GET", "/v1/field/spool"): [{"key": "card_uids"}]}
+        for spool in spools:
+            routes[("GET", f"/v1/spool/{spool['id']}")] = spool
+            routes[("PATCH", f"/v1/spool/{spool['id']}")] = spool
+        reader.afc.moonraker = RfidSpoolmanMoonraker(routes, logger=reader.logger)
+        reader.afc.moonraker._write_queue = jobs = queue.Queue()
+        reader.afc.spoolman = "http://spoolman:7912"
+        return jobs
+
     @staticmethod
     def _scan(reader: AFC_U1_RFID, tag: Dict[str, Any],
               source: str = "poll") -> None:
@@ -1763,7 +1821,7 @@ class TestAFCU1RFIDCheckChannel:
         return [
             ("debug", f"U1 RFID: ch0 raw tag info: {{'CARD_UID': {uid_list}, "
                       f"'MAIN_TYPE': 'PLA'}}"),
-            ("debug", "U1 RFID: parsed 0 colour(s) [] from RGB slots [] (no tag "
+            ("debug", "U1 RFID: parsed 0 color(s) [] from RGB slots [] (no tag "
                       "count field; white-sentinel heuristic)"),
             ("info", "U1 RFID: spool scanned: PLA"),
             ("raw", "// action:prompt_begin Spool Scanned"),
@@ -1784,13 +1842,11 @@ class TestAFCU1RFIDCheckChannel:
                                "scanner_confirm_reads": 3}, lane)
         events: List[Any] = []
         reader.printer.register_event_handler("afc:tool_loaded", events.append)
-        set_ids = u1_pass_through_spy(reader.afc.spool, "set_spoolID")
         gcmd = MockGCodeCommand()
         reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), source="poll", gcmd=gcmd)
         assert reader._last_uid == {0: U1_UID}
         assert reader._tag_reads == {"lane1": self.LANE_RECORD}
         # The old spool is cleared, then the lane takes the tag's values.
-        assert set_ids == [((lane, ""), {"gcmd": gcmd})]
         assert lane.clear_lane_data.calls == [((), {})]
         assert (lane.spool_id, lane.material, lane.color) == (None, "PLA", "#ff0000")
         assert (lane.extruder_temp, lane.bed_temp) == (210.0, 60.0)
@@ -1799,18 +1855,57 @@ class TestAFCU1RFIDCheckChannel:
         args, kwargs = sync.calls[0]
         assert len(sync.calls) == 1
         assert args == (reader.afc, lane, self.LANE_SLOT, reader.logger, "U1 RFID")
-        assert sorted(kwargs) == ["allow_create", "gcmd", "on_done", "reactor"]
+        assert sorted(kwargs) == ["allow_create", "gcmd", "on_done", "reactor", "replace",
+                                  "spool_out"]
         assert kwargs["allow_create"] is True
+        assert kwargs["replace"] is True
         assert kwargs["gcmd"] is gcmd
         assert kwargs["reactor"] is reader.reactor
-        assert lane.send_lane_data.calls == [((), {})]
-        assert reader.afc.save_vars.call_count == 2
+        # The slicer gets the tag's values, then those the lane ends up with.
+        assert lane.send_lane_data.calls == [((), {})] * 2
+        assert reader.afc.save_vars.call_count == 1
         assert events == [lane]
         assert reader.printer.gcode.messages == [self.LANE_LOADED]
         assert reader.logger.messages == [
-            self.LANE_TAG_RAW, self.LANE_TAG_PARSED,
-            ("info", "U1 RFID: tag detected on lane1: Snapmaker PLA (#ff0000)"),
+            self.LANE_TAG_RAW, self.LANE_TAG_PARSED, self.LANE_DETECTED,
+            ("info", "U1 RFID: the tag on lane1 replaced spool #5. SET_SPOOL_ID LANE=lane1 "
+                     "SPOOL_ID=5 puts it back."),
         ]
+
+    def test_the_tags_spool_goes_on_the_lane_once_spoolman_answered(self, monkeypatch):
+        monkeypatch.setattr(u1_mod, "time", U1Clock())
+        lane = U1Lane("lane1", spool_id=5, tool_loaded=True, material="PETG", color="#00ff00")
+        reader = self._reader(lane=lane)
+        jobs = self._use_spoolman(reader, [self.SPOOL])
+        # Flow K goes by the spool the lane has when the toolhead hears of it.
+        heard: List[Any] = []
+        reader.printer.register_event_handler("afc:tool_loaded",
+                                              lambda loaded: heard.append(loaded.spool_id))
+        reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), gcmd="callback")
+        assert (lane.spool_id, lane.material, lane.extruder_temp) == (None, "PLA", 210.0)
+        ask_spoolman, args = jobs.get_nowait()
+        ask_spoolman(*args)
+        assert (heard, reader.printer.gcode.messages) == ([], [])
+        reader.reactor.run_callbacks()
+        assert (lane.spool_id, lane.weight, lane.extruder_temp) == (42, 412.5, 220)
+        assert heard == [42]
+        assert reader.printer.gcode.messages == [
+            ("respond_info", "Spool loaded on lane1:\n  Name: Matte Red\n  Brand: Snapmaker\n"
+                             "  Material: PLA\n  Color: #ff0000\n  Nozzle temp: 220°C\n"
+                             "  Bed temp: 65°C\n  Spoolman ID: 42")]
+        assert reader.logger.messages == [
+            self.LANE_TAG_RAW, self.LANE_TAG_PARSED, self.LANE_DETECTED,
+            ("info", "U1 RFID: matched spool #42 by tag UID 56A36AEA"),
+            ("debug", "Weight remaining for SpoolID 42: 412.5"),
+            ("info", "U1 RFID: spool #42 ('Matte Red', #ff0000, 412g left) assigned to lane1"),
+        ]
+
+    def test_a_remembered_spool_gives_way_to_another_tag(self, sync):
+        lane = U1Lane("lane1", spool_id=5, material="PETG", color="#00ff00")
+        lane.remember_spool = True
+        reader = self._reader(lane=lane)
+        reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), gcmd="callback")
+        assert (lane.spool_id, lane.material, lane.color) == (None, "PLA", "#ff0000")
 
     def test_colorless_tag_desc_has_no_color_label(self, sync):
         lane = U1Lane("lane1")
@@ -1830,24 +1925,22 @@ class TestAFCU1RFIDCheckChannel:
             ("info", "U1 RFID: tag detected on lane1: Snapmaker PLA"),
         ]
 
-    def test_no_spoolid_skips_clear(self, sync):
+    def test_a_lane_without_a_spool_takes_the_tags_values_too(self, sync):
         lane = U1Lane("lane1", material="PETG")
+        lane.extruder_temp, lane.spool_vendor = 250.0, "Prusament"
         reader = self._reader(lane=lane)
         events: List[Any] = []
         reader.printer.register_event_handler("afc:tool_loaded", events.append)
         reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), source="poll", gcmd="callback")
-        # No spool to clear, so the lane's own material stands.
-        assert lane.clear_lane_data.calls == []
-        assert (lane.material, lane.color) == ("PETG", "#ff0000")
+        assert (lane.material, lane.color) == ("PLA", "#ff0000")
+        assert (lane.extruder_temp, lane.spool_vendor) == (210.0, "Snapmaker")
         assert reader.afc.save_vars.call_count == 1
-        assert lane.send_lane_data.calls == [((), {})]
+        # Not in the toolhead, so the toolhead hears nothing.
         assert events == []
         assert len(sync.calls) == 1
         assert reader.printer.gcode.messages == [self.LANE_LOADED]
         assert reader.logger.messages == [
-            self.LANE_TAG_RAW, self.LANE_TAG_PARSED,
-            ("info", "U1 RFID: tag detected on lane1: Snapmaker PLA (#ff0000)"),
-        ]
+            self.LANE_TAG_RAW, self.LANE_TAG_PARSED, self.LANE_DETECTED]
 
     def test_info_none_and_no_fd_returns(self, sync):
         reader = self._reader(lane=U1Lane("lane1"))
@@ -1911,6 +2004,32 @@ class TestAFCU1RFIDCheckChannel:
         assert reader.logger.messages == []
         assert reader.printer.gcode.messages == []
 
+    def test_a_poll_waits_for_prep(self, sync):
+        # Until PREP is done a loaded lane has neither its saved spool nor its status.
+        lane = U1Lane("lane1")
+        reader = self._reader(lane=lane)
+        reader.afc.prep_done = False
+        reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), gcmd="callback")
+        assert (reader._last_uid, lane.material, sync.calls) == ({0: None}, "", [])
+        assert reader.logger.messages == []
+        reader.afc.prep_done = True
+        reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), gcmd="callback")
+        assert (reader._last_uid, lane.material) == ({0: U1_UID}, "PLA")
+
+    @pytest.mark.parametrize("source", ["webhook", "force"])
+    def test_a_read_that_comes_once_does_not_wait_for_prep(self, sync, source):
+        lane = U1Lane("lane1")
+        reader = self._reader(lane=lane)
+        reader.afc.prep_done = False
+        reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), source=source, gcmd="callback")
+        assert lane.material == "PLA"
+
+    def test_a_scanner_does_not_wait_for_prep(self, sync):
+        reader = self._reader({"scanner_channels": "0"})
+        reader.afc.prep_done = False
+        self._scan(reader, self.SCAN_TAG)
+        assert len(sync.calls) == 1
+
     def test_webhook_seen_suppresses_poll_read(self, sync):
         reader = self._reader(lane=U1Lane("lane1"))
         reader._webhook_channels_seen = {0}
@@ -1929,7 +2048,7 @@ class TestAFCU1RFIDCheckChannel:
         reader._check_channel("lane1", 0, info=info, source="webhook", gcmd="callback")
         assert reader._last_uid == {0: "56a36aea"}
         assert reader._pending_defer == {}
-        assert reader.reactor.callbacks == []
+        assert [when for _cb, when in reader.reactor.callbacks if when] == []
         assert lane.multi_color == ["ff0000", "0000ff"]
         assert reader.printer.gcode.messages == [
             ("respond_info", "Spool loaded on lane1:\n  Name: Bambu PLA\n"
@@ -1939,11 +2058,19 @@ class TestAFCU1RFIDCheckChannel:
             ("debug", "U1 RFID: ch0 raw tag info: {'CARD_UID': '56a36aea', "
                       "'VENDOR': 'Bambu', 'MAIN_TYPE': 'PLA', 'COLOR_NUMS': 2, "
                       "'RGB_1': 4294901760, 'RGB_2': 4278190335}"),
-            ("debug", "U1 RFID: parsed 2 colour(s) ['ff0000', '0000ff'] from "
+            ("debug", "U1 RFID: parsed 2 color(s) ['ff0000', '0000ff'] from "
                       "RGB slots ['ff0000', '0000ff'] (tag count=2)"),
             ("info", "U1 RFID: tag detected on lane1: Bambu PLA (#ff0000 + "
                      "#0000ff)"),
         ]
+
+    def test_a_commanded_read_on_a_webhook_channel_is_processed(self, sync):
+        lane = U1Lane("lane1")
+        reader = self._reader({"webhook_grace": 1.0}, lane)
+        reader._webhook_channels_seen = {0}
+        reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), source="force", gcmd="callback")
+        assert (reader._last_uid, lane.material) == ({0: U1_UID}, "PLA")
+        assert reader.printer.gcode.messages == [self.LANE_LOADED]
 
     def test_dedup_same_uid_returns(self, sync):
         reader = self._reader(lane=U1Lane("lane1"))
@@ -1972,6 +2099,17 @@ class TestAFCU1RFIDCheckChannel:
         assert sync.calls == []
         assert reader.logger.messages == []
         assert reader.printer.gcode.messages == []
+
+    @pytest.mark.parametrize("status", sorted(AFC_U1_RFID._LOCKED_STATES))
+    def test_a_commanded_read_is_applied_to_a_loaded_lane(self, sync, status):
+        lane = U1Lane("lane1", status=status, material="PETG")
+        reader = self._reader(lane=lane)
+        reader._check_channel("lane1", 0, info=dict(self.LANE_TAG), source="force", gcmd="callback")
+        assert reader._last_uid == {0: U1_UID}
+        assert (lane.status, lane.material) == (status, "PLA")
+        assert reader.printer.gcode.messages == [self.LANE_LOADED]
+        assert reader.logger.messages == [
+            self.LANE_TAG_RAW, self.LANE_TAG_PARSED, self.LANE_DETECTED]
 
     def test_main_type_none_records_uid_only(self, sync):
         reader = self._reader(lane=U1Lane("lane1"))
@@ -2017,25 +2155,27 @@ class TestAFCU1RFIDCheckChannel:
                               source="poll-final", gcmd="callback")
         assert reader._last_uid == {0: U1_UID}
         assert reader._pending_defer == {}
-        assert reader.reactor.callbacks == []
+        assert [when for _cb, when in reader.reactor.callbacks if when] == []
         assert len(sync.calls) == 1
         assert reader.printer.gcode.messages == [self.LANE_LOADED]
         assert reader.logger.messages == [
-            self.LANE_TAG_RAW, self.LANE_TAG_PARSED,
-            ("info", "U1 RFID: tag detected on lane1: Snapmaker PLA (#ff0000)"),
-        ]
+            self.LANE_TAG_RAW, self.LANE_TAG_PARSED, self.LANE_DETECTED]
 
     def test_scanner_lane_scans_when_loaded_with_the_lane_auto_create(self, sync):
         ext = U1Extruder(name="e0", auto_spoolman_create=True)
-        lane = U1Lane("lane1", extruder_obj=ext, status="Tooled")
+        # The lane's own spool is not the one held to its scanner.
+        lane = U1Lane("lane1", extruder_obj=ext, status="Tooled", spool_id=7, material="PETG",
+                      color="#00ff00")
         reader = self._reader({"scanner_auto_create": False}, lane)
         reader._scanner_lane_names.add(lane.name)
         reader._check_channel("lane1", 0, info=dict(self.SCAN_TAG), source="poll", gcmd="callback")
         assert reader._last_uid == {0: U1_UID}
         assert reader._tag_reads == {"lane1": self.SCAN_RECORD}
+        assert (lane.spool_id, lane.material, lane.color) == (7, "PETG", "#00ff00")
         args, kwargs = sync.calls[0]
         assert args[1] is lane
         assert (kwargs["allow_create"], kwargs["set_next"]) == (True, True)
+        assert kwargs["create_option"] == "auto_spoolman_create"
         assert reader.printer.gcode.messages == [
             ("respond_info", "Spool scanned on lane1:\n  Name: PLA\n"
                              "  Material: PLA")]
@@ -2105,6 +2245,14 @@ class TestAFCU1RFIDCheckChannel:
         assert reader.logger.messages == self._scanned("[86, 163, 106, 234]")
         assert reader.printer.gcode.messages == [self.SCANNED_CONSOLE]
 
+    def test_a_commanded_read_bypasses_gate(self, sync):
+        lane = U1Lane("lane1")
+        reader = self._reader({"scanner_confirm_reads": 3}, lane)
+        reader._scanner_lane_names.add(lane.name)
+        reader._check_channel("lane1", 0, info=dict(self.SCAN_TAG), source="force", gcmd="callback")
+        assert len(sync.calls) == 1
+        assert (reader._pending_confirm, reader._last_uid) == ({}, {0: U1_UID})
+
     def test_same_uid_never_refires(self, sync):
         reader = self._reader({"scanner_channels": "0"})
         self._scan(reader, self.SCAN_TAG)
@@ -2172,8 +2320,10 @@ class TestAFCU1RFIDCheckChannel:
         self._scan(reader, self.SCAN_TAG)
         args, kwargs = sync.calls[0]
         assert args == (reader.afc, None, self.SCAN_SLOT, reader.logger, "U1 RFID")
-        assert sorted(kwargs) == ["allow_create", "gcmd", "on_done", "reactor", "set_next"]
+        assert sorted(kwargs) == ["allow_create", "create_option", "gcmd", "on_done", "reactor",
+                                  "set_next", "spool_out"]
         assert (kwargs["allow_create"], kwargs["set_next"]) == (True, True)
+        assert kwargs["create_option"] == "u1_scanner_auto_create"
         assert kwargs["gcmd"] == "callback"
         assert kwargs["reactor"] is reader.reactor
         assert reader._tag_reads == {"scanner-ch0": self.SCAN_RECORD}
@@ -2181,6 +2331,38 @@ class TestAFCU1RFIDCheckChannel:
         assert [when for _cb, when in reader.reactor.callbacks] == [110.0]
         assert reader.printer.gcode.messages == [self.SCANNED_CONSOLE]
         assert reader.logger.messages == self._scanned("[86, 163, 106, 234]")
+
+    def test_a_scans_notice_names_the_spool_it_staged(self, monkeypatch):
+        monkeypatch.setattr(u1_mod, "time", U1Clock())
+        reader = self._reader({"scanner_channels": "0"})
+        jobs = self._use_spoolman(reader, [self.SPOOL])
+        self._scan(reader, self.LANE_TAG)
+        ask_spoolman, args = jobs.get_nowait()
+        ask_spoolman(*args)
+        reader.reactor.run_callbacks()
+        assert reader.afc.spool.next_spool_id == 42
+        assert reader.printer.gcode.messages == [
+            ("respond_info", "Spool scanned on scanner-ch0:\n  Name: Snapmaker PLA Matte\n"
+                             "  Brand: Snapmaker\n  Material: PLA\n  Color: #ff0000\n"
+                             "  Nozzle temp: 210°C\n  Bed temp: 60°C\n  Spoolman ID: 42")]
+        assert reader.logger.messages == [
+            self.LANE_TAG_RAW, self.LANE_TAG_PARSED,
+            ("info", "U1 RFID: spool scanned: Snapmaker PLA (#ff0000)"),
+            ("info", "U1 RFID: matched spool #42 by tag UID 56A36AEA"),
+            ("info", "U1 RFID: spool #42 ('Matte Red', #ff0000, 412g left) staged as "
+                     "next_spool_id"),
+            ("raw", "// action:prompt_begin Spool Scanned"),
+            ("raw", "// action:prompt_text Name: Snapmaker PLA Matte"),
+            ("raw", "// action:prompt_text Brand: Snapmaker"),
+            ("raw", "// action:prompt_text Material: PLA"),
+            ("raw", "// action:prompt_text Color: #ff0000"),
+            ("raw", "// action:prompt_text Nozzle: 210°C"),
+            ("raw", "// action:prompt_text Bed: 60°C"),
+            ("raw", "// action:prompt_text Spoolman ID: 42"),
+            ("raw", "// action:prompt_footer_button OK|RESPOND TYPE=command "
+                    "MSG=action:prompt_end|info"),
+            ("raw", "// action:prompt_show"),
+        ]
 
     def test_a_reader_without_read_records_starts_them(self, sync):
         """State from before the read records existed (no _tag_reads at all)
@@ -2237,8 +2419,7 @@ class TestAFCU1RFIDGraceExpired:
         assert reader._pending_defer == {}
         assert reader._check_channel.calls == [
             ((None, 0), {"source": "poll-final", "gcmd": "callback"})]
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: deferred read error ch0: bad")]
+        assert reader.logger.messages == fault_lines("U1 RFID: deferred read error ch0: bad")
 
 
 class TestAFCU1RFIDClearLane:
@@ -2266,28 +2447,26 @@ class TestAFCU1RFIDClearLane:
         assert reader.afc.save_vars.call_count == 2
         assert reader.logger.messages == []
 
-    def test_skips_spool_clear_when_unset(self):
+    def test_a_lane_without_a_spool_loses_its_values_too(self):
         reader = self._reader()
         lane = U1Lane("lane1", material="PLA", color="#ff0000")
-        lane.extruder_temp = 210.0
+        lane.extruder_temp, lane.bed_temp, lane.spool_vendor = 210.0, 60.0, "Bambu"
+        lane.multi_color = ["ff0000", "0000ff"]
         reader._clear_lane(lane, "lane1", gcmd="callback")
-        assert (lane.material, lane.color) == ("", "")
-        assert (lane.spool_id, lane.extruder_temp) == (None, 210.0)
-        assert lane.clear_lane_data.calls == []
+        assert (lane.material, lane.color, lane.multi_color) == ("", "", [])
+        assert (lane.extruder_temp, lane.bed_temp, lane.spool_vendor) == (None, None, "")
         assert lane.send_lane_data.calls == [((), {})]
-        assert reader.afc.save_vars.call_count == 1
         assert reader.logger.messages == []
 
-    def test_spool_clear_error_logs_warning(self):
+    def test_a_remembered_lane_keeps_its_spool(self):
         reader = self._reader()
-        lane = U1Lane("lane2", spool_id=7, material="PLA",
-                      clear_raises=RuntimeError("nope"))
-        reader._clear_lane(lane, "lane2", gcmd="callback")
-        assert lane.material == ""
+        lane = U1Lane("lane1", spool_id=7, material="PLA", color="#ff0000")
+        lane.remember_spool = True
+        reader._clear_lane(lane, "lane1", gcmd="callback")
+        assert (lane.spool_id, lane.material, lane.color) == (7, "PLA", "#ff0000")
+        assert lane.clear_lane_data.calls == []
         assert lane.send_lane_data.calls == [((), {})]
-        assert reader.afc.save_vars.call_count == 1
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: failed to clear spool_id on lane2: nope")]
+        assert reader.logger.messages == []
 
 
 class TestAFCU1RFIDGetChannelInfo:
@@ -2429,7 +2608,7 @@ class TestAFCU1RFIDTagColorCount:
 
 class TestAFCU1RFIDMapToSlotInfo:
     #: The debug line for a tag with no color slots and no color count.
-    NO_COLOUR = ("debug", "U1 RFID: parsed 0 colour(s) [] from RGB slots [] "
+    NO_COLOUR = ("debug", "U1 RFID: parsed 0 color(s) [] from RGB slots [] "
                           "(no tag count field; white-sentinel heuristic)")
 
     @staticmethod
@@ -2504,7 +2683,7 @@ class TestAFCU1RFIDMapToSlotInfo:
             serial="S1", density=1.31, drying_temp=70, drying_time_h=8,
             color_count=2, spool_id=164)
         assert reader.logger.messages == [
-            ("debug", "U1 RFID: parsed 0 colour(s) [] from RGB slots [] "
+            ("debug", "U1 RFID: parsed 0 color(s) [] from RGB slots [] "
                       "(tag count=2)")]
 
     def test_optional_rich_keys_skip_unset(self):
@@ -2535,7 +2714,7 @@ class TestAFCU1RFIDMapToSlotInfo:
             "drying_temp": 55, "drying_time_h": 8, "color_count": 2,
         }
         assert reader.logger.messages == [
-            ("debug", "U1 RFID: parsed 2 colour(s) ['112233', '445566'] from RGB "
+            ("debug", "U1 RFID: parsed 2 color(s) ['112233', '445566'] from RGB "
                       "slots ['112233', '445566', '778899'] (tag count=2)")]
 
     def test_white_sentinel_heuristic_without_count(self):
@@ -2544,7 +2723,7 @@ class TestAFCU1RFIDMapToSlotInfo:
         assert reader._map_to_slot_info(info) == self._slot(
             color_hex="112233", multi_color=["112233"])
         assert reader.logger.messages == [
-            ("debug", "U1 RFID: parsed 1 colour(s) ['112233'] from RGB slots "
+            ("debug", "U1 RFID: parsed 1 color(s) ['112233'] from RGB slots "
                       "['112233', 'ffffff'] (no tag count field; white-sentinel "
                       "heuristic)")]
 
@@ -2556,7 +2735,7 @@ class TestAFCU1RFIDMapToSlotInfo:
             color_hex="ffffff", multi_color=["ffffff", "fefefe"],
             is_dual_color=True)
         assert reader.logger.messages == [
-            ("debug", "U1 RFID: parsed 2 colour(s) ['ffffff', 'fefefe'] from RGB "
+            ("debug", "U1 RFID: parsed 2 color(s) ['ffffff', 'fefefe'] from RGB "
                       "slots ['ffffff', 'fefefe', 'ffffff'] (no tag count field; "
                       "white-sentinel heuristic)")]
 
@@ -2567,7 +2746,7 @@ class TestAFCU1RFIDMapToSlotInfo:
         assert reader._map_to_slot_info(info) == self._slot(
             color_hex="112233", multi_color=["112233"], color_count=2)
         assert reader.logger.messages == [
-            ("debug", "U1 RFID: parsed 1 colour(s) ['112233'] from RGB slots "
+            ("debug", "U1 RFID: parsed 1 color(s) ['112233'] from RGB slots "
                       "['112233', '112233'] (tag count=2)")]
 
     def test_duplicate_colors_deduped_in_heuristic(self):
@@ -2576,7 +2755,7 @@ class TestAFCU1RFIDMapToSlotInfo:
         assert reader._map_to_slot_info(info) == self._slot(
             color_hex="112233", multi_color=["112233"])
         assert reader.logger.messages == [
-            ("debug", "U1 RFID: parsed 1 colour(s) ['112233'] from RGB slots "
+            ("debug", "U1 RFID: parsed 1 color(s) ['112233'] from RGB slots "
                       "['112233', '112233'] (no tag count field; white-sentinel "
                       "heuristic)")]
 
@@ -2589,7 +2768,7 @@ class TestAFCU1RFIDMapToSlotInfo:
             color_hex="010203", multi_color=["010203", "0a0a0a"],
             is_dual_color=True)
         assert reader.logger.messages == [
-            ("debug", "U1 RFID: parsed 2 colour(s) ['010203', '0a0a0a'] from RGB "
+            ("debug", "U1 RFID: parsed 2 color(s) ['010203', '0a0a0a'] from RGB "
                       "slots ['010203', '0a0a0a'] (no tag count field; "
                       "white-sentinel heuristic)")]
 
@@ -2732,7 +2911,7 @@ class TestAFCU1RFIDNotifyScan:
             ("respond_info", "Spool scanned on lane1:\n  Name: Bambu PLA Basic\n"
                              "  Brand: Bambu\n  Material: PLA\n  Color: #FF0000")]
         assert display.raised == [{"id": 529, "index": 2, "code": 99,
-                                   "message": "Spool Scanned: Bambu PLA Basic",
+                                   "message": "Spool Scanned: Bambu PLA Basic, #FF0000",
                                    "oneshot": 1, "level": 1}]
         prompt = [
             ("raw", "// action:prompt_begin Spool Scanned"),
@@ -2749,21 +2928,19 @@ class TestAFCU1RFIDNotifyScan:
         reader.reactor.run_callbacks(110.0)
         assert reader.logger.messages == prompt + [("raw", "// action:prompt_end")]
 
-    def test_scanner_prompt_includes_temps_and_spool_id(self):
+    def test_a_scanners_prompt_shows_the_tag_not_the_lanes_spool(self):
         reader = self._reader()
-        lane = U1Lane("lane1", spool_id=42, material="PLA")
-        # set_spoolID has filled the lane from Spoolman; it carries no name or
-        # vendor, so those stay the tag's.
-        lane.extruder_temp = 210
-        lane.bed_temp = 60
+        lane = U1Lane("lane1", spool_id=42, material="PETG")
+        lane.filament_name = "Stored Name"
+        lane.extruder_temp, lane.bed_temp = 240, 80
         reader.register_lane(lane, 0)
-        reader._notify_scan("Bambu", "PLA", "FF0000", {"sub_type": ""},
+        reader._notify_scan("Bambu", "PLA", "FF0000",
+                            {"sub_type": "", "extruder_temp": 210, "bed_temp": 60},
                             lane_name="lane1", is_scanner=True)
         assert reader.printer.gcode.messages == [
             ("respond_info", "Spool scanned on lane1:\n  Name: Bambu PLA\n"
                              "  Brand: Bambu\n  Material: PLA\n  Color: #FF0000\n"
-                             "  Nozzle temp: 210°C\n  Bed temp: 60°C\n"
-                             "  Spoolman ID: 42")]
+                             "  Nozzle temp: 210°C\n  Bed temp: 60°C")]
         assert reader.logger.messages == [
             ("raw", "// action:prompt_begin Spool Scanned"),
             ("raw", "// action:prompt_text Name: Bambu PLA"),
@@ -2772,10 +2949,27 @@ class TestAFCU1RFIDNotifyScan:
             ("raw", "// action:prompt_text Color: #FF0000"),
             ("raw", "// action:prompt_text Nozzle: 210°C"),
             ("raw", "// action:prompt_text Bed: 60°C"),
-            ("raw", "// action:prompt_text Spoolman ID: 42"),
             self.FOOTER,
             ("raw", "// action:prompt_show"),
         ]
+
+    def test_scanner_exception_carries_temps_and_spool_id(self):
+        display = self._ExceptionManager()
+        reader = self._reader(display)
+        lane = U1Lane("lane1", spool_id=176, material="PLA")
+        lane.extruder_temp = 210
+        lane.bed_temp = 35
+        reader.register_lane(lane, 0)
+        reader._notify_scan("Bambu", "PLA", "e8dbb7", {"sub_type": "Matte"},
+                            lane_name="lane1", is_scanner=True, matched=True)
+        assert [r["message"] for r in display.raised] == [
+            "Spool Scanned: Bambu PLA Matte, #E8DBB7, 210/35°C, Spool #176"]
+
+    def test_scanner_exception_nozzle_only(self):
+        display = self._ExceptionManager()
+        reader = self._reader(display)
+        reader._notify_scan("", "PETG", "", {"extruder_temp": 240}, is_scanner=True)
+        assert [r["message"] for r in display.raised] == ["Spool Scanned: PETG, 240°C"]
 
     def test_scanner_no_exception_manager(self):
         reader = self._reader()
@@ -2805,9 +2999,8 @@ class TestAFCU1RFIDNotifyScan:
         reader = self._reader()
         reader._notify_scan("Bambu", "PLA", "FF0000", None, lane_name="lane1")
         assert reader.printer.gcode.messages == []
-        assert reader.logger.messages == [
-            ("warning", "U1 RFID: notification error: 'NoneType' object has no "
-                        "attribute 'get'")]
+        assert reader.logger.messages == fault_lines(
+            "U1 RFID: notification error: 'NoneType' object has no attribute 'get'")
 
     def test_enrichment_overlays_spool_record(self):
         """The lane, which set_spoolID has just filled from Spoolman, wins over
@@ -2821,7 +3014,7 @@ class TestAFCU1RFIDNotifyScan:
         reader.register_lane(lane, 0)
         reader._notify_scan("Bambu", "PLA", "FF0000",
                             {"sub_type": "", "extruder_temp": 210, "bed_temp": 60},
-                            lane_name="lane1")
+                            lane_name="lane1", matched=True)
         assert reader.printer.gcode.messages == [
             ("respond_info", "Spool loaded on lane1:\n  Name: Stored Name\n"
                              "  Brand: StoredBrand\n  Material: PETG\n"
@@ -2829,24 +3022,36 @@ class TestAFCU1RFIDNotifyScan:
                              "  Bed temp: 80°C\n  Spoolman ID: 42")]
         assert reader.logger.messages == []
 
+    def test_a_lane_with_another_spool_shows_the_tag(self):
+        reader = self._reader()
+        reader.register_lane(U1Lane("lane1", spool_id=42, material="PETG"), 0)
+        reader._notify_scan("Bambu", "PLA", "FF0000", {"sub_type": ""}, lane_name="lane1")
+        assert reader.printer.gcode.messages == [
+            ("respond_info", "Spool loaded on lane1:\n  Name: Bambu PLA\n  Brand: Bambu\n"
+                             "  Material: PLA\n  Color: #FF0000")]
+        assert reader.logger.messages == []
+
+
+class U1Reads:
+    """filament_detect.get_a_filament_info answering from a script; the last answer repeats."""
+
+    def __init__(self, *answers: Optional[Dict[str, Any]]) -> None:
+        """:param answers: what each read returns, in order"""
+        self.answers = list(answers)
+        self.calls: List[int] = []
+
+    def __call__(self, channel: int) -> Optional[Dict[str, Any]]:
+        """
+        :param channel: the channel read
+        :return Optional[dict]: the next scripted answer
+        """
+        self.calls.append(channel)
+        return self.answers[min(len(self.calls), len(self.answers)) - 1]
+
 
 class TestAFCU1RFIDForceRead:
-    class _Reads:
-        """filament_detect.get_a_filament_info answering from a script; the
-        last answer repeats."""
-
-        def __init__(self, *answers: Optional[Dict[str, Any]]) -> None:
-            """:param answers: what each read returns, in order"""
-            self.answers = list(answers)
-            self.calls: List[int] = []
-
-        def __call__(self, channel: int) -> Optional[Dict[str, Any]]:
-            """
-            :param channel: the channel read
-            :return Optional[dict]: the next scripted answer
-            """
-            self.calls.append(channel)
-            return self.answers[min(len(self.calls), len(self.answers)) - 1]
+    #: What the console says of a tag that is not there.
+    NO_TAG = ("info", "U1 RFID: no tag found on lane1. Turn its spool a little and scan again.")
 
     @staticmethod
     def _reader(reads: Any) -> AFC_U1_RFID:
@@ -2867,7 +3072,7 @@ class TestAFCU1RFIDForceRead:
         return reader
 
     def test_unknown_lane_returns(self):
-        reads = self._Reads({"CARD_UID": U1_UID})
+        reads = U1Reads({"CARD_UID": U1_UID})
         reader = self._reader(reads)
         reader.force_read("ghost", "callback")
         assert reader._last_uid == {0: U1_UID_OTHER}
@@ -2886,7 +3091,7 @@ class TestAFCU1RFIDForceRead:
 
     def test_reads_within_deadline(self):
         tag = {"CARD_UID": U1_UID, "MAIN_TYPE": "PLA"}
-        reads = self._Reads(None, tag)
+        reads = U1Reads(None, tag)
         reader = self._reader(reads)
         gcmd = MockGCodeCommand()
         reader.force_read("lane1", gcmd)
@@ -2895,17 +3100,76 @@ class TestAFCU1RFIDForceRead:
         assert reader._gcode.scripts == ["FILAMENT_DT_UPDATE CHANNEL=0"]
         assert reads.calls == [0, 0]
         assert len(reader.reactor.pauses) == 1
-        assert reader._check_channel.calls == [(("lane1", 0), {"info": tag, "gcmd": gcmd})]
+        assert reader._check_channel.calls == [
+            (("lane1", 0), {"info": tag, "source": "force", "gcmd": gcmd})]
         assert reader.logger.messages == []
 
-    def test_timeout_falls_back_to_final_check(self):
-        reads = self._Reads(None, {"CARD_UID": 0})
+    def test_a_missing_tag_is_said(self):
+        reader = self._reader(U1Reads({"CARD_UID": 0}))
+        reader.force_read("lane1", "callback")
+        assert reader._check_channel.calls == []
+        assert reader.logger.messages == [self.NO_TAG]
+
+    def test_a_tag_without_filament_data_is_said(self):
+        reader = self._reader(U1Reads({"CARD_UID": U1_UID, "MAIN_TYPE": "NONE"}))
+        reader.force_read("lane1", "callback")
+        assert reader._check_channel.calls == []
+        assert reader.logger.messages == [
+            ("info", "U1 RFID: the tag on lane1, UID 56A36AEA, holds no filament data, so the "
+                     "lane was left as it is.")]
+
+    def test_the_webhooks_record_of_the_same_tag_is_used(self):
+        # It has every color, filament_detect only the first.
+        reader = self._reader(U1Reads({"CARD_UID": U1_UID, "MAIN_TYPE": "PLA"}))
+        pushed = {"CARD_UID": "56a36aea", "MAIN_TYPE": "PLA", "COLOR_NUMS": 2}
+        reader._webhook_info = {0: pushed}
+        reader.force_read("lane1", "callback")
+        assert reader._check_channel.calls == [
+            (("lane1", 0), {"info": pushed, "source": "force", "gcmd": "callback"})]
+        assert reader.logger.messages == []
+
+    def test_the_webhooks_record_of_another_tag_is_not_used(self):
+        tag = {"CARD_UID": U1_UID, "MAIN_TYPE": "PLA"}
+        reader = self._reader(U1Reads(tag))
+        reader._webhook_info = {0: {"CARD_UID": "26a36aea", "MAIN_TYPE": "PETG"}}
+        reader.force_read("lane1", "callback")
+        assert reader._check_channel.calls == [
+            (("lane1", 0), {"info": tag, "source": "force", "gcmd": "callback"})]
+        assert reader.logger.messages == []
+
+    def test_a_read_that_fails_does_not_stop_klipper(self):
+        reader = self._reader(U1Reads({"CARD_UID": U1_UID, "MAIN_TYPE": "PLA"}))
+        reader._check_channel = Recorder(raises=RuntimeError("bad tag"))
+        reader.force_read("lane1", "callback")
+        assert reader.logger.messages == fault_lines("U1 RFID: scan of lane1 failed: bad tag")
+
+
+class TestAFCU1RFIDAwaitTag:
+    @staticmethod
+    def _reader(reads: U1Reads) -> AFC_U1_RFID:
+        """
+        :param reads: filament_detect's get_a_filament_info
+        :return AFC_U1_RFID: the reader, its clock moving 0.3s per look at it
+        """
+        reader = make_u1_reader(printer=U1Printer(step=0.3))
+        reader._filament_detect = U1KlipperObject(get_a_filament_info=reads)
+        return reader
+
+    def test_waits_until_a_tag_answers(self):
+        tag = {"CARD_UID": U1_UID}
+        reads = U1Reads({"CARD_UID": 0}, tag)
         reader = self._reader(reads)
-        gcmd = MockGCodeCommand()
-        reader.force_read("lane1", gcmd)
-        assert reads.calls == [0, 0]
-        assert len(reader.reactor.pauses) == 2
-        assert reader._check_channel.calls == [(("lane1", 0), {"gcmd": gcmd})]
+        assert reader._await_tag(2) is tag
+        assert reads.calls == [2, 2]
+        assert len(reader.reactor.pauses) == 1
+
+    @pytest.mark.parametrize("answer", [None, {}, {"CARD_UID": 0}, {"CARD_UID": []}])
+    def test_gives_up_when_none_does(self, answer):
+        reads = U1Reads(answer)
+        reader = self._reader(reads)
+        assert reader._await_tag(0) is None
+        # A second to answer, at 0.3s and the 0.05s pause each time round.
+        assert len(reads.calls) == 2
         assert reader.logger.messages == []
 
 

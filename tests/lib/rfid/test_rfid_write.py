@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import queue
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import call
 
 import pytest
@@ -12,16 +15,22 @@ from afc_lib.rfid.readers import decode_afc_block, decode_anycubic
 from afc_lib.rfid.write import RfidWriteTarget, StageError
 import afc_lib.rfid.core as AFC_RFID
 import afc_lib.rfid.write as rfid_write_mod
+from tests.bambu_helpers import BambuLogger
 from tests.conftest import CommandError, MockGcode, MockGCodeCommand, MockLogger, MockPrinter
 
 
 #: resolve_reader's answer when no unit has registered a reader.
-RFIDW_NO_READERS = ("no RFID readers are registered. AFC_RFID_WRITE needs a unit "
-                    "with a host-side reader (BoxTurtle, ACE2, ViViD or OpenAMS).")
+RFIDW_NO_READERS = ("no RFID readers are registered. AFC_RFID_WRITE needs a unit with a "
+                    "host-side reader (BoxTurtle, ACE2, ViViD, OpenAMS or the U1).")
 
 
 #: _read_blocking's answer when the field holds no tag.
 RFIDW_NO_TAG = "no tag in the reader's field"
+
+
+#: What bt:reader0 answers when a write is not over in time.
+RFIDW_WRITE_LATE = ("the write on bt:reader0 gave no answer within 90 s and may still finish. "
+                    "Read the tag with AFC_RFID_READ before you try again")
 
 
 #: The first four bytes of an Anycubic tag image, written out by hand.
@@ -69,12 +78,15 @@ class RfidwLink:
 
 
 class RfidwSpoolman:
-    """Spoolman client fake: one spool record to read, every create, bind attempt and bind."""
+    """Spoolman client fake: one spool record to read, every create, bind attempt and bind, and
+    the thread each request came from."""
 
     def __init__(self, spool: Any = None, *, vendor: Any = None, filament: Any = None,
                  created: Any = None, read_error: Optional[Exception] = None,
                  bind_error: Optional[Exception] = None,
-                 create_error: Optional[Exception] = None, existing: Any = None) -> None:
+                 create_error: Optional[Exception] = None, existing: Any = None,
+                 tagged: Optional[Dict[str, Any]] = None, takes: bool = True,
+                 warns: str = "") -> None:
         """
         :param spool: what get_spool returns
         :param vendor: what get_or_create_vendor returns
@@ -84,7 +96,15 @@ class RfidwSpoolman:
         :param bind_error: raised by write_spool_metadata when given
         :param create_error: raised by get_or_create_vendor when given
         :param existing: what find_filament returns
+        :param tagged: a spool that carries the tag already, listed before the bound one
+        :param takes: whether a bind lands in Spoolman
+        :param warns: a warning a bind logs
         """
+        self.tagged = tagged
+        self.takes = takes
+        self.warns = warns
+        self.threads: List[str] = []
+        self.logger = MockLogger()
         self.spool = spool
         self.vendor = vendor
         self.filament = filament
@@ -101,11 +121,36 @@ class RfidwSpoolman:
         #: The moonraker it talks through.
         self._mr = object()
 
+    def _asked(self) -> None:
+        """Note the thread a request came from."""
+        self.threads.append(threading.current_thread().name)
+
+    @contextmanager
+    def logging_to(self, logger: Any) -> Iterator[None]:
+        """
+        :param logger: where the client logs for the block
+        :return Iterator[None]: context manager
+        """
+        before, self.logger = self.logger, logger
+        try:
+            yield
+        finally:
+            self.logger = before
+
+    def search_spools(self) -> List[Dict[str, Any]]:
+        """
+        :return list: the spools with a tag
+        """
+        self._asked()
+        bound = [{"id": sid, "extra": {"card_uids": json.dumps(uid)}} for sid, uid in self.bound]
+        return ([self.tagged] if self.tagged is not None else []) + bound
+
     def get_spool(self, spool_id: int) -> Any:
         """
         :param spool_id: Spoolman spool id
         :return Any: the configured spool record
         """
+        self._asked()
         self.read.append(spool_id)
         if self.read_error is not None:
             raise self.read_error
@@ -118,16 +163,21 @@ class RfidwSpoolman:
         :param lot_nr: not used by the writer
         :param uid: the tag UID bound to the spool
         """
+        self._asked()
         self.attempts.append((spool_id, uid))
         if self.bind_error is not None:
             raise self.bind_error
-        self.bound.append((spool_id, uid))
+        if self.warns:
+            self.logger.warning(self.warns)
+        if self.takes:
+            self.bound.append((spool_id, uid))
 
     def get_or_create_vendor(self, name: str) -> Any:
         """
         :param name: vendor name
         :return Any: the configured vendor
         """
+        self._asked()
         self.calls.append(("vendor", name))
         if self.create_error is not None:
             raise self.create_error
@@ -141,6 +191,7 @@ class RfidwSpoolman:
         :param colors: color_hex / multi_color_hexes
         :return Any: the configured existing filament
         """
+        self._asked()
         self.finds.append((vendor_id, name, material, colors))
         return self.existing
 
@@ -149,6 +200,7 @@ class RfidwSpoolman:
         :param kwargs: the filament fields
         :return Any: the configured filament
         """
+        self._asked()
         self.calls.append(("filament", kwargs))
         return self.filament
 
@@ -158,6 +210,7 @@ class RfidwSpoolman:
         :param initial_weight: the spool's starting weight
         :return Any: the configured spool
         """
+        self._asked()
         self.calls.append(("spool", filament_id, initial_weight))
         return self.created
 
@@ -256,6 +309,63 @@ class RfidwReactor:
         callback(self.now)
 
 
+class RfidwThreadCompletion:
+    """A completion whose wait() runs what the workers hand back until one completes it."""
+
+    def __init__(self, reactor: RfidwThreadReactor) -> None:
+        """
+        :param reactor: the reactor that made it
+        """
+        self.reactor = reactor
+        self.done = False
+
+    def complete(self, value: Any) -> None:
+        """
+        :param value: the completion value
+        """
+        self.done = True
+
+    def wait(self, waketime: Optional[float] = None, waketime_result: Any = None) -> Any:
+        """
+        :param waketime: the absolute deadline
+        :param waketime_result: returned as on a timeout
+        :return Any: waketime_result
+        """
+        self.reactor.waited.append(waketime)
+        while not self.done:
+            self.reactor.handed.get(timeout=5.0)(self.reactor.monotonic())
+        return waketime_result
+
+
+class RfidwThreadReactor:
+    """A reactor for real worker threads: the clock is zero, and what they hand back runs on the
+    thread that waits."""
+
+    def __init__(self) -> None:
+        self.waited: List[Optional[float]] = []
+        self.handed: queue.Queue = queue.Queue()
+
+    def monotonic(self) -> float:
+        """
+        :return float: the reactor clock
+        """
+        return 0.0
+
+    def completion(self) -> RfidwThreadCompletion:
+        """
+        :return RfidwThreadCompletion: a completion of this reactor
+        """
+        return RfidwThreadCompletion(self)
+
+    def register_async_callback(self, callback: Callable[[float], Any],
+                                waketime: Optional[float] = None) -> None:
+        """
+        :param callback: kept for the thread that waits
+        :param waketime: ignored
+        """
+        self.handed.put(callback)
+
+
 class RfidwThread:
     """A thread whose start() runs its target inline, or not at all."""
 
@@ -289,6 +399,7 @@ class RfidwThreading:
         :param run: whether a started thread runs its worker
         """
         self.run = run
+        self.made: List[RfidwThread] = []
         self.started: List[Tuple[str, bool]] = []
         self.current = RfidwThread(self, None, False, "MainThread")
 
@@ -300,7 +411,8 @@ class RfidwThreading:
         :param name: the thread name
         :return RfidwThread: an inline thread
         """
-        return RfidwThread(self, target, daemon, name)
+        self.made.append(RfidwThread(self, target, daemon, name))
+        return self.made[-1]
 
     def current_thread(self) -> RfidwThread:
         """
@@ -532,10 +644,42 @@ def rfidw_spoolman_unit(client: RfidwSpoolman, reactor: Any = None) -> RfidwUnit
     A unit whose AFC has this Spoolman client cached on it.
 
     :param client: the Spoolman client fake
-    :param reactor: the unit's reactor
+    :param reactor: the unit's reactor, one for real worker threads when omitted
     :return RfidwUnit: the unit
     """
-    return RfidwUnit(afc=RfidwAFC(client=client), reactor=reactor)
+    return RfidwUnit(afc=RfidwAFC(client=client), reactor=reactor or RfidwThreadReactor())
+
+
+def rfidw_writable(monkeypatch: pytest.MonkeyPatch,
+                   result: Tuple[Optional[str], Optional[str]] = ("04ab", None),
+                   client: Optional[RfidwSpoolman] = None, link: Optional[RfidwLink] = None,
+                   raises: Optional[Exception] = None, **hooks: Any
+                   ) -> Tuple[RfidWriteTarget, List[str], RfidwWriteTag]:
+    """
+    A registered reader whose link opens, and a write_tag stand-in.
+
+    :param monkeypatch: pytest's monkeypatch
+    :param result: what write_tag returns
+    :param client: the unit's Spoolman client
+    :param link: the reader's link, a plain RfidwLink when omitted
+    :param raises: what write_tag raises instead
+    :param hooks: further register_reader keyword arguments
+    :return tuple: (target, opens recorded, write_tag stand-in)
+    """
+    opened: List[str] = []
+    the_link = link if link is not None else RfidwLink()
+
+    def _open() -> RfidwLink:
+        """
+        :return RfidwLink: the reader's one link
+        """
+        opened.append("open")
+        return the_link
+    writer = RfidwWriteTag(result, raises=raises)
+    monkeypatch.setattr(rfid_write_mod, "write_tag", writer)
+    unit = rfidw_spoolman_unit(client or RfidwSpoolman())
+    target = rfidw_register(MockPrinter(), unit=unit, open_link=_open, **hooks)
+    return target, opened, writer
 
 
 class RfidwReadTag:
@@ -682,25 +826,6 @@ class TestDefaultPrepare:
         assert rfid_write_mod._default_prepare(link) is None
         assert link.events == []
         assert not hasattr(link, "reader_power")
-
-
-class TestServes:
-    @staticmethod
-    def _target(serves: Callable[[str], Any]) -> RfidWriteTarget:
-        return RfidWriteTarget("bt:reader0", "BoxTurtle reader0", RfidwUnit(), RfidwLink,
-                               serves=serves)
-
-    def test_the_units_answer_as_a_bool(self):
-        assert rfid_write_mod._serves(self._target(lambda lane: lane == "lane1"),
-                                      "lane1") is True
-        assert rfid_write_mod._serves(self._target(lambda lane: ["x"]), "lane2") is True
-        assert rfid_write_mod._serves(self._target(lambda lane: 0), "lane2") is False
-
-    def test_a_failing_check_says_no(self):
-        def broken(lane: str) -> bool:
-            raise KeyError(lane)
-
-        assert rfid_write_mod._serves(self._target(broken), "lane1") is False
 
 
 class TestReadKeys:
@@ -990,14 +1115,168 @@ class TestResolveReader:
             None, "no reader serves lane99; give READER=. Available: bt:reader0, "
                   "bt:reader1, ace2:slot2, u1:e1")
 
-    def test_a_failing_check_is_a_no(self):
-        printer, targets = self._lane_printer()
 
-        def boom(lane: str) -> bool:
-            raise KeyError(lane)
-        rfidw_register(printer, "oams:RFID_A", "x", serves=boom)
-        assert rfid_write_mod.resolve_reader(printer, None, "lane9") == (
-            targets["bt:reader0"], None)
+class TestRunBlocking:
+    LATE = ("counting gave no answer within 90 s and may still finish. Look at the abacus before "
+            "you try again")
+
+    class _ThreadLogger(MockLogger):
+        """A logger that also notes the thread of each warning."""
+
+        def warning(self, msg: str, **kwargs: Any) -> None:
+            """
+            :param msg: the message
+            :param kwargs: ignored
+            """
+            self.messages.append((threading.current_thread().name, msg))
+
+    @staticmethod
+    def _count(unit: RfidwUnit, job: Callable[[], Any], **kwargs: Any) -> Any:
+        """
+        Run a job whose errors come back as ("failed", text).
+
+        :param unit: the owning unit
+        :param job: the job
+        :param kwargs: further _run_blocking keyword arguments
+        :return Any: _run_blocking's result
+        """
+        return rfid_write_mod._run_blocking(unit, job, lambda text: ("failed", text), "counting",
+                                            "Look at the abacus", **kwargs)
+
+    def test_the_job_runs_on_a_named_worker(self, monkeypatch):
+        threads, ffi = rfidw_workers(monkeypatch)
+        unit = RfidwUnit(reactor=RfidwReactor())
+        assert self._count(unit, lambda: threads.current_thread().name,
+                           thread_name="afc_count") == "afc_count"
+        assert threads.started == [("afc_count", True)]
+        assert ffi.names == [b"afc_count"]
+        [completion] = unit.reactor.completions
+        assert completion.completed == [None]
+        assert completion.waited == [190.0]
+        assert unit.logger.messages == []
+
+    def test_a_spoolman_worker_needs_no_name(self, monkeypatch):
+        threads, _ffi = rfidw_workers(monkeypatch)
+        assert self._count(RfidwUnit(reactor=RfidwReactor()), lambda: 7) == 7
+        assert threads.started == [("afc_rfid_spool", True)]
+
+    def test_a_thread_name_failure_does_not_stop_the_job(self, monkeypatch):
+        _threads, ffi = rfidw_workers(monkeypatch, ffi_fails=True)
+        assert self._count(RfidwUnit(reactor=RfidwReactor()), lambda: 7) == 7
+        assert ffi.names == []
+
+    def test_a_raising_job_becomes_the_error(self, monkeypatch):
+        rfidw_workers(monkeypatch)
+        unit = RfidwUnit(reactor=RfidwReactor())
+
+        def job() -> None:
+            raise RuntimeError("a bead is missing")
+        assert self._count(unit, job) == ("failed", "a bead is missing")
+        assert unit.reactor.completions[0].completed == [None]
+        assert unit.logger.messages == [("debug", "counting failed: a bead is missing")]
+
+    def test_an_error_without_a_text_is_named_by_its_kind(self, monkeypatch):
+        rfidw_workers(monkeypatch)
+
+        def job() -> None:
+            raise TimeoutError()
+        assert self._count(RfidwUnit(reactor=RfidwReactor()), job) == ("failed", "TimeoutError()")
+
+    def test_no_answer_in_time_says_what_to_look_at(self, monkeypatch):
+        rfidw_workers(monkeypatch, run=False)
+        unit = RfidwUnit(reactor=RfidwReactor())
+        ran: List[int] = []
+        assert self._count(unit, lambda: ran.append(1)) == ("failed", self.LATE)
+        assert ran == []
+        assert unit.reactor.completions[0].completed == []
+        assert unit.reactor.completions[0].waited == [190.0]
+
+    def test_a_job_that_ends_late_still_says_what_it_logged(self, monkeypatch):
+        threads, _ffi = rfidw_workers(monkeypatch, run=False)
+        client = RfidwSpoolman()
+        unit = rfidw_spoolman_unit(client, RfidwReactor())
+        assert self._count(unit, lambda: client.logger.warning("seven beads")) == (
+            "failed", self.LATE)
+        assert unit.logger.messages == []
+        threads.made[0].target()
+        assert unit.logger.messages == [("warning", "seven beads")]
+        assert unit.reactor.completions[0].completed == [None]
+
+    def test_what_the_client_logs_is_said_on_the_reactor(self):
+        client = RfidwSpoolman()
+        unit = rfidw_spoolman_unit(client)
+        unit.logger = self._ThreadLogger()
+        ran_on: List[str] = []
+
+        def job() -> int:
+            ran_on.append(threading.current_thread().name)
+            client.logger.warning("seven beads")
+            return 7
+        assert self._count(unit, job) == 7
+        assert ran_on == ["afc_rfid_spool"]
+        assert unit.logger.messages == [(threading.current_thread().name, "seven beads")]
+        assert client.logger.messages == []
+
+
+class TestRunOnTag:
+    @staticmethod
+    def _run(target: RfidWriteTarget, job: Callable[[], Any]) -> Tuple[Any, Optional[str]]:
+        """
+        :param target: the reader
+        :param job: the work on the tag
+        :return tuple: _run_on_tag's (result, error)
+        """
+        return rfid_write_mod._run_on_tag(target, job, "polish", "Look at the shine", "afc_shine")
+
+    def test_a_transport_the_host_owns_goes_to_a_worker(self, monkeypatch):
+        threads, _ffi = rfidw_workers(monkeypatch)
+        target, reactor = rfidw_threaded()
+        assert self._run(target, lambda: (threads.current_thread().name, None)) == (
+            "afc_shine", None)
+        assert threads.started == [("afc_shine", True)]
+        assert reactor.completions[0].waited == [190.0]
+
+    def test_a_worker_that_fails_gives_the_error(self, monkeypatch):
+        rfidw_workers(monkeypatch)
+        target, _reactor = rfidw_threaded()
+
+        def job() -> None:
+            raise OSError("no cloth")
+        assert self._run(target, job) == (None, "no cloth")
+        assert target.unit.logger.messages == [
+            ("debug", "the polish on bt:reader0 failed: no cloth")]
+
+    def test_no_answer_in_time_names_the_reader(self, monkeypatch):
+        rfidw_workers(monkeypatch, run=False)
+        target, _reactor = rfidw_threaded()
+        assert self._run(target, lambda: ("shiny", None)) == (
+            None, "the polish on bt:reader0 gave no answer within 90 s and may still finish. "
+                  "Look at the shine before you try again")
+
+    def test_a_klipper_mcu_is_used_on_the_reactor(self, monkeypatch):
+        threads, _ffi = rfidw_workers(monkeypatch)
+        target = rfidw_register(MockPrinter(), "vivid:reader0")
+        assert self._run(target, lambda: (threads.current_thread().name, None)) == (
+            "MainThread", None)
+        assert threads.started == []
+        assert target.unit.logger.messages == []
+
+    def test_a_reader_that_fails_on_the_reactor_gives_the_error(self):
+        # An error out of a command would shut Klipper down.
+        target = rfidw_register(MockPrinter(), "ace2:slot0")
+
+        def job() -> None:
+            raise OSError("no cloth")
+        assert self._run(target, job) == (None, "no cloth")
+        assert target.unit.logger.messages == [
+            ("debug", "the polish on ace2:slot0 failed: no cloth")]
+
+    def test_an_error_without_a_text_is_named_by_its_kind(self):
+        target = rfidw_register(MockPrinter(), "ace2:slot0")
+
+        def job() -> None:
+            raise TimeoutError()
+        assert self._run(target, job) == (None, "TimeoutError()")
 
 
 class TestSpoolFields:
@@ -1077,103 +1356,22 @@ class TestSpoolFields:
 
 
 class TestWriteBlocking:
-    @staticmethod
-    def _target(monkeypatch: pytest.MonkeyPatch,
-                result: Tuple[Optional[str], Optional[str]] = ("04ab", None),
-                client: Optional[RfidwSpoolman] = None, link: Optional[RfidwLink] = None,
-                raises: Optional[Exception] = None, **hooks: Any
-                ) -> Tuple[RfidWriteTarget, List[str], RfidwWriteTag, RfidwLink]:
-        """
-        A registered reader whose link opens, and a write_tag stand-in.
-
-        :param monkeypatch: pytest's monkeypatch
-        :param result: what write_tag returns
-        :param client: the unit's Spoolman client
-        :param link: the reader's link, a plain RfidwLink when omitted
-        :param raises: what write_tag raises instead
-        :param hooks: further register_reader keyword arguments
-        :return tuple: (target, opens recorded, write_tag stand-in, link)
-        """
-        opened: List[str] = []
-        the_link = link if link is not None else RfidwLink()
-
-        def _open() -> RfidwLink:
-            opened.append("open")
-            return the_link
-        writer = RfidwWriteTag(result, raises=raises)
-        monkeypatch.setattr(rfid_write_mod, "write_tag", writer)
-        unit = rfidw_spoolman_unit(client or RfidwSpoolman())
-        target = rfidw_register(MockPrinter(), unit=unit, open_link=_open, **hooks)
-        return target, opened, writer, the_link
-
-    def test_an_unreadable_spool_returns_before_the_reader_opens(self, monkeypatch):
-        client = RfidwSpoolman(spool=None)
-        target, opened, writer, _link = self._target(monkeypatch, client=client)
-        assert rfid_write_mod._write_blocking(target, 136, {"ftype": "PETG"}) == (
-            None, "Spoolman has no spool 136", {}, "")
-        assert opened == []
-        assert writer.calls == []
-        assert client.read == [136]
-
-    def test_a_failed_uid_bind_is_noted_not_raised(self, monkeypatch):
-        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}},
-                               bind_error=RuntimeError("Spoolman 500"))
-        target, _opened, writer, _link = self._target(monkeypatch, client=client)
-        assert rfid_write_mod._write_blocking(target, 136, {}) == (
-            "04ab", None, {"spool_id": 136, "ftype": "PLA"},
-            "spool 136, but binding the uid failed: Spoolman 500")
-        assert client.attempts == [(136, "04ab")]
-        assert client.bound == []
-        assert len(writer.calls) == 1
-
-    def test_a_write_error_alone_skips_the_bind(self, monkeypatch):
-        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
-        target, _opened, _writer, _link = self._target(monkeypatch, ("04ab", "NAK"),
-                                                       client=client)
-        assert rfid_write_mod._write_blocking(target, 136, {}) == (
-            "04ab", "NAK", {"spool_id": 136, "ftype": "PLA"}, "spool 136")
-        assert client.bound == []
-
-    def test_no_spool_alone_skips_the_bind(self, monkeypatch):
-        client = RfidwSpoolman(spool={"filament": {"material": "PETG"}})
-        target, _opened, _writer, _link = self._target(monkeypatch, client=client)
-        assert rfid_write_mod._write_blocking(target, 0, {"ftype": "PLA"}) == (
-            "04ab", None, {"ftype": "PLA"}, "")
-        assert client.read == []
-        assert client.bound == []
-
-    def test_no_uid_alone_skips_the_bind(self, monkeypatch):
-        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
-        target, _opened, _writer, _link = self._target(monkeypatch, (None, None),
-                                                       client=client)
-        assert rfid_write_mod._write_blocking(target, 136, {}) == (
-            None, None, {"spool_id": 136, "ftype": "PLA"}, "spool 136")
-        assert client.bound == []
-
-    def test_a_clean_write_with_a_spool_binds_the_uid(self, monkeypatch):
-        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
-        target, _opened, _writer, _link = self._target(monkeypatch, client=client)
-        assert rfid_write_mod._write_blocking(target, 136, {}) == (
-            "04ab", None, {"spool_id": 136, "ftype": "PLA"}, "spool 136, uid bound")
-        assert client.bound == [(136, "04ab")]
-
     def test_a_powerable_link_is_powered_for_the_write(self, monkeypatch):
         link = RfidwLink(powerable=True)
-        target, opened, writer, _link = self._target(monkeypatch, link=link)
-        assert rfid_write_mod._write_blocking(target, 0, {"ftype": "PLA"}) == (
-            "04ab", None, {"ftype": "PLA"}, "")
+        target, opened, writer = rfidw_writable(monkeypatch, link=link)
+        assert rfid_write_mod._write_blocking(target, {"ftype": "PLA"}) == ("04ab", None)
         assert link.events == [("power", True), ("power", False)]
         assert opened == ["open"]
         assert [c[0] for c in writer.calls] == [link]
 
     def test_a_link_with_no_power_control_is_left_alone(self, monkeypatch):
         link = RfidwLink(powerable=False)
-        target, _opened, writer, _link = self._target(monkeypatch, link=link)
+        target, _opened, writer = rfidw_writable(monkeypatch, link=link)
 
         def is_sister(uid: str) -> bool:
             return uid == "cafe"
-        assert rfid_write_mod._write_blocking(target, 0, {"ftype": "PLA"}, is_sister) == (
-            "04ab", None, {"ftype": "PLA"}, "")
+        assert rfid_write_mod._write_blocking(target, {"ftype": "PLA"}, is_sister) == (
+            "04ab", None)
         assert not hasattr(link, "reader_power")
         assert [(c[0], c[2]) for c in writer.calls] == [(link, is_sister)]
 
@@ -1181,20 +1379,19 @@ class TestWriteBlocking:
         """Leaving the ACE2's identify loop off, or the reader powered, would
         outlast the command and break the next insert."""
         link = RfidwLink(powerable=True)
-        target, _opened, _writer, _link = self._target(
-            monkeypatch, link=link, raises=RuntimeError("serial went away"))
+        target, _opened, _writer = rfidw_writable(monkeypatch, link=link,
+                                                  raises=RuntimeError("serial went away"))
         with pytest.raises(RuntimeError, match="^serial went away$"):
-            rfid_write_mod._write_blocking(target, 0, {"ftype": "PLA"})
+            rfid_write_mod._write_blocking(target, {"ftype": "PLA"})
         assert link.events == [("power", True), ("power", False)]
 
     def test_a_units_own_prepare_and_release_are_used(self, monkeypatch):
         seen: List[Tuple[str, Any]] = []
         link = RfidwLink(powerable=True)
-        target, _opened, _writer, _link = self._target(
+        target, _opened, _writer = rfidw_writable(
             monkeypatch, link=link, prepare=lambda lnk: seen.append(("prepare", lnk)),
             release=lambda lnk: seen.append(("release", lnk)))
-        assert rfid_write_mod._write_blocking(target, 0, {"ftype": "PLA"}) == (
-            "04ab", None, {"ftype": "PLA"}, "")
+        assert rfid_write_mod._write_blocking(target, {"ftype": "PLA"}) == ("04ab", None)
         assert seen == [("prepare", link), ("release", link)]
         assert link.events == []
 
@@ -1202,35 +1399,9 @@ class TestWriteBlocking:
         writer = RfidwWriteTag()
         monkeypatch.setattr(rfid_write_mod, "write_tag", writer)
         target = rfidw_register(MockPrinter(), open_link=lambda: None)
-        assert rfid_write_mod._write_blocking(target, 0, {"ftype": "PLA"}) == (
-            None, "bt:reader0 is offline", {}, "")
+        assert rfid_write_mod._write_blocking(target, {"ftype": "PLA"}) == (
+            None, "bt:reader0 is offline")
         assert writer.calls == []
-
-    def test_the_uid_is_bound_back_to_the_spool(self, monkeypatch):
-        client = RfidwSpoolman(spool=rfidw_spool_record())
-        target, _opened, _writer, _link = self._target(
-            monkeypatch, ("04a1b2c3d4e5f6", None), client=client)
-        assert rfid_write_mod._write_blocking(target, 136, {}) == (
-            "04a1b2c3d4e5f6", None, RFIDW_SPOOL_FIELDS, "spool 136, uid bound")
-        assert client.bound == [(136, "04a1b2c3d4e5f6")]
-
-    def test_nothing_is_bound_when_the_write_failed(self, monkeypatch):
-        client = RfidwSpoolman(spool=rfidw_spool_record())
-        target, _opened, _writer, _link = self._target(
-            monkeypatch, ("04ab", "tag did not ACK page 9"), client=client)
-        assert rfid_write_mod._write_blocking(target, 136, {}) == (
-            "04ab", "tag did not ACK page 9", RFIDW_SPOOL_FIELDS, "spool 136")
-        assert client.bound == []
-
-    def test_explicit_params_beat_the_spoolman_record(self, monkeypatch):
-        client = RfidwSpoolman(spool=rfidw_spool_record())
-        target, _opened, _writer, _link = self._target(monkeypatch, client=client)
-        _uid, _err, fields, _note = rfid_write_mod._write_blocking(
-            target, 136, {"manufacturer": "Overture", "weight_g": 500})
-        assert fields == {
-            "spool_id": 136, "manufacturer": "Overture", "ftype": "PLA",
-            "sku": "PLA Basic Black", "color_argb": 0xFF1A2B3C, "diameter_mm": 1.75,
-            "density": 1.24, "weight_g": 500, "hotend_max_c": 225, "bed_temp_c": 60}
 
     def test_the_handoff_replaces_the_link_path(self, monkeypatch):
         payloads: List[bytes] = []
@@ -1238,11 +1409,9 @@ class TestWriteBlocking:
         def handoff(payload: bytes) -> Tuple[Optional[str], Optional[str]]:
             payloads.append(payload)
             return "04deadbeef1122", None
-        target, opened, writer, _link = self._target(monkeypatch, threaded=True,
-                                                     write_payload=handoff)
-        assert rfid_write_mod._write_blocking(
-            target, 0, {"ftype": "PLA", "weight_g": 1000}) == (
-            "04deadbeef1122", None, {"ftype": "PLA", "weight_g": 1000}, "")
+        target, opened, writer = rfidw_writable(monkeypatch, threaded=True, write_payload=handoff)
+        assert rfid_write_mod._write_blocking(target, {"ftype": "PLA", "weight_g": 1000}) == (
+            "04deadbeef1122", None)
         assert opened == []
         assert writer.calls == []
         # The fully encoded tag (Anycubic layout + AFC block), not the fields.
@@ -1251,18 +1420,181 @@ class TestWriteBlocking:
         assert payloads[0][:4] == RFIDW_ANYCUBIC_MAGIC
 
     def test_a_handoff_error_is_passed_through(self, monkeypatch):
-        target, _opened, writer, _link = self._target(
+        target, _opened, writer = rfidw_writable(
             monkeypatch, write_payload=lambda pay: (None, "no answer from OpenRFID"))
-        assert rfid_write_mod._write_blocking(target, 0, {"ftype": "PLA"}) == (
-            None, "no answer from OpenRFID", {"ftype": "PLA"}, "")
+        assert rfid_write_mod._write_blocking(target, {"ftype": "PLA"}) == (
+            None, "no answer from OpenRFID")
         assert writer.calls == []
+
+
+class TestBindBlocking:
+    #: A spool that has the tag from before, as an older Spoolman keeps it.
+    OLD_SPOOL = {"id": 1, "extra": {"card_uids": '"04AB"'}}
+
+    @staticmethod
+    def _bind(client: RfidwSpoolman) -> str:
+        """
+        :param client: the Spoolman client fake
+        :return str: the note of binding tag 04ab to spool 136
+        """
+        return rfid_write_mod._bind_blocking(rfidw_spoolman_unit(client), 136, "04ab")
+
+    def test_a_tag_a_scan_finds_on_its_spool_is_bound(self):
+        client = RfidwSpoolman()
+        assert self._bind(client) == ", uid bound"
+        assert client.bound == [(136, "04ab")]
+
+    # An older Spoolman lets both spools have the tag, a newer one keeps it on the first.
+    @pytest.mark.parametrize("takes", [True, False], ids=["on-both", "kept-on-the-old"])
+    def test_a_tag_a_scan_finds_on_another_spool_says_which(self, takes):
+        client = RfidwSpoolman(tagged=self.OLD_SPOOL, takes=takes)
+        assert self._bind(client) == (
+            ", but Spoolman still has this tag on spool #1, so a scan finds that one: move it to "
+            "spool #136 there")
+        assert client.attempts == [(136, "04ab")]
+
+    def test_a_tag_no_scan_finds_is_said(self):
+        client = RfidwSpoolman(takes=False)
+        assert self._bind(client) == (
+            ", but Spoolman finds no spool by this tag: add it to spool #136 there")
+        assert client.attempts == [(136, "04ab")]
+
+
+class TestWriteAndBind:
+    def test_an_unreadable_spool_returns_before_the_reader_opens(self, monkeypatch):
+        client = RfidwSpoolman(spool=None)
+        target, opened, writer = rfidw_writable(monkeypatch, client=client)
+        assert rfid_write_mod._write_and_bind(target, 136, {"ftype": "PETG"}) == (
+            None, "Spoolman has no spool 136", {}, "")
+        assert opened == []
+        assert writer.calls == []
+        assert client.read == [136]
+
+    def test_a_spool_that_does_not_come_in_time_is_not_written(self, monkeypatch):
+        rfidw_workers(monkeypatch, run=False)
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
+        target, opened, writer = rfidw_writable(monkeypatch, client=client)
+        target.unit.reactor = RfidwReactor()
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            None, "reading spool 136 from Spoolman gave no answer within 90 s and may still "
+                  "finish. Check that Spoolman answers before you try again", {}, "")
+        assert opened == []
+        assert writer.calls == []
+
+    def test_a_spool_record_that_cannot_be_used_is_reported(self, monkeypatch):
+        client = RfidwSpoolman(spool={"filament": {"density": "dense"}})
+        target, opened, _writer = rfidw_writable(monkeypatch, client=client)
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            None, "could not convert string to float: 'dense'", {}, "")
+        assert opened == []
+
+    def test_only_the_tag_of_a_klipper_mcu_is_written_on_the_reactor(self, monkeypatch):
+        """A Spoolman that hangs would hold the reactor up and stop Klipper."""
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
+        target, _opened, _writer = rfidw_writable(monkeypatch, client=client)
+        wrote_on: List[str] = []
+
+        def _write(link: Any, payload: bytes,
+                   is_excluded: Optional[Callable[[str], bool]] = None) -> Tuple[str, None]:
+            wrote_on.append(threading.current_thread().name)
+            return "04ab", None
+        monkeypatch.setattr(rfid_write_mod, "write_tag", _write)
+        assert target.threaded is False
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            "04ab", None, {"spool_id": 136, "ftype": "PLA"}, "spool 136, uid bound")
+        assert wrote_on == [threading.current_thread().name]
+        # The spool, the bind and the look at what a scan finds.
+        assert client.threads == ["afc_rfid_spool"] * 3
+
+    def test_a_failed_uid_bind_is_noted_not_raised(self, monkeypatch):
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}},
+                               bind_error=RuntimeError("Spoolman 500"))
+        target, _opened, writer = rfidw_writable(monkeypatch, client=client)
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            "04ab", None, {"spool_id": 136, "ftype": "PLA"},
+            "spool 136, but binding the uid failed: Spoolman 500")
+        assert client.attempts == [(136, "04ab")]
+        assert client.bound == []
+        assert len(writer.calls) == 1
+        assert target.unit.logger.messages == [
+            ("debug", "the request to Spoolman failed: Spoolman 500")]
+
+    def test_a_bind_without_an_answer_in_time_is_noted(self, monkeypatch):
+        threads, _ffi = rfidw_workers(monkeypatch)
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
+        target, _opened, _writer = rfidw_writable(monkeypatch, client=client)
+        target.unit.reactor = RfidwReactor()
+
+        def _write(link: Any, payload: bytes,
+                   is_excluded: Optional[Callable[[str], bool]] = None) -> Tuple[str, None]:
+            # Spoolman hangs from here on.
+            threads.run = False
+            return "04ab", None
+        monkeypatch.setattr(rfid_write_mod, "write_tag", _write)
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            "04ab", None, {"spool_id": 136, "ftype": "PLA"},
+            "spool 136, but binding the uid failed: the request to Spoolman gave no answer "
+            "within 90 s and may still finish. Look at the tags of spool 136 there before you "
+            "try again")
+
+    def test_what_the_bind_logs_reaches_the_units_log(self, monkeypatch):
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}}, warns="tag moved")
+        target, _opened, _writer = rfidw_writable(monkeypatch, client=client)
+        rfid_write_mod._write_and_bind(target, 136, {})
+        assert target.unit.logger.messages == [("warning", "tag moved")]
+
+    def test_a_write_error_alone_skips_the_bind(self, monkeypatch):
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
+        target, _opened, _writer = rfidw_writable(monkeypatch, ("04ab", "NAK"), client=client)
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            "04ab", "NAK", {"spool_id": 136, "ftype": "PLA"}, "spool 136")
+        assert client.attempts == []
+
+    def test_no_spool_alone_skips_the_bind(self, monkeypatch):
+        client = RfidwSpoolman(spool={"filament": {"material": "PETG"}})
+        target, _opened, _writer = rfidw_writable(monkeypatch, client=client)
+        assert rfid_write_mod._write_and_bind(target, 0, {"ftype": "PLA"}) == (
+            "04ab", None, {"ftype": "PLA"}, "")
+        assert client.threads == []
+
+    def test_no_uid_alone_skips_the_bind(self, monkeypatch):
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
+        target, _opened, _writer = rfidw_writable(monkeypatch, (None, None), client=client)
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            None, None, {"spool_id": 136, "ftype": "PLA"}, "spool 136")
+        assert client.attempts == []
+
+    def test_a_clean_write_with_a_spool_binds_the_uid(self, monkeypatch):
+        client = RfidwSpoolman(spool=rfidw_spool_record())
+        target, _opened, _writer = rfidw_writable(monkeypatch, ("04a1b2c3d4e5f6", None),
+                                                  client=client)
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
+            "04a1b2c3d4e5f6", None, RFIDW_SPOOL_FIELDS, "spool 136, uid bound")
+        assert client.bound == [(136, "04a1b2c3d4e5f6")]
+
+    def test_the_tags_to_pass_over_reach_the_write(self, monkeypatch):
+        target, _opened, writer = rfidw_writable(monkeypatch)
+
+        def is_sister(uid: str) -> bool:
+            return uid == "cafe"
+        rfid_write_mod._write_and_bind(target, 0, {"ftype": "PLA"}, is_sister)
+        assert [c[2] for c in writer.calls] == [is_sister]
+
+    def test_explicit_params_beat_the_spoolman_record(self, monkeypatch):
+        client = RfidwSpoolman(spool=rfidw_spool_record())
+        target, _opened, _writer = rfidw_writable(monkeypatch, client=client)
+        _uid, _err, fields, _note = rfid_write_mod._write_and_bind(
+            target, 136, {"manufacturer": "Overture", "weight_g": 500})
+        assert fields == {
+            "spool_id": 136, "manufacturer": "Overture", "ftype": "PLA",
+            "sku": "PLA Basic Black", "color_argb": 0xFF1A2B3C, "diameter_mm": 1.75,
+            "density": 1.24, "weight_g": 500, "hotend_max_c": 225, "bed_temp_c": 60}
 
     def test_the_handoff_still_binds_the_spool_uid(self, monkeypatch):
         client = RfidwSpoolman(spool=rfidw_spool_record())
-        target, _opened, _writer, _link = self._target(
-            monkeypatch, client=client,
-            write_payload=lambda pay: ("04a1b2c3d4e5f6", None))
-        assert rfid_write_mod._write_blocking(target, 136, {}) == (
+        target, _opened, _writer = rfidw_writable(
+            monkeypatch, client=client, write_payload=lambda pay: ("04a1b2c3d4e5f6", None))
+        assert rfid_write_mod._write_and_bind(target, 136, {}) == (
             "04a1b2c3d4e5f6", None, RFIDW_SPOOL_FIELDS, "spool 136, uid bound")
         assert client.bound == [(136, "04a1b2c3d4e5f6")]
 
@@ -1356,58 +1688,6 @@ class TestWithStaging:
 
 
 class TestRunWrite:
-    class _EventCompletion:
-        """A completion whose wait() blocks until a real worker thread completes it."""
-
-        def __init__(self, waited: List[Optional[float]]) -> None:
-            """
-            :param waited: where each wait deadline is recorded
-            """
-            self.waited = waited
-            self.done = threading.Event()
-
-        def complete(self, value: Any) -> None:
-            """
-            :param value: the completion value
-            """
-            self.done.set()
-
-        def wait(self, waketime: Optional[float] = None, waketime_result: Any = None) -> Any:
-            """
-            :param waketime: the absolute deadline
-            :param waketime_result: returned as on a timeout
-            :return Any: waketime_result
-            """
-            self.waited.append(waketime)
-            self.done.wait(5.0)
-            return waketime_result
-
-    class _ThreadReactor:
-        """A reactor for a real worker thread: the clock is zero, callbacks run at once."""
-
-        def __init__(self) -> None:
-            self.waited: List[Optional[float]] = []
-
-        def monotonic(self) -> float:
-            """
-            :return float: the reactor clock
-            """
-            return 0.0
-
-        def completion(self) -> TestRunWrite._EventCompletion:
-            """
-            :return _EventCompletion: a completion the worker sets
-            """
-            return TestRunWrite._EventCompletion(self.waited)
-
-        def register_async_callback(self, callback: Callable[[float], Any],
-                                    waketime: Optional[float] = None) -> None:
-            """
-            :param callback: run at once
-            :param waketime: ignored
-            """
-            callback(0.0)
-
     @staticmethod
     def _staged_target(monkeypatch: pytest.MonkeyPatch, seen: List[Any],
                        **hooks: Any) -> RfidWriteTarget:
@@ -1466,30 +1746,20 @@ class TestRunWrite:
         assert threads.started == [("afc_wr_slot_num", True)]
         assert ffi.names == [b"afc_wr_slot_num"]
 
-    def test_a_thread_name_failure_does_not_stop_the_write(self, monkeypatch):
-        threads, ffi = rfidw_workers(monkeypatch, ffi_fails=True)
-        ran_on = rfidw_worker_write(monkeypatch, threads)
-        target, reactor = rfidw_threaded()
-        assert rfid_write_mod.run_write(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
-            "04ab", None, {"ftype": "PLA"}, "")
-        assert ran_on == [("afc_wr_reader0", None)]
-        assert ffi.names == []
-        assert reactor.completions[0].completed == [None]
-
     def test_a_raising_write_becomes_the_error(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch)
         rfidw_worker_write(monkeypatch, threads, raises=RuntimeError("serial went away"))
         target, reactor = rfidw_threaded()
         assert rfid_write_mod.run_write(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
-            None, "serial went away", {}, "")
+            None, "serial went away", {"ftype": "PLA"}, "")
         assert reactor.completions[0].completed == [None]
 
-    def test_a_worker_that_never_runs_says_so(self, monkeypatch):
+    def test_a_write_that_is_not_over_in_time_may_still_finish(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch, run=False)
         ran_on = rfidw_worker_write(monkeypatch, threads)
         target, reactor = rfidw_threaded()
         assert rfid_write_mod.run_write(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
-            None, "the write never ran", {}, "")
+            None, RFIDW_WRITE_LATE, {"ftype": "PLA"}, "")
         assert ran_on == []
         assert threads.started == [("afc_wr_reader0", True)]
         assert reactor.completions[0].completed == []
@@ -1530,8 +1800,9 @@ class TestRunWrite:
         monkeypatch.setattr(rfid_write_mod, "write_tag",
                             RfidwWriteTag(raises=RuntimeError("serial went away"),
                                           seen=seen))
-        with pytest.raises(RuntimeError, match="^serial went away$"):
-            rfid_write_mod.run_write(target, 0, {"ftype": "PLA"}, lane="lane11", gcmd="callback")
+        assert rfid_write_mod.run_write(target, 0, {"ftype": "PLA"}, lane="lane11",
+                                        gcmd="callback") == (
+            None, "serial went away", {"ftype": "PLA"}, "")
         assert seen == [("stage", "lane11"), "write", ("unstage", ("tok", "lane11"))]
 
     def test_a_target_without_a_stage_ignores_the_lane(self, monkeypatch):
@@ -1568,7 +1839,7 @@ class TestRunWrite:
             ran_on.append(threading.current_thread().name)
             return "04ab", None
         monkeypatch.setattr(rfid_write_mod, "write_tag", _write)
-        reactor = self._ThreadReactor()
+        reactor = RfidwThreadReactor()
         target = rfidw_register(MockPrinter(), unit=RfidwUnit(reactor=reactor),
                                 threaded=True)
         assert rfid_write_mod.run_write(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
@@ -1714,14 +1985,6 @@ class TestRunErase:
         assert reactor.completions[0].completed == [None]
         assert reactor.completions[0].waited == [190.0]
 
-    def test_a_thread_name_failure_does_not_stop_the_erase(self, monkeypatch):
-        threads, ffi = rfidw_workers(monkeypatch, ffi_fails=True)
-        writes = self._worker_erase(monkeypatch, threads)
-        target, _reactor = rfidw_threaded()
-        assert rfid_write_mod.run_erase(target) == ("04aa", None)
-        assert writes == [("afc_rfid_er", b"\x00" * 144)]
-        assert ffi.names == []
-
     def test_a_raising_erase_becomes_the_error(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch)
         self._worker_erase(monkeypatch, threads, raises=RuntimeError("serial went away"))
@@ -1729,11 +1992,13 @@ class TestRunErase:
         assert rfid_write_mod.run_erase(target) == (None, "serial went away")
         assert reactor.completions[0].completed == [None]
 
-    def test_a_worker_that_never_runs_says_so(self, monkeypatch):
+    def test_an_erase_that_is_not_over_in_time_may_still_finish(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch, run=False)
         writes = self._worker_erase(monkeypatch, threads)
         target, reactor = rfidw_threaded()
-        assert rfid_write_mod.run_erase(target) == (None, "the erase never ran")
+        assert rfid_write_mod.run_erase(target) == (
+            None, "the erase on bt:reader0 gave no answer within 90 s and may still finish. "
+                  "Read the tag with AFC_RFID_READ before you try again")
         assert writes == []
         assert reactor.completions[0].completed == []
         assert reactor.completions[0].waited == [190.0]
@@ -1828,12 +2093,12 @@ class TestClassicWriteRun:
         assert calls == []
         assert seen == []
 
-    def test_the_reader_is_released_when_the_write_raises(self, monkeypatch):
+    def test_a_raising_write_releases_the_reader_and_becomes_the_error(self, monkeypatch):
         seen: List[str] = []
         self._stub(monkeypatch, raises=RuntimeError("crypto1 lost"))
         target = rfidw_register(MockPrinter(), **rfidw_tracked(seen))
-        with pytest.raises(RuntimeError, match="^crypto1 lost$"):
-            rfid_write_mod._classic_write_run(target, 4, self.DATA, self.KEY)
+        assert rfid_write_mod._classic_write_run(target, 4, self.DATA, self.KEY) == (
+            None, "crypto1 lost")
         assert seen == ["prepare", "release"]
 
     def test_a_threaded_write_runs_on_a_named_worker(self, monkeypatch):
@@ -1848,15 +2113,6 @@ class TestClassicWriteRun:
         assert reactor.completions[0].completed == [None]
         assert reactor.completions[0].waited == [190.0]
 
-    def test_a_thread_name_failure_does_not_stop_the_write(self, monkeypatch):
-        threads, ffi = rfidw_workers(monkeypatch, ffi_fails=True)
-        calls = self._stub(monkeypatch, threads=threads)
-        target, _reactor = rfidw_threaded()
-        assert rfid_write_mod._classic_write_run(target, 5, self.DATA, self.KEY) == (
-            "01020304", None)
-        assert calls == [(5, self.DATA, self.KEY, "afc_cw")]
-        assert ffi.names == []
-
     def test_a_raising_threaded_write_becomes_the_error(self, monkeypatch):
         rfidw_workers(monkeypatch)
         self._stub(monkeypatch, raises=RuntimeError("crypto1 lost"))
@@ -1865,12 +2121,12 @@ class TestClassicWriteRun:
             None, "crypto1 lost")
         assert reactor.completions[0].completed == [None]
 
-    def test_a_worker_that_never_runs_says_so(self, monkeypatch):
+    def test_a_write_that_is_not_over_in_time_may_still_finish(self, monkeypatch):
         rfidw_workers(monkeypatch, run=False)
         calls = self._stub(monkeypatch)
         target, reactor = rfidw_threaded()
         assert rfid_write_mod._classic_write_run(target, 5, self.DATA, self.KEY) == (
-            None, "the write never ran")
+            None, RFIDW_WRITE_LATE)
         assert calls == []
         assert reactor.completions[0].completed == []
         assert reactor.completions[0].waited == [190.0]
@@ -2090,14 +2346,6 @@ class TestRunRead:
         assert reactor.completions[0].completed == [None]
         assert reactor.completions[0].waited == [190.0]
 
-    def test_a_thread_name_failure_does_not_stop_the_read(self, monkeypatch):
-        threads, ffi = rfidw_workers(monkeypatch, ffi_fails=True)
-        ran_on = self._worker_read(monkeypatch, threads)
-        target, _reactor = rfidw_threaded()
-        assert rfid_write_mod.run_read(target) == (self.TAG, None)
-        assert ran_on == ["afc_rfid_rd"]
-        assert ffi.names == []
-
     def test_a_raising_read_becomes_the_error(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch)
         self._worker_read(monkeypatch, threads, raises=RuntimeError("reader wedged"))
@@ -2105,11 +2353,13 @@ class TestRunRead:
         assert rfid_write_mod.run_read(target) == (None, "reader wedged")
         assert reactor.completions[0].completed == [None]
 
-    def test_a_worker_that_never_runs_says_so(self, monkeypatch):
+    def test_a_read_that_is_not_over_in_time_points_at_the_reader(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch, run=False)
         ran_on = self._worker_read(monkeypatch, threads)
         target, reactor = rfidw_threaded()
-        assert rfid_write_mod.run_read(target) == (None, "the read never ran")
+        assert rfid_write_mod.run_read(target) == (
+            None, "the read on bt:reader0 gave no answer within 90 s and may still finish. "
+                  "Look at the reader with AFC_RFID_READERS before you try again")
         assert ran_on == []
         assert reactor.completions[0].completed == []
         assert reactor.completions[0].waited == [190.0]
@@ -2204,7 +2454,7 @@ class TestFmtTag:
             "user memory: 504 bytes", "brand: Polymaker", "material: PLA",
             "detail: Matte", "sku: PM-1", "weight g: 1000", "diameter: 1.75",
             "density: 1.24", "hotend min: 190", "hotend max: 230", "bed: 60",
-            "spool id: 136", "colour: #0A0B0C"])
+            "spool id: 136", "color: #0A0B0C"])
 
     def test_empty_values_and_a_zero_color_are_skipped(self):
         fil = {"manufacturer": "", "type": "PETG", "sku": None, "weight_g": 0,
@@ -2250,8 +2500,8 @@ class TestCmdAFCRFIDReaders:
         rfid_write_mod.cmd_AFC_RFID_READERS(MockPrinter(), gcmd)
         assert gcmd.respond_info.call_args_list == [call(
             "AFC_RFID_READERS: none registered. A host-side reader (BoxTurtle, "
-            "ACE2, ViViD or OpenAMS) is what provides them; the Bambu AMS and the "
-            "U1 read their own tags and cannot write.")]
+            "ACE2, ViViD, OpenAMS or the U1) is what provides them; the Bambu AMS "
+            "reads its own tags and cannot write.")]
         assert gcmd.error.call_args_list == []
 
     def test_each_reader_is_listed_with_its_state(self):
@@ -2463,7 +2713,13 @@ class TestApplyWritten:
         def _boom(lane: Any, tag: Dict[str, Any], gcmd: Any) -> None:
             raise RuntimeError("Spoolman down")
         unit = RfidwUnit(afc=RfidwAFC(lanes={"lane4": self._Lane()}), apply_to_lane=_boom)
+        unit.logger = BambuLogger()
         assert self._apply(unit) == "but applying it to lane4 failed: Spoolman down"
+        text = "applying the tag written on bt:reader0 to lane4 failed: Spoolman down"
+        assert unit.logger.messages == [("debug", text)]
+        (message, trace), = unit.logger.tracebacks
+        assert message == text
+        assert trace.endswith("RuntimeError: Spoolman down\n")
 
     def test_a_units_own_hook_is_used(self):
         seen: List[Any] = []
@@ -2816,6 +3072,79 @@ class TestRunEnroll:
         assert client.bound == [(99, "04ffee")]
         assert len(payloads) == 1
 
+    @pytest.mark.parametrize("threaded", [False, True])
+    def test_a_reader_that_fails_creates_no_spool(self, monkeypatch, threaded):
+        monkeypatch.setattr(rfid_write_mod, "read_tag",
+                            RfidwReadTag(raises=OSError("reader wedged")))
+        writer = RfidwWriteTag()
+        monkeypatch.setattr(rfid_write_mod, "write_tag", writer)
+        client = RfidwSpoolman(vendor={"id": 7}, filament={"id": 42}, created={"id": 99})
+        target = rfidw_register(MockPrinter(), unit=rfidw_spoolman_unit(client),
+                                threaded=threaded)
+        assert rfid_write_mod.run_enroll(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
+            None, "reader wedged", {}, "")
+        assert client.threads == []
+        assert writer.calls == []
+
+    def test_only_the_tag_of_a_klipper_mcu_is_used_on_the_reactor(self, monkeypatch):
+        """A Spoolman that hangs would hold the reactor up and stop Klipper."""
+        here = threading.current_thread().name
+        ran_on: List[str] = []
+
+        def _read(link: Any, **keys: Any) -> Dict[str, Any]:
+            ran_on.append(threading.current_thread().name)
+            return {"uid": "04ab"}
+
+        def _write(link: Any, payload: bytes,
+                   is_excluded: Optional[Callable[[str], bool]] = None) -> Tuple[str, None]:
+            ran_on.append(threading.current_thread().name)
+            return "04ab", None
+        monkeypatch.setattr(rfid_write_mod, "read_tag", _read)
+        monkeypatch.setattr(rfid_write_mod, "write_tag", _write)
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}},
+                               vendor={"id": 7}, filament={"id": 42}, created={"id": 99})
+        target = rfidw_register(MockPrinter(), "vivid:reader0", unit=rfidw_spoolman_unit(client))
+        assert rfid_write_mod.run_enroll(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
+            "04ab", None, {"spool_id": 99, "ftype": "PLA"},
+            "created spool 99; spool 99, uid bound")
+        assert ran_on == [here, here]
+        # Vendor, filament search, filament, spool; its record; the bind and the look after it.
+        assert client.threads == ["afc_rfid_spool"] * 7
+
+    def test_a_create_that_is_not_over_in_time_points_at_spoolman(self, monkeypatch):
+        """Trying again at once would leave a second spool."""
+        threads, _ffi = rfidw_workers(monkeypatch)
+        writer = RfidwWriteTag()
+        monkeypatch.setattr(rfid_write_mod, "write_tag", writer)
+
+        def _read(link: Any, **keys: Any) -> Dict[str, Any]:
+            # Spoolman hangs from here on.
+            threads.run = False
+            return {"uid": "04ab"}
+        monkeypatch.setattr(rfid_write_mod, "read_tag", _read)
+        target, _reactor = rfidw_threaded(unit=rfidw_spoolman_unit(RfidwSpoolman()))
+        assert rfid_write_mod.run_enroll(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
+            None, "creating the spool in Spoolman gave no answer within 90 s and may still "
+                  "finish. Look for a new spool there before you try again", {}, "")
+        assert threads.started == [("afc_rfid_rd", True), ("afc_rfid_spool", True)]
+        assert writer.calls == []
+
+    @pytest.mark.parametrize("threaded", [False, True])
+    def test_a_write_that_breaks_off_names_the_spool_it_created(self, monkeypatch, threaded):
+        """Without the number the next try would leave a second spool."""
+        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}},
+                               vendor={"id": 7}, filament={"id": 42}, created={"id": 99})
+        monkeypatch.setattr(rfid_write_mod, "read_tag", RfidwReadTag({"uid": "04ab"}))
+        monkeypatch.setattr(rfid_write_mod, "write_tag",
+                            RfidwWriteTag(raises=OSError("serial went away")))
+        target = rfidw_register(MockPrinter(), unit=rfidw_spoolman_unit(client),
+                                threaded=threaded)
+        assert rfid_write_mod.run_enroll(target, 0, {"ftype": "PLA"}, gcmd="callback") == (
+            None,
+            "serial went away. Spool 99 was created in Spoolman: give SPOOL=99 when you "
+            "enroll a writable tag, or delete it",
+            {"spool_id": 99, "ftype": "PLA"}, "created spool 99; spool 99")
+
     def test_a_created_spool_keeps_its_record_and_adds_tag_only_fields(self, monkeypatch):
         client = RfidwSpoolman(
             spool={"filament": {"material": "PLA", "name": "Generic PLA",
@@ -2884,50 +3213,28 @@ class TestRunEnroll:
         assert client.read == [5]
         assert writer.calls == []
 
-    def test_a_threaded_enroll_runs_on_a_named_worker(self, monkeypatch):
+    def test_a_threaded_enroll_writes_on_a_named_worker(self, monkeypatch):
         threads, ffi = rfidw_workers(monkeypatch)
         ran_on = rfidw_worker_write(monkeypatch, threads)
         client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
         target, reactor = rfidw_threaded(unit=rfidw_spoolman_unit(client))
         assert rfid_write_mod.run_enroll(target, 7, {}, gcmd="callback") == (
             "04ab", None, {"spool_id": 7, "ftype": "PLA"}, "spool 7, uid bound")
-        assert ran_on == [("afc_rfid_en", None)]
-        assert threads.started == [("afc_rfid_en", True)]
-        assert ffi.names == [b"afc_rfid_en"]
-        assert reactor.completions[0].completed == [None]
-        assert reactor.completions[0].waited == [220.0]
-
-    def test_a_thread_name_failure_does_not_stop_the_enroll(self, monkeypatch):
-        threads, ffi = rfidw_workers(monkeypatch, ffi_fails=True)
-        ran_on = rfidw_worker_write(monkeypatch, threads)
-        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
-        target, _reactor = rfidw_threaded(unit=rfidw_spoolman_unit(client))
-        assert rfid_write_mod.run_enroll(target, 7, {}, gcmd="callback") == (
-            "04ab", None, {"spool_id": 7, "ftype": "PLA"}, "spool 7, uid bound")
-        assert ran_on == [("afc_rfid_en", None)]
-        assert ffi.names == []
+        assert ran_on == [("afc_wr_reader0", None)]
+        assert threads.started == [("afc_rfid_spool", True), ("afc_wr_reader0", True),
+                                   ("afc_rfid_spool", True)]
+        assert ffi.names == [b"afc_rfid_spool", b"afc_wr_reader0", b"afc_rfid_spool"]
+        assert [comp.completed for comp in reactor.completions] == [[None]] * 3
+        assert [comp.waited for comp in reactor.completions] == [[190.0]] * 3
 
     def test_a_raising_enroll_becomes_the_error(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch)
         rfidw_worker_write(monkeypatch, threads, raises=RuntimeError("serial went away"))
         client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
-        target, reactor = rfidw_threaded(unit=rfidw_spoolman_unit(client))
+        target, _reactor = rfidw_threaded(unit=rfidw_spoolman_unit(client))
         assert rfid_write_mod.run_enroll(target, 7, {}, gcmd="callback") == (
-            None, "serial went away", {}, "")
-        assert reactor.completions[0].completed == [None]
-        assert client.bound == []
-
-    def test_a_worker_that_never_runs_says_so(self, monkeypatch):
-        threads, _ffi = rfidw_workers(monkeypatch, run=False)
-        ran_on = rfidw_worker_write(monkeypatch, threads)
-        client = RfidwSpoolman(spool={"filament": {"material": "PLA"}})
-        target, reactor = rfidw_threaded(unit=rfidw_spoolman_unit(client))
-        assert rfid_write_mod.run_enroll(target, 7, {}, gcmd="callback") == (
-            None, "the enroll never ran", {}, "")
-        assert ran_on == []
-        assert client.read == []
-        assert reactor.completions[0].completed == []
-        assert reactor.completions[0].waited == [220.0]
+            None, "serial went away", {"spool_id": 7, "ftype": "PLA"}, "spool 7")
+        assert client.attempts == []
 
     def test_a_threaded_enroll_passes_the_staged_exclusions_to_the_worker(self, monkeypatch):
         threads, _ffi = rfidw_workers(monkeypatch)
@@ -2943,7 +3250,7 @@ class TestRunEnroll:
         assert rfid_write_mod.run_enroll(target, 7, {}, lane="lane4", gcmd="callback") == (
             "04ab", None, {"spool_id": 7, "ftype": "PLA"}, "spool 7, uid bound")
         assert tokens == ["tok"]
-        assert ran_on == [("afc_rfid_en", is_sister)]
+        assert ran_on == [("afc_wr_reader0", is_sister)]
 
     def test_enroll_stages_too(self, monkeypatch):
         seen: List[Any] = []

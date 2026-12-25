@@ -48,9 +48,6 @@ except:
                  f"{traceback.format_exc()}")
     raise error(error_str)
 
-# Saved in a lane's record while a failed load has left its filament out past the hub.
-OUT_PAST_HUB_KEY = "ace_out_past_hub"
-
 try: from extras.AFC_lane import AFCLaneState
 except:
     error_str = ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc())
@@ -76,97 +73,16 @@ except:
     error_str = ERROR_STR.format(import_lib="afc_lib.sensors.temperature",
                                  trace=traceback.format_exc())
     raise error(error_str)
-try:
-    from afc_lib.rfid.core import (
-        rgb_array_to_hex, apply_filament_defaults,
-        sync_rfid_to_spoolman, get_auto_spoolman_create,
-        log_new_filament, log_new_spool,
-    )
-except Exception:
-    # AFC_RFID is optional. Provide self-contained fallbacks for the lane-info
-    # path; the Spoolman helpers stay None so their guarded paths no-op.
-    sync_rfid_to_spoolman = None
-    get_auto_spoolman_create = None
-    log_new_filament = None
-    log_new_spool = None
-
-    def rgb_array_to_hex(color_array: Any) -> str:
-        """
-        [r, g, b] -> '#rrggbb' (fallback when AFC_RFID isn't present).
-
-        :param color_array: [r, g, b] values
-        :return str: '#rrggbb', or '' when the input is not a usable colour
-        """
-        if (isinstance(color_array, (list, tuple))
-            and len(color_array) >= 3):
-            try:
-                r, g, b = (int(color_array[0]), int(color_array[1]),
-                           int(color_array[2]))
-                return f"#{r & 0xFF:02x}{g & 0xFF:02x}{b & 0xFF:02x}"
-            except (TypeError, ValueError):
-                return ""
-        return ""
-
-    def apply_filament_defaults(lane: Any, slot_info: Any,
-                                color_converter: Optional[Any] = None,
-                                afc_defaults: Optional[dict] = None) -> None:
-        """
-        Apply the ACE's RFID material/color/temps to a lane when not already
-        set, a dependency-free copy of AFC_RFID.apply_filament_defaults so the
-        ACE can populate the lane (shows in Mainsail) with no AFC_RFID present.
-
-        :param lane: lane to populate
-        :param slot_info: the slot's inventory dict
-        :param color_converter: optional callable turning a raw colour into hex
-        :param afc_defaults: optional default material/colour to fill gaps
-        """
-        info = slot_info or {}
-        has_material = getattr(lane, "material", None) not in (None, "")
-        has_color = getattr(lane, "color", None) not in (None, "", "#000000")
-        has_ext_temp = getattr(lane, "extruder_temp", None) is not None
-        has_bed_temp = getattr(lane, "bed_temp", None) is not None
-
-        material = (info.get("material", "") or "")
-        if material.lower() == "unknown":
-            material = ""
-        color_hex = info.get("color_hex", "") or ""
-        if (not color_hex
-            and color_converter is not None):
-            raw = info.get("color", [0, 0, 0])
-            if raw != [0, 0, 0]:
-                color_hex = color_converter(raw)
-
-        if (not has_material
-            and material):
-            lane.material = material
-        if (not has_color
-            and color_hex):
-            lane.color = color_hex if color_hex.startswith("#") else "#" + color_hex
-        if (not has_ext_temp
-            and info.get("extruder_temp") is not None):
-            try:
-                lane.extruder_temp = float(info.get("extruder_temp"))
-            except (TypeError, ValueError):
-                pass
-        if (not has_bed_temp
-            and info.get("bed_temp") is not None):
-            try:
-                lane.bed_temp = float(info.get("bed_temp"))
-            except (TypeError, ValueError):
-                pass
-
-        if afc_defaults is not None:
-            if not getattr(lane, "material", None):
-                dm = afc_defaults.get("default_material_type")
-                if dm:
-                    lane.material = dm
-            if not getattr(lane, "color", None):
-                dc = afc_defaults.get("default_color")
-                if dc:
-                    lane.color = dc
+try: from afc_lib.rfid.core import apply_filament_defaults, rgb_array_to_hex
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.rfid.core", trace=traceback.format_exc())
+    raise error(error_str)
 
 MODE_COMBINED = "combined"
 MODE_DIRECT = "direct"
+
+# Saved in a lane's record while a failed load has left its filament out past the hub.
+OUT_PAST_HUB_KEY = "ace_out_past_hub"
 
 # Stock ACE2 firmware rejects a feed/unwind speed above 100; the ace2_rfid speed
 # patch raises that (e.g. 140) via max_feed_speed. Time bounds stay pinned to this
@@ -1512,7 +1428,6 @@ class afcACE(afcUnit):
         # A spool_id present at insert is a freshly-staged scan or a remembered
         # spool; the staged id lets a fresh scan survive remember_spool off.
         staged_spool_id = getattr(lane, '_afc_staged_spool_id', None)
-        lane._afc_staged_spool_id = None
         # set_loaded() just sent the lookup for a staged spool; it must still apply
         self.afc.spool.clear_values(lane, cancel_lookups=False)
         # V1 ACE identifies the spool through the firmware here; the ACE 2 reads
@@ -1521,7 +1436,7 @@ class afcACE(afcUnit):
             self._refresh_slot_inventory(slot)
             slot_info = self._slot_inventory[slot]
             if apply_filament_defaults is not None:
-                self.afc.spool._set_values(lane, gcmd=gcmd)
+                # The tag goes first, or the default material would hide the tag's.
                 apply_filament_defaults(
                     lane, slot_info,
                     color_converter=rgb_array_to_hex,
@@ -1532,10 +1447,12 @@ class afcACE(afcUnit):
             # V1 ACE does not create/match Spoolman: SKUs aren't unique and the
             # reader has no per-tag UID, so only the tag values are applied.
 
+        # A remembered spool must not follow the staged one, whose lookup is still on its way.
         if (saved_spool_id
             and not lane.spool_id
-            and (staged_spool_id is not None
-                 or lane.remember_spool)):
+            and (saved_spool_id == staged_spool_id
+                 or (staged_spool_id is None
+                     and lane.remember_spool))):
             self.afc.spool.set_spoolID(lane, saved_spool_id, gcmd=gcmd)
         else:
             if not self._uses_firmware_rfid:
@@ -1555,6 +1472,7 @@ class afcACE(afcUnit):
         except Exception as e:
             self.logger.error(
                 f"ACE on_filament_insert: post_insert event error for {lane.name}: {e}")
+        lane._afc_staged_spool_id = None
         super().on_filament_insert(lane, gcmd=gcmd)
 
     def on_filament_remove(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
@@ -3738,9 +3656,11 @@ class afcACE(afcUnit):
         """
         Read a lane's spool tag again and apply it to the lane.
 
-        ACE 2: the host drives the MFRC522 reader, so the unit's reader winds the
-        filament back, feeds it past the reader, winds back to where the tag
-        went past, reads it at rest and feeds the lane back where it was.
+        ACE 2: the host drives the MFRC522 reader, so the unit feeds the lane
+        on, DIST at the most, until its tag comes to the reader, reads it at
+        rest and winds the lane back to where it was. With another filament in
+        the way to the lane's toolhead it winds back first, which only a lane
+        that was not unloaded since its insert can.
         Needs the lane staged and not in the toolhead, and no print running.
 
         V1 ACE: the firmware owns the reader and the host cannot poll it, so
@@ -3764,7 +3684,7 @@ class afcACE(afcUnit):
             error_str = f"{lane_name} is not a lane of {self.name}"
             raise gcmd.error(error_str)
         if not self._uses_firmware_rfid:
-            rfid: Any = getattr(self, "rfid", None)
+            rfid = self.rfid
             if (rfid is None
                 or getattr(rfid, "ace2", None) is not self):
                 error_str = (f"AFC_ACE_RFID_RESCAN on {self.name} needs "

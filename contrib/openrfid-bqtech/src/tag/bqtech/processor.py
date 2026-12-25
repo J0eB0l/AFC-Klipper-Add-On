@@ -100,7 +100,7 @@ class BqTechTagProcessor(MifareClassicTagProcessor):
     def __normalize_material(self, material: str, detailed: str):
         """Map the tag's material string to a GenericFilament base type (which is
         validated against VALID_BASE_MATERIALS) plus a list of modifiers. Returns
-        (base_type, modifiers) or (None, []) if the material can't be recognised."""
+        (base_type, modifiers) or (None, []) if the material can't be recognized."""
         m = (material or "").strip().upper()
         if not m:
             return None, []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import inspect
 import json
 import os
@@ -12,7 +13,7 @@ import socket
 import tempfile
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 from unittest.mock import patch
 
 import pytest
@@ -25,6 +26,7 @@ from extras.AFC import State
 from afc_lib.bambu.ams import afcBambuAMS, bridge_slot_to_info, build_slot_map
 from afc_lib.bambu.protocol import BambuBridge, TcpPort
 from afc_lib.bambu.spoolman import AFC_BambuAMS_RFID, BambuSpoolman
+from afc_lib.rfid.core import _DeferredLog, SpoolmanLookupError
 from extras.AFC_BridgeBox import afcBridgeBox
 from extras.AFC_functions import afcFunction
 from extras.AFC_lane import AFCLane, AFCLaneState
@@ -142,6 +144,14 @@ class BambuLogger:
     def raw(self, message: str) -> None:
         """:param message: the line"""
         self.messages.append(("raw", message))
+
+
+def fault_lines(message: str) -> List[LogLine]:
+    """
+    :param message: the text of a fault a FaultGuard logs
+    :return list: its two lines, the warning and the one with the traceback
+    """
+    return [("warning", message), ("debug", message)]
 
 
 class FakeMutex:
@@ -669,23 +679,6 @@ class FakeGcodeMove:
         self.toolhead.e_pos = float(newpos[3])
 
 
-class FakeLed:
-    """An [AFC_led] section: records every ``led_change``."""
-
-    def __init__(self, name: str) -> None:
-        """:param name: the section's name (AFC_led <name>)"""
-        self.name = name
-        #: (indexes, colour) of every led_change, in order.
-        self.changes: List[Tuple[List[int], Any]] = []
-
-    def led_change(self, index: Sequence[int], status: Any) -> None:
-        """
-        :param index: the LED indexes
-        :param status: the colour
-        """
-        self.changes.append((list(index), status))
-
-
 # AFC core
 
 class FakeError:
@@ -746,8 +739,15 @@ class FakeAfcSpool:
     def __init__(self) -> None:
         """Start with no calls."""
         self.calls: List[Tuple[str, tuple, dict]] = []
-        # The gcmd each set_spoolID ran under, in call order.
+        #: The spool set for the next load, None for none.
+        self.next_spool_id: Optional[Any] = None
+        #: True keeps a lane linked to a spool with no weight left.
+        self.disable_weight_check = False
+        #: spool id -> its filament's density, which a lane linked to it takes.
+        self.densities: Dict[Any, float] = {}
+        # The gcmd each set_spoolID ran under and the on_done it was given, in call order.
         self.gcmds: List[Any] = []
+        self.on_dones: List[Any] = []
 
     def _rec(self, name: str, args: tuple, kwargs: dict) -> None:
         """
@@ -757,11 +757,20 @@ class FakeAfcSpool:
         """
         self.calls.append((name, args, kwargs))
 
-    def set_spoolID(self, lane: Any, spool_id: Any, *args: Any, gcmd: Any,
+    def set_spoolID(self, lane: Any, spool_id: Any, *args: Any, gcmd: Any, on_done: Any = None,
                     **kwargs: Any) -> None:
-        """Record a Spoolman binding, and its gcmd in gcmds."""
+        """
+        Record a Spoolman binding. One with an on_done lands at once: the lane takes the spool, then
+        on_done fires.
+        """
         self.gcmds.append(gcmd)
+        self.on_dones.append(on_done)
         self._rec("set_spoolID", (lane, spool_id) + args, kwargs)
+        if on_done is not None:
+            lane.spool_id = spool_id
+            if spool_id in self.densities:
+                lane.filament_density = self.densities[spool_id]
+            on_done()
 
     def _set_values(self, lane: Any) -> None:
         """Record a lane's values being filled."""
@@ -973,6 +982,7 @@ class BambuAFC(MockAFC):
             self.gcode.run_script_from_command).parameters
         self.toolhead = printer.toolhead
         self.gcode_move = printer.gcode_move
+        self.moonraker.send_lane_data = Recorder()
         self.function: Any = FakeFunction(self, printer)
         self.error = FakeError(self, printer.pause_resume)
         self.spool: Any = FakeAfcSpool()
@@ -1000,6 +1010,7 @@ class BambuAFC(MockAFC):
         self.cut_tip_forms: List[Tuple[Any, Any]] = []
         self.VarFile = NO_VAR_FILE
         self.cfgloc = _config_dir(NO_VAR_FILE)
+        self.moonraker_connect_to = 30
 
     @property
     def current(self) -> Optional[str]:
@@ -1126,6 +1137,24 @@ class FabricatedSection:
         self.name = section.split()[-1]
         self.keys = keys
         self.lanes: Dict[str, Any] = {}
+        # What the chain reads of a lane or a unit nothing has claimed yet.
+        self.unassigned = True
+        self.tool_loaded = False
+        self.map: List[str] = []
+        self.spool_id: Optional[int] = None
+        self.unit_uid = ""
+
+
+class FabricatedSensor:
+    """The "aht10 <name>" object that a Bambu unit's [temperature_sensor <name>] registers."""
+
+    def __init__(self) -> None:
+        """Start idle."""
+        self.starts = 0
+
+    def start(self) -> None:
+        """Count a start."""
+        self.starts += 1
 
 
 def _bambu_ready_owners(handlers: Sequence[Callable]) -> List[Any]:
@@ -1322,9 +1351,11 @@ class BambuPrinter(MockPrinter):
         :return Any: the object klippy would register under that name
         """
         keys = dict(fc.items(section))
+        kind, _sep, name = section.partition(" ")
+        if kind == "temperature_sensor":
+            self._objects[f"aht10 {name}"] = FabricatedSensor()
         if not self.fabricate:
             return FabricatedSection(section, keys)
-        kind, _sep, name = section.partition(" ")
         if kind == "AFC_BambuAMS":
             return afcBambuAMS(BambuConfig(section, self, keys, fc))
         if kind == "AFC_lane":
@@ -1467,7 +1498,7 @@ class FakeExtruder:
         self.name = name
         self.th_extruder_name = name
         self.tool_start = tool_start
-        self.tool_start_state = False
+        self.has_toolhead_sensor = tool_start not in (None, "virtual")
         self.tool_end_state = False
         self.buffer_name: Optional[str] = None
         self.lanes: Dict[str, Any] = {}
@@ -1493,6 +1524,16 @@ class FakeExtruder:
     def sensor(self) -> FakeRunoutHelper:
         """:return FakeRunoutHelper: the toolhead sensor"""
         return self.fila_tool_start.runout_helper
+
+    @property
+    def tool_start_state(self) -> bool:
+        """:return bool: the toolhead sensor's state, False without one"""
+        return self.fila_tool_start is not None and self.sensor.filament_present
+
+    @tool_start_state.setter
+    def tool_start_state(self, state: bool) -> None:
+        """:param state: what the toolhead sensor reads from now on"""
+        self.sensor.present = state
 
     def check_lanes(self) -> None:
         """Count the lane check AFCLane runs on connect."""
@@ -1613,16 +1654,6 @@ def add_buffer(printer: BambuPrinter, name: str, **options: Any
     return buffer
 
 
-def add_led(printer: BambuPrinter, name: str) -> FakeLed:
-    """
-    An [AFC_led <name>] on ``printer``, which the afcFunction's afc_led writes to for a
-    ``led_index`` such as ``<name>:1-4``.
-    """
-    led = FakeLed(name)
-    printer.add_object(f"AFC_led {name}", led)
-    return led
-
-
 class FakeSerial:
     """A pyserial port: records writes, replays ``lines`` to reads."""
 
@@ -1637,6 +1668,7 @@ class FakeSerial:
         self.lines: List[bytes] = list(lines)
         self.written: List[bytes] = []
         self.closed = False
+        self._write_timeout: Optional[float] = 0.5
         self.fail_read = fail_read
         self.fail_write = fail_write
 
@@ -1659,6 +1691,14 @@ class FakeSerial:
 
     def reset_input_buffer(self) -> None:
         """Nothing buffered to drop."""
+
+    def __enter__(self) -> "FakeSerial":
+        """:return FakeSerial: the open port, as pyserial's own does"""
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        """Close the port."""
+        self.close()
 
     def close(self) -> None:
         """Mark the port closed."""
@@ -1716,11 +1756,15 @@ class FakeSocket:
 class FakeBridge:
     """The BambuBridge surface afcBambuAMS uses, with recorded sends and settable tables."""
 
+    #: The keys of every measurement the bridge hands out, under a test's own values.
+    NO_CAP_MEASURE = {"pct": None, "pct_raw": None, "radius_m": None,
+                      "circumference_m": None, "tray": None, "restored": False,
+                      "save_tray": None, "save_radius_m": None, "t": 0.0}
+
     def __init__(self, *, status: Optional[dict] = None,
                  uids: Sequence[str] = (), connected: bool = True,
                  chmb: Optional[Dict[int, dict]] = None,
                  cap: Optional[Dict[int, dict]] = None,
-                 cali: Optional[Dict[int, dict]] = None,
                  finish: Tuple[int, bool, str] = (0, False, ""),
                  switch: Tuple[int, str] = (0, ""),
                  assist: int = 0,
@@ -1736,7 +1780,6 @@ class FakeBridge:
         :param connected: is_connected(), and whether ``_serial`` is set
         :param chmb: chain index -> [AMS_CHMB] drying record
         :param cap: device address -> capacity measurement record
-        :param cali: chain index -> HT calibration verdict
         :param finish: last_finish() (sequence, ok, text)
         :param switch: last_switch_finish() (sequence, text)
         :param assist: last_assist_done() sequence
@@ -1763,11 +1806,18 @@ class FakeBridge:
         self._info: Optional[dict] = dict(info) if info is not None else None
         self._chmb_by_unit: Dict[int, dict] = dict(chmb or {})
         self.cap_by_addr: Dict[int, dict] = dict(cap or {})
-        self.cali_by_unit: Dict[int, dict] = dict(cali or {})
         self.dry_err_by_unit: Dict[int, str] = {}
+        #: last_dry_cfg(): chain index -> the drying settings the unit reported.
+        self.dry_cfg_by_unit: Dict[int, Dict[str, int]] = {}
         self.finish = finish
         self.switch = switch
+        #: The lines tied to one chain index; ``finish`` and ``switch`` count for every unit.
+        self.finish_by_unit: Dict[int, Tuple[int, bool, str]] = {}
+        self.assist_by_unit: Dict[int, int] = {}
+        self.switch_by_unit: Dict[int, Tuple[int, str]] = {}
         self.assist = assist
+        #: last_buff_pos().
+        self.buff_pos: Optional[float] = None
         #: buff_refill_seq() and last_buff_refill().
         self.refill_seq = 0
         self.refill: Optional[tuple] = None
@@ -1776,6 +1826,10 @@ class FakeBridge:
         self.fault = fault
         self.fault_by_unit: Dict[int, Tuple[int, str, float]] = {}
         self.tray_release: Dict[Optional[int], Tuple[int, Optional[int]]] = {}
+        #: tray_switches(): (device address, chain index, bay) -> (switch state, when).
+        self.switches: Dict[Tuple[int, int, int], Tuple[int, float]] = {}
+        #: name_unit(): chain index -> the name given.
+        self.unit_names: Dict[int, str] = {}
         #: Chain indexes whose units narrate their selected tray (narrates_tray).
         self.tray_narrators: Set[int] = set()
         #: said_since(): (reactor time, chain index or None, line, times heard in a row).
@@ -1783,20 +1837,28 @@ class FakeBridge:
         self.dw: Dict[Optional[int], tuple] = {}
         self.tube: Dict[Optional[int], float] = {}
         #: Stamps by device address (None = bridge-wide), as the real _rfid_*_by_addr tables.
-        self.rfid_ok: Dict[Optional[int], float] = {}
-        self.rfid_end: Dict[Optional[int], float] = {}
         self.rfid_foreign: Dict[Optional[int], float] = {}
         self.gave_up: Dict[Optional[int], float] = {}
-        self.terminal: Dict[int, float] = {}
-        self.calibrating: Dict[int, bool] = {}
+        #: scan_running(): a unit of the chain is scanning, or was a moment ago.
+        self.scanning = False
+        #: When a unit was last seen scanning (scan_seen_since).
+        self.scan_seen: Optional[float] = None
+        #: last_scan_end(): device address -> {"t": when, "rst": calibration result}.
+        self.scan_ends: Dict[int, Dict[str, Any]] = {}
         self.err_code: Tuple[Optional[int], float] = (None, 0.0)
         self.down_t: Optional[float] = None if connected else 0.0
+        #: The chain's WiFi link; None on a USB port.
+        self.wifi: Optional[Any] = None
         self.silent: Optional[float] = None
-        self.mcaddr: Optional[List[int]] = None
         self.mcaddr_acks: Dict[int, int] = {}
         self.diag: tuple = (htmask, "", (-1, 0, 0))
         self.dialect: Tuple[int, List[int]] = (0, [])
-        self.chain_seq = 0
+        self._chain_capmask: Optional[int] = None
+        self._chain_tags = ""
+        self._chain_capn = self._chain_capdiag = 0
+        self._chain_capwhy: Optional[int] = None
+        self._chain_capwhy_unit: Optional[int] = None
+        self._chain_capwhy_slot: Optional[int] = None
         self.rebooted = False
         self.listeners: List[Callable[[dict], None]] = []
         self.reconnect_listeners: List[Callable[[], None]] = []
@@ -1833,11 +1895,13 @@ class FakeBridge:
         """
         :param table: stamps by device address (None = bridge-wide)
         :param addr: the address asked about
-        :return Optional[float]: its stamp, else the bridge-wide one
+        :return Optional[float]: its stamp, else the bridge-wide one while no address has its own
         """
-        if (addr is not None
-            and addr in table):
-            return table[addr]
+        if addr:
+            if addr in table:
+                return table[addr]
+            if any(table):
+                return None
         return table.get(None)
 
     # writes
@@ -1858,7 +1922,7 @@ class FakeBridge:
         """Send the info request, as the real one does."""
         self.send({"cmd": "info"})
 
-    def start(self, defer_open: bool = False) -> None:
+    def start(self, may_be_late: bool = False) -> None:
         """Mark started; no threads."""
         self.started = True
 
@@ -1887,8 +1951,7 @@ class FakeBridge:
     def chip(self) -> Optional[str]:
         """:return Optional[str]: ``_info``'s chip, None when it said none"""
         with self._lock:
-            value = (self._info or {}).get("chip")
-        return str(value) if value else None
+            return (self._info or {}).get("chip")
 
     # listeners
     def add_listener(self, cb: Callable[[dict], None]) -> None:
@@ -1936,9 +1999,9 @@ class FakeBridge:
 
     # link
     def latest_status(self) -> Optional[dict]:
-        """:return Optional[dict]: a copy of ``status``"""
+        """:return Optional[dict]: a copy of ``status``, with the arm receipts every frame has"""
         self._check("latest_status")
-        return dict(self.status) if self.status is not None else None
+        return {"armack": 0, **self.status} if self.status is not None else None
 
     def is_connected(self) -> bool:
         """:return bool: ``connected``"""
@@ -1958,7 +2021,7 @@ class FakeBridge:
         """:return Optional[float]: seconds since the last frame, or None"""
         return self.silent
 
-    def set_active_unit(self, unit: Optional[int]) -> None:
+    def set_active_unit(self, unit: int) -> None:
         """:param unit: kept in ``active_unit``"""
         self.active_unit = unit
 
@@ -1969,31 +2032,40 @@ class FakeBridge:
         return list(self.uids)
 
     def chain_snapshot(self) -> Dict[str, Any]:
-        """:return dict: seq, uids, htmask, a2mask, a2asks, as the real one"""
-        return {"seq": self.chain_seq, "uids": list(self.uids),
-                "htmask": self.diag[0], "a2mask": self.dialect[0],
-                "a2asks": list(self.dialect[1])}
+        """:return dict: uids, htmask, a2mask, a2asks, as the real one"""
+        return {"uids": list(self.uids), "htmask": self.diag[0],
+                "a2mask": self.dialect[0], "a2asks": list(self.dialect[1])}
 
     def chain_diag(self) -> tuple:
         """:return tuple: (htmask, text, capdiag)"""
         return self.diag
-
-    def chain_dialect(self) -> Tuple[int, List[int]]:
-        """:return tuple: (AMS 2 mask, units asked for their dialect)"""
-        return self.dialect[0], list(self.dialect[1])
-
-    def chain_mcaddr(self) -> Optional[List[int]]:
-        """:return Optional[list]: ``mcaddr``"""
-        return self.mcaddr
 
     def mcaddr_ack(self, unit: int) -> Optional[int]:
         """:return Optional[int]: the acked address for ``unit``"""
         return self.mcaddr_acks.get(unit)
 
     # bus
+    SCAN_SETTLE_S = bridge_mod.BambuBridge.SCAN_SETTLE_S
+
+    def scan_running(self, now: float) -> bool:
+        """:return bool: ``scanning``"""
+        return self.scanning
+
+    def scan_seen_since(self, since: float) -> bool:
+        """:return bool: a unit scanning now, or seen scanning at or after ``since``"""
+        return self.scanning or (self.scan_seen is not None and self.scan_seen >= since)
+
+    def last_scan_end(self, addr: int) -> Optional[Dict[str, Any]]:
+        """:return Optional[dict]: the record of ``scan_ends`` for ``addr``"""
+        return self.scan_ends.get(addr)
+
+    def bus_taken(self, owner: str, now: float) -> bool:
+        """:return bool: a scan runs, or another one holds the bus"""
+        return self.scanning or self.claimed_bus not in (None, owner)
+
     def try_claim_bus(self, owner: str, now: float) -> bool:
         """:return bool: free or already ours"""
-        if self.claimed_bus not in (None, owner):
+        if self.bus_taken(owner, now):
             return False
         self.claimed_bus = owner
         return True
@@ -2009,22 +2081,36 @@ class FakeBridge:
         return self.claimed_bus
 
     # motion
-    def last_finish(self) -> Tuple[int, bool, str]:
+    @staticmethod
+    def _newest(by_unit: Dict[int, tuple], for_all: tuple, unit: int) -> tuple:
+        """
+        :param by_unit: the lines tied to one chain index
+        :param for_all: the line that counts for every unit
+        :param unit: the unit asked about
+        :return tuple: the newest line that counts for it
+        """
+        return max(for_all, by_unit.get(unit, for_all))
+
+    def last_finish(self, unit: int) -> Tuple[int, bool, str]:
         """:return tuple: (sequence, ok, text)"""
         self._check("last_finish")
-        return self.finish
+        return self._newest(self.finish_by_unit, self.finish, unit)
 
-    def last_switch_finish(self) -> Tuple[int, str]:
+    def last_switch_finish(self, unit: int) -> Tuple[int, str]:
         """:return tuple: (sequence, text)"""
-        return self.switch
+        return self._newest(self.switch_by_unit, self.switch, unit)
 
-    def last_assist_done(self) -> int:
+    def last_assist_done(self, unit: int) -> int:
         """:return int: the assist-finish sequence"""
-        return self.assist
+        return max(self.assist, self.assist_by_unit.get(unit, 0))
 
     def buff_refill_seq(self) -> int:
         """:return int: the buffer refill count"""
         return self.refill_seq
+
+    def last_buff_pos(self) -> Optional[float]:
+        """:return Optional[float]: ``buff_pos``, the last buffer position heard"""
+        return self.buff_pos
 
     def last_buff_refill(self) -> Optional[tuple]:
         """:return Optional[tuple]: the last buffer refill"""
@@ -2034,73 +2120,54 @@ class FakeBridge:
         """:return Optional[int]: the unit the last motion report was for"""
         return self.mot_unit
 
-    def last_tray_release(self, unit: Optional[int] = None
-                          ) -> Tuple[int, Optional[int]]:
+    def last_tray_release(self, unit: int) -> Tuple[int, Optional[int]]:
         """:return tuple: (sequence, released tray)"""
         return self.tray_release.get(unit, self.tray_release.get(None,
                                                                  (0, None)))
 
-    def narrates_tray(self, unit: Optional[int]) -> bool:
+    def tray_switches(self, addr: int, unit: int, slot: int) -> Optional[Tuple[int, float]]:
+        """:return Optional[tuple]: (state, when) from ``switches``; bit 0 inlet, bit 1 outlet"""
+        return self.switches.get((addr, unit, slot))
+
+    def name_unit(self, unit: int, name: str) -> None:
+        """Keep the name in ``unit_names``."""
+        self.unit_names[unit] = name
+
+    def narrates_tray(self, unit: int) -> bool:
         """:return bool: whether ``unit`` is one of ``tray_narrators``"""
         self._check("narrates_tray")
         return unit in self.tray_narrators
 
-    def said_since(self, since: float, unit: Optional[int] = None
-                   ) -> List[Tuple[str, int]]:
+    def said_since(self, since: float, unit: int) -> List[Tuple[str, int]]:
         """:return list: (line, count) of ``said`` from ``since`` on for ``unit``"""
         self._check("said_since")
         return [(text, count) for when, who, text, count in self.said
                 if when >= since and who in (None, unit)]
 
-    def last_fault(self, unit: Optional[int] = None
-                   ) -> Tuple[int, str, float]:
+    def last_fault(self, unit: int) -> Tuple[int, str, float]:
         """:return tuple: (sequence, text, motor current)"""
         self._check("last_fault")
-        if (unit is not None
-            and unit in self.fault_by_unit):
-            return self.fault_by_unit[unit]
-        return self.fault
+        return self.fault_by_unit.get(unit, self.fault)
 
-    def last_err_code(self, unit: Optional[int] = None
-                      ) -> Tuple[Optional[int], float]:
+    def last_err_code(self, unit: int) -> Tuple[Optional[int], float]:
         """:return tuple: (error level, when)"""
         return self.err_code
 
-    def dw_len(self, unit: Optional[int] = None) -> tuple:
+    def dw_len(self, unit: int) -> tuple:
         """:return tuple: (dw_len mm, times seen, device address)"""
         return self.dw.get(unit, self.dw.get(None, (None, 0, None)))
 
-    def tube_len(self, addr: Optional[int] = None,
-                 unit: Optional[int] = None) -> Optional[float]:
+    def tube_len(self, addr: int, unit: int) -> Optional[float]:
         """:return Optional[float]: the calibrated PTFE path, mm"""
-        if (unit is not None
-            and unit in self.tube):
-            return self.tube[unit]
-        return self.tube.get(None)
+        return self.tube.get(unit, self.tube.get(None))
 
     # tags and measurement
-    def rfid_read_succeeded_since(self, since: Optional[float],
-                                  addr: Optional[int] = None) -> bool:
-        """:return bool: a tag read at or after ``since``"""
-        self._check("rfid_read_succeeded_since")
-        t = self._stamp(self.rfid_ok, addr)
-        return t is not None and since is not None and t >= since
-
-    def rfid_cycle_ended_since(self, since: Optional[float],
-                               addr: Optional[int] = None) -> bool:
-        """:return bool: a scan cycle ended at or after ``since``"""
-        self._check("rfid_cycle_ended_since")
-        t = self._stamp(self.rfid_end, addr)
-        return t is not None and since is not None and t >= since
-
-    def rfid_foreign_tag_since(self, since: Optional[float],
-                               addr: Optional[int] = None) -> bool:
+    def rfid_foreign_tag_since(self, since: Optional[float], addr: int) -> bool:
         """:return bool: a foreign tag refused at or after ``since``"""
         t = self._stamp(self.rfid_foreign, addr)
         return t is not None and since is not None and t >= since
 
-    def gave_up_since(self, since: Optional[float],
-                      addr: Optional[int] = None) -> bool:
+    def gave_up_since(self, since: Optional[float], addr: int) -> bool:
         """:return bool: the unit gave up at or after ``since``"""
         self._check("gave_up_since")
         if since is None:
@@ -2108,38 +2175,24 @@ class FakeBridge:
         t = self._stamp(self.gave_up, addr)
         return t is not None and t >= since
 
-    def last_scan_end(self) -> Optional[float]:
-        """:return Optional[float]: the bridge-wide scan-cycle end stamp"""
-        return self.rfid_end.get(None)
-
-    def last_terminal(self, addr: Optional[int]) -> Optional[float]:
-        """:return Optional[float]: when ``addr`` last said it finished"""
-        return self.terminal.get(addr) if addr is not None else None
-
-    def cap_calibrating(self, addr: Optional[int]) -> bool:
-        """:return bool: a measurement is live on ``addr``"""
-        return bool(self.calibrating.get(addr)) if addr is not None else False
-
-    def last_cap_measure(self, addr: Optional[int]
-                         ) -> Optional[Dict[str, Any]]:
-        """:return Optional[dict]: a copy of the record for ``addr``"""
+    def last_cap_measure(self, addr: int) -> Optional[Dict[str, Any]]:
+        """:return Optional[dict]: a copy of the record for ``addr``, with every key"""
         self._check("last_cap_measure")
-        rec = self.cap_by_addr.get(int(addr)) if addr is not None else None
-        return dict(rec) if rec else None
-
-    def last_ht_cali(self, unit: Optional[int]) -> Optional[Dict[str, Any]]:
-        """:return Optional[dict]: a copy of the verdict for ``unit``"""
-        rec = self.cali_by_unit.get(unit) if unit is not None else None
-        return dict(rec) if rec else None
+        rec = self.cap_by_addr.get(addr)
+        return dict(self.NO_CAP_MEASURE, **rec) if rec else None
 
     # drying
-    def clear_dry_error(self, unit: Optional[int]) -> None:
+    def clear_dry_error(self, unit: int) -> None:
         """:param unit: its refusal is dropped"""
-        self.dry_err_by_unit.pop(unit, None)  # type: ignore[arg-type]
+        self.dry_err_by_unit.pop(unit, None)
 
-    def last_dry_error(self, unit: Optional[int]) -> Optional[str]:
+    def last_dry_cfg(self, unit: int) -> Optional[Dict[str, int]]:
+        """:return Optional[Dict[str, int]]: the settings kept for ``unit``"""
+        return self.dry_cfg_by_unit.get(unit)
+
+    def last_dry_error(self, unit: int) -> Optional[str]:
         """:return Optional[str]: the last refusal for ``unit``"""
-        return self.dry_err_by_unit.get(unit)  # type: ignore[arg-type]
+        return self.dry_err_by_unit.get(unit)
 
 
 def use_bridges(monkeypatch: pytest.MonkeyPatch,
@@ -2432,9 +2485,28 @@ class FakeSpoolmanClient:
         self.spools: List[Dict[str, Any]] = [dict(sp) for sp in spools]
         self.is_reachable = reachable
         self.calls: List[Tuple[str, tuple]] = []
+        #: Each scan reported to Spoolman: (reader, uid, name, tag format).
+        self.scans: List[Tuple[str, str, str, Optional[str]]] = []
+        #: What takes the client's own lines, inside logging_to().
+        self.log: Any = None
+
+    @contextlib.contextmanager
+    def logging_to(self, logger: Any) -> Iterator[None]:
+        """Send the client's own lines to ``logger`` for the block."""
+        before, self.log = self.log, logger
+        try:
+            yield
+        finally:
+            self.log = before
 
     def search_spools(self) -> List[Dict[str, Any]]:
-        """:return list: every spool"""
+        """
+        :return list: every spool
+        :raises SpoolmanLookupError: when it is not reachable
+        """
+        if not self.is_reachable:
+            error_str = "Spoolman did not send its spool list"
+            raise SpoolmanLookupError(error_str)
         return [dict(sp) for sp in self.spools]
 
     def get_spool(self, spool_id: int) -> Optional[Dict[str, Any]]:
@@ -2446,9 +2518,15 @@ class FakeSpoolmanClient:
         """:return bool: whether Spoolman answers"""
         return self.is_reachable
 
-    def set_remaining_weight(self, spool_id: int, grams: float) -> None:
-        """Record a weight write."""
+    def report_scan(self, reader_id: str, uid: str, name: str,
+                    tag_format: Optional[str] = None) -> None:
+        """Record one tag read of a reader."""
+        self.scans.append((reader_id, uid, name, tag_format))
+
+    def set_remaining_weight(self, spool_id: int, grams: float) -> Optional[Dict[str, Any]]:
+        """:return Optional[dict]: the spool as written"""
         self.calls.append(("set_remaining_weight", (spool_id, grams)))
+        return {"id": spool_id, "remaining_weight": grams}
 
     def write_tray_uid(self, spool_id: int, tray_uid: str) -> None:
         """Record a roll-identity write."""
@@ -2465,6 +2543,18 @@ def use_spoolman_client(monkeypatch: pytest.MonkeyPatch,
     unreachable)."""
     monkeypatch.setattr(rfid_mod, "_bambu_spoolman_client",
                         lambda afc: client)
+
+
+def run_spoolman_inline(delegate: BambuSpoolman) -> None:
+    """Have a delegate's Spoolman jobs run where they are asked for, their lines said at once."""
+    def _now(job: Callable[[Any], None]) -> None:
+        """:param job: what the worker thread would run"""
+        log = _DeferredLog()
+        client = rfid_mod._bambu_spoolman_client(delegate._u.afc)
+        with contextlib.nullcontext() if client is None else client.logging_to(log):
+            job(log)
+        log.replay(delegate._u.logger)
+    delegate._spoolman_bg = _now
 
 
 def make_bambu_spoolman(unit: Optional[afcBambuAMS] = None, *,
@@ -2488,7 +2578,7 @@ def make_bambu_spoolman(unit: Optional[afcBambuAMS] = None, *,
                      f"before the section existed")
         raise RuntimeError(error_str)
     if inline:
-        delegate.SPOOLMAN_BG = False
+        run_spoolman_inline(delegate)
     return delegate
 
 
@@ -2502,7 +2592,6 @@ def bridgebox_options(tmp_path: pathlib.Path, name: str = "chain1",
         "extruder": "extruder", "lane_base": 24,
         "roster": "ht:0123456789ABCDEF00003331",
         "pool_ams": 0, "pool_ht": 0,
-        "auto_vars_file": str(tmp_path / "AFC_auto_vars.cfg"),
         "state_file": str(tmp_path / "AFC_BridgeBox.cfg")}
     opts.update(options)
     return opts
@@ -2536,8 +2625,6 @@ def make_bridgebox(tmp_path: pathlib.Path, name: str = "chain1", *,
         _require_isolated_bridges(f"make_bridgebox({name!r}, ready=True)")
         live_bridges().setdefault(master.serial_port, FakeBridge())
         master._scout_ready()
-    else:
-        master.logger = printer.afc.logger
     return master
 
 
@@ -2552,8 +2639,9 @@ def record_chain_state(tmp_path: pathlib.Path, name: str = "chain1", *,
     with tempfile.TemporaryDirectory() as scratch:
         printer = make_printer(var_file=os.path.join(scratch, "AFC.var"))
         master = make_bridgebox(pathlib.Path(scratch), name, printer=printer,
-                                register=False, roster="", pool_ams=0,
-                                pool_ht=0, state_file=target)
+                                register=False, roster="", pool_ams=0, pool_ht=0)
+        # Only now, so the start above renumbers nothing in it.
+        master.state_file = target
         master._state_set({f"AFC_BridgeBox {name}": dict(keys)})
 
 
@@ -2581,6 +2669,362 @@ def drain_var_writes(printer: BambuPrinter) -> List[Dict[str, Any]]:
 
 
 # Transports
+
+class ScanUnit:
+    """One unit of a :class:`ScanBoard`: its spools and what it reports."""
+
+    #: ams_model -> its bays and its bus address.
+    MODELS = {"ams1": (4, 0x0700), "ams2": (4, 0x0700), "ht": (1, 0x1800)}
+
+    def __init__(self, model: str, index: int) -> None:
+        """
+        :param model: the unit's ams_model
+        :param index: its chain index
+        """
+        bays, self.addr = self.MODELS[model]
+        self.model = model
+        self.index = index
+        #: What is in each bay: a tag's wire fields and the measured ``percent``, {} for a spool
+        #: without a tag, None for an empty bay.
+        self.spools: List[Optional[Dict[str, Any]]] = [None] * bays
+        #: What the board says of each bay, in wire keys.
+        self.records: List[Dict[str, Any]] = [{"sseq": 0, "sres": 0, "mseq": 0, "mpct": -1}
+                                              for _ in range(bays)]
+        self.state = 0
+        #: Whether the unit reports the state byte of its scans.
+        self.shows_scans = True
+        #: Whether the lines it says reach the host.
+        self.heard = True
+        #: Whether it was told to measure.
+        self.measures = True
+        #: Scans left that end without a percent.
+        self.misses = 0
+
+
+class ScanBoard:
+    """
+    The BridgeBox behind a real BambuBridge and its units, as far as tag scans go. It has one
+    measuring window for the whole chain and drops a scan sent while that is open, or too soon
+    after the bay's last one. While the window is open the board says so every second.
+    """
+
+    TICK_S = 0.5
+    #: How long the window stays open, and for how long after a unit was done.
+    WINDOW_S = 61.0
+    HOLD_S = 2.0
+    BAY_S = 45.0
+    #: How long the board reports nothing while it starts an AMS 1's scan.
+    BURST_S = 12.0
+
+    #: What a scan does, as (seconds after it began, step). "window" opens the window, "say:" is a
+    #: line of the unit and "end:" one that ends the window.
+    READS = {
+        "ams1": ((0.5, "turn"), (12.0, "window"), (14.0, "tag"), (40.0, "percent"),
+                 (40.5, "end:[AMS_ODOM] odom calib sucess"), (47.0, "park")),
+        "ams2": ((0.0, "window"), (0.5, "turn"), (30.0, "tag"), (40.0, "percent"),
+                 (40.5, "end:[AMS_ODOM] odom calib success"), (44.5, "end:STEP7:cali end"),
+                 (44.5, "park")),
+        "ht": ((0.0, "window"), (0.5, "turn"), (13.5, "tag"), (31.5, "percent"),
+               (31.5, "say:[AMS_RFID] STEP4,odom calib sucess"),
+               (38.0, "end:[AMS_RFID] STEP4,Calibration rst:0"), (38.0, "park"))}
+    #: The same for a unit that is not to measure. Only an AMS 2 is scanned in a window then.
+    TAG_ONLY = {
+        "ams1": ((0.5, "turn"), (14.0, "tag"), (25.0, "park")),
+        "ams2": ((0.0, "window"), (0.5, "turn"), (12.0, "tag"),
+                 (12.0, "end:[AMS_RFID]STEP7:tray capacity no en"), (12.0, "park")),
+        "ht": ((0.5, "turn"), (25.5, "end:[AMS_RFID] STEP3:tray capacity no en"), (25.5, "park"),
+               (27.5, "tag"))}
+    #: When a shipped board has the tag of an AMS HT that is not to measure.
+    SHIPPED_TAG_S = 73.5
+    #: The same for a spool without a tag, which is not measured. An AMS HT that finds none gives
+    #: up, and the board 20 s later.
+    NO_TAG = {
+        "ams1": ((0.5, "turn"), (12.0, "window"), (14.0, "tag"), (25.0, "park")),
+        "ams2": ((0.0, "window"), (0.5, "turn"), (20.0, "tag"), (24.0, "end:STEP7:cali end"),
+                 (24.0, "park")),
+        "ht": ((0.0, "window"), (0.5, "turn"), (24.0, "say:[AMS_RFID] STEP3,feed with rfid fail!"),
+               (24.0, "park"), (44.0, "tag"), (44.0, "end:"))}
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, models: Sequence[str],
+                 lanes: Sequence[Sequence[LaneSpec]], measure: bool = True, shipped: bool = False,
+                 **values: Any) -> None:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param models: the ams_model of each unit, in chain order
+        :param lanes: the lanes of each unit
+        :param measure: every unit's measure_on_insert
+        :param shipped: the firmware the first boards came with. It keeps the window of an AMS HT
+            and of a unit that is not to measure open for all of its time, and lets an AMS HT scan
+            along while another unit is scanned.
+        :param values: further options for every unit
+        """
+        self.shipped = shipped
+        self.printer = make_printer(monkeypatch=monkeypatch)
+        self.reactor = self.printer.reactor
+        self.bridge = make_bambu_bridge(monkeypatch, printer=self.printer)
+        monkeypatch.setattr(self.bridge, "send", self.take)
+        self.chain = [ScanUnit(model, i) for i, model in enumerate(models)]
+        self.units = [make_bambu_unit(f"Bambu_AMS_{i + 1}", printer=self.printer, model=model,
+                                      ams_index=i, bridge=self.bridge, lanes=lanes[i],
+                                      values={"measure_on_insert": measure, **values},
+                                      prep_seen=True, scan_primed=True)
+                      for i, model in enumerate(models)]
+        #: Every scan command, as (when, chain index, bay, command).
+        self.scans: List[Tuple[float, int, int, str]] = []
+        #: The ones the board dropped, with why.
+        self.dropped: List[Tuple[float, int, int, str]] = []
+        #: A lane of the chain is on its way to a toolhead.
+        self.path_busy = False
+        #: The bay the measuring window is or was open for, and when it closes.
+        self.window: Tuple[int, int, float] = (0, 0, 0.0)
+        self._window_said = 0.0
+        self._burst_until = 0.0
+        self._bay_t: Dict[Tuple[int, int], float] = {}
+        self._due: List[Tuple[float, int, ScanUnit, int, str]] = []
+        for unit in self.chain:
+            unit.measures = measure
+        self.run(1.0)
+        self.printer.afc.logger.messages.clear()
+
+    @property
+    def messages(self) -> List[LogLine]:
+        """:return List[LogLine]: what the console got, without the debug lines"""
+        return [line for line in self.printer.afc.logger.messages if line[0] != "debug"]
+
+    def lane(self, name: str) -> AFCLane:
+        """:return AFCLane: the lane, whichever unit it is on"""
+        return self.printer.afc.lanes[name]
+
+    # what the user does
+    def put_in(self, index: int, slot: int, **spool: Any) -> None:
+        """
+        :param index: the unit's chain index
+        :param slot: the bay
+        :param spool: the tag's wire fields and the ``percent`` it measures; nothing for a spool
+            without a tag
+        """
+        unit = self.chain[index]
+        unit.spools[slot] = spool
+        if unit.model == "ht":
+            if (self.path_busy
+                or (self._other_scans(index)
+                    and not self.shipped)):
+                self._say({"evt": "insskip", "unit": index, "slot": slot,
+                           "path": int(self.path_busy)})
+            else:
+                self._begin(unit, slot)
+
+    def take_out(self, index: int, slot: int) -> None:
+        """Take a bay's spool out, and with it what the board says of it."""
+        unit = self.chain[index]
+        unit.spools[slot] = None
+        keep = unit.records[slot]
+        unit.records[slot] = {"sseq": keep["sseq"], "sres": 0, "mseq": keep["mseq"], "mpct": -1}
+
+    def restart(self) -> None:
+        """Boot the board, which then has not polled its units yet; the link stays up."""
+        self._due = []
+        self.window = (0, 0, 0.0)
+        self._burst_until = 0.0
+        self._bay_t = {}
+        for unit in self.chain:
+            unit.state = 0
+            unit.records = [{"sseq": 0, "sres": 0, "mseq": 0, "mpct": -1} for _ in unit.records]
+        self._report(polled=False)
+        self.reactor.run_callbacks()
+
+    def run(self, seconds: float) -> None:
+        """Let time pass, with a status frame twice a second."""
+        until = self.reactor.now + seconds
+        while self.reactor.now < until:
+            self.reactor.advance(self.TICK_S)
+            now = self.reactor.now
+            steps = [step for step in self._due if step[0] <= now]
+            self._due = [step for step in self._due if step[0] > now]
+            for _when, _n, unit, slot, what in sorted(steps, key=lambda step: step[:2]):
+                self._step(unit, slot, what)
+            if now >= self._burst_until:
+                self._say_window()
+                self._report()
+            self.reactor.run_callbacks()
+
+    # what the board does
+    def take(self, obj: dict) -> None:
+        """:param obj: a command of the host"""
+        cmd = obj.get("cmd")
+        if cmd == "capen":
+            self.chain[obj["unit"]].measures = bool(obj["on"])
+        if cmd not in ("scan", "capscan", "cali"):
+            return
+        now, index, slot = self.reactor.now, obj["unit"], obj["slot"]
+        unit = self.chain[index]
+        self.scans.append((now, index, slot, cmd))
+        if (obj.get("ins")
+            and self.path_busy):
+            self._say({"evt": "insskip", "unit": index, "slot": slot, "path": 1})
+        elif self._window_open():
+            self.dropped.append((now, index, slot, "the window is open"))
+        elif self._too_soon(index, slot):
+            self.dropped.append((now, index, slot, "the bay was scanned a moment ago"))
+        else:
+            self._begin(unit, slot, forced=cmd == "cali" and obj.get("auto") == 0
+                        and unit.model == "ams2")
+
+    def _window_open(self) -> bool:
+        """:return bool: whether a bay of the chain is being measured"""
+        return self.reactor.now < self.window[2]
+
+    def _other_scans(self, index: int) -> bool:
+        """
+        :param index: a unit's chain index
+        :return bool: whether another unit is being measured, or is an AMS HT that scans
+        """
+        return ((self._window_open()
+                 and self.window[0] != index)
+                or any(unit.model == "ht" and unit.index != index
+                       for _when, _n, unit, _slot, _what in self._due))
+
+    def _too_soon(self, index: int, slot: int) -> bool:
+        """
+        :param index: the unit's chain index
+        :param slot: its bay
+        :return bool: whether the bay had its last window too short a time ago
+        """
+        return self.reactor.now - self._bay_t.get((index, slot), -self.BAY_S) < self.BAY_S
+
+    def _begin(self, unit: ScanUnit, slot: int, forced: bool = False) -> None:
+        """
+        :param unit: the unit that scans
+        :param slot: its bay
+        :param forced: measure although the unit was not told to
+        """
+        now, spool = self.reactor.now, unit.spools[slot]
+        # An AMS HT that scans by itself does so with or without a window.
+        window = not (self._window_open() or self._too_soon(unit.index, slot))
+        if unit.model == "ams1":
+            self._burst_until = now + self.BURST_S
+        for key in spool or ():
+            # Nothing is known of a spool until its tag is read again.
+            unit.records[slot].pop(key, None)
+        measures = unit.measures or forced
+        steps = (self.NO_TAG if not spool else self.READS if measures else self.TAG_ONLY)
+        for n, (after, what) in enumerate(steps[unit.model]):
+            if (what == "window"
+                and not (window
+                         and (measures
+                              or unit.model == "ams2"))):
+                continue
+            if (what == "tag"
+                and self.shipped
+                and unit.model == "ht"
+                and steps is self.TAG_ONLY):
+                after = self.SHIPPED_TAG_S
+            self._due.append((now + after, n, unit, slot, what))
+            if after == 0.0:
+                self._due.pop()
+                self._step(unit, slot, what)
+
+    def _step(self, unit: ScanUnit, slot: int, what: str) -> None:
+        """
+        :param unit: the unit that scans
+        :param slot: its bay
+        :param what: one of the steps of READS
+        """
+        now, record, spool = self.reactor.now, unit.records[slot], unit.spools[slot]
+        what, _, line = what.partition(":")
+        if what == "turn":
+            unit.state = 3 if unit.shows_scans else 0
+        elif what == "park":
+            unit.state = 0
+        elif what == "window":
+            self.window = (unit.index, slot, now + self.WINDOW_S)
+            self._bay_t[unit.index, slot] = now
+        elif what == "tag":
+            tag = {key: value for key, value in (spool or {}).items() if key != "percent"}
+            record.update(tag, sseq=record["sseq"] + 1, sres=1 if tag else 3)
+        elif what == "percent":
+            if unit.misses:
+                unit.misses -= 1
+            elif (spool
+                  and self._window_open()
+                  and self.window[:2] == (unit.index, slot)):
+                record.update(mseq=record["mseq"] + 1, mpct=spool["percent"])
+                self._narrate(unit, f"[AMS_ODOM] odom C:0.350, R:0.0557, P:{spool['percent']}%")
+        elif line:
+            self._narrate(unit, line)
+        if (what == "end"
+            and not (self.shipped
+                     and (unit.model == "ht"
+                          or "no en" in line))):
+            self.window = (*self.window[:2], min(self.window[2], now + self.HOLD_S))
+
+    def _say_window(self) -> None:
+        """Say once a second that the window is open."""
+        now = self.reactor.now
+        if (self._window_open()
+            and now - self._window_said >= 1.0):
+            self._window_said = now
+            self._say({"evt": "amsdbg", "unit": self.window[0], "addr": 0x1800,
+                       "text": f"[HT-MEAS] fire0 capu{self.window[0]} tun0 dst0 act1 arm0 "
+                               f"htm0000 on0 off1 pres0"})
+
+    def _narrate(self, unit: ScanUnit, text: str) -> None:
+        """
+        :param unit: the unit whose line it is
+        :param text: the line
+        """
+        if unit.heard:
+            self._say({"evt": "amsdbg", "unit": unit.index, "addr": unit.addr, "text": text})
+
+    def _report(self, polled: bool = True) -> None:
+        """
+        Send a status frame.
+
+        :param polled: False for a frame from before the first reply of the units
+        """
+        self._say({
+            "evt": "status", "armack": 0,
+            "units": [{"n": unit.index, "online": True, "ustate": unit.state,
+                       "preslen": 44 if polled else 0} for unit in self.chain],
+            "slots": [dict(unit.records[i], unit=unit.index, i=i, present=spool is not None)
+                      for unit in self.chain for i, spool in enumerate(unit.spools)]})
+
+    def _say(self, obj: dict) -> None:
+        """:param obj: an event for the host"""
+        self.bridge.handle_line(json.dumps(obj))
+
+
+class UnstartedBridgeThreads:
+    """``threading`` for the bridge module, whose threads are built but never run."""
+
+    class Thread:
+        """A thread that records its target and does not run it."""
+
+        def __init__(self, target: Callable[[], None], name: str = "",
+                     daemon: bool = False) -> None:
+            """
+            :param target: the loop the thread would run
+            :param name: the thread's name
+            :param daemon: whether it would be a daemon
+            """
+            self.target = target
+            self.name = name
+            self.daemon = daemon
+            self.started = False
+
+        def start(self) -> None:
+            """Note the start; nothing runs."""
+            self.started = True
+
+    def __getattr__(self, name: str) -> Any:
+        """:return Any: the real threading module's attribute"""
+        return getattr(threading, name)
+
+
+def unstarted_bridge_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the bridge module build threads that never run."""
+    monkeypatch.setattr(bridge_mod, "threading", UnstartedBridgeThreads())
+
 
 def make_tcp_port(script: Sequence[bytes] = (), *, key: Optional[str] = None,
                   host: str = "test", port: int = 8888,
@@ -2614,8 +3058,9 @@ def make_bt_bridge_serial(lines: Sequence[bytes] = (), *,
                           logger: Optional[BambuLogger] = None,
                           connect: bool = True
                           ) -> "bt_rfid_mod._BridgeSerial":
-    """AFC_BoxTurtle_rfid's ``_BridgeSerial`` through its real ``__init__``."""
-    bridge = bt_rfid_mod._BridgeSerial(port, logger or BambuLogger())
+    """AFC_BoxTurtle_rfid's ``_BridgeSerial`` through its real ``__init__``. Its log lines wait
+    for ``bridge.reactor.run_callbacks()``."""
+    bridge = bt_rfid_mod._BridgeSerial(port, logger or BambuLogger(), FakeReactor())
     if connect:
         fake = FakeSerial(lines)
 

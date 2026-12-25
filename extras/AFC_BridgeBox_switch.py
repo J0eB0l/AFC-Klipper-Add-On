@@ -920,17 +920,31 @@ class afcBridgeBoxSwitch:
         """
         Note a print that ended since the last look: the lanes it put on an extruder are due
         back on the one their unit starts on. A print Klipper restarted under keeps its lanes
-        where they are, for when it is resumed, until a print ends.
+        where they are, for when it is resumed, until a print ends. A lane whose load failed in
+        the print is not on its way to a toolhead any more.
 
         :param printing: whether a print runs now
         """
         if (self._printing
-            and not printing
-            and self._by_print):
-            self._due_back += self._by_print
-            self._by_print = []
-            self.afc.save_vars()
+            and not printing):
+            self._routed = {letter: None for letter in LETTERS}
+            if self._by_print:
+                self._due_back += self._by_print
+                self._by_print = []
+                self.afc.save_vars()
         self._printing = printing
+
+    def _hold_for(self, inlet: str, lane: AFCLane) -> None:
+        """
+        Note the lane an inlet is about to be pointed for, so the watch does not send the inlet
+        back to rest under it. A print that ended since the last look is noted first, as its end
+        lets go of the lanes noted before.
+
+        :param inlet: the lane's inlet, `A` or `B`
+        :param lane: the lane that is about to be fed
+        """
+        self._release(self.afc.function.in_print())
+        self._routed[inlet] = lane
 
     def _attend(self, printing: bool) -> None:
         """
@@ -1226,12 +1240,26 @@ class afcBridgeBoxSwitch:
         that length itself, else the lane's hub.
 
         :param lane: a lane of this switch
-        :return Any: the unit or the hub, None for a lane that has neither
+        :return Any: the unit or the hub, None for a lane that has neither or that loads by its
+        `dist_hub`
         """
+        if self._by_dist_hub(lane):
+            return None
         for holder in (lane.unit_obj, lane.hub_obj):
             if hasattr(holder, "afc_bowden_length"):
                 return holder
         return None
+
+    def _by_dist_hub(self, lane: AFCLane) -> bool:
+        """
+        Whether AFC loads a lane by the lane's own `dist_hub` and not by the length of its hub's
+        tube: its hub has `use_dist_hub` on, and its unit has no load of its own.
+
+        :param lane: a lane of this switch
+        :return bool: True for a lane whose length cannot follow the outlet
+        """
+        return (getattr(lane.hub_obj, "use_dist_hub", False)
+                and not hasattr(lane.unit_obj, "unit_load_lane"))
 
     def _by_feed(self, lane: AFCLane) -> bool:
         """
@@ -1428,7 +1456,7 @@ class afcBridgeBoxSwitch:
                                      pause=self.afc.function.in_print(), gcmd=gcmd)
             return False
         # Set before anything pauses, so the watch does not send this inlet back to rest.
-        self._routed[inlet] = lane
+        self._hold_for(inlet, lane)
         try:
             with self._own():
                 if self._route(lane, inlet, gcmd):
@@ -1443,7 +1471,8 @@ class afcBridgeBoxSwitch:
         """
         Unload what is in the way of a lane, then point the lane's inlet at its outlet. An inlet
         with no lane loaded is given time to read empty first, as its lane may have just left
-        it, unloaded here or by the tool change this load belongs to.
+        it, unloaded here or by the tool change this load belongs to. An outlet that still holds
+        the other inlet's filament is refused.
 
         :param lane: the lane about to be loaded
         :param inlet: the lane's inlet
@@ -1460,8 +1489,26 @@ class afcBridgeBoxSwitch:
         for letter in LETTERS:
             if self._loaded(letter) is None:
                 self._wait_clear(letter)
+        self._check_outlet(inlet, outlet)
         self.set_inlet(inlet, outlet)
         return True
+
+    def _check_outlet(self, inlet: str, outlet: str) -> None:
+        """
+        Refuse to feed a lane into an outlet that holds the other inlet's filament. `set_inlet`
+        refuses that only for an inlet that still has to move there.
+
+        :param inlet: the inlet the lane comes through, `A` or `B`
+        :param outlet: the outlet the lane is fed into, `A` or `B`
+        """
+        full = other(inlet)
+        there = self.state()["inlets"][full]
+        if (there["filament"]
+            and there["outlet"] == outlet):
+            error_str = (f"{self.name}: outlet {outlet} holds the filament of inlet {full}, so "
+                         f"no lane of inlet {inlet} is fed into it. Run LANE_UNLOAD on the lane "
+                         f"that is in inlet {full}.")
+            raise SwitchError(error_str)
 
     def _in_the_way(self, lane: AFCLane, inlet: str, outlet: str) -> List[AFCLane]:
         """
@@ -1490,8 +1537,9 @@ class afcBridgeBoxSwitch:
         """
         if not self.afc.function.check_homed(gcmd=gcmd):
             return False
-        if self.afc.function.get_current_extruder() != lane.extruder_obj.th_extruder_name:
-            lane.tool_swap(gcmd=gcmd)
+        if (self.afc.function.get_current_extruder() != lane.extruder_obj.th_extruder_name
+            and not lane.tool_swap(gcmd=gcmd)):
+            return False
         done = self.afc.TOOL_UNLOAD(lane, set_start_time=False, force_unload=True, gcmd=gcmd)
         # AFC also says yes when it found no lane to unload in that toolhead.
         return (done
@@ -2069,6 +2117,10 @@ class afcBridgeBoxSwitch:
             error_str = f"{self.name}: {lane.name} cannot measure, {self._need(lane.unit)}"
         elif len(self.extruders()) < 2:
             error_str = f"{self.name}: one outlet is in use, so there is nothing to measure"
+        elif self._by_dist_hub(lane):
+            error_str = (f"{self.name}: {lane.name} cannot measure. Its length cannot follow the "
+                         "outlet, because its hub uses dist_hub. Use a lane of another unit, or "
+                         f"set {self._length_keys()} by hand.")
         elif tube is None:
             error_str = (f"{self.name}: {lane.name} has no hub that holds a tube length. Use a "
                          f"lane of another unit, or set {self._length_keys()} by hand.")
@@ -2095,6 +2147,8 @@ class afcBridgeBoxSwitch:
             self._offsets[tube] = 0.0
             self._routed[inlet] = None
             lane.set_extruder(home)
+            # A unit's calibration may have saved the lane on the other outlet's extruder.
+            self.afc.save_vars()
         self._confirm(lane.unit)
         return lengths
 
@@ -2113,8 +2167,9 @@ class afcBridgeBoxSwitch:
         extruder = self.outlets[outlet]
         lane.set_extruder(self._extruder(extruder))
         # Keeps the watch from sending the inlet back to rest.
-        self._routed[inlet] = lane
+        self._hold_for(inlet, lane)
         with self._own():
+            self._check_outlet(inlet, outlet)
             self.set_inlet(inlet, outlet)
         self._seen = {letter: False for letter in LETTERS}
         with self._picked(extruder, gcmd):
@@ -2199,7 +2254,7 @@ class afcBridgeBoxSwitch:
             and extruder.name not in self._read):
             return False, self._elsewhere(extruder.name, others[0]), 0.0
         if length is None:
-            return False, f"{lane.unit} counted no length to the toolhead, and pulled it back", 0.0
+            return False, f"{lane.unit} counted no length to the toolhead", 0.0
         return True, "", float(length)
 
     def _elsewhere(self, extruder: str, read: str) -> str:
@@ -2567,7 +2622,8 @@ class afcBridgeBoxSwitch:
             error_str = f"{self.name}: {unit} is not taken off the switch while a print runs"
         else:
             loaded = [lane.name for lane in self.lanes
-                      if lane.unit == unit and lane.tool_loaded]
+                      if (lane.unit == unit
+                          and lane.tool_loaded)]
             if loaded:
                 error_str = (f"{self.name}: {', '.join(loaded)} is loaded. Unload it, then take "
                              f"{unit} off the switch.")

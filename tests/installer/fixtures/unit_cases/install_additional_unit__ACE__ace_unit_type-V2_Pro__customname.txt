@@ -110,17 +110,12 @@ extruder: extruder          # the [AFC_extruder] fed; a lane can override
 # AFC_ACE_FAN UNIT=CustomName2 SPEED=0-100 sets the unit's own fan. For buttons,
 # add templates/AFC_Dryer.cfg. Its web panel finds this unit by itself.
 
-# ---- Spoolman ----
-# Create a Spoolman spool when an RFID tag matches none. Needs Spoolman
-# and rfid: True below. Unset, [AFC_RFID]'s auto_spoolman_create is used.
-#auto_spoolman_create: False
-
 # ---- RFID (optional) ----
 # Reads spool tags with the ACE 2's own readers, puts the material, color
 # and temperatures on the lane, and finds its Spoolman spool by the tag's
-# id (or creates one, with auto_spoolman_create). Decodes Bambu, Anycubic,
-# Creality, Snapmaker, Elegoo, BTT, QIDI, TigerTag, OpenSpool, OpenTag3D and
-# SpoolEase tags. Needs the AFC firmware (see the top of this file).
+# id. Decodes Bambu, Anycubic, Creality, Snapmaker, Elegoo, BTT, QIDI,
+# TigerTag, OpenSpool, OpenTag3D and SpoolEase tags. Needs the AFC firmware
+# (see the top of this file).
 # Without rfid: True the unit runs its own slower insert cycle and its
 # lanes get no tag data. Set it on each ACE 2 that should read tags. With
 # more than one, name the lane (LANE=) or unit (UNIT=) in the RFID commands.
@@ -131,22 +126,24 @@ extruder: extruder          # the [AFC_extruder] fed; a lane can override
 # creality_encryption_key). AFC does not ship them. Every other tag reads
 # without one, and any tag still reads its id.
 #
+# Create a Spoolman spool when a tag matches none. Needs Spoolman. Unset,
+# [AFC_RFID]'s auto_spoolman_create is used.
+#rfid_auto_spoolman_create: False
+#
 #rfid_disable_rfid: False        # True stops all automatic reads;
                                  # ACE_RFID_READ still works
 #
 # Two slots share each reader (unit: slots 1+2 and 3+4), so a read can
 # catch the neighbor's tag. rfid_shared_reader_dedup rejects a tag already
-# read on the neighbor. rfid_auto_tag_adjust backs a parked neighbor (never
-# one loaded in a tool, never while printing) off by
-# rfid_auto_tag_adjust_dist mm to move its tag away, then feeds it back.
+# read on the neighbor.
 #rfid_shared_reader_dedup: True
-#rfid_auto_tag_adjust: True
-#rfid_auto_tag_adjust_dist: 75
 #
 # Staging read. While the unit stages an insert (skip_factory_autostage
 # above), AFC reads the tag on the way: it feeds at rfid_stage_scan_speed
-# mm/s (90 at most) for the first rfid_stage_scan_dist mm while polling
-# the reader, and stops to read when a tag answers.
+# mm/s for the first rfid_stage_scan_dist mm, and stops to read when the
+# spool's own tag comes to the reader. With the neighbor's tag there too,
+# the own one is the tag that moves with the lane. Above about 35 mm/s a
+# tag can pass the reader unread.
 #rfid_stage_read: True           # False reads the tag once staged instead
 #rfid_stage_scan_dist: 600
 #rfid_stage_scan_speed: 25

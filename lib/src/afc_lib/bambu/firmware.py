@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import time
 import zipfile
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
@@ -173,9 +172,10 @@ STAGE_MM = (120, 5000)
 #: What a pull back ends at: its length, or the inner switch, with the filament staged again as far
 #: as an insert or only by the first of STAGE_MM, to be taken out.
 PULL_LENGTH, PULL_HOME, PULL_OUT = 0, 1, 2
-#: A BMCU answers the version query as an AMS 1 (AMS08) on 10.00.00.00 or later; Bambu's own AMS 1
-#: images are 00.xx.
+#: A BMCU answers the version query as an AMS 1 (AMS08) on 10.00.00.00 or later, or on 00.00.00.00
+#: with the BMCU370x firmware; Bambu's own AMS 1 images are 00.00.06.xx.
 BMCU_FIRMWARE = (10,)
+BMCU370X_FIRMWARE = (0, 0, 0, 0)
 
 
 class LaneStatus(NamedTuple):
@@ -196,6 +196,44 @@ class LaneStatus(NamedTuple):
     staging: bool = False
 
 
+def _short_frame(op: int, *body: int) -> str:
+    """
+    A short frame to a BMCU: an op and the four bytes it takes.
+
+    :param op: the op
+    :param body: the four bytes
+    :return str: the whole frame in hex, as the bridge's raw command takes it
+    """
+    head = bytes((0x3D, 0xC5, 0x0B))
+    frame = head + bytes((crc8(head), op, *body))
+    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+
+
+def _short_answer(rx_hex: str, size: int, start: bytes) -> Optional[bytes]:
+    """
+    A BMCU's answer to a short frame in a bridge capture.
+
+    :param rx_hex: the capture, in hex
+    :param size: the answer's length
+    :param start: the bytes after its header, the op first
+    :return bytes: the whole answer, or None when there is none
+    """
+    try:
+        raw = bytes.fromhex(rx_hex)
+    except ValueError:
+        return None
+    for i in range(len(raw) - size + 1):
+        f = raw[i:i + size]
+        if (f[0] == 0x3D
+            and f[1] & 0x87 == 0x80
+            and f[2] == size
+            and f[3] == crc8(f[:3])
+            and f[4:4 + len(start)] == start
+            and crc16(f[:-2]) == int.from_bytes(f[-2:], "little")):
+            return f
+    return None
+
+
 def pull_back_frame(unit_id: int, mm: int, home: int = PULL_LENGTH) -> str:
     """
     The frame that sets a BMCU's pull back length (op 7C).
@@ -206,10 +244,7 @@ def pull_back_frame(unit_id: int, mm: int, home: int = PULL_LENGTH) -> str:
     after ``mm``, and stage the filament again
     :return str: the whole frame in hex, as the bridge's raw command takes it
     """
-    head = bytes((0x3D, 0xC5, 0x0B))
-    frame = head + bytes((crc8(head), PULL_BACK_OP, unit_id & 0xFF, mm & 0xFF, (mm >> 8) & 0xFF,
-                          home))
-    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+    return _short_frame(PULL_BACK_OP, unit_id & 0xFF, mm & 0xFF, (mm >> 8) & 0xFF, home)
 
 
 def pull_back_answer(rx_hex: str, unit_id: int) -> Optional[Tuple[int, bool]]:
@@ -221,21 +256,8 @@ def pull_back_answer(rx_hex: str, unit_id: int) -> Optional[Tuple[int, bool]]:
     :param unit_id: the unit asked
     :return tuple: (length in mm, taken), or None when it did not answer
     """
-    try:
-        raw = bytes.fromhex(rx_hex)
-    except ValueError:
-        return None
-    for i in range(len(raw) - 10):
-        f = raw[i:i + 11]
-        if (f[0] == 0x3D
-            and f[1] & 0x87 == 0x80
-            and f[2] == 11
-            and f[3] == crc8(f[:3])
-            and f[4] == PULL_BACK_OP
-            and f[5] == unit_id
-            and crc16(f[:9]) == int.from_bytes(f[9:11], "little")):
-            return f[6] | (f[7] << 8), f[8] == 1
-    return None
+    f = _short_answer(rx_hex, 11, bytes((PULL_BACK_OP, unit_id)))
+    return (f[6] | (f[7] << 8), f[8] == 1) if f is not None else None
 
 
 def stage_frame(unit_id: int, slot: int, mm: int) -> str:
@@ -247,9 +269,7 @@ def stage_frame(unit_id: int, slot: int, mm: int) -> str:
     :param mm: the length, in mm
     :return str: the whole frame in hex, as the bridge's raw command takes it
     """
-    head = bytes((0x3D, 0xC5, 0x0B))
-    frame = head + bytes((crc8(head), STAGE_OP, unit_id & 0xFF, slot, mm & 0xFF, (mm >> 8) & 0xFF))
-    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+    return _short_frame(STAGE_OP, unit_id & 0xFF, slot, mm & 0xFF, (mm >> 8) & 0xFF)
 
 
 def stage_answer(rx_hex: str, unit_id: int, slot: int) -> Optional[int]:
@@ -261,20 +281,8 @@ def stage_answer(rx_hex: str, unit_id: int, slot: int) -> Optional[int]:
     :param slot: the lane asked about, 0-based
     :return int: how far it stages the lane now, in mm, or None when it did not answer
     """
-    try:
-        raw = bytes.fromhex(rx_hex)
-    except ValueError:
-        return None
-    for i in range(len(raw) - 10):
-        f = raw[i:i + 11]
-        if (f[0] == 0x3D
-            and f[1] & 0x87 == 0x80
-            and f[2] == 11
-            and f[3] == crc8(f[:3])
-            and f[4:7] == bytes((STAGE_OP, unit_id, slot))
-            and crc16(f[:9]) == int.from_bytes(f[9:11], "little")):
-            return f[7] | (f[8] << 8)
-    return None
+    f = _short_answer(rx_hex, 11, bytes((STAGE_OP, unit_id, slot)))
+    return f[7] | (f[8] << 8) if f is not None else None
 
 
 def lane_status_frame(unit_id: int, reset: Optional[int] = None) -> str:
@@ -285,10 +293,8 @@ def lane_status_frame(unit_id: int, reset: Optional[int] = None) -> str:
     :param reset: a lane to stop and clear first, 0-based, or None to only ask
     :return str: the whole frame in hex, as the bridge's raw command takes it
     """
-    head = bytes((0x3D, 0xC5, 0x0B))
-    frame = head + bytes((crc8(head), LANE_STATUS_OP, unit_id & 0xFF, int(reset is not None),
-                          0xFF if reset is None else reset, 0))
-    return (frame + crc16(frame).to_bytes(2, "little")).hex()
+    return _short_frame(LANE_STATUS_OP, unit_id & 0xFF, int(reset is not None),
+                        0xFF if reset is None else reset, 0)
 
 
 def lane_status_answer(rx_hex: str, unit_id: int) -> Optional[List[LaneStatus]]:
@@ -299,32 +305,19 @@ def lane_status_answer(rx_hex: str, unit_id: int) -> Optional[List[LaneStatus]]:
     :param unit_id: the unit asked
     :return list: its four lanes, or None when it did not answer
     """
-    try:
-        raw = bytes.fromhex(rx_hex)
-    except ValueError:
+    f = _short_answer(rx_hex, LANE_STATUS_LEN, bytes((LANE_STATUS_OP, unit_id)))
+    if f is None:
         return None
-    size = LANE_STATUS_LEN
-    for i in range(len(raw) - size + 1):
-        f = raw[i:i + size]
-        if (f[0] == 0x3D
-            and f[1] & 0x87 == 0x80
-            and f[2] == size
-            and f[3] == crc8(f[:3])
-            and f[4] == LANE_STATUS_OP
-            and f[5] == unit_id
-            and crc16(f[:-2]) == int.from_bytes(f[-2:], "little")):
-            lanes = []
-            for at in range(16, 48, 8):
-                state, pct, flags, _motion = f[at:at + 4]
-                lanes.append(LaneStatus(busy=state != 0 or bool(flags & 0x20),
-                                        staged=bool(flags & 0x01),
-                                        failed=bool(flags & 0x10),
-                                        mm=int.from_bytes(f[at + 4:at + 8], "little",
-                                                          signed=True),
-                                        buffer=pct, jammed=bool(flags & 0x08),
-                                        staging=bool(flags & 0x20)))
-            return lanes
-    return None
+    lanes = []
+    for at in range(16, 48, 8):
+        state, pct, flags, _motion = f[at:at + 4]
+        lanes.append(LaneStatus(busy=(state != 0
+                                      or bool(flags & 0x20)),
+                                staged=bool(flags & 0x01), failed=bool(flags & 0x10),
+                                mm=int.from_bytes(f[at + 4:at + 8], "little", signed=True),
+                                buffer=pct, jammed=bool(flags & 0x08),
+                                staging=bool(flags & 0x20)))
+    return lanes
 
 
 def board_of_code(code: Optional[str]) -> str:
@@ -370,8 +363,23 @@ def is_bmcu(version: Optional[str], model: Optional[str]) -> bool:
     :param model: the model code it answered
     :return bool: True for a BMCU
     """
+    key = version_key(version)
     return (model == "AMS08"
-            and version_key(version) >= BMCU_FIRMWARE)
+            and (key >= BMCU_FIRMWARE
+                 or key == BMCU370X_FIRMWARE))
+
+
+def model_name(version: Optional[str], code: Optional[str]) -> str:
+    """
+    A unit's model by its answer to the version query, for people.
+
+    :param version: the version it answered, such as 05.00.21.29
+    :param code: the model code it answered
+    :return str: AMS 1, AMS 2 Pro, AMS HT or BMCU, or "unknown model" for any other code
+    """
+    if is_bmcu(version, code):
+        return "BMCU"
+    return board_name(board_of_code(code)) or "unknown model"
 
 
 def is_bmcu_uid(uid: Optional[str]) -> bool:
@@ -395,7 +403,8 @@ def takes_pull_back(version: Optional[str], model: Optional[str]) -> bool:
     if model != "AMS08":
         return False
     key = version_key(version)
-    return key >= PULL_BACK_FIRMWARE or key == PULL_BACK_FIRMWARE_V10
+    return (key >= PULL_BACK_FIRMWARE
+            or key == PULL_BACK_FIRMWARE_V10)
 
 
 def pulls_home(version: Optional[str], model: Optional[str]) -> bool:
@@ -407,7 +416,8 @@ def pulls_home(version: Optional[str], model: Optional[str]) -> bool:
     :param model: the model code it answered
     :return bool: True for a BMCU built to do it
     """
-    return model == "AMS08" and version_key(version) >= HOME_FIRMWARE
+    return (model == "AMS08"
+            and version_key(version) >= HOME_FIRMWARE)
 
 
 def updater_dir(printer: Any) -> Optional[str]:
@@ -418,12 +428,9 @@ def updater_dir(printer: Any) -> Optional[str]:
     :return str: the folder, or None when the updater is not set up
     """
     shell = printer.lookup_object(SHELL_SECTION, None)
-    cmd = getattr(shell, "command", None) or []
-    try:
-        parts = shlex.split(cmd) if isinstance(cmd, str) else cmd
-    except ValueError:
+    if shell is None:
         return None
-    for part in parts:
+    for part in shell.command:
         if os.path.basename(part) == UPDATER:
             return os.path.dirname(os.path.expanduser(part)) or None
     return None
@@ -536,11 +543,9 @@ class AmsFirmware:
         # When this Klipper run began: get_status leaves out an update that ended before it.
         self._started = time.time()
         printer.register_event_handler("klippy:ready", self._handle_ready)
-        printer.lookup_object("gcode").register_command(
-            "AFC_BAMBU_FIRMWARE", self.cmd_AFC_BAMBU_FIRMWARE,
-            desc="Flash AMS: pick a Bambu AMS unit and one of Bambu's firmware images for it, "
-                 "and the AMS updater writes it while Klipper keeps running. "
-                 "AFC_BAMBU_FIRMWARE [UNIT=<unit> [VERSION=<version> [FILE=<file>] [CONFIRM=1]]]")
+        printer.lookup_object("gcode").register_command("AFC_BAMBU_FIRMWARE",
+                                                        self.cmd_AFC_BAMBU_FIRMWARE,
+                                                        desc=self.cmd_AFC_BAMBU_FIRMWARE_help)
 
     def _handle_ready(self) -> None:
         """
@@ -563,11 +568,8 @@ class AmsFirmware:
 
         :return bool: True while one is
         """
-        stats = self.printer.lookup_object("print_stats", None)
-        if stats is None:
-            return False
-        state = stats.get_status(self.reactor.monotonic()).get("state")
-        return state in ("printing", "paused")
+        stats = self.printer.lookup_object("print_stats")
+        return stats.get_status(self.reactor.monotonic())["state"] in ("printing", "paused")
 
     def _tick(self, eventtime: float) -> float:
         """
@@ -641,8 +643,7 @@ class AmsFirmware:
             return
         self._read[unit.name] = (unit.unit_uid, bus_id)
         unit.take_firmware(*got)
-        model = board_name(board_of_code(got[1])) or "unknown model"
-        self.logger.debug(f"{unit.name}: {model} ({got[1]}) firmware {got[0]}")
+        self.logger.debug(f"{unit.name}: {model_name(*got)} ({got[1]}) firmware {got[0]}")
         self._offer(unit)
 
     def _offer(self, unit: Any) -> None:
@@ -652,10 +653,9 @@ class AmsFirmware:
 
         :param unit: a unit whose version was just read
         """
-        master = getattr(unit, "_master", None)
         folder = updater_dir(self.printer)
-        board = board_of_code(unit.fw_model)
-        if (master is None
+        board = "" if unit._is_bmcu() else board_of_code(unit.fw_model)
+        if (unit._master is None
             or folder is None
             or not board):
             return
@@ -664,7 +664,7 @@ class AmsFirmware:
         if (choices
             and version_key(choices[0]["version"]) > version_key(unit.fw_version)):
             newer = choices[0]
-        master.offer_firmware(unit, newer)
+        unit._master.offer_firmware(unit, newer)
 
     def _listed(self) -> List[Any]:
         """
@@ -692,10 +692,29 @@ class AmsFirmware:
         The image board a unit takes: from its model code, else the one its model shipped on.
 
         :param unit: the unit
-        :return str: the board, or "" when it is not known
+        :return str: the board, or "" when it is not known or the unit is a BMCU, which takes none
+        of Bambu's images
         """
+        if unit._is_bmcu():
+            return ""
         return board_of_code(unit.fw_model) or DEFAULT_BOARD.get(unit.ams_model, "")
 
+    def _model(self, unit: Any) -> str:
+        """
+        A unit's model, for people.
+
+        :param unit: the unit
+        :return str: AMS 1, AMS 2 Pro, AMS HT or BMCU, or "" when it is not known
+        """
+        if unit._is_bmcu():
+            return "BMCU"
+        board = self._board(unit)
+        return board_name(board) if board else ""
+
+    cmd_AFC_BAMBU_FIRMWARE_help = ("Flash AMS: pick a Bambu AMS unit and one of Bambu's firmware "
+                                   "images for it, and the AMS updater writes it while Klipper "
+                                   "keeps running. AFC_BAMBU_FIRMWARE [UNIT=<unit> "
+                                   "[VERSION=<version> [FILE=<file>] [CONFIRM=1]]]")
     def cmd_AFC_BAMBU_FIRMWARE(self, gcmd: Any) -> None:
         """
         Flash AMS: pick a unit, then one of Bambu's images for it, then confirm, and the AMS updater
@@ -736,7 +755,8 @@ class AmsFirmware:
             self._run(gcmd, folder, unit, None, None)
             return
         version = gcmd.get("VERSION", None)
-        if version is None:
+        if (version is None
+            or unit._is_bmcu()):
             self._show_versions(gcmd, folder, unit)
             return
         file = gcmd.get("FILE", None)
@@ -762,18 +782,18 @@ class AmsFirmware:
         """
         bridge = _bridge_mod._BRIDGES.get(unit.serial_port)
         if bridge is None:
-            error_str = f"AFC_BAMBU_FIRMWARE: {unit.name} has no bridge"
+            error_str = f"AFC_BAMBU_FIRMWARE: {unit.name} has no BridgeBox"
             raise gcmd.error(error_str)
         if (seconds
             and self._printing()):
-            error_str = "AFC_BAMBU_FIRMWARE: a print is running, so the bridge link stays"
+            error_str = "AFC_BAMBU_FIRMWARE: a print is running, so Klipper keeps its BridgeBox"
             raise gcmd.error(error_str)
         bridge.hold(seconds)
         if seconds:
-            gcmd.respond_info(f"{unit.name}: the AMS updater has its bridge link; the units on "
-                              f"it read offline until it is done")
+            gcmd.respond_info(f"{unit.name}: the AMS updater has its BridgeBox; the units on it "
+                              f"read offline until it is done")
         else:
-            gcmd.respond_info(f"{unit.name}: Klipper has its bridge link back")
+            gcmd.respond_info(f"{unit.name}: Klipper has its BridgeBox back")
 
     def _status_line(self, folder: Optional[str], unit: Any) -> str:
         """
@@ -793,11 +813,10 @@ class AmsFirmware:
             note = f", {choices[0]['version']} is out"
         elif choices:
             note = ", the newest"
-        model = board_name(board) if board else "AMS"
         pull_back = unit.set_pull_back_mm()
         if pull_back is not None:
             note += f", pulls back {pull_back:.0f}mm on an unload"
-        return f"{unit.name}: {model}, firmware {unit.fw_version}{note}"
+        return f"{unit.name}: {self._model(unit) or 'AMS'}, firmware {unit.fw_version}{note}"
 
     def _show_units(self, gcmd: Any, folder: Optional[str]) -> None:
         """
@@ -837,7 +856,7 @@ class AmsFirmware:
         prompt = AFCprompt(gcmd, self.logger)
         board = self._board(unit)
         have = unit.fw_version
-        lines = [f"{unit.name}: {board_name(board) if board else 'AMS'}, "
+        lines = [f"{unit.name}: {self._model(unit) or 'AMS'}, "
                  f"firmware {have or 'not read yet'}."]
         buttons = []
         for c in choices_for(folder, board) if board else []:
@@ -850,7 +869,10 @@ class AmsFirmware:
             if c["file"]:
                 cmd += f" FILE={c['file']}"
             buttons.append((label, cmd, "primary" if c["newest"] else "secondary"))
-        if not board:
+        if unit._is_bmcu():
+            lines.append("It takes none of Bambu's firmware. The BMCU page on bridgebox.dev says "
+                         "how to flash one.")
+        elif not board:
             lines.append("Its board is read with its version, while it is online.")
         elif buttons:
             lines.append("Pick the firmware to write.")
@@ -872,7 +894,7 @@ class AmsFirmware:
         source = f"from {file}" if file else "downloaded from Bambu"
         text = (f"{unit.name} runs {unit.fw_version or 'unknown firmware'}. This writes "
                 f"{version}, {source}.\n"
-                f"It takes a few minutes, and the units on its bridge read offline until it is "
+                f"It takes a few minutes, and the units on its BridgeBox read offline until it is "
                 f"done. Klipper keeps running.\n"
                 f"Keep the unit powered. If an update stops partway, this menu finishes it.")
         cmd = f"AFC_BAMBU_FIRMWARE UNIT={unit.name} VERSION={version} CONFIRM=1"
@@ -1004,7 +1026,7 @@ class AmsFirmware:
                 and board):
                 choices = self._cached_choices(folder, board, eventtime)
             units[unit.name] = {"version": unit.fw_version or "",
-                                "model": board_name(board) if board else "",
+                                "model": self._model(unit),
                                 "choices": choices}
         status: Dict[str, Any] = {"updater": folder is not None, "running": False,
                                   "waiting": "", "result": {}, "units": units}
@@ -1014,7 +1036,7 @@ class AmsFirmware:
         result = read_json(result_path)
         status["running"] = self._busy(result_path)
         if (not status["running"]
-                and not self._since_start(result_path)):
+            and not self._since_start(result_path)):
             result = {}
         status["result"] = {"unit": str(result.get("unit") or ""),
                             "ok": bool(result.get("ok")),
@@ -1022,7 +1044,7 @@ class AmsFirmware:
         stuck = read_json(os.path.join(folder, STATE_NAME)).get("unit")
         waiting = self._unit(stuck) if isinstance(stuck, str) else None
         if (waiting is not None
-                and not status["running"]):
+            and not status["running"]):
             status["waiting"] = waiting.name
         return status
 

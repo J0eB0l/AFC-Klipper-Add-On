@@ -19,7 +19,7 @@ from extras.AFC_vivid import AFC_vivid
 from extras.AFC_BoxTurtle import afcBoxTurtle
 from extras.AFC_lane import AFCLane
 from tests.test_AFC_lane import _make_afc_lane
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 from extras.AFC_lane import AFCLaneState, AFCMoveWarning, AssistActive, SpeedMode
@@ -897,9 +897,8 @@ class TestPrepLoad:
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
-        # reads: loop check (False) -> feed -> loop check (True, exit) -> return.
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
-            mock_prop.side_effect = [False, True, True]
+            mock_prop.side_effect = [False, True]
             unit.prep_load(lane, gcmd=gcmd)
 
         assert lane.loaded_to_hub is True
@@ -936,7 +935,7 @@ class TestPrepLoad:
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
-            mock_prop.side_effect = [False, True, True]
+            mock_prop.side_effect = [False, True]
 
             unit.prep_load(lane, gcmd=gcmd)
 
@@ -945,9 +944,6 @@ class TestPrepLoad:
         unit.afc.function.ConfigRewrite.assert_called()
     
     def test_uncalibrated_lane_updates_dist_hub_and_config_two_tries(self):
-        # An RFID stop-on-detect splits the feed: the homing call returns homed but
-        # the real sensor is still false, so the feed re-issues. dist_hub must be
-        # the SUM of the segment distances (origin->sensor), not just the last one.
         unit = _make_vivid()
         lane = _make_afc_lane()
         lane.calibrated_lane = False
@@ -958,14 +954,13 @@ class TestPrepLoad:
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
-        # two segments (sensor still false), then the real sensor trips.
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
-            mock_prop.side_effect = [False, False, True, True]
+            mock_prop.side_effect = [False, False, True]
 
             unit.prep_load(lane, gcmd=gcmd)
 
         assert lane.calibrated_lane is True
-        assert lane.dist_hub == round(600.0, 2) + AFC_vivid.LANE_OVERSHOOT
+        assert lane.dist_hub == round(300.0, 2) + AFC_vivid.LANE_OVERSHOOT
         unit.afc.function.ConfigRewrite.assert_called()
     
     def test_uncalibrated_lane_updates_dist_hub_and_config_failed(self):
@@ -979,9 +974,8 @@ class TestPrepLoad:
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
-        # genuine misses (homed False) -> retried twice, then give up; final read.
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
-            mock_prop.side_effect = [False, False, False, False]
+            mock_prop.side_effect = [False, False, False]
 
             unit.prep_load(lane, gcmd=gcmd)
 
@@ -997,12 +991,12 @@ class TestPrepLoad:
         lane = MagicMock()
         lane.calibrated_lane = False
         lane.prep_state = False
-        lane.raw_load_state = False                    # real bool, not a mock obj
         lane.move_to.return_value = (True, 300.0, False)
         gcmd = MagicMock()
         unit.lane_loading = MagicMock()
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
+        lane.raw_load_state = PropertyMock(side_effect=[False])
 
         unit.prep_load(lane, gcmd=gcmd)
 
@@ -1025,7 +1019,7 @@ class TestPrepLoad:
         unit.select_lane = MagicMock()
         unit.lane_loaded = MagicMock()
         with patch.object(type(lane), "raw_load_state", new_callable=PropertyMock) as mock_prop:
-            mock_prop.side_effect = [False, True, True]
+            mock_prop.side_effect = [False, True]
             unit.prep_load(lane, gcmd=gcmd)
 
         # Only the one move_to call from the homing loop, no extra retract call
@@ -1037,8 +1031,6 @@ class TestPrepLoad:
         lane = MagicMock()
         lane.calibrated_lane = True
         lane.dist_hub = 200.0
-        lane.prep_state = True
-        lane.raw_load_state = False                    # real bool, never trips
         lane.move_to.return_value = (False, 0.0, False)
         gcmd = MagicMock()
         unit.lane_loading = MagicMock()
@@ -1054,190 +1046,159 @@ class TestPrepLoad:
 
 class TestStageAndLoad:
     GCMD = MagicMock()
-
-    def test_no_rfid_listener_is_a_plain_homing_feed(self):
-        unit = _make_vivid()
-        lane = MagicMock()
-        lane.calibrated_lane = True
-        lane.dist_hub = 200.0
-        lane.prep_state = True
-        lane.raw_load_state = False
-
-        def move_to(dist, speed, assist_active=None, endstop=None,
-                    use_homing=False, gcmd=None):
-            lane.raw_load_state = True                  # the sensor trips (homed)
-            return (True, 200.0, False)
-
-        lane.move_to.side_effect = move_to
-        # MockPrinter.send_event does nothing -> no RFID fake-abort.
-        homed, dist = unit._stage_and_load(lane, gcmd=self.GCMD)
-        assert homed is True and dist == 200.0
-        assert lane.move_to.call_count == 1             # one homing feed, no chunks
-        for call in lane.move_to.call_args_list:
-            assert call.kwargs.get("use_homing") is True
-
-    def test_brackets_the_load_with_stage_read_events(self):
-        # begin/end events bracket the normal homing load, every move is a homing
-        # move (no chunking), and the real sensor decides completion.
-        unit = _make_vivid()
-        lane = MagicMock()
-        lane.calibrated_lane = True
-        lane.dist_hub = 500.0
-        lane.prep_state = True
-        lane.raw_load_state = False
-        lane.load_endstop_name = "load"
-        events = []
-        move_at_begin = {}
-
-        def move_to(dist, speed, assist_active=None, endstop=None,
-                    use_homing=False, gcmd=None):
-            assert use_homing is True                  # only homing moves
-            lane.raw_load_state = True
-            return (True, dist, False)
-
-        lane.move_to.side_effect = move_to
-
-        def send_event(name, l=None, gcmd=None):
-            assert gcmd is self.GCMD
-            events.append(name)
-            if name.endswith("stage_read_begin"):
-                move_at_begin["calls"] = lane.move_to.call_count
-
-        unit.printer.send_event = send_event
-        homed, _dist = unit._stage_and_load(lane, gcmd=self.GCMD)
-        assert "afc_vivid:stage_read_begin" in events
-        assert "afc_vivid:stage_read_end" in events
-        # begin fires BEFORE the feed, end AFTER.
-        assert move_at_begin["calls"] == 0
-        begin = events.index("afc_vivid:stage_read_begin")
-        assert begin < events.index("afc_vivid:stage_read_end")
-        assert homed is True
-
-    CALIBRATED_FEED = mock.call(200.0, SpeedMode.LONG, assist_active=AssistActive.NO,
-                                endstop="lane1_load", use_homing=True, gcmd=GCMD)
+    EVENTS = ("afc_vivid:stage_read_begin", "afc_vivid:stage_feed_ended",
+              "afc_vivid:stage_read_end")
 
     @staticmethod
-    def _feed_trips_sensor(lane: MagicMock, moved: float) -> None:
+    def _feed(distance: float, speed_mode: SpeedMode = SpeedMode.LONG) -> Any:
         """
-        Make each feed of lane move it moved mm and trip its load sensor.
+        :param distance: The distance asked for
+        :param speed_mode: The speed asked for
+        :return call: The homing move onto lane1's load sensor
+        """
+        return mock.call(distance, speed_mode, assist_active=AssistActive.NO,
+                         endstop="lane1_load", use_homing=True, gcmd=TestStageAndLoad.GCMD)
 
-        :param lane: The lane being staged
-        :param moved: Distance each feed reports
+    def _unit(self, stops: int = 0) -> Tuple[AFC_vivid, List[Tuple[Any, ...]]]:
         """
+        A ViViD whose drive stepper has 0.01 mm steps, with a tag reader listening.
+
+        :param stops: How many feeds the reader says it stopped, 20 mm in
+        :return tuple: The unit and the events it sends, as (name, lane, gcmd)
+        """
+        unit = _build_vivid_unit()
+        stepper = unit.drive_stepper_obj.extruder_stepper.stepper
+        stepper.get_step_dist.return_value = 0.01
+        # Read before each feed and after each stopped one, a miss moves the lane too
+        stepper.get_mcu_position.side_effect = [1000, -1000] * stops + [7000] * 2
+        events: List[Tuple[Any, ...]] = []
+        stopped = [True] * stops
+
+        for name in self.EVENTS:
+            def note(lane: AFCLane, gcmd: Any, name: str = name) -> bool:
+                events.append((name, lane, gcmd))
+                return name == self.EVENTS[1] and bool(stopped) and stopped.pop()
+            unit.printer.register_event_handler(name, note)
+        return unit, events
+
+    def _sent(self, lane: MagicMock, feeds: int) -> List[Tuple[Any, ...]]:
+        """
+        :param lane: The lane staged
+        :param feeds: How many feeds it took
+        :return list: The events a staging of that many feeds sends
+        """
+        begin, ended, end = self.EVENTS
+        return [(name, lane, self.GCMD) for name in (begin, *[ended] * feeds, end)]
+
+    def test_a_calibrated_lane_homes_by_its_own_distance(self):
+        unit, events = self._unit()
+        lane = _build_vivid_lane()
+
         def feed(*args: Any, **kwargs: Any) -> Tuple[bool, float, AFCMoveWarning]:
+            assert events == [(self.EVENTS[0], lane, self.GCMD)]
             lane.raw_load_state = True
-            return True, moved, AFCMoveWarning.NONE
+            return True, 180.0, AFCMoveWarning.NONE
         lane.move_to.side_effect = feed
 
-    def test_stage_read_begin_error_is_logged(self):
-        unit = _build_vivid_unit()
-        lane = _build_vivid_lane()
-        self._feed_trips_sensor(lane, 180.0)
-        ended: list = []
-
-        def failing_begin(staged: MagicMock, gcmd: MagicMock) -> None:
-            raise RuntimeError("boom")
-
-        unit.printer.register_event_handler("afc_vivid:stage_read_begin", failing_begin)
-        unit.printer.register_event_handler(
-            "afc_vivid:stage_read_end", lambda staged, gcmd: ended.append((staged, gcmd)))
-
-        result = unit._stage_and_load(lane, gcmd=self.GCMD)
-
-        assert result == (True, 180.0)
-        assert lane.move_to.call_args_list == [self.CALIBRATED_FEED]
-        assert ended == [(lane, self.GCMD)]
-        assert unit.logger.messages == [("error", "ViViD stage read begin error: boom")]
-
-    def test_stage_read_end_error_is_logged(self):
-        unit = _build_vivid_unit()
-        lane = _build_vivid_lane()
-        self._feed_trips_sensor(lane, 180.0)
-        begun: list = []
-
-        def failing_end(staged: MagicMock, gcmd: MagicMock) -> None:
-            raise RuntimeError("bang")
-
-        unit.printer.register_event_handler(
-            "afc_vivid:stage_read_begin", lambda staged, gcmd: begun.append((staged, gcmd)))
-        unit.printer.register_event_handler("afc_vivid:stage_read_end", failing_end)
-
-        result = unit._stage_and_load(lane, gcmd=self.GCMD)
-
-        assert result == (True, 180.0)
-        assert lane.move_to.call_args_list == [self.CALIBRATED_FEED]
-        assert begun == [(lane, self.GCMD)]
-        assert unit.logger.messages == [("error", "ViViD stage read end error: bang")]
-
-    def test_an_empty_prep_feeds_nothing(self):
-        unit = _build_vivid_unit()
-        lane = _build_vivid_lane()
-        lane.prep_state = False
-        events: list = []
-        for name in ("afc_vivid:stage_read_begin", "afc_vivid:stage_read_end"):
-            unit.printer.register_event_handler(
-                name, lambda staged, gcmd, name=name: events.append((name, staged, gcmd)))
-
-        result = unit._stage_and_load(lane, gcmd=self.GCMD)
-
-        assert result == (False, 0.0)
-        assert lane.move_to.call_args_list == []
-        assert events == [("afc_vivid:stage_read_begin", lane, self.GCMD),
-                          ("afc_vivid:stage_read_end", lane, self.GCMD)]
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (True, 180.0)
+        assert lane.move_to.call_args_list == [self._feed(200.0)]
+        assert events == self._sent(lane, 1)
         assert unit.logger.messages == []
 
-    def test_a_lane_already_at_the_sensor_feeds_nothing(self):
-        unit = _build_vivid_unit()
-        lane = _build_vivid_lane()
-        lane.raw_load_state = True
-        events: list = []
-        for name in ("afc_vivid:stage_read_begin", "afc_vivid:stage_read_end"):
-            unit.printer.register_event_handler(
-                name, lambda staged, gcmd, name=name: events.append((name, staged, gcmd)))
-
-        result = unit._stage_and_load(lane, gcmd=self.GCMD)
-
-        assert result == (True, 0.0)
-        assert lane.move_to.call_args_list == []
-        assert events == [("afc_vivid:stage_read_begin", lane, self.GCMD),
-                          ("afc_vivid:stage_read_end", lane, self.GCMD)]
-        assert unit.logger.messages == []
-
-    def test_a_real_miss_is_retried_once(self):
-        unit = _build_vivid_unit()
-        lane = _build_vivid_lane()
-        lane.move_to.return_value = (False, 50.0, AFCMoveWarning.ERROR)
-
-        result = unit._stage_and_load(lane, gcmd=self.GCMD)
-
-        assert result == (False, 100.0)
-        assert lane.move_to.call_args_list == [self.CALIBRATED_FEED, self.CALIBRATED_FEED]
-        assert unit.logger.messages == []
-
-    def test_early_stops_end_after_eight_segments(self):
-        # Each feed "homes" (an RFID detect) without the load sensor tripping.
-        unit = _build_vivid_unit()
-        lane = _build_vivid_lane()
-        lane.move_to.return_value = (True, 30.0, AFCMoveWarning.NONE)
-
-        result = unit._stage_and_load(lane, gcmd=self.GCMD)
-
-        assert result == (False, 240.0)
-        assert lane.move_to.call_args_list == [self.CALIBRATED_FEED] * 8
-        assert unit.logger.messages == []
-
-    def test_an_uncalibrated_lane_feeds_the_calibration_budget_slowly(self):
-        unit = _build_vivid_unit()
+    def test_an_uncalibrated_lane_feeds_slowly_by_the_calibration_distance(self):
+        unit, _events = self._unit()
         lane = _build_vivid_lane()
         lane.calibrated_lane = False
-        self._feed_trips_sensor(lane, 1234.5)
 
-        result = unit._stage_and_load(lane, gcmd=self.GCMD)
+        def feed(*args: Any, **kwargs: Any) -> Tuple[bool, float, AFCMoveWarning]:
+            lane.raw_load_state = True
+            return True, 1234.5, AFCMoveWarning.NONE
+        lane.move_to.side_effect = feed
 
-        assert result == (True, 1234.5)
-        assert lane.move_to.call_args_list == [
-            mock.call(5000, SpeedMode.SHORT, assist_active=AssistActive.NO,
-                      endstop="lane1_load", use_homing=True, gcmd=self.GCMD)]
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (True, 1234.5)
+        assert lane.move_to.call_args_list == [self._feed(5000, SpeedMode.SHORT)]
+        assert unit.logger.messages == []
+
+    def test_without_a_reader_the_lane_just_homes(self):
+        unit = _build_vivid_unit()
+        lane = _build_vivid_lane()
+        lane.move_to.return_value = (True, 180.0, AFCMoveWarning.NONE)
+
+        # The move homed twice, which counts even though the load sensor still reads open
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (True, 180.0)
+        assert lane.move_to.call_args_list == [self._feed(200.0), self._feed(180.0)]
+        assert unit.logger.messages == []
+
+    def test_a_miss_is_tried_once_more(self):
+        unit, events = self._unit()
+        lane = _build_vivid_lane()
+        lane.move_to.side_effect = [(False, 250.0, AFCMoveWarning.NONE),
+                                    (False, 300.0, AFCMoveWarning.NONE)]
+
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (False, 300.0)
+        assert lane.move_to.call_args_list == [self._feed(200.0), self._feed(250.0)]
+        assert events == self._sent(lane, 2)
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("prep_state, raw_load_state", [(False, False), (True, True)])
+    def test_an_empty_or_loaded_lane_feeds_nothing(self, prep_state, raw_load_state):
+        unit, events = self._unit()
+        lane = _build_vivid_lane()
+        lane.prep_state, lane.raw_load_state = prep_state, raw_load_state
+
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (False, 0.0)
+        assert lane.move_to.call_args_list == []
+        assert events == self._sent(lane, 0)
+        assert unit.logger.messages == []
+
+    def test_a_feed_stopped_for_a_tag_goes_on_without_costing_a_try(self):
+        # Three stops 20 mm in, a miss, then the sensor. A stopped move reports 250 mm.
+        unit, events = self._unit(stops=3)
+        lane = _build_vivid_lane()
+        lane.move_to.side_effect = [(False, 250.0, AFCMoveWarning.NONE)] * 4 + [
+            (True, 90.0, AFCMoveWarning.NONE)]
+
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (True, 150.0)
+        assert lane.move_to.call_args_list == [self._feed(200.0)] * 4 + [self._feed(250.0)]
+        assert events == self._sent(lane, 5)
+        assert unit.logger.messages == []
+
+    def test_a_stop_at_the_load_sensor_ends_the_feed(self):
+        # The sensor tripped while the tag was read, 20 mm in
+        unit, events = self._unit(stops=1)
+        lane = _build_vivid_lane()
+        unit.printer.register_event_handler(
+            "afc_vivid:stage_feed_ended",
+            lambda staged, gcmd: setattr(staged, "raw_load_state", True))
+        lane.move_to.return_value = (False, 250.0, AFCMoveWarning.NONE)
+
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (True, 20.0)
+        assert lane.move_to.call_args_list == [self._feed(200.0)]
+        assert events == self._sent(lane, 1)
+        assert unit.logger.messages == []
+
+    def test_a_feed_that_homed_is_no_stopped_one(self):
+        # The reader and the load sensor stop the feed at the same moment
+        unit, _events = self._unit(stops=1)
+        lane = _build_vivid_lane()
+
+        def feed(*args: Any, **kwargs: Any) -> Tuple[bool, float, AFCMoveWarning]:
+            lane.raw_load_state = True
+            return True, 180.0, AFCMoveWarning.NONE
+        lane.move_to.side_effect = feed
+
+        assert unit._stage_and_load(lane, gcmd=self.GCMD) == (True, 180.0)
+        assert lane.move_to.call_args_list == [self._feed(200.0)]
+        assert unit.logger.messages == []
+
+    def test_a_feed_that_raises_still_ends_the_read(self):
+        unit, events = self._unit()
+        lane = _build_vivid_lane()
+        lane.move_to.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="^boom$"):
+            unit._stage_and_load(lane, gcmd=self.GCMD)
+        assert events == self._sent(lane, 0)
         assert unit.logger.messages == []
 
 

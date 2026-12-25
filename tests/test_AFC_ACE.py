@@ -56,6 +56,7 @@ from tests.ace_helpers import (
     reset_ace_globals,
     TIMEOUT,
 )
+from tests.rfid_helpers import use_afc_spool
 
 
 def ace_p1_unit(*lanes: Any, printer: Optional[AcePrinter] = None, **kwargs: Any) -> afcACE:
@@ -2918,13 +2919,12 @@ class TestAfcACEOnFilamentInsert:
         lane.spool_id = 5
         lane.remember_spool = False
         unit.afc.spool.clear_values = Hook(lambda cleared, **_: setattr(cleared, "spool_id", None))
-        # _set_values only fires for V1 alongside applying RFID tag defaults.
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", Recorder())
 
         unit.on_filament_insert(lane, gcmd="callback")
 
         assert unit.afc.spool.set_spoolID.calls == []
-        assert unit.afc.spool._set_values.calls == [((lane,), {"gcmd": "callback"})]
+        assert unit.afc.spool._set_values.calls == []
         assert lane._afc_staged_spool_id is None
         assert unit.logger.messages == [("debug", "ACE Ace_1: slot 0 get_filament_info -> {}")]
 
@@ -2952,13 +2952,12 @@ class TestAfcACEOnFilamentInsert:
         lane.spool_id = None
         lane.remember_spool = True
         lane._afc_staged_spool_id = 5
-        # _set_values only fires for V1 alongside applying RFID tag defaults.
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", Recorder())
 
         unit.on_filament_insert(lane, gcmd="callback")
 
         assert unit.afc.spool.set_spoolID.calls == []
-        assert unit.afc.spool._set_values.calls == [((lane,), {"gcmd": "callback"})]
+        assert unit.afc.spool._set_values.calls == []
         assert lane._afc_staged_spool_id is None
         assert unit.logger.messages == [("debug", "ACE Ace_1: slot 0 get_filament_info -> {}")]
 
@@ -2968,7 +2967,6 @@ class TestAfcACEOnFilamentInsert:
         lane.spool_id = 5
         lane.remember_spool = True
         lane._afc_staged_spool_id = 5
-        # _set_values only fires for V1 alongside applying RFID tag defaults.
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", Recorder())
 
         unit.on_filament_insert(lane, gcmd="callback")
@@ -2976,10 +2974,64 @@ class TestAfcACEOnFilamentInsert:
         # The default clear_values leaves spool_id set.
         assert unit.afc.spool.clear_values.calls == [((lane,), {"cancel_lookups": False})]
         assert unit.afc.spool.set_spoolID.calls == []
-        assert unit.afc.spool._set_values.calls == [((lane,), {"gcmd": "callback"})]
+        assert unit.afc.spool._set_values.calls == []
         assert lane.spool_id == 5
         assert unit.logger.messages == [("debug", "ACE Ace_1: slot 0 get_filament_info -> {}")]
 
+    @pytest.mark.parametrize("firmware_rfid", [True, False], ids=["V1", "ACE 2"])
+    def test_a_remembered_spool_does_not_replace_the_one_set_for_this_insert(self, firmware_rfid):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        unit._uses_firmware_rfid = firmware_rfid
+        lane = unit.lanes["lane0"]
+        # Spool 9 was asked for as the lane loaded, and Spoolman has not answered yet.
+        lane.spool_id, lane.remember_spool, lane._afc_staged_spool_id = 5, True, 9
+        unit.afc.spool.clear_values = Hook(lambda cleared, **_: setattr(cleared, "spool_id", None))
+
+        unit.on_filament_insert(lane, gcmd="callback")
+
+        assert unit.afc.spool.set_spoolID.calls == []
+
+    def test_an_ace_2_without_a_spool_gets_the_default_values(self):
+        # Its tag is read later, on the way to the hub.
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        unit._uses_firmware_rfid = False
+        lane = unit.lanes["lane0"]
+        gcmd = make_gcmd()
+
+        unit.on_filament_insert(lane, gcmd=gcmd)
+
+        assert unit.afc.spool._set_values.calls == [((lane,), {"gcmd": gcmd})]
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("tag, material, color", [
+        ({"type": "PETG", "color": [0, 0, 255], "rfid": 2}, "PETG", "#0000ff"),
+        ({}, "PLA", ""),
+    ], ids=["a tag", "no tag"])
+    def test_the_default_material_is_for_a_slot_without_a_tag(self, tag, material, color):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True, load=True))
+        use_afc_spool(unit.printer)
+        unit.afc.default_material_type = "PLA"
+        unit._ace.set_reply("get_filament_info", tag)
+        lane = unit.lanes["lane0"]
+
+        unit.on_filament_insert(lane, gcmd="callback")
+
+        assert (lane.material, lane.color, lane.weight) == (material, color, 1000)
+
+    def test_a_reader_sees_the_spool_set_for_this_insert(self):
+        unit = ace_p1_unit(LaneSpec("lane0", prep=True))
+        AceP1Wire(unit)
+        lane = unit.lanes["lane0"]
+        lane._afc_staged_spool_id = 9
+        seen: List[Any] = []
+        for event in ("afc_ace:stage_probe_begin", "afc_ace:post_insert", "afc:lane_inserted"):
+            unit.printer.register_event_handler(
+                event, lambda lane, *_: seen.append(lane._afc_staged_spool_id))
+
+        unit.on_filament_insert(lane, gcmd="callback")
+
+        # Both reads belong to the insert, which is over with the last event.
+        assert seen == [9, 9, None]
 
     def test_tag_not_applied_without_the_rfid_helper(self, monkeypatch):
         monkeypatch.setattr(afc_ace_module, "apply_filament_defaults", None)

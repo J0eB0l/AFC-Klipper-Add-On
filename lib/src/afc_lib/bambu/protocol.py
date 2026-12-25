@@ -25,9 +25,7 @@ import chelper
 
 import time
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
-
-_MEAS_LIVE_MAX_S = 120.0
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 WRITE_PACE_DEPTH = 8
 WRITE_PACE_S = 0.02
@@ -37,21 +35,14 @@ CONNECT_GRACE_S = 2.0
 SILENCE_LOG_S = 2.5
 
 
-def _queued_cmd_name(data: Any) -> str:
+def _queued_cmd_name(data: bytes) -> str:
     """
     The `cmd` of a queued write, for a log line.
 
-    :param data: the encoded JSON line, or its text
-    :return str: the command name, or "?" when it has none or does not parse
+    :param data: the queued line
+    :return str: the command name
     """
-    try:
-        if isinstance(data, (bytes, bytearray, memoryview)):
-            data = bytes(data).decode("utf-8", "replace")
-        obj = json.loads(data)
-        cmd = obj.get("cmd") if isinstance(obj, dict) else None
-        return str(cmd) if cmd not in (None, "") else "?"
-    except Exception:
-        return "?"
+    return str(json.loads(data)["cmd"])
 
 
 def parse_bridge_line(line: str) -> Optional[dict]:
@@ -70,6 +61,7 @@ def parse_bridge_line(line: str) -> Optional[dict]:
         return None
     return obj if isinstance(obj, dict) else None
 
+
 def routine_info(logger: Any, message: str) -> None:
     """
     Log a routine message: to the console when debug printing is on, to the log only otherwise.
@@ -77,22 +69,65 @@ def routine_info(logger: Any, message: str) -> None:
     :param logger: the AFC logger
     :param message: the text
     """
-    if getattr(logger, "print_debug_console", False):
+    if logger.print_debug_console:
         logger.info(message)
     else:
         logger.debug(message)
 
 
-_BLDC_I_RE = re.compile(r"bldc_i:([0-9.]+)A")
+class FaultGuard:
+    """
+    Runs the parts of a timer or an event handler, where a fault would stop Klipper, so that the
+    fault of one is logged and the others still run.
+    """
+
+    name: str
+    logger: Any
+    #: Part -> the last fault logged for it.
+    _faults: Dict[str, str]
+
+    def _guarded(self, what: str, step: Callable[..., Any], *args: Any) -> Any:
+        """
+        Run a step whose fault must not stop the ones after it, and log the fault.
+
+        :param what: the step, for the log
+        :param step: what to call
+        :param args: its arguments
+        :return Any: what it returned, None after a fault
+        """
+        try:
+            return step(*args)
+        except Exception as e:
+            self._log_fault(what, e)
+            return None
+
+    def _log_fault(self, what: str, error: Exception) -> None:
+        """
+        Log a fault with its traceback, once while it stays the same.
+
+        :param what: the step it happened in
+        :param error: the exception being handled
+        """
+        msg = f"{self.name}: {what} failed ({type(error).__name__}: {error})"
+        if self._faults.get(what) == msg:
+            return
+        self._faults[what] = msg
+        self.logger.warning(msg)
+        self.logger.debug(msg, traceback=traceback.format_exc())
 
 
-_CHMB_AD_RE = re.compile(r"\[AMS_CHMB\].*?\bad:(\d+)(?:\s*,\s*([0-9.]+))?")
+#: A number as an AMS prints it.
+_NUM = r"[0-9]+\.?[0-9]*"
+
+_BLDC_I_RE = re.compile(rf"bldc_i:({_NUM})A")
+
+_CHMB_AD_RE = re.compile(rf"\[AMS_CHMB\].*?\bad:(\d+)(?:\s*,\s*({_NUM}))?")
 
 _CHMB_STATE_RE = re.compile(
     r"\[AMS_CHMB\]s:(\d+)(?:,\d+)?\s*[|,]\s*"
     r"rf:(\d+)(?:,\d+)?\s*[|,]\s*"
     r"(?:cd:\d+\s*[|,]\s*)?"
-    r"vt:([0-9.]+)(?:\s*,\s*\d+)?"
+    rf"vt:({_NUM})(?:\s*,\s*\d+)?"
     r"(?:.*?\bhts?:(\d+)\s*,)?")
 _MOTION_FINISH_RE = re.compile(r"\b(?:(?:feed|pull|preload)\s+finish|pull\s+suc+ess"
                                r"|feed\s+to\s+(?:normal|dw\s+ok))\b", re.IGNORECASE)
@@ -107,12 +142,9 @@ NARRATION_KEPT = 24
 
 _TRAY_NOW_RE = re.compile(r"tray_now:(\d+)")
 
-_HT_CALI_RST_RE = re.compile(r"Calibration\s+rst:(\d+)", re.IGNORECASE)
-
-
 _BUFF_POS_RE = re.compile(r"buff_pos:(-?[0-9]+\.[0-9]+)")
 
-_BUFF_REFILL_RE = re.compile(r"BUFF,\s*pos:(-?[0-9.]+)\s*->\s*(-?[0-9.]+)"
+_BUFF_REFILL_RE = re.compile(rf"BUFF,\s*pos:(-?{_NUM})\s*->\s*(-?{_NUM})"
                              r"(?:[^\n]*?det:(\d+)\s*mm)?", re.IGNORECASE)
 
 _CLEAN_FINISH_RE = re.compile(r"\b(?:feed|pull|preload)\s+finish\s*(?:,|$)", re.IGNORECASE)
@@ -140,21 +172,24 @@ _DRY_REFUSED_RE = re.compile(r"\[AMS_CHMB\]\s*err,\s*([^\[\r\n]{1,60})")
 _CAP_MEASURE_RE = re.compile(
     r"odom\s+"
     r"(?:load\s+from\s+flash\s+(\d+)\s*,\s*"
-    r"|C:([0-9.]+)\s*,\s*)?"
-    r"R:([0-9.]+)\s*,\s*"
+    rf"|C:({_NUM})\s*,\s*)?"
+    rf"R:({_NUM})\s*,\s*"
     r"P:(\d+)\s*%?",
     re.IGNORECASE)
 
 _CAP_MEASURE_ALT_RE = re.compile(
     r"odom\s+r(\d+)\s*,\s*"
-    r"dt[0-9.]+\s*,\s*"
-    r"R([0-9.]+)\s*,\s*"
+    rf"dt{_NUM}\s*,\s*"
+    rf"R({_NUM})\s*,\s*"
     r"(\d+)\s*%",
     re.IGNORECASE)
 
-_CAP_SAVE_RE = re.compile(r"odom\s+save\s+tray:(\d+)\s*,\s*R:([0-9.]+)", re.IGNORECASE)
+_CAP_SAVE_RE = re.compile(rf"odom\s+save\s+tray:(\d+)\s*,\s*R:({_NUM})", re.IGNORECASE)
 
-_CALI_DONE_RE = re.compile(r"odom\s+calib\s+succ?ess(?:\s+exit\s+(\d+))?", re.IGNORECASE)
+#: What a unit says at the end of a scan: an AMS 1 only once it has measured, an AMS 2 and an AMS
+#: HT always.
+_SCAN_END_RE = re.compile(
+    r"odom\s+calib\s+succ?ess|\bcali\s+end\b|Calibration\s+rst:(\d+)", re.IGNORECASE)
 
 _DRY_CFG_RE = re.compile(r"\[AMS_CHMB\]\s*rotate:(\d+),\s*(\d+),\s*pw_lim:(\d+),"
                          r"\s*cool_down:\d+,\s*(\d+),\s*dur:(\d+),\s*tmpr:(\d+)")
@@ -218,12 +253,12 @@ _AMS_HUMAN = (
     (re.compile(r"preload\s+finish", re.IGNORECASE),
      lambda m: "AMS staged the spool at its feeder",
      True),
-    (re.compile(r"odom\s+C:[0-9.]+\s*,\s*R:([0-9.]+)\s*,\s*P:(\d+)%"),
+    (re.compile(rf"odom\s+C:{_NUM}\s*,\s*R:({_NUM})\s*,\s*P:(\d+)%"),
      lambda m: (f"AMS measured the spool: about {m.group(2)}% left "
                 f"(spool radius {float(m.group(1)) * 1000:.0f} mm)"),
      True),
     (re.compile(r"odom\s+load\s+from\s+flash\s*(\d+)\s*,\s*"
-                r"R:[0-9.]+\s*,\s*P:(\d+)"),
+                rf"R:{_NUM}\s*,\s*P:(\d+)"),
      lambda m: (f"AMS: bay {int(m.group(1)) + 1} remembers about "
                 f"{m.group(2)}% left from its last measurement"),
      True),
@@ -231,7 +266,7 @@ _AMS_HUMAN = (
      lambda m: f"AMS stored a new measurement for bay {int(m.group(1)) + 1}",
      True),
     (re.compile(r"feed\s+finish\s+-?\d+\s*,\s*stall\s*,\s*"
-                r"len_det:([0-9.]+)\s*m\s*,\s*tube_len:([0-9.]+)\s*m"),
+                rf"len_det:({_NUM})\s*m\s*,\s*tube_len:({_NUM})\s*m"),
      lambda m: (f"AMS: the filament STALLED after {float(m.group(1)):.2f} m "
                 f"of a {float(m.group(2)):.2f} m path -- check for a jam "
                 f"between the bay and the toolhead")),
@@ -292,15 +327,15 @@ _AMS_HUMAN = (
     (re.compile(r"\bfeed tray:(\d+)\s*,"),
      lambda m: f"AMS: feeding from bay {int(m.group(1)) + 1}",
      True),
-    (re.compile(r"assist finish stall!\s*pos:(-?[0-9.]+)->(-?[0-9.]+)"),
+    (re.compile(rf"assist finish stall!\s*pos:(-?{_NUM})->(-?{_NUM})"),
      lambda m: (f"AMS stopped its assist (buffer {m.group(1)} -> "
                 f"{m.group(2)})"),
      True),
-    (re.compile(r"feed to dw ok\s*,\s*len_det:([0-9.]+)\s*m"),
+    (re.compile(rf"feed to dw ok\s*,\s*len_det:({_NUM})\s*m"),
      lambda m: f"AMS: filament reached the hub after {float(m.group(1)):.2f} m",
      True),
-    (re.compile(r"feed finish\s*,\s*buff_pos:[0-9.]+\s*,\s*bldc_i:[0-9.]+A"
-                r"\s*,\s*t:([0-9.]+)s"),
+    (re.compile(rf"feed finish\s*,\s*buff_pos:{_NUM}\s*,\s*bldc_i:{_NUM}A"
+                rf"\s*,\s*t:({_NUM})s"),
      lambda m: f"AMS finished feeding ({float(m.group(1)):.1f} s)",
      True),
     (re.compile(r"new tube_len:(\d+)\s*mm"),
@@ -314,30 +349,9 @@ _AMS_HUMAN = (
      True),
 )
 
-_RFID_READ_OK_RE = re.compile(
-    _STEP_SEP + r"read success"
-    r"|" + _STEP_SEP + r"read_done=1"
-    r"|" + _STEP_SEP + r"feed with rfid success"
-    r"|" + _STEP_SEP + r"save to flash"
-    r"|card info valid"
-    r"|info write to flash"
-    r"|info same as last read")
-
-_RFID_READ_OK_HT_RE = re.compile(
-    _STEP_SEP + r"save to flash|card info valid|info write to flash|info same as last read")
-
 _RFID_FOREIGN_TAG_RE = re.compile(
     r"auth fail\s*:?\s*-?\d+",
     re.IGNORECASE)
-
-_RFID_CYCLE_END_RE = re.compile(
-    r"Calibration\s+rst:\d+"
-    r"|STEP7:\s*(?:finish|cali\s+end)"
-    r"|tray\s+capacity\s+no\s+en"
-    r"|odom\s+pull\s+back",
-    re.IGNORECASE)
-
-_MEAS_END_RE = re.compile(r"odom\s+calib\s+succ?ess", re.IGNORECASE)
 
 _AMS_GAVE_UP_RE = re.compile(r"state_switch\s+finish\s*,\s*fail\b", re.IGNORECASE)
 
@@ -346,89 +360,23 @@ _AMS_NO_TRAY_RE = _STEP(r"odom tray_id error (\d+)")
 _AMS_TRAY_SW_RE = re.compile(
     r"\[AMS_TRAY\]\s*tray\[(\d+)\]\s*sw_sta\s*update\s*,\s*(\d+)\s*->\s*(\d+)")
 
-_RFID_TERMINAL_RE = re.compile(r"STEP7:\s*(?:finish|cali\s+end)|Calibration\s+rst:\d+"
-                               r"|tray\s+capacity\s+no\s+en", re.IGNORECASE)
-
-_AMS_NOISE_RE = re.compile(
-    r"^(?:\s*(?:"
-    r"\[AMS_CALL\]\s*ams\d+\s+select,\s*select\s+ams\d+"
-    r"|\[AMS_LINK\]\s*ams\d+\s+select,\s*req\s+ams\d+"
-    r"|\[AMS_COMMON\]\s*(?:mode|ref):\s*-?\d+\s*->\s*-?\d+"
-    r"|\[AMS_SWITCH\]\s*tray:\d+,\s*bldc slip,\s*dw_pos:\S+\s*m"
-    r"|\[AMS_SWITCH\]\s*assist finish 0, ref:0"
-    r"|\[AMS_PMSM\]\s*mode:\d+\s*->\s*\d+"
-    r"|\[AMS_LINK\]\s*err_code:\s*0x[0-9A-Fa-f]+\s*->\s*0x[0-9A-Fa-f]+"
-    r"|\[AMS_IDLE\]\s*set ams state switch"
-    r"|\[AMS_COMMON\]\s*preload_disable:\d+\s*,\s*tmpr:[0-9.]+\s*,\s*cd:\d+"
-    r"|\[AMS_COMMON\]\s*state:[03]\s*,\s*tray_now:\d+\s*,\s*tray_exit:\d+"
-    r"|\[AMS_COMMON\]\s*en:\d+\s*,\s*mode:\d+\s*,\s*idx:\d+\s*,\s*ref:\d+"
-    r"|\[AMS_RFID\]\s*STEP0:\s*checking"
-    r"|\[AMS_RFID\]\s*STEP0:\s*idx\s+\d+\s*>\s*\d+"
-    r"|\[AMS_PMSM\]\s*mode:\s*\d+\s*->\s*\d+"
-    r"|\[AMS_LED\]\s*tray\s+\d+\s+\w+"
-    r"|\[AMS_SWITCH\]\s*BUFF\s*,[^\[]*"
-    r"|\[AMS_COMMON\]\s*state:4\s*,\s*tray_now:\d+\s*,\s*tray_exit:\d+"
-    r"|\[AMS_IDLE\]\s*set ams state assist[^\[]*"
-    r"|\[AMS_LINK\]\s*en:\d+\s*,\s*mode:\d+\s*,\s*idx:\d+\s*,\s*ref:\d+"
-    r"|\[AMS_(?:LINK|CALL)\]\s*ams-?(?:0x)?[0-9A-Fa-f]+\s+select[^\[]*"
-    r"|\[AMS_TRAY\]\s*tray\[?\d*\]?\s*sw_sta\s*update\s*,\s*"
-    r"(?:3\s*->\s*\d+|\d+\s*->\s*3)[^\[]*"
-    r"|\[AMS_BDC\]\s*tray lock:[^\[]*"
-    r"|\[AMS_LED\]\s*mc set tray[^\[]*"
-    r"|\[AMS_ENC\]\s*clc[^\[]*"
-    r"|\[AMS_LINK\]\s*assist_err:[^\[]*"
-    r"|\[AMS_SWITCH\]\s*(?:assist finish|reset dw length|retry:|AMS_CTRL_"
-    r"|SWITCH_pull ignore|SWITHC_feed ignore|need to pull tray|feed tray:"
-    r"|pull tray:|pull sucess)[^\[]*"
-    r"|\[AMS_(?:RFID|DEV)\]\s*STEP\d*[:,]?\s*(?:odom search|set \d+ tray_readid"
-    r"|rfid pull|time_reset|stop goto auth|check pass|checking|open_PCD"
-    r"|reader \d+ enable|pull tension|goS\d|done\d|search \d+ card"
-    r"|anticoll get UID|direct read card|empty to read|select card success"
-    r"|pull back|start,read all card|ready to cali tray|no card in RF"
-    r"|after tension|confirm RF have no card|odom select rslt"
-    r"|odom reset tray|cali read tray)[^\[]*"
-    r"|\[AMS_PMSM(?:_[A-Z])?\]\s*(?:adc\d|timeout, retry|get ams_id"
-    r"|has ams_id|P cali init|table_xy)[^\[]*"
-    r"))+\s*$")
-
 _DBG_AMSTIME_RE = re.compile(r"\[DBG\]\s*ams time\b[^\[]*")
-
-
-def _ams_is_noise(text: str) -> bool:
-    """
-    Whether an AMS debug line holds only routine chatter that is not worth narrating.
-
-    :param text: the line
-    :return bool: True when everything from its first `[` matches a known noise pattern
-    """
-    i = text.find("[")
-    return bool(text) and i >= 0 and bool(_AMS_NOISE_RE.match(text[i:]))
 
 _FW_DIAG_RE = re.compile(r"^\s*\[(?:HT-MEAS|BB-GATE|CAP)\]")
 
-_ACK_ROUTINE = frozenset(("assist", "select", "stop", "hold", "follow"))
+#: What a unit says when a move of its went wrong.
+_FAULT_SIGNS = ("stall", "finish -1", "timeout error", "state:6", "en:0,mode:7")
+
+_ACK_ROUTINE = frozenset(("assist", "select", "stop"))
 
 # Scan and measure commands: what we send and every answer is written to AFC.log in full.
-_SCAN_CMDS = frozenset(("capscan", "cali", "scan", "reread", "reid"))
+_SCAN_CMDS = frozenset(("capscan", "cali", "scan", "reid"))
+
+#: Answers that only say that the bridge took a command.
+_ECHOES = frozenset(("armms", "bind", "ht0fhold", "htuid", "prime", "rcspan", "rehome", "relink",
+                     "serial"))
 
 _UNSET = object()
-
-_BRIDGE_EVENTS_KNOWN = frozenset((
-    "status", "mot", "reply", "error", "ack", "amsdbg", "sniff", "chain", "info",
-    "sniff_mode", "slow",
-    "dry", "mon", "resync", "mcaddr", "armms", "arrivems", "hb",
-    "fwreplay", "txbuf", "txsend",
-    "htunit", "mute", "units", "variant", "baud",
-    "parity", "replay", "unload", "relink", "rehome",
-    "capscan", "ht0fhold", "pathload",
-    "insskip",
-    "arrived", "txecho", "fw",
-    "scan", "reid", "reread", "prime",
-    "tx", "loops",
-    "bind", "htuid",
-    "wifi",
-    "cali",
-))
 
 try:                                        # pragma: no cover
     from serial import SerialTimeoutException as _SerialTimeout
@@ -447,7 +395,8 @@ def split_tcp_key(raw: Optional[str]) -> Tuple[Optional[str], bool]:
     if not raw:
         return None, False
     parts = raw.split()
-    store = bool(parts) and parts[-1] == "-store"
+    store = (bool(parts)
+             and parts[-1] == "-store")
     if store:
         parts = parts[:-1]
     return (" ".join(parts) or None), store
@@ -506,20 +455,10 @@ class TcpPort:
         self._timeout = float(timeout)
         self._pushback = b""
         self._sock.settimeout(timeout)
-        for level, opt in ((socket.IPPROTO_TCP, socket.TCP_NODELAY),
-                           (socket.SOL_SOCKET, socket.SO_KEEPALIVE)):
-            try:
-                self._sock.setsockopt(level, opt, 1)
-            except OSError:
-                pass
-        for opt, val in (("TCP_KEEPIDLE", 20), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
-            num = getattr(socket, opt, None)
-            if num is None:
-                continue
-            try:
-                self._sock.setsockopt(socket.IPPROTO_TCP, num, val)
-            except OSError:
-                pass
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt, value in ((socket.TCP_NODELAY, 1), (socket.TCP_KEEPIDLE, 20),
+                           (socket.TCP_KEEPINTVL, 5), (socket.TCP_KEEPCNT, 3)):
+            self._sock.setsockopt(socket.IPPROTO_TCP, opt, value)
         self._write_timeout = float(write_timeout)
         self.name = f"tcp://{host}:{int(port)}"
         self.challenged = False
@@ -558,7 +497,7 @@ class TcpPort:
                 self._pushback = buf
                 return
             if not key:
-                error_str = (f"{self.name}: the bridge asked for a link key and none is "
+                error_str = (f"{self.name}: the BridgeBox asked for a link key and none is "
                              f"configured -- set tcp_key to match the board")
                 raise LinkKeyError(error_str)
             self.challenged = True
@@ -578,7 +517,7 @@ class TcpPort:
                 reply += chunk
             rl = reply.split(b"\n", 1)[0].decode("utf-8", "replace")
             if '"ok":1' not in rl.replace(" ", ""):
-                error_str = f"{self.name}: the bridge rejected the link key"
+                error_str = f"{self.name}: the BridgeBox rejected the link key"
                 raise LinkKeyError(error_str)
         finally:
             self._sock.settimeout(self._timeout)
@@ -598,7 +537,7 @@ class TcpPort:
         except (socket.timeout, TimeoutError, BlockingIOError):
             return b""
         if not data:
-            error_str = f"{self.name}: bridge closed the connection"
+            error_str = f"{self.name}: the BridgeBox closed the connection"
             raise OSError(error_str)
         return data
 
@@ -620,19 +559,16 @@ class TcpPort:
             except (socket.timeout, TimeoutError, BlockingIOError):
                 continue
             if not sent:
-                error_str = f"{self.name}: bridge closed the connection"
+                error_str = f"{self.name}: the BridgeBox closed the connection"
                 raise OSError(error_str)
             view = view[sent:]
         return len(data)
 
     def close(self) -> None:
         """
-        Close the socket, ignoring errors.
+        Close the socket.
         """
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+        self._sock.close()
 
 
 BB_RAW_WRITE_TIMEOUT = 5.0
@@ -697,30 +633,22 @@ def ask_bridge(path: str, ask: bytes, wanted: Callable[[dict], bool]) -> Optiona
     """
     try:
         import serial
-        port = serial.Serial(path, 115200, timeout=0.1, write_timeout=0.5)
+        with serial.Serial(path, 115200, timeout=0.1, write_timeout=0.5) as port:
+            port.reset_input_buffer()
+            buf = b""
+            for i in range(PROBE_READS):
+                if i % PROBE_ASK_EVERY == 0:
+                    port.write(ask)
+                *lines, buf = (buf + port.read(4096)).split(b"\n")
+                for raw in lines:
+                    obj = parse_bridge_line(raw.decode("utf-8", "replace"))
+                    if (obj is not None
+                        and wanted(obj)):
+                        return obj
     except Exception:
+        # Another program has it, or it is no serial port.
         return None
-    try:
-        port.reset_input_buffer()
-        buf = b""
-        for i in range(PROBE_READS):
-            if i % PROBE_ASK_EVERY == 0:
-                port.write(ask)
-            buf += port.read(4096)
-            *lines, buf = buf.split(b"\n")
-            for raw in lines:
-                obj = parse_bridge_line(raw.decode("utf-8", "replace"))
-                if (obj is not None
-                    and wanted(obj)):
-                    return obj
-        return None
-    except Exception:
-        return None
-    finally:
-        try:
-            port.close()
-        except Exception:
-            pass
+    return None
 
 
 def probe_bridge(path: str) -> Optional[dict]:
@@ -834,9 +762,8 @@ class WifiLink:
         if routine:
             routine_info(self._bridge.logger, f"{self.label}: {message}")
             return
-        log = self._bridge.logger.warning if warning \
-            else self._bridge.logger.info
-        log(f"{self.label}: {message}")
+        logger = self._bridge.logger
+        (logger.warning if warning else logger.info)(f"{self.label}: {message}")
 
     def open(self) -> Any:
         """
@@ -845,9 +772,11 @@ class WifiLink:
 
         :return Any: the open port
         """
-        usb_in = bool(self.usb_path) and os.path.exists(self.usb_path)
+        usb_in = (bool(self.usb_path)
+                  and os.path.exists(self.usb_path))
         if (self.addr
-            and (not usb_in or time.monotonic() >= self._retry_at)):
+            and (not usb_in
+                 or time.monotonic() >= self._retry_at)):
             host, port = TcpPort.parse(self.addr)
             try:
                 link = TcpPort(host, port, timeout=0.1, write_timeout=0.5, key=self.key)
@@ -880,11 +809,19 @@ class WifiLink:
         self._retry_at = time.monotonic() + self.RETRY_S
         if (isinstance(error, LinkKeyError)
             and usb_in):
+            if not self._key_given:
+                # The board's next info frame moves the link back, with this printer's key.
+                self._key_given = True
+                self._failed_addr = None
             self._say("key", f"the BridgeBox at {self.addr} holds another "
                       f"printer's link key; staying on USB, which "
                       f"gives it this printer's key", warning=True)
         elif isinstance(error, LinkKeyError):
             self._key_refused()
+        elif (self._bridge is not None
+              and self._bridge.restarting()):
+            self._say("restart", f"no answer at {self.addr} yet ({error}), the BridgeBox is "
+                      f"still starting", console=False)
         elif usb_in:
             self._say("usb", f"can't reach the BridgeBox on WiFi at "
                       f"{self.addr} ({error}); staying on USB", warning=True)
@@ -926,7 +863,7 @@ class WifiLink:
         self._pending = None
         if (self.on_wifi
             and self._bridge is not None
-            and not getattr(port, "challenged", False)):
+            and not port.challenged):
             self._pending = ("claim", str(self.addr))
             self._bridge.send({"cmd": "linkkey", "key": self.key})
 
@@ -955,7 +892,8 @@ class WifiLink:
             or self._bridge is None
             or self._said == "cleared"):
             return
-        usb_in = bool(self.usb_path) and os.path.exists(self.usb_path)
+        usb_in = (bool(self.usb_path)
+                  and os.path.exists(self.usb_path))
         addr = self.addr
         self.forget(self.key)
         if usb_in:
@@ -1007,7 +945,8 @@ class WifiLink:
                           f"FIRMWARE_RESTART, or set it up "
                           f"from its bb-bridge hotspot.", warning=True)
             elif (obj.get("portal")
-                  or (is_info and not obj.get("ssid"))):
+                  or (is_info
+                      and not obj.get("ssid"))):
                 self._say("setup", "the BridgeBox isn't on your WiFi yet. "
                           "Join its bb-bridge hotspot from a phone "
                           "and choose your network; it moves to "
@@ -1113,7 +1052,8 @@ class BoardLed:
         """
         if not info.get("rgb"):
             self._bridge = None
-            if ((self.ready or self.loaded)
+            if ((self.ready
+                 or self.loaded)
                 and not self._said):
                 self._said = True
                 bridge.logger.info(f"{self.name}: led_bridge_ready and led_bridge_tool_loaded "
@@ -1163,8 +1103,6 @@ def attach_led(serial_port: Optional[str], bridge: "BambuBridge") -> None:
 
 
 class BambuBridge:
-    NARRATION_CONSOLE_MAX_PER_S = 12
-    RAW_NARRATION_CONSOLE = False
     RECONNECT_SAY_S = 10.0
 
     STALE_ERROR_S = 1.0
@@ -1191,6 +1129,9 @@ class BambuBridge:
         self._serial: Optional[Any] = None
         self._thread: Optional[threading.Thread] = None
         self._run = False
+        # Why the port last did not open, and how long the reader waits before it tries again.
+        self._open_error = ""
+        self._backoff = 0.5
         self._latest: Optional[dict] = None
         self._lock = threading.Lock()
         self._last_dbg: Optional[str] = None
@@ -1198,12 +1139,15 @@ class BambuBridge:
         self._last_chmb_t: float = 0.0
         self._last_human_t: float = 0.0
         self._chmb_by_unit: Dict[int, dict] = {}
-        self._meas_live: Dict[int, bool] = {}
-        self._meas_live_t: Dict[int, float] = {}
-        self._rfid_term_by_addr: Dict[int, float] = {}
         self._dry_err_u: Dict[int, str] = {}
         self._dry_cfg_u: Dict[int, Dict[str, int]] = {}
-        self._ht_cali_u: Dict[int, Dict[str, Any]] = {}
+        # When the chain's last scan was first seen running, and when it was over.
+        self._scan_seen: Tuple[Optional[float], Optional[float]] = (None, None)
+        # When the bridge last said that its measuring window is open.
+        self._window_t: Optional[float] = None
+        self._scan_end_by_addr: Dict[int, Dict[str, Any]] = {}
+        # New spools the bridge did not scan since the last status frame.
+        self._insert_skips: List[Tuple[Any, Any]] = []
         self._cap_measure: Dict[int, Dict[str, Any]] = {}
         self._nar_lg: Optional[Any] = None
         self._tube_by_addr: Dict[int, float] = {}
@@ -1214,10 +1158,6 @@ class BambuBridge:
         self._active_unit: Optional[int] = None
         self._last_dbg_n: int = 0
         self._last_dbg_t: float = 0.0
-        self._rfid_ok_t: Optional[float] = None
-        self._rfid_end_t: Optional[float] = None
-        self._rfid_ok_by_addr: Dict[int, float] = {}
-        self._rfid_end_by_addr: Dict[int, float] = {}
         self._gave_up_by_addr: Dict[int, float] = {}
         self._no_tray_by_addr: Dict[int, float] = {}
         self._tray_sw: Dict[Tuple[int, int, int], Tuple[int, float]] = {}
@@ -1232,16 +1172,15 @@ class BambuBridge:
         self._spoke_since_connect: bool = True
         self._silence_logged_t: Optional[float] = None
         self._drop_logged_epoch: int = -1
-        self._rfid_foreign_t: Optional[float] = None
         self._rfid_foreign_by_addr: Dict[int, float] = {}
         self._finish_seq: int = 0
         self._switch_seq: int = 0
-        self._switch_text: str = ""
+        # Each unit's last line, with None for the lines not tied to a unit.
+        self._finish_by_unit: Dict[Optional[int], Tuple[int, bool, str]] = {}
+        self._switch_by_unit: Dict[Optional[int], Tuple[int, str]] = {}
         self._assist_seq: int = 0
-        self._finish_ok: bool = False
-        self._finish_text: str = ""
+        self._assist_by_unit: Dict[Optional[int], int] = {}
         self._fault_seq: int = 0
-        self._fault_text: str = ""
         self._fault_seq_by_unit: Dict[int, int] = {}
         self._fault_text_by_unit: Dict[int, str] = {}
         self._fault_seq_unattr: int = 0
@@ -1249,12 +1188,22 @@ class BambuBridge:
         self._tray_now_by_unit: Dict[int, int] = {}
         self._tray_release_seq_by_unit: Dict[int, int] = {}
         self._tray_release_from_by_unit: Dict[int, int] = {}
-        self._err_code: Optional[int] = None
-        self._err_code_t: float = 0.0
         self._err_code_by_unit: Dict[int, Tuple[int, float]] = {}
         self._bldc_i: float = 0.0
+        # What the chain's last report said.
         self._chain_uids: List[str] = []
-        self._chain_seq: int = 0
+        self._chain_htmask: int = 0
+        self._chain_capmask: Optional[int] = None
+        self._chain_fw: str = ""
+        self._chain_a2mask: int = 0
+        self._chain_a2asks: List[int] = []
+        self._chain_tags: str = ""
+        self._chain_capn: int = 0
+        self._chain_capdiag: int = 0
+        self._chain_capwhy: Optional[int] = None
+        self._chain_capwhy_unit: Optional[int] = None
+        self._chain_capwhy_slot: Optional[int] = None
+        self._chain_sel: Tuple[int, int, int] = (-1, 0, 0)
         self._last_raw_reply: str = ""
         self._last_idsave: Optional[tuple] = None
         self._last_fw: Optional[tuple] = None
@@ -1266,18 +1215,13 @@ class BambuBridge:
         self._wthread: Optional[threading.Thread] = None
         self._info: Optional[dict] = None
         self._unknown_cmd_said: bool = False
-        self._sniff_sq: Optional[int] = None
-        self._sniff_lost: int = 0
-        self._sniff_ovr: int = 0
-        self._sniff_ovr0: Optional[int] = None
-        self._sniff_rf: int = 0
-        self._sniff_rf0: Optional[int] = None
         self._expect_reset: bool = False
+        self._restart_t: Optional[float] = None
         self._bus_owner: Optional[str] = None
         self._bus_claim_t: float = 0.0
         self._mcaddr_ack: Dict[int, int] = {}
         self._fstate_last: Any = _UNSET
-        self._tray_gone: bool = False
+        self._tray_gone: Set[Optional[int]] = set()
         self._said: Deque[List[Any]] = deque(maxlen=NARRATION_KEPT)
         self._buff_pos: Optional[float] = None
         self._buff_refill: Optional[Tuple[float, float, Optional[float]]] = None
@@ -1286,8 +1230,22 @@ class BambuBridge:
         self._reconnect_cbs: List[Callable[[], None]] = []
         self._fw_up_ms: Optional[int] = None
         self._fw_rebooted = False
+        self._looked_for_reboot = True
         self._info_asked = False
         self._info_due: Optional[float] = None
+        self._line_errors: Set[str] = set()
+        # What to do with each event of the bridge.
+        self._events: Dict[str, Callable[[dict], None]] = {
+            "status": self._on_status, "mot": self._merge_motion,
+            "insskip": self._on_insert_skip, "reply": self._on_reply,
+            "raw": self._on_raw_reply, "error": self._on_error,
+            "uartdiag": self._note_uartdiag, "fw": self._on_transfer,
+            "idsave": self._on_idsave, "ack": self._on_ack, "amsdbg": self._on_narration,
+            "linkkey": self._on_linkkey, "mcaddr": self._on_mcaddr, "slow": self._on_slow,
+            "sniff": self._on_sniff, "sniff_mode": self._on_sniff_mode, "info": self._on_info,
+            "wifi": self._on_wifi, "chain": self._on_chain, "scan": self._on_scan_answer,
+            "capscan": self._on_scan_answer, "cali": self._on_scan_answer,
+            "reid": self._on_scan_answer, "fswitch": self._on_scan_answer}
 
     def add_listener(self, cb: Callable[[dict], None]) -> None:
         """
@@ -1304,10 +1262,8 @@ class BambuBridge:
 
         :param cb: the callback
         """
-        try:
+        if cb in self._listeners:
             self._listeners.remove(cb)
-        except ValueError:
-            pass
 
     def consume_reboot(self) -> bool:
         """
@@ -1315,6 +1271,7 @@ class BambuBridge:
 
         :return bool: True when it restarted since the last call
         """
+        self._looked_for_reboot = True
         if not self._fw_rebooted:
             return False
         self._fw_rebooted = False
@@ -1322,17 +1279,10 @@ class BambuBridge:
 
     def replay_reconnect_listeners(self) -> None:
         """
-        Run every reconnect callback again on the reactor, or right here when it cannot be
-        scheduled.
+        Run every reconnect callback on the reactor.
         """
         for cb in list(self._reconnect_cbs):
-            try:
-                self.reactor.register_async_callback(lambda et, c=cb: c())
-            except Exception:
-                try:
-                    cb()
-                except Exception:
-                    pass
+            self.reactor.register_async_callback(lambda et, c=cb: c())
 
     def add_reconnect_listener(self, cb: Callable[[], None]) -> None:
         """
@@ -1349,21 +1299,15 @@ class BambuBridge:
 
         :param cb: the callback
         """
-        try:
+        if cb in self._reconnect_cbs:
             self._reconnect_cbs.remove(cb)
-        except ValueError:
-            pass
 
     def request_info(self) -> None:
         """
-        Ask the bridge for its `info` frame, logging a failure to send.
+        Ask the bridge for its `info` frame.
         """
-        try:
-            self.send({"cmd": "info"})
-            self.logger.debug("BridgeBox: request_info -> sent {\"cmd\":\"info\"}")
-        except Exception:
-            self.logger.warning("BridgeBox: request_info FAILED to send",
-                                traceback=traceback.format_exc())
+        self.send({"cmd": "info"})
+        self.logger.debug("BridgeBox: request_info -> sent {\"cmd\":\"info\"}")
 
     def use_wifi(self, link: WifiLink) -> None:
         """
@@ -1375,24 +1319,27 @@ class BambuBridge:
         self.wifi = link
         self._serial_factory = link.open
 
-    def start(self, defer_open: bool = False) -> None:
+    def start(self, may_be_late: bool = False) -> None:
         """
-        Open the port and start the reader and writer threads. Without a port yet, the reader keeps
-        trying.
+        Open the port and start the reader and writer threads. The reader keeps trying a port that
+        does not open.
 
-        :param defer_open: start even when the port cannot be opened now
+        :param may_be_late: whether the port often comes up after Klipper, so one that does not
+        open yet is only a routine message
         """
         try:
             self._serial = self._serial_factory()
             self._down_t = None
             self._mark_connected()
         except Exception as e:
-            if (not defer_open
-                and self.wifi is None):
-                raise
             self._serial = None
-            routine_info(self.logger, f"BridgeBox: bridge not reachable yet ({e}); the reader will "
-                                      f"keep trying")
+            message = (f"BridgeBox: the BridgeBox is not there yet ({e}). It connects by itself "
+                       f"once it is plugged in and has power.")
+            if (may_be_late
+                or self.wifi is not None):
+                routine_info(self.logger, message)
+            else:
+                self.logger.warning(message)
         self._run = True
         self._thread = threading.Thread(target=self._reader, name="afc_bambu_read", daemon=True)
         self._thread.start()
@@ -1414,29 +1361,20 @@ class BambuBridge:
                 data = self._wq.get(timeout=0.25)
             except queue.Empty:
                 continue
-            s = self._serial
-            if s is None:
+            port = self._serial
+            if port is None:
                 continue
             try:
-                s.write(data)
+                port.write(data)
             except _SerialTimeout:
-                self._write_drop_t = time.monotonic()
+                self._write_drop_t = self.reactor.monotonic()
                 self._write_timeouts += 1
-                try:
-                    _tmo = getattr(s, "_write_timeout", None)
-                    if _tmo is None:
-                        _tmo = getattr(s, "write_timeout", None)
-                    _after = (f" after {float(_tmo):g} s"
-                              if isinstance(_tmo, (int, float)) and _tmo > 0
-                              else "")
-                except Exception:
-                    _after = ""
                 self.logger.debug(f"BridgeBox: bridge busy, write of "
-                                  f"'{_queued_cmd_name(data)}' timed out{_after} "
-                                  f"(may still be delivered)", only_debug=True)
+                                  f"'{_queued_cmd_name(data)}' timed out after "
+                                  f"{port._write_timeout:g} s (may still be delivered)",
+                                  only_debug=True)
             except Exception as e:
-                self.logger.warning(f"BridgeBox: bridge write failed: {e}; reconnecting")
-                self._drop_port()
+                self._port_failed(port, "write", e)
             if (not self._fw_raw
                 and self._wq.qsize() > WRITE_PACE_DEPTH):
                 time.sleep(WRITE_PACE_S)
@@ -1461,10 +1399,19 @@ class BambuBridge:
         """
         self._run = False
         if self._serial is not None:
-            try:
-                self._serial.close()
-            except Exception:
-                pass
+            self._close(self._serial)
+
+    def _close(self, port: Any) -> None:
+        """
+        Close a port. One whose board is gone may refuse to, which changes nothing.
+
+        :param port: the port
+        """
+        try:
+            port.close()
+        except Exception as e:
+            self.logger.debug(f"BridgeBox: could not close its port: {e}",
+                              traceback=traceback.format_exc())
 
     def hold(self, seconds: float) -> None:
         """
@@ -1487,52 +1434,101 @@ class BambuBridge:
         """
         return time.monotonic() < self._held_until
 
-    def last_err_code(self, unit: Optional[int] = None
-                      ) -> Tuple[Optional[int], float]:
+    def last_err_code(self, unit: int) -> Tuple[Optional[int], float]:
         """
-        The last AMS error code heard, and when.
+        The last error code a unit changed to, and when.
 
-        :param unit: the unit's chain index, or None for any unit
+        :param unit: the unit's chain index
         :return Tuple[Optional[int], float]: the code, None when none was heard, and its time
         """
         with self._lock:
-            if unit is None:
-                return (self._err_code, self._err_code_t)
-            return self._err_code_by_unit.get(int(unit), (None, 0.0))
+            return self._err_code_by_unit.get(unit, (None, 0.0))
 
-    def last_scan_end(self) -> Optional[float]:
-        """
-        When the last RFID cycle ended.
+    #: A unit's state byte from the start of a tag scan until the spool is parked again.
+    UNIT_SCANS = 3
 
-        :return Optional[float]: its time, or None when none has
+    #: How long after the last sign of a scan the bridge takes the next one. It drops one while its
+    #: measuring window is open, which it says about once a second.
+    SCAN_SETTLE_S = 4.0
+
+    #: A unit that reads as scanning for longer than this is stuck.
+    SCAN_MAX_S = 180.0
+
+    def _note_scan_state(self, obj: dict) -> None:
         """
-        with self._lock:
-            return self._rfid_end_t
+        Keep when the units of the chain start and stop scanning. The bridge runs one scan at a
+        time for all of them.
+
+        :param obj: a status frame
+        """
+        scanning = any((u.get("online")
+                        and u.get("ustate") == self.UNIT_SCANS)
+                       for u in obj.get("units") or [])
+        began, over = self._scan_seen
+        running = (began is not None
+                   and over is None)
+        if scanning == running:
+            return
+        now = self.reactor.monotonic()
+        self._scan_seen = (now, None) if scanning else (began, now)
+
+    def scan_running(self, now: float) -> bool:
+        """
+        Whether a unit is scanning, or was so short a time ago that the bridge drops a new scan.
+
+        :param now: the current time
+        :return bool: True while the next scan has to wait
+        """
+        began, over = self._scan_seen
+        if (began is not None
+            and over is None
+            and now - began < self.SCAN_MAX_S):
+            return True
+        return any((sign is not None
+                    and now - sign < self.SCAN_SETTLE_S)
+                   for sign in (over, self._window_t))
+
+    def scan_seen_since(self, since: float) -> bool:
+        """
+        Whether there was a sign of a scan at or after a time.
+
+        :param since: the time
+        :return bool: True when there was one
+        """
+        began, over = self._scan_seen
+        return ((began is not None
+                 and over is None)
+                or any((sign is not None
+                        and sign >= since) for sign in (over, self._window_t)))
 
     BUS_CLAIM_MAX_S = 120.0
 
+    def bus_taken(self, owner: str, now: float) -> bool:
+        """
+        Whether an owner's scan has to wait for another one on the chain. Another owner's claim
+        holds for `BUS_CLAIM_MAX_S` at the most.
+
+        :param owner: who wants to scan
+        :param now: the current time
+        :return bool: True while it has to wait
+        """
+        return (self.scan_running(now)
+                or (self._bus_owner not in (None, owner)
+                    and now - self._bus_claim_t < self.BUS_CLAIM_MAX_S))
+
     def try_claim_bus(self, owner: str, now: float) -> bool:
         """
-        Claim the AMS bus for an RFID scan. Another owner's claim holds until its scan ends or
-        `BUS_CLAIM_MAX_S` passes.
+        Claim the AMS bus for a scan.
 
         :param owner: who claims it
         :param now: the current time
         :return bool: True when the claim was taken
         """
-        with self._lock:
-            cur = getattr(self, "_bus_owner", None)
-            if (cur is not None
-                and cur != owner):
-                claimed = getattr(self, "_bus_claim_t", 0.0)
-                ended = self._rfid_end_t
-                done = (ended is not None and ended >= claimed)
-                if (not done
-                    and (now - claimed) < self.BUS_CLAIM_MAX_S):
-                    return False
-            self._bus_owner = owner
-            self._bus_claim_t = now
-            return True
+        if self.bus_taken(owner, now):
+            return False
+        self._bus_owner = owner
+        self._bus_claim_t = now
+        return True
 
     def release_bus(self, owner: str) -> None:
         """
@@ -1540,9 +1536,8 @@ class BambuBridge:
 
         :param owner: who claimed it
         """
-        with self._lock:
-            if getattr(self, "_bus_owner", None) == owner:
-                self._bus_owner = None
+        if self._bus_owner == owner:
+            self._bus_owner = None
 
     def bus_owner(self) -> Optional[str]:
         """
@@ -1550,25 +1545,20 @@ class BambuBridge:
 
         :return Optional[str]: the owner, or None when it is free
         """
-        with self._lock:
-            return getattr(self, "_bus_owner", None)
+        return self._bus_owner
 
-    def last_fault(self, unit: Optional[int] = None) -> Tuple[int, str, float]:
+    def last_fault(self, unit: int) -> Tuple[int, str, float]:
         """
         The last motion fault heard, such as a stall or timeout, with the motor current.
 
-        :param unit: the unit's chain index, or None for any unit. A newer fault not tied to a unit
-                     counts too.
+        :param unit: the unit's chain index. A newer fault not tied to a unit counts too.
         :return Tuple[int, str, float]: the fault's sequence number, its text and the `bldc_i`
                                         current in A
         """
         with self._lock:
-            if unit is None:
-                return (self._fault_seq, self._fault_text, self._bldc_i)
-            _u = int(unit)
-            mine = self._fault_seq_by_unit.get(_u, 0)
-            if mine >= self._fault_seq_unattr:
-                return (mine, self._fault_text_by_unit.get(_u, ""), self._bldc_i)
+            seq = self._fault_seq_by_unit.get(unit, 0)
+            if seq >= self._fault_seq_unattr:
+                return (seq, self._fault_text_by_unit.get(unit, ""), self._bldc_i)
             return (self._fault_seq_unattr, self._fault_text_unattr, self._bldc_i)
 
     def set_narration_log(self, log_dir: str, tag: str = "",
@@ -1593,7 +1583,7 @@ class BambuBridge:
                     backupCount=1)
                 fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
                 lg.addHandler(fh)
-            except Exception as e:
+            except OSError as e:
                 self.logger.warning(f"BridgeBox: could not open AFC_BambuAMS{suffix}.log: {e}")
                 return False
         lg.setLevel(logging.DEBUG)
@@ -1611,16 +1601,11 @@ class BambuBridge:
         :param unit: the unit's chain index, or None
         :param always: write it even when not verbose
         """
-        lg = self._nar_lg
-        if (lg is None
-            or not text
-            or not (always or self._verbose())):
-            return
-        try:
-            lg.debug(f'{((f"0x{int(addr):04X}") if addr else "0x----")}'
-                     f'{(f" u{int(unit)}" if unit is not None else " u?")} {text}')
-        except Exception:
-            pass
+        if (self._nar_lg is not None
+            and (always
+                 or self._verbose())):
+            self._nar_lg.debug(f"0x{'----' if addr is None else f'{addr:04X}'} "
+                               f"u{'?' if unit is None else unit} {text}")
 
     def _verbose(self) -> bool:
         """
@@ -1628,7 +1613,7 @@ class BambuBridge:
 
         :return bool: True when the logger's `print_debug_console` is on
         """
-        return bool(getattr(self.logger, "print_debug_console", False))
+        return self.logger.print_debug_console
 
     def last_buff_pos(self) -> Optional[float]:
         """
@@ -1667,136 +1652,75 @@ class BambuBridge:
         with self._lock:
             return self._mot_unit
 
-    def _note_dry_refusal(self, text: Optional[str], addr: Optional[int],
-                          unit: Optional[int] = None) -> None:
+    def _note_dry(self, text: str, unit: int) -> None:
         """
-        Keep the reason a unit refused to dry, and clear it once its self-check or heating starts.
+        Keep why a unit refused to dry, until its self-check or heating starts, and the drying
+        settings it took.
 
         :param text: the AMS line
-        :param addr: the AMS bus address
         :param unit: the unit's chain index
         """
-        if (not text
-            or not addr):
-            return
-        try:
-            m = _DRY_REFUSED_RE.search(text)
-            if m:
-                if unit is None:
-                    return
-                with self._lock:
-                    self._dry_err_u[unit] = m.group(1).strip()
-            elif ("CTC_STATE_HEATING" in text
-                  or "CTC_STATE_SELF_CHECK" in text
-                  or "check ok!" in text
-                  or "shell ok!" in text):
-                if unit is None:
-                    return
-                with self._lock:
-                    self._dry_err_u.pop(unit, None)
-        except Exception:
-            pass
+        refused = _DRY_REFUSED_RE.search(text)
+        took = _DRY_CFG_RE.search(text)
+        with self._lock:
+            if refused:
+                self._dry_err_u[unit] = refused.group(1).strip()
+            elif any(sign in text for sign in ("CTC_STATE_HEATING", "CTC_STATE_SELF_CHECK",
+                                               "check ok!", "shell ok!")):
+                self._dry_err_u.pop(unit, None)
+            if took:
+                forward, back, _power, _cool, minutes, temp = map(int, took.groups())
+                self._dry_cfg_u[unit] = {"rotate": 1 if (forward
+                                                         or back) else 0,
+                                         "dur": minutes, "tmpr": temp}
 
-    def _note_dry_cfg(self, text: Optional[str], addr: Optional[int],
-                      unit: Optional[int] = None) -> None:
+    def last_dry_cfg(self, unit: int) -> Optional[Dict[str, int]]:
         """
-        Keep the drying settings a unit reported: rotation on or off, duration and temperature.
-
-        :param text: the AMS line
-        :param addr: the AMS bus address
-        :param unit: the unit's chain index
-        """
-        if (not text
-            or not addr):
-            return
-        try:
-            m = _DRY_CFG_RE.search(text)
-            if not m:
-                return
-            if unit is None:
-                return
-            with self._lock:
-                self._dry_cfg_u[unit] = {
-                    "rotate": 1 if (int(m.group(1)) or int(m.group(2))) else 0,
-                    "dur":    int(m.group(5)),
-                    "tmpr":   int(m.group(6)),
-                }
-        except Exception:
-            pass
-
-    def last_dry_cfg(self, unit: Optional[int]) -> Optional[Dict[str, int]]:
-        """
-        The drying settings a unit last reported.
+        The drying settings a unit last reported taking.
 
         :param unit: the unit's chain index
         :return Optional[Dict[str, int]]: a copy with `rotate`, `dur` and `tmpr`, or None
         """
-        if unit is None:
-            return None
         with self._lock:
-            cfg = self._dry_cfg_u.get(int(unit))
+            cfg = self._dry_cfg_u.get(unit)
             return dict(cfg) if cfg else None
 
-    def _attach_save_tray(self, sv: Optional[Any], addr: Optional[int]) -> None:
+    def _attach_save_tray(self, text: str, addr: int) -> None:
         """
         Add the saved tray to an address's last spool measurement when the saved radius matches it.
 
-        :param sv: the `odom save tray` match, or None
+        :param text: the AMS line
         :param addr: the AMS bus address
         """
-        if (not sv
-            or not addr):
+        saved = _CAP_SAVE_RE.search(text)
+        if saved is None:
             return
-        try:
-            with self._lock:
-                rec = self._cap_measure.get(int(addr))
-                if (rec is not None
-                    and rec.get("radius_m") is not None
-                    and abs(round(float(sv.group(2)), 3) - float(rec["radius_m"])) < 0.0005):
-                    rec["save_tray"] = int(sv.group(1))
-                    rec["save_radius_m"] = float(sv.group(2))
-        except Exception:
-            pass
+        tray, radius = int(saved.group(1)), float(saved.group(2))
+        with self._lock:
+            rec = self._cap_measure.get(addr)
+            if (rec is not None
+                and abs(round(radius, 3) - rec["radius_m"]) < 0.0005):
+                rec["save_tray"] = tray
+                rec["save_radius_m"] = radius
 
-    def _note_cap_measure(self, text: Optional[str], addr: Optional[int], now: float,
-                          unit: Optional[int] = None) -> None:
+    def _note_cap_measure(self, text: str, addr: int, now: float) -> None:
         """
-        Keep the spool measurement and calibration result an AMS line reports.
+        Keep the spool measurement an AMS line reports.
 
         :param text: the AMS line
         :param addr: the AMS bus address
         :param now: the time the line arrived
-        :param unit: the unit's chain index
         """
-        if (not text
-            or not addr):
-            return
-        try:
-            c = _HT_CALI_RST_RE.search(text)
-            if c:
-                if unit is not None:
-                    with self._lock:
-                        self._ht_cali_u[unit] = {"rst": int(c.group(1)), "t": now}
-            else:
-                d = _CALI_DONE_RE.search(text)
-                if (d
-                    and unit is not None
-                    and int(addr) != 0x1800):
-                    with self._lock:
-                        self._ht_cali_u[unit] = {"rst": 0, "t": now}
-            sv = _CAP_SAVE_RE.search(text)
-            m = _CAP_MEASURE_RE.search(text)
-            if m:
-                tray, circ, radius, pct = m.groups()
-            else:
-                m = _CAP_MEASURE_ALT_RE.search(text)
-                if not m:
-                    self._attach_save_tray(sv, addr)
-                    return
-                tray, radius, pct = m.groups()
-                circ = None
+        m = _CAP_MEASURE_RE.search(text)
+        if m:
+            tray, circ, radius, pct = m.groups()
+        else:
+            m = _CAP_MEASURE_ALT_RE.search(text)
+            tray, radius, pct = m.groups() if m else (None, None, None)
+            circ = None
+        if pct is not None:
             with self._lock:
-                self._cap_measure[int(addr)] = {
+                self._cap_measure[addr] = {
                     "pct": min(100, int(pct)),
                     "pct_raw": int(pct),
                     "radius_m": float(radius),
@@ -1807,118 +1731,107 @@ class BambuBridge:
                     "save_radius_m": None,
                     "t": now,
                 }
-            self._attach_save_tray(sv, addr)
-        except Exception:
-            pass
+        self._attach_save_tray(text, addr)
 
-    def last_ht_cali(self, unit: Optional[int]) -> Optional[Dict[str, Any]]:
+    def last_scan_end(self, addr: int) -> Optional[Dict[str, Any]]:
         """
-        The last calibration result a unit reported.
-
-        :param unit: the unit's chain index
-        :return Optional[Dict[str, Any]]: a copy with the result `rst` and its time `t`, or None
-        """
-        if unit is None:
-            return None
-        with self._lock:
-            m = self._ht_cali_u.get(int(unit))
-            return dict(m) if m else None
-
-    def cap_calibrating(self, addr: Optional[int]) -> bool:
-        """
-        Whether a spool measurement is running at an address. One running past `_MEAS_LIVE_MAX_S` is
-        taken as over.
+        The last line in which a unit at an address said that its scan is over.
 
         :param addr: the AMS bus address
-        :return bool: True while the measurement runs
+        :return Optional[Dict[str, Any]]: its time `t` and the calibration result `rst`, 0 when the
+        line had none, or None
         """
-        if not addr:
-            return False
-        with self._lock:
-            if not self._meas_live.get(int(addr)):
-                return False
-            t0 = self._meas_live_t.get(int(addr))
-            mono = getattr(self.reactor, "monotonic", None)
-            now = mono() if callable(mono) else 0.0
-            if (t0 is not None
-                and (now - t0) > _MEAS_LIVE_MAX_S):
-                self._meas_live[int(addr)] = False
-                return False
-            return True
+        return self._scan_end_by_addr.get(addr)
 
-    def last_terminal(self, addr: Optional[int]) -> Optional[float]:
-        """
-        When the last RFID cycle at an address reached its final step.
-
-        :param addr: the AMS bus address
-        :return Optional[float]: its time, or None
-        """
-        if not addr:
-            return None
-        with self._lock:
-            return self._rfid_term_by_addr.get(int(addr))
-
-    def last_cap_measure(self, addr: Optional[int]) -> Optional[Dict[str, Any]]:
+    def last_cap_measure(self, addr: int) -> Optional[Dict[str, Any]]:
         """
         The last spool measurement at an address.
 
         :param addr: the AMS bus address
         :return Optional[Dict[str, Any]]: a copy of it, or None
         """
-        if not addr:
-            return None
         with self._lock:
-            m = self._cap_measure.get(int(addr))
+            m = self._cap_measure.get(addr)
             return dict(m) if m else None
 
-    def clear_dry_error(self, unit: Optional[int]) -> None:
+    def clear_dry_error(self, unit: int) -> None:
         """
         Forget the reason a unit refused to dry.
 
         :param unit: the unit's chain index
         """
-        if unit is None:
-            return
         with self._lock:
-            self._dry_err_u.pop(int(unit), None)
+            self._dry_err_u.pop(unit, None)
 
-    def last_dry_error(self, unit: Optional[int]) -> Optional[str]:
+    def last_dry_error(self, unit: int) -> Optional[str]:
         """
         The reason a unit last refused to dry.
 
         :param unit: the unit's chain index
         :return Optional[str]: the AMS's reason, or None
         """
-        if unit is None:
-            return None
         with self._lock:
-            return self._dry_err_u.get(int(unit))
+            return self._dry_err_u.get(unit)
 
-    def _finish_succeeded(self, text: str, low: str, addr: Optional[int]) -> bool:
+    def _finish_succeeded(self, text: str, addr: int) -> bool:
         """
         Whether a finish line means the filament arrived. A stall still counts when the length
-        travelled reached the path length, within `FINISH_ARRIVAL_TOLERANCE_MM`.
+        traveled reached the path length, within `FINISH_ARRIVAL_TOLERANCE_MM`. An AMS that has
+        not learned its path yet reports a length of 0.
 
         :param text: the AMS line
-        :param low: the line in lowercase
         :param addr: the AMS bus address, for its learned path length
         :return bool: True when the move succeeded
         """
-        if ("finish -1" not in low
-            and "stall" not in low):
-            return True
-        if _CLEAN_FINISH_RE.search(text):
+        low = text.lower()
+        if (("finish -1" not in low
+             and "stall" not in low)
+            or _CLEAN_FINISH_RE.search(text)):
             return True
         det = _LEN_DET_M_RE.search(text)
-        if not det:
-            return False
-        travelled = float(det.group(1)) * 1000.0
         tube = _TUBE_LEN_M_RE.search(text)
-        target = (float(tube.group(1)) * 1000.0 if tube
-                  else self.tube_len(addr))
-        if not target:
+        target = float(tube.group(1)) * 1000.0 if tube else self._tube_by_addr.get(addr, 0.0)
+        return (det is not None
+                and target > 0
+                and float(det.group(1)) * 1000.0 >= target - FINISH_ARRIVAL_TOLERANCE_MM)
+
+    def _note_finish(self, unit: Optional[int], ok: bool, text: str) -> None:
+        """
+        Record the end of a feed or pull for the unit that reported it.
+
+        :param unit: the unit's chain index, or None when the line is not tied to one
+        :param ok: whether the move succeeded
+        :param text: the AMS line
+        """
+        with self._lock:
+            self._finish_seq += 1
+            self._finish_by_unit[unit] = (self._finish_seq, ok, text)
+
+    def _note_tray_engaged(self, unit: Optional[int]) -> None:
+        """
+        Let the next no-tray line of a unit end a pull again.
+
+        :param unit: the unit's chain index, or None when the line is not tied to one
+        """
+        if unit is None:
+            self._tray_gone.clear()
+        else:
+            self._tray_gone -= {unit, None}
+
+    def _note_tray_gone(self, unit: Optional[int]) -> bool:
+        """
+        Remember that a unit has no tray selected. It repeats the line about twice a second and only
+        the first one ends a pull. A line not tied to a unit is a repeat while any unit has none.
+
+        :param unit: the unit's chain index, or None when the line is not tied to one
+        :return bool: True for the first line, False for a repeat
+        """
+        if (unit in self._tray_gone
+            or (unit is None
+                and self._tray_gone)):
             return False
-        return travelled >= target - FINISH_ARRIVAL_TOLERANCE_MM
+        self._tray_gone.add(unit)
+        return True
 
     def _trace_fstate(self, obj: dict) -> None:
         """
@@ -1926,18 +1839,14 @@ class BambuBridge:
 
         :param obj: the status frame
         """
+        now = obj.get("fstate")
         if (self._nar_lg is None
+            or now == self._fstate_last
             or not self._verbose()):
             return
-        try:
-            v = obj.get("fstate")
-            if v == self._fstate_last:
-                return
-            prev, self._fstate_last = self._fstate_last, v
-            self._nar_lg.debug(f'HOST-- fstate {("-" if prev is _UNSET else prev)} -> {v} (buff='
-                               f'{obj.get("buff")})')
-        except Exception:
-            pass
+        before = "-" if self._fstate_last is _UNSET else self._fstate_last
+        self._fstate_last = now
+        self._nar_lg.debug(f"HOST-- fstate {before} -> {now} (buff={obj.get('buff')})")
 
     def name_unit(self, unit: int, name: str) -> None:
         """
@@ -1946,7 +1855,7 @@ class BambuBridge:
         :param unit: the unit's chain index
         :param name: its name
         """
-        self._unit_names[int(unit)] = str(name)
+        self._unit_names[unit] = name
 
     def _speaker(self, unit: Optional[int]) -> str:
         """
@@ -1955,70 +1864,63 @@ class BambuBridge:
         :param unit: the unit's chain index, or None for the active unit
         :return str: the unit's name, or the bridge's when unknown
         """
-        if unit is None:
-            unit = self._active_unit
-        if unit is None:
-            return self.name
-        return self._unit_names.get(int(unit), self.name)
+        return self._unit_names.get(self._active_unit if unit is None else unit, self.name)
 
-    def set_active_unit(self, unit: Optional[int]) -> None:
+    def set_active_unit(self, unit: int) -> None:
         """
         Set the unit that lines without their own unit are attributed to.
 
-        :param unit: the unit's chain index, or None
+        :param unit: the unit's chain index
         """
         with self._lock:
-            self._active_unit = None if unit is None else int(unit)
+            self._active_unit = unit
 
-    def dw_len(self, unit: Optional[int] = None) -> Tuple[Optional[float], int, int]:
+    def dw_len(self, unit: int) -> Tuple[Optional[float], int, int]:
         """
         The `dw_len` path length a unit last reported, with how often it reported one.
 
-        :param unit: the unit's chain index, or None for the unit that reported most
+        :param unit: the unit's chain index
         :return Tuple[Optional[float], int, int]: the length in mm or None, the report count and the
                                                  AMS bus address
         """
         with self._lock:
-            if unit is not None:
-                u = int(unit)
-                return (self._dw_by_unit.get(u), self._dw_n_by_unit.get(u, 0),
-                        self._dw_addr_by_unit.get(u, 0))
-            if not self._dw_by_unit:
-                return (None, 0, 0)
-            u = max(self._dw_n_by_unit, key=self._dw_n_by_unit.get)
-            return (self._dw_by_unit.get(u), self._dw_n_by_unit.get(u, 0),
-                    self._dw_addr_by_unit.get(u, 0))
+            return (self._dw_by_unit.get(unit), self._dw_n_by_unit.get(unit, 0),
+                    self._dw_addr_by_unit.get(unit, 0))
 
-    def tube_len(self, addr: Optional[int] = None, unit: Optional[int] = None) -> Optional[float]:
+    def tube_len(self, addr: int, unit: int) -> Optional[float]:
         """
-        The bay-to-hub path length an AMS reported. With neither argument, the only one known.
+        The bay-to-hub path length an AMS reported. The address alone only tells while no line was
+        tied to a unit.
 
         :param addr: the AMS bus address
-        :param unit: the unit's chain index, tried first
+        :param unit: the unit's chain index
         :return Optional[float]: the length in mm, or None when not known
         """
         with self._lock:
-            if unit is not None:
-                if int(unit) in self._tube_by_unit:
-                    return self._tube_by_unit[int(unit)]
-                if self._tube_by_unit:
-                    return None
-            if addr is not None:
-                v = self._tube_by_addr.get(int(addr))
-                if v:
-                    return v
-                return None
-            vals = list(self._tube_by_addr.values())
-            return vals[0] if len(vals) == 1 else None
+            if self._tube_by_unit:
+                return self._tube_by_unit.get(unit)
+            return self._tube_by_addr.get(addr)
 
-    def last_finish(self) -> Tuple[int, bool, str]:
+    @staticmethod
+    def _newest(lines: Dict[Optional[int], Tuple], unit: int) -> Optional[Tuple]:
+        """
+        The newest of the lines kept per unit that counts for one unit.
+
+        :param lines: each unit's last line, as a tuple that starts with its sequence number
+        :param unit: the unit's chain index. A line not tied to a unit counts for every unit.
+        :return Optional[Tuple]: that line, or None when none was heard
+        """
+        return max((lines[u] for u in (unit, None) if u in lines), default=None)
+
+    def last_finish(self, unit: int) -> Tuple[int, bool, str]:
         """
         The last feed or pull finish heard.
 
+        :param unit: the unit's chain index. A newer finish not tied to a unit counts too.
         :return Tuple[int, bool, str]: its sequence number, whether it succeeded and its text
         """
         with self._lock:
-            return (self._finish_seq, self._finish_ok, self._finish_text)
+            return self._newest(self._finish_by_unit, unit) or (0, False, "")
 
     def chip(self) -> Optional[str]:
         """
@@ -2027,19 +1929,19 @@ class BambuBridge:
         :return Optional[str]: the chip name, or None until known
         """
         with self._lock:
-            v = (self._info or {}).get("chip")
-        return str(v) if v else None
+            return (self._info or {}).get("chip")
 
-    def last_switch_finish(self) -> Tuple[int, str]:
+    def last_switch_finish(self, unit: int) -> Tuple[int, str]:
         """
         The last successful `state_switch finish` heard.
 
+        :param unit: the unit's chain index. A newer one not tied to a unit counts too.
         :return Tuple[int, str]: its sequence number and text
         """
         with self._lock:
-            return (self._switch_seq, self._switch_text)
+            return self._newest(self._switch_by_unit, unit) or (0, "")
 
-    def last_tray_release(self, unit: Optional[int] = None) -> Tuple[int, Optional[int]]:
+    def last_tray_release(self, unit: int) -> Tuple[int, Optional[int]]:
         """
         The last time a unit's selected tray went to none.
 
@@ -2047,24 +1949,19 @@ class BambuBridge:
         :return Tuple[int, Optional[int]]: the release's sequence number and the tray it left; 0
                                            and None when none was heard
         """
-        if unit is None:
-            return (0, None)
         with self._lock:
-            _u = int(unit)
-            return (self._tray_release_seq_by_unit.get(_u, 0),
-                    self._tray_release_from_by_unit.get(_u))
+            return (self._tray_release_seq_by_unit.get(unit, 0),
+                    self._tray_release_from_by_unit.get(unit))
 
-    def narrates_tray(self, unit: Optional[int]) -> bool:
+    def narrates_tray(self, unit: int) -> bool:
         """
         Whether a unit reports its selected tray in its own narration.
 
         :param unit: the unit's chain index
         :return bool: True once a `tray_now` report was heard from that unit
         """
-        if unit is None:
-            return False
         with self._lock:
-            return int(unit) in self._tray_now_by_unit
+            return unit in self._tray_now_by_unit
 
     def _keep_said(self, text: str, unit: Optional[int], now: float) -> None:
         """
@@ -2084,34 +1981,28 @@ class BambuBridge:
                 return
             self._said.append([now, unit, text, 1])
 
-    def said_since(self, since: float, unit: Optional[int] = None) -> List[Tuple[str, int]]:
+    def said_since(self, since: float, unit: int) -> List[Tuple[str, int]]:
         """
         The narration lines last heard at or after a time, oldest first.
 
         :param since: the reactor time to report from
-        :param unit: leave out the lines attributed to another unit
-        :return list: (line, times heard in a row) per entry
-        """
-        out: List[Tuple[str, int]] = []
-        with self._lock:
-            for when, who, text, count in self._said:
-                if when < since:
-                    continue
-                if (unit is not None
-                    and who is not None
-                    and who != int(unit)):
-                    continue
-                out.append((text, count))
-        return out
-
-    def last_assist_done(self) -> int:
-        """
-        How many `assist finish` lines have been heard.
-
-        :return int: the count
+        :param unit: the unit's chain index. Lines not tied to a unit are reported too.
+        :return List[Tuple[str, int]]: the line and how often it was heard in a row, per entry
         """
         with self._lock:
-            return self._assist_seq
+            return [(text, count) for when, who, text, count in self._said
+                    if (when >= since
+                        and who in (unit, None))]
+
+    def last_assist_done(self, unit: int) -> int:
+        """
+        A unit's last `assist finish` line. One that is not tied to a unit counts for every unit.
+
+        :param unit: the unit's chain index
+        :return int: its number among all those lines, 0 before the first
+        """
+        with self._lock:
+            return max(self._assist_by_unit.get(unit, 0), self._assist_by_unit.get(None, 0))
 
     def latest_status(self) -> Optional[dict]:
         """
@@ -2124,48 +2015,30 @@ class BambuBridge:
 
     def write_raw(self, data: bytes) -> bool:
         """
-        Write raw bytes such as a firmware image straight to the port once queued writes drain. The
-        write timeout is `BB_RAW_WRITE_TIMEOUT` meanwhile.
+        Write a piece of a firmware image straight to the port once queued writes drain. It may
+        take up to `BB_RAW_WRITE_TIMEOUT`.
 
         :param data: the bytes
         :return bool: True when all of it was written
         """
-        s = self._serial
-        if s is None:
+        port = self._serial
+        if port is None:
             return False
         if not self._drain_writes():
             self.logger.warning("BridgeBox: queued writes did not drain; not starting the image")
             return False
-        _tmo_attr = ("_write_timeout" if hasattr(s, "_write_timeout")
-                     else ("write_timeout" if hasattr(s, "write_timeout")
-                           else None))
-        _tmo_prev = getattr(s, _tmo_attr) if _tmo_attr else None
-        if _tmo_attr:
-            try:
-                setattr(s, _tmo_attr, BB_RAW_WRITE_TIMEOUT)
-            except Exception:
-                _tmo_attr = None
+        timeout, port._write_timeout = port._write_timeout, BB_RAW_WRITE_TIMEOUT
         try:
-            view = memoryview(data)
-            step = 4096
-            while view:
-                n = min(step, len(view))
-                s.write(view[:n])
-                view = view[n:]
+            port.write(data)
             return True
         except _SerialTimeout as e:
-            self.logger.warning(f"BridgeBox: bridge busy mid-transfer: {e}")
+            self.logger.warning(f"BridgeBox: busy mid-transfer: {e}")
             return False
         except Exception as e:
-            self.logger.warning(f"BridgeBox: bridge raw write failed: {e}; reconnecting")
-            self._drop_port()
+            self._port_failed(port, "firmware write", e)
             return False
         finally:
-            if _tmo_attr:
-                try:
-                    setattr(s, _tmo_attr, _tmo_prev)
-                except Exception:
-                    pass
+            port._write_timeout = timeout
 
     def send(self, obj: dict) -> None:
         """
@@ -2174,181 +2047,58 @@ class BambuBridge:
 
         :param obj: the command
         """
-        s = self._serial
-        if s is None:
-            if self.held():
-                return
-            if self._drop_logged_epoch != self._down_epoch:
+        cmd = obj["cmd"]
+        if self._serial is None:
+            if (not self.held()
+                and self._drop_logged_epoch != self._down_epoch):
                 self._drop_logged_epoch = self._down_epoch
-                log = self.logger.info if self._down_epoch == 0 \
-                    else self.logger.warning
-                log(f"BridgeBox: link is down -- dropped "
-                    f"{obj.get('cmd', '?')}, and anything else sent until it is back")
+                log = self.logger.info if self._down_epoch == 0 else self.logger.warning
+                log(f"BridgeBox: the link is down -- dropped {cmd}, and anything else sent until "
+                    f"it is back")
             return
         if (self._fw_raw
-            and not str(obj.get("cmd", "")).startswith("fw")):
-            self.logger.debug(f"BridgeBox: dropped {obj.get('cmd')} during a firmware transfer")
+            and not cmd.startswith("fw")):
+            self.logger.debug(f"BridgeBox: dropped {cmd} during a firmware transfer")
             return
-        if obj.get("cmd") in ("reset", "bootsel"):
+        if cmd == "reset":
             self._expect_reset = True
         try:
             self._wq.put_nowait((json.dumps(obj) + "\n").encode())
-            if obj.get("cmd") in _SCAN_CMDS:
-                self.logger.debug(f"BridgeBox: sent {json.dumps(obj, sort_keys=True)}",
-                                  only_debug=True)
-            if obj.get("cmd") == "raw":
-                # The bridge's echo never sees a raw frame, so the capture gets it here.
-                self._narrate_to_file(f'{{"evt":"tx","dir":"raw","hex":"{obj.get("hex", "")}"}}',
-                                      None, always=True)
-            return
         except queue.Full:
-            self.logger.warning(f"BridgeBox: write queue full, dropped {obj.get('cmd')}")
+            self.logger.warning(f"BridgeBox: write queue full, dropped {cmd}")
+            return
+        if cmd in _SCAN_CMDS:
+            self.logger.debug(f"BridgeBox: sent {json.dumps(obj, sort_keys=True)}",
+                              only_debug=True)
+        elif cmd == "raw":
+            # The bridge's echo never sees a raw frame, so the capture gets it here.
+            self._narrate_to_file(f'{{"evt":"tx","dir":"raw","hex":"{obj["hex"]}"}}', None,
+                                  always=True)
 
-    def _narrate_human(self, text: str, now: float, addr: Optional[int] = None,
-                       unit: Optional[int] = None) -> None:
-        """
-        Turn an AMS debug line into plain messages, and keep the path lengths and chamber readings
-        it reports.
-
-        :param text: the AMS line
-        :param now: the time it arrived
-        :param addr: the AMS bus address
-        :param unit: the unit's chain index
-        """
-        for entry in _AMS_HUMAN:
-            pattern, render = entry[0], entry[1]
-            log_only = len(entry) > 2 and entry[2] is True
-            if (len(entry) > 2
-                and entry[2] == "routine"
-                and not self._verbose()):
-                log_only = True
-            m = pattern.search(text)
-            if not m:
-                continue
-            if render is None:
-                return
-            msg = f"{self._speaker(unit)}: {render(m)}"
-            if log_only:
-                if self._verbose():
-                    self.logger.debug(msg, only_debug=True)
-                continue
-            if msg == getattr(self, "_last_human", None):
-                continue
-            if now - getattr(self, "_last_human_t", 0.0) < 1.0:
-                continue
-            self._last_human = msg
-            self._last_human_t = now
-            self.logger.info(msg)
-        mm = None
-        tl = _TUBE_LEN_MM_RE.search(text)
-        if tl:
-            mm = float(tl.group(1))
-        else:
-            tl = _TUBE_LEN_M_RE.search(text)
-            if tl:
-                mm = float(tl.group(1)) * 1000.0
-        if (mm
-            and mm > 0.0
-            and addr):
-            with self._lock:
-                prev = self._tube_by_addr.get(int(addr))
-                self._tube_by_addr[int(addr)] = mm
-                if self._active_unit is not None:
-                    self._tube_by_unit[int(self._active_unit)] = mm
-            if prev is None:
-                self.logger.debug(f"{self.name}: AMS 0x{int(addr):04X} reports its "
-                                  f"measured filament path as {mm:.0f}mm -- using it to size "
-                                  f"move timeouts instead of the configured estimate")
-
-        dw = _DW_LEN_M_RE.search(text)
-        if dw:
-            dw_mm = float(dw.group(1)) * 1000.0
-            if (dw_mm > 0.0
-                and self._active_unit is not None):
-                with self._lock:
-                    u = int(self._active_unit)
-                    self._dw_by_unit[u] = dw_mm
-                    self._dw_n_by_unit[u] = self._dw_n_by_unit.get(u, 0) + 1
-                    self._dw_addr_by_unit[u] = int(addr or 0)
-
-        if ("[AMS_CHMB]" in text
-            and ("res:" in text or "i_avr:" in text or " i:" in text)):
-            self.logger.debug(f"{self.name}: selfcheck | "
-                             + text.split("[AMS_CHMB]", 1)[-1].strip()[:150])
-        m = _CHMB_STATE_RE.search(text)
-        if m:
-            try:
-                rec = {"temp": float(m.group(3)), "seen": now, "state": int(m.group(1)),
-                       "target": float(m.group(2))}
-                if m.group(4) is not None:
-                    rec["humidity"] = int(m.group(4))
-            except (TypeError, ValueError):
-                rec = None
-            if (rec is not None
-                and unit is not None):
-                ma = _CHMB_AD_RE.search(text)
-                if ma:
-                    rec["ad_n"] = int(ma.group(1))
-                    if ma.group(2) is not None:
-                        try:
-                            rec["ad_v"] = float(ma.group(2))
-                        except ValueError:
-                            pass
-                self._chmb_by_unit[int(unit)] = rec
-        if (m
-            and now - getattr(self, "_last_chmb_t", 0.0) >= 60.0):
-            self._last_chmb_t = now
-            hum = f", humidity {int(m.group(4))}%" if m.group(4) else ""
-            ma = _CHMB_AD_RE.search(text)
-            ad = ""
-            if ma:
-                ad = (f", ad {ma.group(1)}"
-                      + (f"/{ma.group(2)}" if ma.group(2) else ""))
-            self.logger.debug(f"{self.name}: drying -- chamber {m.group(3)}C{ad}"
-                              f"{hum}, target {m.group(2)}C")
-
-    def _rfid_stamp(self, wide: Optional[float], by_addr: Dict[int, float],
-                    addr: Optional[int]) -> Optional[float]:
-        """
-        Pick an event's time for an address. Once any address has its own time, an address without
-        one gets None rather than the bridge-wide time.
-
-        :param wide: the bridge-wide time
-        :param by_addr: times by AMS bus address
-        :param addr: the AMS bus address, or None for the bridge-wide time
-        :return Optional[float]: the time, or None
-        """
-        if addr:
-            got = by_addr.get(int(addr))
-            if got is not None:
-                return got
-            if by_addr:
-                return None
-        return wide
-
-    def rfid_read_succeeded_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
-        """
-        Whether a tag read succeeded at or after a time.
-
-        :param since: the time, or None
-        :param addr: the AMS bus address, or None for any
-        :return bool: True when one did
-        """
-        ok = self._rfid_stamp(self._rfid_ok_t, self._rfid_ok_by_addr, addr)
-        return ok is not None and since is not None and ok >= since
-
-    def rfid_foreign_tag_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+    def rfid_foreign_tag_since(self, since: Optional[float], addr: int) -> bool:
         """
         Whether a tag failed authentication, as a third-party tag does, at or after a time.
 
         :param since: the time, or None
-        :param addr: the AMS bus address, or None for any
+        :param addr: the AMS bus address
         :return bool: True when one did
         """
-        t = self._rfid_stamp(self._rfid_foreign_t, self._rfid_foreign_by_addr, addr)
-        return t is not None and since is not None and t >= since
+        return self._heard_since(self._rfid_foreign_by_addr.get(addr), since)
 
-    def gave_up_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+    @staticmethod
+    def _heard_since(heard: Optional[float], since: Optional[float]) -> bool:
+        """
+        Whether something was last heard at or after a time.
+
+        :param heard: when it was last heard, or None for never
+        :param since: the time, or None
+        :return bool: True when it was
+        """
+        return (heard is not None
+                and since is not None
+                and heard >= since)
+
+    def gave_up_since(self, since: Optional[float], addr: int) -> bool:
         """
         Whether an AMS gave up on a state switch at or after a time.
 
@@ -2356,12 +2106,9 @@ class BambuBridge:
         :param addr: the AMS bus address
         :return bool: True when it did
         """
-        if since is None:
-            return False
-        t = self._rfid_stamp(None, self._gave_up_by_addr, addr)
-        return t is not None and t >= since
+        return self._heard_since(self._gave_up_by_addr.get(addr), since)
 
-    def no_tray_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
+    def no_tray_since(self, since: Optional[float], addr: int) -> bool:
         """
         Whether an AMS rejected a move for having no tray selected at or after a time.
 
@@ -2369,13 +2116,9 @@ class BambuBridge:
         :param addr: the AMS bus address
         :return bool: True when it did
         """
-        if since is None:
-            return False
-        t = self._rfid_stamp(None, self._no_tray_by_addr, addr)
-        return t is not None and t >= since
+        return self._heard_since(self._no_tray_by_addr.get(addr), since)
 
-    def tray_switches(self, addr: Optional[int], unit: Optional[int],
-                      slot: int) -> Optional[Tuple[int, float]]:
+    def tray_switches(self, addr: int, unit: int, slot: int) -> Optional[Tuple[int, float]]:
         """
         The last change of a slot's tray switch state.
 
@@ -2384,10 +2127,7 @@ class BambuBridge:
         :param slot: the slot index
         :return Optional[Tuple[int, float]]: the new state and its time, or None
         """
-        if (not addr
-            or unit is None):
-            return None
-        return self._tray_sw.get((int(addr), int(unit), int(slot)))
+        return self._tray_sw.get((addr, unit, slot))
 
     def writes_dropped_since(self, since: Optional[float]) -> bool:
         """
@@ -2396,42 +2136,27 @@ class BambuBridge:
         :param since: the time, or None
         :return bool: True when one did
         """
-        if since is None:
-            return False
-        t = self._write_drop_t
-        return t is not None and t >= since
-
-    def rfid_cycle_ended_since(self, since: Optional[float], addr: Optional[int] = None) -> bool:
-        """
-        Whether an RFID cycle ended at or after a time.
-
-        :param since: the time, or None
-        :param addr: the AMS bus address, or None for any
-        :return bool: True when one did
-        """
-        end = self._rfid_stamp(self._rfid_end_t, self._rfid_end_by_addr, addr)
-        return end is not None and since is not None and end >= since
+        return self._heard_since(self._write_drop_t, since)
 
     @staticmethod
-    def _motion_entry(unit: Any, obj: dict) -> Any:
+    def _motion_entry(unit: dict, obj: dict) -> dict:
         """
         A status frame's unit entry with a motion report folded in.
 
         :param unit: the entry as the status frame listed it
         :param obj: the motion report
-        :return Any: the entry, updated when the report is for that unit
+        :return dict: the entry, updated when the report is for that unit
         """
-        if (not isinstance(unit, dict)
-            or unit.get("n") != obj.get("u")):
+        if unit["n"] != obj["u"]:
             return unit
-        out = dict(unit)
+        entry = dict(unit)
         if "odom" in obj:
-            out["odom"] = obj["odom"]
+            entry["odom"] = obj["odom"]
         # The report carries the unit's own reading once it has one, which is when its entry does.
         if ("buff" in obj
             and "buff" in unit):
-            out["buff"] = obj["buff"]
-        return out
+            entry["buff"] = obj["buff"]
+        return entry
 
     def _merge_motion(self, obj: dict) -> None:
         """
@@ -2440,532 +2165,591 @@ class BambuBridge:
         :param obj: the motion report
         """
         with self._lock:
-            latest = self._latest
-            if not isinstance(latest, dict):
+            if self._latest is None:
                 return
-            merged = dict(latest)
+            merged = dict(self._latest)
             for key in ("buff", "buffn"):
                 if key in obj:
                     merged[key] = obj[key]
-            units = latest.get("units")
-            if isinstance(units, list):
-                merged["units"] = [self._motion_entry(u, obj) for u in units]
+            merged["units"] = [self._motion_entry(u, obj) for u in merged["units"]]
             self._latest = merged
-            self._mot_unit = obj.get("u")
+            self._mot_unit = obj["u"]
 
     def handle_line(self, line: str) -> None:
         """
-        Parse one line from the bridge and act on its event: pass status frames to listeners, fold
-        in motion reports, narrate AMS lines, and track the chain and link state.
+        Act on one line from the bridge.
 
         :param line: the line, without its newline
         """
         obj = parse_bridge_line(line)
         if obj is None:
             return
+        event = obj.get("evt")
         if (self.wifi is not None
-            and obj.get("evt") in ("info", "wifi", "linkkey")):
+            and event in ("info", "wifi", "linkkey")):
             self.wifi.on_frame(obj)
-        if obj.get("evt") == "status":
-            with self._lock:
-                self._latest = obj
-                self._mot_unit = None
-            if (not self._info_asked
-                or (self._info_due is not None
-                    and time.monotonic() >= self._info_due)):
-                self._info_asked = True
-                self._info_due = None
-                self.request_info()
-            self._trace_fstate(obj)
-            for cb in self._listeners:
-                self.reactor.register_async_callback(lambda et, o=obj, c=cb: c(o))
-        elif obj.get("evt") == "mot":
-            self._merge_motion(obj)
-        elif obj.get("evt") in ("reply", "raw"):
-            with self._lock:
-                self._last_raw_reply = str(obj.get("hex") or obj.get("rx") or "")
-            if obj.get("evt") == "raw":
-                # What the bus carried in the raw frame's window: its own echo, then any reply.
-                self._narrate_to_file(f'{{"evt":"tx","dir":"rawrx","hex":"{obj.get("rx", "")}"}}',
-                                      None, always=True)
-        elif obj.get("evt") == "error":
-            since = (time.monotonic() - self._connected_t
-                     if self._connected_t is not None else None)
-            if (obj.get("msg") == "unknown command"
-                and since is not None
-                and since < self.STALE_ERROR_S):
-                self.logger.debug(f"BridgeBox: bridge error {since:.2f}s after connect, "
-                                  f"from a line sent before it (ignored): {obj.get('msg')}",
-                                  only_debug=True)
-            elif obj.get("msg") == "unknown command":
-                self._note_unknown_command()
-            else:
-                self.logger.warning(f"BridgeBox: bridge error: {obj.get('msg')}")
-        elif obj.get("evt") == "uartdiag":
-            self._note_uartdiag(obj)
-        elif obj.get("evt") == "fw":
-            state = str(obj.get("state") or "")
-            detail = obj.get("detail")
-            if (detail is None
-                and "want" in obj):
-                detail = (f"{obj.get('got')}/{obj.get('len')} bytes, "
-                          f"computed 0x{int(obj.get('crc', 0)):08X}, "
-                          f"expected 0x{int(obj.get('want', 0)):08X}, head {obj.get('head', '?')}"
-                          f", tail {obj.get('tail', '?')}")
-            elif (detail is None
-                  and "got" in obj):
-                detail = f"{obj.get('got')}/{obj.get('len')} bytes"
-            with self._lock:
-                self._last_fw = (state, str(detail or ""))
-            if state in ("crc_bad", "stalled", "refused", "busy"):
-                self.logger.warning(f"BridgeBox: firmware transfer {state}: {detail}")
-            elif state == "applying":
-                self._expect_reset = True
-                # An S3 on USB restarts without its port closing, so no reconnect asks.
-                self._info_due = time.monotonic() + self.INFO_AFTER_APPLY_S
-                self.logger.info("BridgeBox: bridge is writing its own flash and will "
-                                 "reboot; the link drops for a few seconds")
-            else:
-                self.logger.debug(f"BridgeBox: firmware transfer {state}: {detail}")
-        elif obj.get("evt") == "idsave":
-            state = obj.get("state")
-            n = obj.get("n")
-            with self._lock:
-                self._last_idsave = (str(state or ""), n)
-            if state == "wiped":
-                self.logger.info("BridgeBox: bridge ERASED its stored unit identities; the "
-                                 "next power-up will enroll from announce order until prep "
-                                 "writes a fresh record")
-            elif state == "written":
-                routine_info(self.logger, f"BridgeBox: bridge stored {n} unit identities -- the "
-                                          f"next restart will enroll from them")
-            elif state == "failed":
-                self.logger.warning("BridgeBox: bridge could NOT store the unit identities; "
-                                    "the chain will keep enrolling from announce order")
-            else:
-                self.logger.debug(f"BridgeBox: bridge identities already stored ({n} units)")
-        elif obj.get("evt") == "ack":
-            _ack_cmd = str(obj.get("cmd") or "")
-            if _ack_cmd in _SCAN_CMDS:
-                self.logger.debug(f"BridgeBox: bridge ack {json.dumps(obj, sort_keys=True)}",
-                                  only_debug=True)
-            elif (_ack_cmd not in _ACK_ROUTINE
-                or self._verbose()):
-                self.logger.debug(f"BridgeBox: bridge ack {_ack_cmd} (slot {obj.get('slot')})",
-                                  only_debug=_ack_cmd in _ACK_ROUTINE)
-        elif obj.get("evt") == "amsdbg":
-            text = obj.get("text")
-            mono = getattr(self.reactor, "monotonic", None)
-            now = mono() if callable(mono) else 0.0
-            _dbg_unit = obj.get("unit")
-            _dbg_unit = (int(_dbg_unit)
-                         if isinstance(_dbg_unit, int) and _dbg_unit >= 0
-                         else None)
-            self._narrate_to_file(text, obj.get("addr"), _dbg_unit)
-            if (isinstance(text, str)
-                and _FW_DIAG_RE.match(text)):
-                if self._verbose():
-                    self.logger.debug(f"BridgeBox: bridge diag {text}", only_debug=True)
-                return
-            self._note_dry_refusal(text, obj.get("addr"), _dbg_unit)
-            self._note_dry_cfg(text, obj.get("addr"), _dbg_unit)
-            self._note_cap_measure(text, obj.get("addr"), now, _dbg_unit)
-            _addr = obj.get("addr")
-            _addr = int(_addr) if isinstance(_addr, int) and _addr else None
-            _read_re = (_RFID_READ_OK_HT_RE if _addr == 0x1800
-                        else _RFID_READ_OK_RE)
-            if (text
-                and _read_re.search(text)):
-                self._rfid_ok_t = now
-                if _addr:
-                    self._rfid_ok_by_addr[_addr] = now
-            if (text
-                and _addr
-                and "first detected" in text):
-                self._meas_live[_addr] = True
-                self._meas_live_t[_addr] = now
-            if (text
-                and _RFID_CYCLE_END_RE.search(text)):
-                self._rfid_end_t = now
-                if _addr:
-                    self._rfid_end_by_addr[_addr] = now
-                    self._meas_live[_addr] = False
-            if (text
-                and _addr
-                and _MEAS_END_RE.search(text)):
-                self._meas_live[_addr] = False
-            if (text
-                and _addr
-                and _RFID_TERMINAL_RE.search(text)):
-                self._rfid_term_by_addr[_addr] = now
-            if (text
-                and _addr
-                and _AMS_GAVE_UP_RE.search(text)):
-                self._gave_up_by_addr[_addr] = now
-                routine_info(self.logger, f"BridgeBox: the AMS reported it has STOPPED "
-                                          f"retrying ({text.strip()[:90]})")
-            if (text
-                and _addr
-                and _AMS_NO_TRAY_RE.search(text)):
-                self._no_tray_by_addr[_addr] = now
-            if (text
-                and _addr
-                and _dbg_unit is not None):
-                for m in _AMS_TRAY_SW_RE.finditer(text):
-                    self._tray_sw[(_addr, _dbg_unit, int(m.group(1)))] = (int(m.group(3)), now)
-            if (text
-                and _addr
-                and ("second detected" in text or "odom save" in text)):
-                self._meas_live[_addr] = False
-            if (text
-                and _RFID_FOREIGN_TAG_RE.search(text)):
-                self._rfid_foreign_t = now
-                if _addr:
-                    self._rfid_foreign_by_addr[_addr] = now
-            if (text
-                and "[DBG] ams time" in text):
-                stripped = _DBG_AMSTIME_RE.sub("", text).strip()
-                text = stripped if "[" in stripped else None
-            raw = text
-            if (text
-                and text == self._last_dbg):
-                self._last_dbg_n += 1
-                if now - self._last_dbg_t >= 60.0:
-                    self._last_dbg_t = now
-                    n = self._last_dbg_n
-                    self.logger.debug(f"AMS: (x{n} repeated) {text}", only_debug=True)
-                text = None
-            elif text:
-                self._last_dbg = text
-                self._last_dbg_n = 1
-                self._last_dbg_t = now
-            if raw:
-                self._keep_said(raw.strip(), _dbg_unit, now)
-                bp = _BUFF_POS_RE.search(raw)
-                if bp:
-                    with self._lock:
-                        self._buff_pos = float(bp.group(1))
-                rf = _BUFF_REFILL_RE.search(raw)
-                if rf:
-                    det = float(rf.group(3)) if rf.group(3) else None
-                    with self._lock:
-                        self._buff_pos = float(rf.group(2))
-                        self._buff_refill = (float(rf.group(1)), float(rf.group(2)), det)
-                        self._buff_refill_seq += 1
-                low = raw.lower()
-                if _ASSIST_DONE_RE.search(raw):
-                    with self._lock:
-                        self._assist_seq += 1
-                if _STATE_SWITCH_DONE_RE.search(raw):
-                    with self._lock:
-                        self._switch_seq += 1
-                        self._switch_text = raw
-                if _dbg_unit is not None:
-                    _tn = _TRAY_NOW_RE.findall(raw)
-                    if _tn:
-                        _u = int(_dbg_unit)
-                        with self._lock:
-                            _prev = self._tray_now_by_unit.get(_u)
-                            for _v in (int(x) for x in _tn):
-                                if (_prev is not None
-                                    and _prev != TRAY_NONE
-                                    and _v == TRAY_NONE):
-                                    self._tray_release_seq_by_unit[_u] = (
-                                        self._tray_release_seq_by_unit
-                                        .get(_u, 0) + 1)
-                                    self._tray_release_from_by_unit[_u] = _prev
-                                _prev = _v
-                            self._tray_now_by_unit[_u] = _prev
-                if _MOTION_FINISH_RE.search(raw):
-                    ok = self._finish_succeeded(raw, low, obj.get("addr"))
-                    with self._lock:
-                        self._finish_seq += 1
-                        self._finish_ok = ok
-                        self._finish_text = raw
-                    self._tray_gone = False
-                elif _ODOM_RESET_RE.search(raw):
-                    with self._lock:
-                        self._finish_seq += 1
-                        self._finish_ok = True
-                        self._finish_text = raw
-                    self._tray_gone = False
-                elif (_ODOM_NO_TRAY_RE.search(raw)
-                      and not self._tray_gone):
-                    self._tray_gone = True
-                    with self._lock:
-                        self._finish_seq += 1
-                        self._finish_ok = True
-                        self._finish_text = raw
-                try:
-                    self._narrate_human(raw, now, obj.get("addr"), _dbg_unit)
-                except Exception:
-                    pass
-                mi = _BLDC_I_RE.search(raw)
-                if mi:
-                    try:
-                        with self._lock:
-                            self._bldc_i = float(mi.group(1))
-                    except ValueError:
-                        pass
-                if ("rocker stall" in low
-                    and "tray_cnt" in low):
-                    pass
-                elif ("stall" in low
-                      or "finish -1" in low
-                      or "timeout error" in low
-                      or "state:6" in low
-                      or "en:0,mode:7" in low):
-                    with self._lock:
-                        self._fault_seq += 1
-                        self._fault_text = raw.strip()
-                        if _dbg_unit is not None:
-                            _u = int(_dbg_unit)
-                            self._fault_seq_by_unit[_u] = self._fault_seq
-                            self._fault_text_by_unit[_u] = raw.strip()
-                        else:
-                            self._fault_seq_unattr = self._fault_seq
-                            self._fault_text_unattr = raw.strip()
-                me = _ERR_CODE_RE.search(raw)
-                if me:
-                    try:
-                        raw = me.group(2)
-                        val = int(raw, 16) if raw.lower().startswith("0x") \
-                            else int(raw, 10)
-                        with self._lock:
-                            self._err_code = val
-                            self._err_code_t = now
-                            if _dbg_unit is not None:
-                                self._err_code_by_unit[int(_dbg_unit)] = (val, now)
-                    except ValueError:
-                        pass
-                if text:
-                    _quiet = (not self.RAW_NARRATION_CONSOLE
-                              or _ams_is_noise(
-                                  _DBG_AMSTIME_RE.sub("", text).strip()))
-                    if not _quiet:
-                        _now = time.monotonic()
-                        _win = getattr(self, "_narr_win", 0.0)
-                        if _now - _win >= 1.0:
-                            self._narr_win = _now
-                            self._narr_n = 0
-                            self._narr_said = False
-                        self._narr_n = getattr(self, "_narr_n", 0) + 1
-                        if self._narr_n > self.NARRATION_CONSOLE_MAX_PER_S:
-                            _quiet = True
-                            if not getattr(self, "_narr_said", False):
-                                self._narr_said = True
-                                self.logger.debug("BridgeBox: the AMS is narrating faster "
-                                                  "than the console can take "
-                                                  f"(>{self.NARRATION_CONSOLE_MAX_PER_S}/s); "
-                                                  "the rest of this burst is in AFC.log")
-                    if self._verbose():
-                        self.logger.debug(f"AMS: {text}", only_debug=_quiet)
-        elif obj.get("evt") == "linkkey":
-            saved = obj.get("saved")
-            if saved == 1:
-                self.logger.debug("BridgeBox: link key stored on the bridge; it is asked "
-                                  "for from the next connection")
-            elif saved == 0:
-                self.logger.debug("BridgeBox: link key already stored on the bridge",
-                                  only_debug=True)
-            else:
-                self.logger.warning(f"BridgeBox: the bridge did not store the link key {obj}")
-        elif obj.get("evt") == "mcaddr":
-            try:
-                with self._lock:
-                    self._mcaddr_ack[int(obj.get("unit", 0))] = \
-                        int(obj.get("addr", 0))
-            except Exception:
-                pass
-        elif obj.get("evt") not in _BRIDGE_EVENTS_KNOWN:
+        act = self._events.get(event)
+        if act is not None:
+            act(obj)
+        elif event not in _ECHOES:
             self.logger.debug(f"BridgeBox: unhandled bridge event {obj}", only_debug=True)
-        elif obj.get("evt") == "txecho":
-            try:
-                self._txecho_drops = int(obj.get("drops", 0) or 0)
-            except Exception:
-                self._txecho_drops = 0
-            if self._txecho_drops:
-                self.logger.info(f"BridgeBox: TX echo dropped "
-                                 f"{self._txecho_drops} frame(s) -- the USB link fell "
-                                 f"behind the bus. Frames MISSING from this capture were "
-                                 f"still transmitted; do not read a gap as a frame we never sent.")
-        elif obj.get("evt") == "loops":
-            try:
-                self._narrate_to_file(f'{{"evt":"loops","n":{int(obj.get("n", 0))},'
-                                      f'"us":{int(obj.get("us", 0))}}}', None)
-            except Exception:
-                pass
-        elif obj.get("evt") == "slow":
-            if not self._verbose():
+
+    def _on_status(self, obj: dict) -> None:
+        """
+        Keep a status frame and hand it to the listeners.
+
+        :param obj: the `status` frame
+        """
+        if self._insert_skips:
+            # In the frame, so that a unit hears of them with the spool itself.
+            obj["insskip"], self._insert_skips = self._insert_skips, []
+        with self._lock:
+            self._latest = obj
+            self._mot_unit = None
+        self._note_scan_state(obj)
+        if (not self._info_asked
+            or (self._info_due is not None
+                and time.monotonic() >= self._info_due)):
+            self._info_asked = True
+            self._info_due = None
+            self.request_info()
+        self._trace_fstate(obj)
+        for cb in list(self._listeners):
+            self.reactor.register_async_callback(lambda et, c=cb: c(obj))
+
+    def _on_insert_skip(self, obj: dict) -> None:
+        """
+        Remember a new spool that the bridge did not scan until the next status frame.
+
+        :param obj: the `insskip` frame
+        """
+        self.logger.debug(f"BridgeBox: a new spool was not scanned: {obj}", only_debug=True)
+        self._insert_skips.append((obj["unit"], obj["slot"]))
+
+    def _on_reply(self, obj: dict) -> None:
+        """
+        Keep the last motion reply of an AMS.
+
+        :param obj: the `reply` frame
+        """
+        with self._lock:
+            self._last_raw_reply = obj["hex"]
+
+    def _on_raw_reply(self, obj: dict) -> None:
+        """
+        Keep what the bus carried in the window of a raw frame: its own echo, then any answer.
+
+        :param obj: the `raw` frame
+        """
+        with self._lock:
+            self._last_raw_reply = obj["rx"]
+        self._narrate_to_file(f'{{"evt":"tx","dir":"rawrx","hex":"{obj["rx"]}"}}', None,
+                              always=True)
+
+    def _on_error(self, obj: dict) -> None:
+        """
+        Say that the bridge refused a command.
+
+        :param obj: the `error` frame
+        """
+        msg = obj.get("msg")
+        if msg != "unknown command":
+            self.logger.warning(f"BridgeBox: error: {msg}")
+            return
+        since = (time.monotonic() - self._connected_t if self._connected_t is not None
+                 else None)
+        if (since is not None
+            and since < self.STALE_ERROR_S):
+            self.logger.debug(f"BridgeBox: bridge error {since:.2f}s after connect, "
+                              f"from a line sent before it (ignored): {msg}", only_debug=True)
+            return
+        self._note_unknown_command()
+
+    def _on_transfer(self, obj: dict) -> None:
+        """
+        Keep and log the state of a firmware transfer to the bridge.
+
+        :param obj: the `fw` frame
+        """
+        state = obj["state"]
+        detail = obj.get("detail", "")
+        if "got" in obj:
+            detail = f"{obj['got']}/{obj['len']} bytes"
+        if "want" in obj:
+            detail += (f", computed 0x{obj['crc']:08X}, expected 0x{obj['want']:08X}, "
+                       f"head {obj['head']}, tail {obj['tail']}")
+        with self._lock:
+            self._last_fw = (state, detail)
+        if state in ("crc_bad", "stalled", "refused", "busy"):
+            self.logger.warning(f"BridgeBox: firmware transfer {state}: {detail}")
+        elif state == "applying":
+            self._expect_reset = True
+            # An S3 on USB restarts without its port closing, so no reconnect asks.
+            self._info_due = time.monotonic() + self.INFO_AFTER_APPLY_S
+            self.logger.info("BridgeBox: it writes its new firmware now and restarts; the link "
+                             "drops for a few seconds")
+        else:
+            self.logger.debug(f"BridgeBox: firmware transfer {state}"
+                              f"{f': {detail}' if detail else ''}")
+
+    def _on_idsave(self, obj: dict) -> None:
+        """
+        Keep and log what became of the unit identities the bridge stores.
+
+        :param obj: the `idsave` frame
+        """
+        state, n = obj["state"], obj["n"]
+        with self._lock:
+            self._last_idsave = (state, n)
+        if state == "wiped":
+            self.logger.info("BridgeBox: its stored unit identities are erased; its next "
+                             "power-up takes the units in the order they answer, until PREP "
+                             "stores them again")
+        elif state == "written":
+            routine_info(self.logger, f"BridgeBox: it stored {n} unit identities for its next "
+                                      f"restart")
+        elif state == "failed":
+            self.logger.warning("BridgeBox: it could NOT store the unit identities; the units "
+                                "keep their order of answering at a restart")
+        else:
+            self.logger.debug(f"BridgeBox: bridge identities already stored ({n} units)")
+
+    def _on_ack(self, obj: dict) -> None:
+        """
+        Log that the bridge took a command, the routine ones only when verbose.
+
+        :param obj: the `ack` frame
+        """
+        routine = obj["cmd"] in _ACK_ROUTINE
+        if (not routine
+            or self._verbose()):
+            self.logger.debug(f"BridgeBox: bridge ack {obj['cmd']} (slot {obj['slot']})",
+                              only_debug=routine)
+
+    def _on_narration(self, obj: dict) -> None:
+        """
+        Read a line an AMS narrated: keep what it says about a move, a scan, a dry or a fault, put
+        it into words and log it.
+
+        :param obj: the `amsdbg` frame
+        """
+        text, addr = obj["text"], obj["addr"]
+        unit = obj["unit"] if obj["unit"] >= 0 else None
+        now = self.reactor.monotonic()
+        self._narrate_to_file(text, addr, unit)
+        if _FW_DIAG_RE.match(text):
+            if "[HT-MEAS]" in text:
+                self._window_t = now
+            if self._verbose():
+                self.logger.debug(f"BridgeBox: bridge diag {text}", only_debug=True)
+            return
+        if unit is not None:
+            self._note_dry(text, unit)
+            for m in _AMS_TRAY_SW_RE.finditer(text):
+                self._tray_sw[(addr, unit, int(m.group(1)))] = (int(m.group(3)), now)
+        self._note_cap_measure(text, addr, now)
+        self._note_scan_end(text, addr, now)
+        self._note_refused_move(text, addr, now)
+        if _RFID_FOREIGN_TAG_RE.search(text):
+            self._rfid_foreign_by_addr[addr] = now
+        if "[DBG] ams time" in text:
+            text = _DBG_AMSTIME_RE.sub("", text).strip()
+            if "[" not in text:
                 return
-            try:
-                self.logger.debug(f"BridgeBox: bridge loop held {int(obj.get('ms', 0))} ms "
-                                  f"(bus reads {int(obj.get('rr_ms', 0))} ms over "
-                                  f"{int(obj.get('rr_n', 0))}, longest "
-                                  f"{int(obj.get('rr_max_us', 0))} us, capped "
-                                  f"{int(obj.get('capped', 0))}, capscans "
-                                  f"{int(obj.get('capscan', 0))})", only_debug=True)
-            except Exception:
-                pass
-        elif obj.get("evt") == "tx":
-            try:
-                _dir = str(obj.get("dir", "tx"))
-                self._narrate_to_file(
-                    f'{{"evt":"tx","dir":"{_dir}",'
-                    f'"us":{int(obj.get("us", 0))},'
-                    f'"n":{int(obj.get("n", 0))},'
-                    + (f'"s":"{obj.get("s")}",' if obj.get("s") else "")
-                    + f'"hex":"{obj.get("hex", "")}"}}', None, always=True)
-            except Exception:
-                pass
-        elif obj.get("evt") == "sniff":
-            _sq, _ov, _rf = obj.get("sq"), obj.get("ov"), obj.get("rf")
-            _us = obj.get("us")
-            self.logger.debug(
-                f"SNIFF {obj.get('hex')}"
-                + (f" sq={_sq} ov={_ov} rf={_rf} us={_us}" if _sq is not None
-                   else ""),
-                only_debug=True)
-            if _sq is not None:
-                prev = self._sniff_sq
-                self._sniff_sq = int(_sq)
-                if (prev is not None
-                    and int(_sq) != prev + 1):
-                    self._sniff_lost += max(0, int(_sq) - prev - 1)
-            if _ov is not None:
-                if self._sniff_ovr0 is None:
-                    self._sniff_ovr0 = int(_ov)
-                self._sniff_ovr = int(_ov) - self._sniff_ovr0
-            if _rf is not None:
-                if self._sniff_rf0 is None:
-                    self._sniff_rf0 = int(_rf)
-                self._sniff_rf = int(_rf) - self._sniff_rf0
-        elif obj.get("evt") == "sniff_mode":
-            on = bool(obj.get("on"))
-            with self._lock:
-                if on:
-                    self._sniff_sq = None
-                    self._sniff_lost = 0
-                    self._sniff_ovr = 0
-                    self._sniff_ovr0 = None
-                    self._sniff_rf = 0
-                    self._sniff_rf0 = None
-                    verdict = ""
-                else:
-                    verdict = (
-                        " -- capture LOSSLESS"
-                        if (not self._sniff_lost
-                            and not self._sniff_ovr
-                            and not self._sniff_rf) else
-                        f" -- capture INCOMPLETE: {self._sniff_lost} blob(s) "
-                        f"lost, {self._sniff_ovr} UART overrun(s), "
-                        f"{self._sniff_rf} ring lap(s). Usable for "
-                        f"protocol work, NOT for reconstructing a firmware "
-                        f"image")
-            mode_str = ("ON -- listen-only, this bridge is NOT driving the bus"
-                        if on else "OFF -- bus master again")
-            self.logger.info(f"{self.name}: bridge sniff mode {mode_str}{verdict}")
-        elif obj.get("evt") == "info":
-            with self._lock:
-                self._info = dict(obj)
-            self.logger.debug(f"BridgeBox: info REPLY chip={obj.get('chip')} "
-                              f"fw={obj.get('fw')} up={obj.get('up')}")
-            if self.led is not None:
-                self.led.on_info(self, obj)
-            try:
-                up = obj.get("up")
-                up = None if up is None else int(up)
-            except Exception:
-                up = None
-            if up is not None:
-                prev = self._fw_up_ms
-                if (prev is not None
-                    and up < prev
-                    and self._expect_reset):
-                    # Restarted in place: the port stayed open, so no reconnect follows.
-                    self._expect_reset = False
-                    self.logger.info(f"BridgeBox: the BridgeBox restarted on {obj.get('fw')}")
-                elif (prev is not None
-                      and up < prev):
-                    self._fw_rebooted = True
-                    self.logger.debug(f"BridgeBox: bridge REBOOTED (uptime {prev} -> {up} "
-                                      f"ms); units on the wire lost their master")
-                    self.logger.info("BridgeBox: the BridgeBox restarted; "
-                                     "reconnecting its AMS units")
-                self._fw_up_ms = up
-        elif obj.get("evt") == "wifi":
-            try:
-                if "cleared" in obj:
-                    msg = (f"{self.name}: bridge WiFi wiped, "
-                           f"cleared={obj.get('cleared')} by={obj.get('by', 'command')}")
-                else:
-                    msg = (f"{self.name}: pico wifi "
-                           f"link={obj.get('link')} ip={obj.get('ip')} "
-                           f"assoc={obj.get('assoc')} tries={obj.get('tries')}")
-                self.logger.debug(msg)
-            except Exception:
-                pass
-        elif obj.get("evt") == "capscan":
-            self.logger.debug(f"BridgeBox: bridge answered {json.dumps(obj, sort_keys=True)}",
+        self._keep_said(text.strip(), unit, now)
+        self._note_buffer(text)
+        self._note_moves(text, addr, unit)
+        self._note_fault(text, unit)
+        self._note_err_code(text, unit, now)
+        self._say_in_words(text, unit, now)
+        self._note_path_len(text, addr, unit)
+        self._note_chamber(text, unit, now)
+        self._log_narration(text, now)
+
+    def _note_scan_end(self, text: str, addr: int, now: float) -> None:
+        """
+        Keep when a unit said that its scan is over.
+
+        :param text: the AMS line
+        :param addr: the AMS bus address
+        :param now: the time the line arrived
+        """
+        m = _SCAN_END_RE.search(text)
+        if m:
+            self._scan_end_by_addr[addr] = {"t": now, "rst": int(m.group(1) or 0)}
+
+    def _note_refused_move(self, text: str, addr: int, now: float) -> None:
+        """
+        Keep when a unit gave up on a state switch, or refused a move for having no tray selected.
+
+        :param text: the AMS line
+        :param addr: the AMS bus address
+        :param now: the time the line arrived
+        """
+        if _AMS_GAVE_UP_RE.search(text):
+            self._gave_up_by_addr[addr] = now
+            routine_info(self.logger, f"BridgeBox: the AMS reported it has STOPPED "
+                                      f"retrying ({text.strip()[:90]})")
+        if _AMS_NO_TRAY_RE.search(text):
+            self._no_tray_by_addr[addr] = now
+
+    def _note_buffer(self, text: str) -> None:
+        """
+        Keep the buffer position and the last buffer refill an AMS reported.
+
+        :param text: the AMS line
+        """
+        pos = _BUFF_POS_RE.search(text)
+        refill = _BUFF_REFILL_RE.search(text)
+        with self._lock:
+            if pos:
+                self._buff_pos = float(pos.group(1))
+            if refill:
+                start, end, detected = refill.groups()
+                self._buff_pos = float(end)
+                self._buff_refill = (float(start), float(end),
+                                     float(detected) if detected else None)
+                self._buff_refill_seq += 1
+
+    def _note_path_len(self, text: str, addr: int, unit: Optional[int]) -> None:
+        """
+        Keep the path lengths an AMS reported: the whole path's and the one to its hub.
+
+        :param text: the AMS line
+        :param addr: the AMS bus address
+        :param unit: the unit's chain index, or None for the active unit
+        """
+        if unit is None:
+            unit = self._active_unit
+        tube_mm, tube_m = _TUBE_LEN_MM_RE.search(text), _TUBE_LEN_M_RE.search(text)
+        tube = (float(tube_mm.group(1)) if tube_mm
+                else float(tube_m.group(1)) * 1000.0 if tube_m
+                else 0.0)
+        dw_m = _DW_LEN_M_RE.search(text)
+        dw = float(dw_m.group(1)) * 1000.0 if dw_m else 0.0
+        with self._lock:
+            known = addr in self._tube_by_addr
+            if tube:
+                self._tube_by_addr[addr] = tube
+            if unit is not None:
+                if tube:
+                    self._tube_by_unit[unit] = tube
+                if dw:
+                    self._dw_by_unit[unit] = dw
+                    self._dw_n_by_unit[unit] = self._dw_n_by_unit.get(unit, 0) + 1
+                    self._dw_addr_by_unit[unit] = addr
+        if (tube
+            and not known):
+            self.logger.debug(f"{self.name}: AMS 0x{addr:04X} reports its measured filament path "
+                              f"as {tube:.0f}mm -- using it to size move timeouts instead of the "
+                              f"configured estimate")
+
+    def _note_moves(self, text: str, addr: int, unit: Optional[int]) -> None:
+        """
+        Keep the tray an AMS has selected and the ends of its feeds, pulls, assists and state
+        switches.
+
+        :param text: the AMS line
+        :param addr: the AMS bus address
+        :param unit: the unit's chain index, or None when the line is not tied to one
+        """
+        with self._lock:
+            if _ASSIST_DONE_RE.search(text):
+                self._assist_seq += 1
+                self._assist_by_unit[unit] = self._assist_seq
+            if _STATE_SWITCH_DONE_RE.search(text):
+                self._switch_seq += 1
+                self._switch_by_unit[unit] = (self._switch_seq, text)
+            if unit is not None:
+                self._note_tray_now(text, unit)
+        if _MOTION_FINISH_RE.search(text):
+            self._note_finish(unit, self._finish_succeeded(text, addr), text)
+            self._note_tray_engaged(unit)
+        elif _ODOM_RESET_RE.search(text):
+            self._note_finish(unit, True, text)
+            self._note_tray_engaged(unit)
+        elif (_ODOM_NO_TRAY_RE.search(text)
+              and self._note_tray_gone(unit)):
+            self._note_finish(unit, True, text)
+
+    def _note_tray_now(self, text: str, unit: int) -> None:
+        """
+        Follow the tray a unit has selected, and count each time it lets one go. The caller holds
+        the lock.
+
+        :param text: the AMS line
+        :param unit: the unit's chain index
+        """
+        for tray in map(int, _TRAY_NOW_RE.findall(text)):
+            before = self._tray_now_by_unit.get(unit, TRAY_NONE)
+            if (before != TRAY_NONE
+                and tray == TRAY_NONE):
+                self._tray_release_seq_by_unit[unit] = (
+                    self._tray_release_seq_by_unit.get(unit, 0) + 1)
+                self._tray_release_from_by_unit[unit] = before
+            self._tray_now_by_unit[unit] = tray
+
+    def _note_fault(self, text: str, unit: Optional[int]) -> None:
+        """
+        Keep the motor current an AMS reported, and a line that says a move of its went wrong.
+
+        :param text: the AMS line
+        :param unit: the unit's chain index, or None when the line is not tied to one
+        """
+        current = _BLDC_I_RE.search(text)
+        low = text.lower()
+        # A slipping rocker says "stall" too, and is no fault.
+        fault = (any(sign in low for sign in _FAULT_SIGNS)
+                 and not ("rocker stall" in low
+                          and "tray_cnt" in low))
+        with self._lock:
+            if current:
+                self._bldc_i = float(current.group(1))
+            if not fault:
+                return
+            self._fault_seq += 1
+            if unit is not None:
+                self._fault_seq_by_unit[unit] = self._fault_seq
+                self._fault_text_by_unit[unit] = text.strip()
+            else:
+                self._fault_seq_unattr = self._fault_seq
+                self._fault_text_unattr = text.strip()
+
+    def _note_err_code(self, text: str, unit: Optional[int], now: float) -> None:
+        """
+        Keep the error code a unit changed to.
+
+        :param text: the AMS line
+        :param unit: the unit's chain index, or None when the line is not tied to one
+        :param now: the time the line arrived
+        """
+        m = _ERR_CODE_RE.search(text)
+        if (m is None
+            or unit is None):
+            return
+        code = m.group(2)
+        with self._lock:
+            self._err_code_by_unit[unit] = (int(code, 16 if code.startswith("0x") else 10), now)
+
+    def _note_chamber(self, text: str, unit: Optional[int], now: float) -> None:
+        """
+        Keep what an AMS said about its chamber while it dries, and log it once a minute.
+
+        :param text: the AMS line
+        :param unit: the unit's chain index, or None when the line is not tied to one
+        :param now: the time the line arrived
+        """
+        if ("[AMS_CHMB]" in text
+            and ("res:" in text
+                 or "i_avr:" in text
+                 or " i:" in text)):
+            self.logger.debug(f"{self.name}: selfcheck | "
+                              + text.split("[AMS_CHMB]", 1)[-1].strip()[:150])
+        m = _CHMB_STATE_RE.search(text)
+        if m is None:
+            return
+        state, target, temp, humidity = m.groups()
+        heater = _CHMB_AD_RE.search(text)
+        ad_n, ad_v = heater.groups() if heater else (None, None)
+        if unit is not None:
+            rec = {"temp": float(temp), "seen": now, "state": int(state),
+                   "target": float(target)}
+            if humidity:
+                rec["humidity"] = int(humidity)
+            if ad_n:
+                rec["ad_n"] = int(ad_n)
+            if ad_v:
+                rec["ad_v"] = float(ad_v)
+            self._chmb_by_unit[unit] = rec
+        if now - self._last_chmb_t < 60.0:
+            return
+        self._last_chmb_t = now
+        self.logger.debug(f"{self.name}: drying -- chamber {temp}C"
+                          f"{f', ad {ad_n}' if ad_n else ''}{f'/{ad_v}' if ad_v else ''}"
+                          f"{f', humidity {int(humidity)}%' if humidity else ''}, "
+                          f"target {target}C")
+
+    def _say_in_words(self, text: str, unit: Optional[int], now: float) -> None:
+        """
+        Put an AMS line into words. What needs the user goes to the console; the steps of a load
+        or a scan are logged when verbose.
+
+        :param text: the AMS line
+        :param unit: the unit's chain index, or None for the active unit
+        :param now: the time the line arrived
+        """
+        for pattern, render, *kind in _AMS_HUMAN:
+            m = pattern.search(text)
+            if not m:
+                continue
+            if render is None:
+                return
+            if (kind
+                and not self._verbose()):
+                continue
+            msg = f"{self._speaker(unit)}: {render(m)}"
+            if kind == [True]:
+                self.logger.debug(msg, only_debug=True)
+            elif (msg != self._last_human
+                  and now - self._last_human_t >= 1.0):
+                self._last_human = msg
+                self._last_human_t = now
+                self.logger.info(msg)
+
+    def _log_narration(self, text: str, now: float) -> None:
+        """
+        Write an AMS line to AFC.log when verbose. One that repeats is written once a minute, with
+        how often it was heard.
+
+        :param text: the AMS line
+        :param now: the time the line arrived
+        """
+        if text == self._last_dbg:
+            self._last_dbg_n += 1
+            if now - self._last_dbg_t < 60.0:
+                return
+            text = f"(x{self._last_dbg_n} repeated) {text}"
+        else:
+            self._last_dbg = text
+            self._last_dbg_n = 1
+        self._last_dbg_t = now
+        if self._verbose():
+            self.logger.debug(f"AMS: {text}", only_debug=True)
+
+    def _on_linkkey(self, obj: dict) -> None:
+        """
+        Log whether the bridge stored the link key it was given.
+
+        :param obj: the `linkkey` frame
+        """
+        saved = obj["saved"]
+        if saved == 1:
+            self.logger.debug("BridgeBox: link key stored on the bridge; it is asked "
+                              "for from the next connection")
+        elif saved == 0:
+            self.logger.debug("BridgeBox: link key already stored on the bridge",
                               only_debug=True)
-        elif obj.get("evt") == "cali":
-            try:
-                _extra = " ".join(f"{k}={v}" for k, v in obj.items()
-                                  if k not in ("evt", "unit", "slot"))
-                self.logger.debug(
-                    f"BridgeBox: bridge answered cali "
-                    f"(unit {obj.get('unit')}, slot {obj.get('slot')})"
-                    + (f" {_extra}" if _extra else ""),
-                    only_debug=True)
-            except Exception:
-                pass
-        elif obj.get("evt") == "chain":
-            raw = (obj.get("uids") or "").strip().upper()
-            uids = [] if not raw else [u.strip() for u in raw.split(",")]
-            with self._lock:
-                self._chain_seq = getattr(self, "_chain_seq", 0) + 1
-                self._chain_uids = uids
-                try:
-                    self._chain_htmask = int(obj.get("htmask") or 0)
-                except Exception:
-                    self._chain_htmask = 0
-                try:
-                    cm = obj.get("capmask")
-                    self._chain_capmask = None if cm is None else int(cm)
-                except Exception:
-                    self._chain_capmask = None
-                self._chain_fw = str(obj.get("fw") or "")
-                try:
-                    self._chain_a2mask = int(obj.get("a2mask") or 0)
-                    self._chain_a2asks = [
-                        int(x) for x in
-                        str(obj.get("a2asks") or "").split(",") if x]
-                except Exception:
-                    self._chain_a2mask = 0
-                    self._chain_a2asks = []
-                self._chain_tags = str(obj.get("tags") or "")
-                try:
-                    self._chain_capn = int(obj.get("capn") or 0)
-                    self._chain_capdiag = int(obj.get("capdiag") or 0)
-                    _cw = obj.get("capwhy")
-                    self._chain_capwhy = None if _cw is None else int(_cw)
-                    _u = obj.get("capwhyu")
-                    _s = obj.get("capwhys")
-                    self._chain_capwhy_unit = None if _u is None else int(_u)
-                    self._chain_capwhy_slot = None if _s is None else int(_s)
-                except Exception:
-                    self._chain_capn = 0
-                    self._chain_capdiag = 0
-                    self._chain_capwhy = None
-                    self._chain_capwhy_unit = None
-                    self._chain_capwhy_slot = None
-                mc = obj.get("mcaddr")
-                self._chain_mcaddr = ([int(x) for x in mc] if isinstance(mc, list) else None)
-                try:
-                    self._chain_sel = (int(obj.get("selid", -1)), int(obj.get("selsent", 0)),
-                                       int(obj.get("selack", 0)))
-                except Exception:
-                    self._chain_sel = (-1, 0, 0)
+        else:
+            self.logger.warning(f"BridgeBox: it did not store the link key {obj}")
+
+    def _on_mcaddr(self, obj: dict) -> None:
+        """
+        Keep the address the bridge confirmed for a unit.
+
+        :param obj: the `mcaddr` frame
+        """
+        with self._lock:
+            self._mcaddr_ack[obj["unit"]] = obj["addr"]
+
+    def _on_slow(self, obj: dict) -> None:
+        """
+        Log, when verbose, that the bridge was held up for longer than usual.
+
+        :param obj: the `slow` frame
+        """
+        if self._verbose():
+            self.logger.debug(f"BridgeBox: bridge loop held {obj['ms']} ms (bus reads "
+                              f"{obj['rr_ms']} ms over {obj['rr_n']}, longest "
+                              f"{obj['rr_max_us']} us, capped {obj['capped']}, capscans "
+                              f"{obj['capscan']})", only_debug=True)
+
+    def _on_sniff(self, obj: dict) -> None:
+        """
+        Write a frame the bridge heard while it listens to AFC.log.
+
+        :param obj: the `sniff` frame
+        """
+        counters = "".join(f" {key}={obj[key]}" for key in ("sq", "ov", "rf", "us")
+                           if key in obj)
+        self.logger.debug(f"SNIFF {obj['hex']}{counters}", only_debug=True)
+
+    def _on_sniff_mode(self, obj: dict) -> None:
+        """
+        Say that the bridge started or stopped listening only. It answers status requests either
+        way, so nothing else tells a listening bridge from units that went quiet.
+
+        :param obj: the `sniff_mode` frame
+        """
+        mode = ("ON -- it only listens and is NOT driving the bus" if obj["on"]
+                else "OFF -- it drives the bus again")
+        self.logger.info(f"{self.name}: BridgeBox sniff mode {mode}")
+
+    def _on_info(self, obj: dict) -> None:
+        """
+        Keep what the board is. An uptime that went back means that it restarted.
+
+        :param obj: the `info` frame
+        """
+        with self._lock:
+            self._info = obj
+        self.logger.debug(f"BridgeBox: info REPLY chip={obj.get('chip')} "
+                          f"fw={obj.get('fw')} up={obj.get('up')}")
+        if self.led is not None:
+            self.led.on_info(self, obj)
+        up, before = obj.get("up", 0), self._fw_up_ms
+        self._fw_up_ms = up
+        if (before is None
+            or up >= before):
+            return
+        self._fw_rebooted = True
+        if self._expect_reset:
+            self._expect_reset = False
+            self.logger.info(f"BridgeBox: the BridgeBox restarted on {obj.get('fw')}")
+        else:
+            self.logger.debug(f"BridgeBox: bridge REBOOTED (uptime {before} -> {up} "
+                              f"ms); units on the wire lost their master")
+            self.logger.info("BridgeBox: the BridgeBox restarted; reconnecting its AMS units")
+        # The units look for a restart once after each reconnect. They already did when this answer
+        # is late, or when an S3 or C3 on USB restarted, whose port stays open.
+        if self._looked_for_reboot:
+            self.replay_reconnect_listeners()
+
+    def _on_wifi(self, obj: dict) -> None:
+        """
+        Log the state of the board's WiFi.
+
+        :param obj: the `wifi` frame
+        """
+        # A board says its WiFi state when it starts, so its uptime is read again.
+        self._info_asked = False
+        if "cleared" in obj:
+            said = f"wiped, cleared={obj['cleared']} by={obj.get('by', 'command')}"
+        else:
+            said = (f"link={obj.get('link')} ip={obj.get('ip')} assoc={obj.get('assoc')} "
+                    f"tries={obj.get('tries')}")
+        self.logger.debug(f"{self.name}: bridge WiFi {said}")
+
+    def _on_scan_answer(self, obj: dict) -> None:
+        """
+        Write the bridge's answer to a scan, a measurement or a filament switch move to AFC.log.
+
+        :param obj: the `scan`, `capscan`, `cali`, `reid` or `fswitch` frame
+        """
+        self.logger.debug(f"BridgeBox: bridge answered {json.dumps(obj, sort_keys=True)}",
+                          only_debug=True)
+
+    def _on_chain(self, obj: dict) -> None:
+        """
+        Keep the chain's report: the UID, class and tag byte of each unit, and the state of the
+        capacity window and of an AMS HT's select.
+
+        :param obj: the `chain` frame
+        """
+        uids = obj["uids"].strip().upper()
+        with self._lock:
+            self._chain_uids = [u.strip() for u in uids.split(",")] if uids else []
+            self._chain_htmask = obj.get("htmask", 0)
+            self._chain_capmask = obj.get("capmask")
+            self._chain_fw = obj.get("fw", "")
+            self._chain_a2mask = obj.get("a2mask", 0)
+            self._chain_a2asks = [int(x) for x in obj.get("a2asks", "").split(",") if x]
+            self._chain_tags = obj.get("tags", "")
+            self._chain_capn = obj.get("capn", 0)
+            self._chain_capdiag = obj.get("capdiag", 0)
+            self._chain_capwhy = obj.get("capwhy")
+            self._chain_capwhy_unit = obj.get("capwhyu")
+            self._chain_capwhy_slot = obj.get("capwhys")
+            self._chain_sel = (obj.get("selid", -1), obj.get("selsent", 0), obj.get("selack", 0))
 
     def chain_uids(self) -> List[str]:
         """
@@ -2980,13 +2764,11 @@ class BambuBridge:
         """
         The chain's last report.
 
-        :return Dict[str, Any]: its `seq`, `uids`, `htmask`, `a2mask` and `a2asks`
+        :return Dict[str, Any]: its `uids`, `htmask`, `a2mask` and `a2asks`
         """
         with self._lock:
-            return {"seq": getattr(self, "_chain_seq", 0), "uids": list(self._chain_uids),
-                    "htmask": getattr(self, "_chain_htmask", 0),
-                    "a2mask": getattr(self, "_chain_a2mask", 0),
-                    "a2asks": list(getattr(self, "_chain_a2asks", []))}
+            return {"uids": list(self._chain_uids), "htmask": self._chain_htmask,
+                    "a2mask": self._chain_a2mask, "a2asks": list(self._chain_a2asks)}
 
     def mcaddr_ack(self, unit: int) -> Optional[int]:
         """
@@ -2996,25 +2778,7 @@ class BambuBridge:
         :return Optional[int]: the address, or None when none was confirmed
         """
         with self._lock:
-            return self._mcaddr_ack.get(int(unit))
-
-    def chain_mcaddr(self) -> Optional[List[int]]:
-        """
-        The per-unit addresses the last `chain` frame listed.
-
-        :return Optional[List[int]]: the addresses in chain order, or None when it listed none
-        """
-        with self._lock:
-            return getattr(self, "_chain_mcaddr", None)
-
-    def chain_dialect(self) -> Tuple[int, List[int]]:
-        """
-        Which units on the chain answered as an AMS 2, and how often each was asked.
-
-        :return Tuple[int, List[int]]: the `a2mask` bits per chain index and the `a2asks` counts
-        """
-        with self._lock:
-            return (getattr(self, "_chain_a2mask", 0), list(getattr(self, "_chain_a2asks", [])))
+            return self._mcaddr_ack.get(unit)
 
     def chain_diag(self) -> Tuple[int, str, Tuple[int, int, int]]:
         """
@@ -3025,15 +2789,15 @@ class BambuBridge:
                                                        counts
         """
         with self._lock:
-            fw = str((getattr(self, "_info", None) or {}).get("fw") or "")
-            return (getattr(self, "_chain_htmask", 0), fw or getattr(self, "_chain_fw", ""),
-                    getattr(self, "_chain_sel", (-1, 0, 0)))
+            fw = str((self._info or {}).get("fw") or "")
+            return self._chain_htmask, fw or self._chain_fw, self._chain_sel
 
     QUIET_WARN_S = 45.0
     QUIET_REPEAT_S = 300.0
     QUIET_DROP_S = 30.0
     INFO_AFTER_APPLY_S = 5.0
     RESET_QUIET_S = 2.0
+    RESTART_S = 30.0
 
     def _check_quiet(self) -> None:
         """
@@ -3041,22 +2805,33 @@ class BambuBridge:
         `QUIET_REPEAT_S`.
         """
         now = time.monotonic()
-        if self._serial is None:
-            since, what = self._down_t, "unreachable"
-        else:
-            since, what = self._last_frame_t, "silent"
+        down = self._serial is None
+        since = self._down_t if down else self._last_frame_t
         if since is None:
             return
         quiet_for = now - since
-        if quiet_for < self.QUIET_WARN_S:
+        if (quiet_for < self.QUIET_WARN_S
+            or not self._silence_due(now)):
             return
+        if down:
+            self.logger.warning(f"BridgeBox: unreachable for {quiet_for:.0f}s "
+                                f"({self._open_error}); commands are being dropped")
+        else:
+            self.logger.warning(f"BridgeBox: silent for {quiet_for:.0f}s")
+
+    def _silence_due(self, now: float) -> bool:
+        """
+        Whether to warn of a silence now: once every `QUIET_REPEAT_S` until the bridge speaks.
+
+        :param now: the current time
+        :return bool: True when a warning is due, which then counts as given
+        """
         last = self._silence_logged_t
         if (last is not None
             and (now - last) < self.QUIET_REPEAT_S):
-            return
+            return False
         self._silence_logged_t = now
-        self.logger.warning(f"BridgeBox: bridge has been {what} for {quiet_for:.0f}s"
-                            f"{'; commands are being dropped' if self._serial is None else ''}")
+        return True
 
     def _note_unknown_command(self) -> None:
         """
@@ -3081,11 +2856,8 @@ class BambuBridge:
         :param obj: the `uartdiag` frame
         """
         self.logger.debug(f"BridgeBox: bridge uartdiag {obj}", only_debug=True)
-        why = str(obj.get("why") or "")
-        try:
-            now = (why, int(obj.get("edges")), int(obj.get("frames")))
-        except (TypeError, ValueError):
-            return
+        why = obj["why"]
+        now = (why, obj["edges"], obj["frames"])
         prev, self._diag_prev = self._diag_prev, now
         label = self.wifi.label if self.wifi is not None else "BridgeBox"
         if why == "frames":
@@ -3121,7 +2893,8 @@ class BambuBridge:
         self._spoke_since_connect = False
         self._info_asked = False
         if (self.store_key
-            and not getattr(self._serial, "challenged", False)):
+            and not (isinstance(self._serial, TcpPort)
+                     and self._serial.challenged)):
             self.send({"cmd": "linkkey", "key": self.store_key})
         if self.wifi is not None:
             self.wifi.on_connect(self._serial)
@@ -3141,20 +2914,38 @@ class BambuBridge:
             since = self._connected_t if since is None else max(since, self._connected_t)
         if since is None:
             return False
-        quiet_for = time.monotonic() - since
+        now = time.monotonic()
+        quiet_for = now - since
         if (self._expect_reset
             and isinstance(self._serial, TcpPort)
             and quiet_for >= self.RESET_QUIET_S):
-            self._expect_reset = False
-            self.logger.info("BridgeBox: bridge resetting as asked; reconnecting")
+            self._restart_began()
             self._drop_port()
             return True
         if quiet_for < self.QUIET_DROP_S:
             return False
-        self.logger.warning(f"BridgeBox: bridge silent for {self.QUIET_DROP_S:.0f}s on an open "
-                            f"link -- dropping it to force a reconnect")
+        say = self.logger.warning if self._silence_due(now) else self.logger.debug
+        say(f"BridgeBox: silent for {self.QUIET_DROP_S:.0f}s on an open link -- dropping it to "
+            f"force a reconnect")
         self._drop_port()
         return True
+
+    def _restart_began(self) -> None:
+        """
+        Note that the board began the restart it was asked for, and say so.
+        """
+        self._expect_reset = False
+        self._restart_t = time.monotonic()
+        self.logger.info("BridgeBox: it restarts as asked; reconnecting")
+
+    def restarting(self) -> bool:
+        """
+        Whether the board began a restart it was asked for less than `RESTART_S` ago.
+
+        :return bool: True while it can still be starting
+        """
+        return (self._restart_t is not None
+                and time.monotonic() - self._restart_t < self.RESTART_S)
 
     def is_connected(self) -> bool:
         """
@@ -3205,7 +2996,8 @@ class BambuBridge:
         self._gap_timeouts_seen = total
         prev = self._last_frame_t
         if (prev is None
-            or (self._connected_t is not None and prev < self._connected_t)):
+            or (self._connected_t is not None
+                and prev < self._connected_t)):
             return
         gap = now - prev
         if gap <= SILENCE_LOG_S:
@@ -3225,10 +3017,10 @@ class BambuBridge:
         """
         Close the port and drop queued writes, so the reader reconnects.
         """
-        s = self._serial
+        port = self._serial
         self._serial = None
         self._connected_t = None
-        if (s is not None
+        if (port is not None
             or self._down_t is None):
             self._down_t = time.monotonic()
             self._down_epoch += 1
@@ -3237,16 +3029,33 @@ class BambuBridge:
                 self._wq.get_nowait()
             except queue.Empty:
                 break
-        if s is not None:
-            try:
-                s.close()
-            except Exception:
-                pass
+        if port is not None:
+            self._close(port)
+
+    def _port_failed(self, port: Any, doing: str, error: Exception) -> None:
+        """
+        Drop a port that could not be read or written, so the reader reconnects. Nothing is said
+        about one that was let go on purpose.
+
+        :param port: the port
+        :param doing: what failed, such as `read`
+        :param error: why it failed
+        """
+        if self._serial is not port:
+            return
+        if (self._run
+            and not self.held()):
+            if self._expect_reset:
+                self._restart_began()
+            else:
+                self.logger.warning(f"BridgeBox: {doing} failed: {error}; reconnecting")
+                self.logger.debug(f"BridgeBox: {doing}", traceback=traceback.format_exc())
+        self._drop_port()
 
     def _reader(self) -> None:
         """
-        Reader thread: open the port when there is none, backing off on failure, then read lines and
-        handle each one. A read failure or a long silence drops the port.
+        Reader thread: open the port when there is none, then read lines and handle each one. A
+        read failure or a long silence drops the port.
         """
         try:
             thread_name = threading.current_thread().name
@@ -3254,68 +3063,85 @@ class BambuBridge:
         except Exception:
             pass
         buf = b""
-        backoff = 0.5
         while self._run:
-            if self._serial is None:
-                if self.held():
-                    time.sleep(0.25)
-                    continue
-                try:
-                    port = self._serial_factory()
-                    # The hold lock keeps a hold from landing between the check
-                    # and the reconnect being announced for a port it closed.
-                    with self._hold_lock:
-                        self._serial = port
-                        # A hold that came while the port was opening.
-                        if self.held():
-                            self._drop_port()
-                            continue
-                        down_for = (time.monotonic() - self._down_t
-                                    if self._down_t is not None else 0.0)
-                        self._down_t = None
-                        self._silence_logged_t = None
-                        self._mark_connected()
-                        if down_for >= self.RECONNECT_SAY_S:
-                            self.logger.info(f"BridgeBox: the BridgeBox link is back "
-                                             f"after {down_for:.0f}s")
-                        else:
-                            self.logger.debug(
-                                f"BridgeBox: bridge reconnected"
-                                f"{f' after {down_for:.0f}s down' if down_for >= 1 else ''}")
-                        for cb in self._reconnect_cbs:
-                            try:
-                                self.reactor.register_async_callback(lambda et, c=cb: c())
-                            except Exception:
-                                pass
-                    buf = b""
-                    backoff = 0.5
-                except Exception:
-                    self._check_quiet()
-                    time.sleep(min(backoff, 5.0))
-                    backoff = min(backoff * 2, 5.0)
+            port = self._serial
+            if port is None:
+                buf = b""
+                self._reopen()
                 continue
             try:
-                chunk = self._serial.read(64)
+                chunk = port.read(64)
             except Exception as e:
-                if self.held():
-                    self._drop_port()
-                    continue
-                if self._expect_reset:
-                    self._expect_reset = False
-                    self.logger.info("BridgeBox: bridge resetting as asked; reconnecting")
-                else:
-                    self.logger.warning(f"BridgeBox: bridge read failed: {e}; reconnecting")
-                self._drop_port()
+                self._port_failed(port, "read", e)
                 continue
             if not chunk:
                 self._check_quiet()
                 self._drop_if_silent()
                 continue
-            _now = time.monotonic()
-            self._note_frame_gap(_now)
-            self._last_frame_t = _now
+            now = time.monotonic()
+            self._note_frame_gap(now)
+            self._last_frame_t = now
+            self._silence_logged_t = None
             self._spoke_since_connect = True
-            buf += chunk
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                self.handle_line(raw.decode(errors="replace"))
+            *lines, buf = (buf + chunk).split(b"\n")
+            for raw in lines:
+                self._take_line(raw.decode(errors="replace"))
+
+    def _reopen(self) -> None:
+        """
+        Try once to open the port again, and wait longer after each time it does not open.
+        """
+        if self.held():
+            time.sleep(0.25)
+            return
+        try:
+            port = self._serial_factory()
+            # The hold lock keeps a hold from landing between the check and the reconnect being
+            # announced for a port it closed.
+            with self._hold_lock:
+                self._serial = port
+                # A stop or a hold that came while the port was opening.
+                if (not self._run
+                    or self.held()):
+                    self._drop_port()
+                    return
+                self._announce_link()
+            self._backoff = 0.5
+        except Exception as e:
+            self._open_error = str(e)
+            self._check_quiet()
+            time.sleep(self._backoff)
+            self._backoff = min(self._backoff * 2, 5.0)
+
+    def _announce_link(self) -> None:
+        """
+        Start a connection that was lost anew: say so and run the reconnect callbacks.
+        """
+        down_for = time.monotonic() - self._down_t if self._down_t is not None else 0.0
+        self._down_t = None
+        self._mark_connected()
+        if down_for >= self.RECONNECT_SAY_S:
+            self.logger.info(f"BridgeBox: the BridgeBox link is back after {down_for:.0f}s")
+        else:
+            self.logger.debug(f"BridgeBox: bridge reconnected"
+                              f"{f' after {down_for:.0f}s down' if down_for >= 1 else ''}")
+        self._looked_for_reboot = False
+        # The answer says whether the board restarted.
+        self.send({"cmd": "info"})
+        self.replay_reconnect_listeners()
+
+    def _take_line(self, line: str) -> None:
+        """
+        Handle a line for the reader thread, which has to outlive a line it cannot handle. Each
+        kind of failure is said once.
+
+        :param line: the line, without its newline
+        """
+        try:
+            self.handle_line(line)
+        except Exception as e:
+            if repr(e) in self._line_errors:
+                return
+            self._line_errors.add(repr(e))
+            self.logger.debug(f"BridgeBox: could not handle a line from the bridge: {line[:200]}",
+                              traceback=traceback.format_exc())

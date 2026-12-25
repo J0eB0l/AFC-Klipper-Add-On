@@ -26,6 +26,8 @@ def _esp_header(chip_id: int) -> bytes:
 
 
 class TestFirmwareImage:
+    NOT_AN_IMAGE = "the file is not a BridgeBox firmware image; download it again"
+
     def test_s3_image_passes_through_unchanged(self) -> None:
         blob = _esp_header(9) + bytes(range(256)) * 4
         img, chip = firmware_image(blob)
@@ -42,14 +44,14 @@ class TestFirmwareImage:
         # 2 is the ESP32-S2, which no bridge uses.
         with pytest.raises(ValueError) as raised:
             firmware_image(_esp_header(2) + bytes(64))
-        assert str(raised.value) == "an ESP image for chip id 2, which no bridge uses"
+        assert str(raised.value) == "an ESP image for chip id 2, which no BridgeBox uses"
 
     def test_anything_else_goes_to_the_uf2_reader(self) -> None:
         # Not an ESP image, and not whole UF2 blocks either: the UF2 reader's
         # own complaint, which proves the dispatch took that path.
         with pytest.raises(ValueError) as raised:
             firmware_image(b"\x00" * 100)
-        assert str(raised.value) == "not a UF2: 100 bytes is not whole 512-byte blocks"
+        assert str(raised.value) == self.NOT_AN_IMAGE
 
     def test_esp_magic_in_a_blob_too_short_for_a_header_goes_to_the_uf2_reader(
             self) -> None:
@@ -57,4 +59,4 @@ class TestFirmwareImage:
         # chip id to read, so it is handed to the UF2 reader.
         with pytest.raises(ValueError) as raised:
             firmware_image(b"\xE9" + bytes(9))
-        assert str(raised.value) == "not a UF2: 10 bytes is not whole 512-byte blocks"
+        assert str(raised.value) == self.NOT_AN_IMAGE

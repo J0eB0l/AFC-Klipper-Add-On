@@ -1,70 +1,45 @@
-# OpenRFID `bqtech` tag processor (BigTreeTech MMS / ViViD "BQ Tech")
+# OpenRFID: BigTreeTech MMS and ViViD tags
 
-Adds decoding of BigTreeTech MMS / ViViD **"BQ Tech"** filament tags
-(`tag_version 1000`, MIFARE Classic 1K, default `FFFFFFFFFFFF` Key A) to
-[OpenRFID](https://github.com/suchmememanyskill/OpenRFID). Installing it lets a
-**Snapmaker U1** (which reads tags through OpenRFID, not host-side) recognise BTT
-tags, the last brand our AFC ACE2/ViViD readers already decode natively.
+Teaches [OpenRFID](https://github.com/suchmememanyskill/OpenRFID) the "BQ Tech"
+filament tags of BigTreeTech's MMS and ViViD (`tag_version` 1000, MIFARE Classic
+1K). A **Snapmaker U1** reads its tags through OpenRFID, so it needs this to know
+them.
 
-This is staged here for two uses:
-1. **Install it on a U1** so `[bqtech_tag_processor]` works today.
-2. **Open a PR upstream** to OpenRFID so everyone gets it.
+## Installing it
 
-## Files (mirror the OpenRFID `src/` layout)
+1. Copy `src/tag/bqtech/` into the same place in OpenRFID.
+2. OpenRFID lists its tag processors in `src/main.py`. Add the import and a
+   `case` to `create_configurable_entity`:
 
-```
-src/tag/bqtech/__init__.py       # from .processor import BqTechTagProcessor
-src/tag/bqtech/constants.py      # block/byte offsets (tag_version 1000 layout)
-src/tag/bqtech/processor.py      # BqTechTagProcessor(MifareClassicTagProcessor)
-```
+   ```diff
+    from tag.bambu import BambuTagProcessor
+    from tag.creality import CrealityTagProcessor
+    from tag.snapmaker import SnapmakerTagProcessor
+   +from tag.bqtech import BqTechTagProcessor
 
-Copy the `src/tag/bqtech/` directory into your OpenRFID checkout at the same path.
+            case "snapmaker_tag_processor":
+                return SnapmakerTagProcessor(config)
+   +        case "bqtech_tag_processor":
+   +            return BqTechTagProcessor(config)
+   ```
 
-## One-line registration patch (`src/main.py`)
+3. Turn it on in `openrfid_user.cfg`. The tags use the public default key, so
+   there is no key to set:
 
-OpenRFID registers processors with a hardcoded `match` in
-`create_configurable_entity`. Add the import and a `case`:
+   ```ini
+   [bqtech_tag_processor]
+   ```
 
-```diff
---- a/src/main.py
-+++ b/src/main.py
-@@ imports
- from tag.bambu import BambuTagProcessor
- from tag.creality import CrealityTagProcessor
- from tag.snapmaker import SnapmakerTagProcessor
-+from tag.bqtech import BqTechTagProcessor
-@@ def create_configurable_entity(key, config):
-         case "snapmaker_tag_processor":
-             return SnapmakerTagProcessor(config)
-+        case "bqtech_tag_processor":
-+            return BqTechTagProcessor(config)
-```
+It reads a tag only when it answers to the default key and says `tag_version`
+1000, so the tags of other brands stay with their own processors.
 
-## Enable it in `openrfid_user.cfg`
+## What it reads
 
-No key is needed: BQ Tech tags use the public default `FFFFFFFFFFFF` Key A:
+The manufacturer, the material and its variant, the color, the diameter, the
+weight, the nozzle, bed and drying temperatures, the drying time and the
+production date. A two-color spool gives its first color: the tag only names the
+second one in words.
 
-```ini
-[bqtech_tag_processor]
-```
-
-That's it. The processor authenticates every sector with the default key, then
-**fingerprints the tag by `tag_version == 1000`** before decoding, so it never
-mis-reads a Bambu/Creality/Snapmaker tag (whose data sectors won't authenticate
-with the default key anyway, and which carry a different version).
-
-## What it decodes
-
-`manufacturer`, `type` (mapped to an OpenRFID `VALID_BASE_MATERIALS` base type +
-modifiers), primary `color` (RRGGBB, single-colour; BQ Tech's second colour is
-only a text name), `diameter`, `weight`, hotend min/max temps, bed temp, drying
-temp/time, `serial_number`, and `manufacturing_date` (`YYYYMMDD_HHMMSS` →
-ISO `YYYY-MM-DD`).
-
-## Provenance
-
-Field offsets are ported from
-`bigtreetech/BIGTREETECH_MMS` (`klippy/extras/mms/hardware/mfrc522.py`,
-`RFIDDict._fields`; offsets there are hex-character counts, halved to bytes here)
-and mirror the `decode_btt()` in this repo's `extras/AFC_ACE2_rfid.py`, which is
-covered by unit tests (`tests/test_AFC_ACE2_rfid.py::test_decode_btt_*`).
+The field offsets come from
+[BIGTREETECH_MMS](https://github.com/bigtreetech/BIGTREETECH_MMS)
+(`klippy/extras/mms/hardware/mfrc522.py`).

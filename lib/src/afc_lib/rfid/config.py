@@ -14,7 +14,7 @@ unit's section and answers to the reader's old section name.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
@@ -25,8 +25,8 @@ class PrefixedConfig:
     Reads ``<prefix><option>`` from a config section, as if ``<option>`` were in a section of its
     own named ``name``.
 
-    An option in ``shared_options`` that the section does not set is read, unprefixed, from the
-    ``shared`` section instead (the decode keys and Spoolman default of ``[AFC_RFID]``).
+    An option in ``shared_options`` that the section leaves out or empty is read, unprefixed, from
+    the ``shared`` section instead (the decode keys and Spoolman default of ``[AFC_RFID]``).
     """
 
     def __init__(self, config: "ConfigWrapper", prefix: str, name: str,
@@ -65,7 +65,7 @@ class PrefixedConfig:
         name = self._prefix + option
         if (self._shared is None
             or option not in self._shared_options
-            or self._config.get(name, None) is not None):
+            or self._config.get(name, None) not in (None, "")):
             return self._config, name
         return self._shared, option
 
@@ -191,3 +191,91 @@ def reader_indexes(config: "ConfigWrapper", prefix: str = "rfid_reader") -> List
         if match:
             found.add(int(match.group(1)))
     return sorted(found)
+
+
+def option_name(config: Any, option: str) -> str:
+    """
+    An option as the printer config has it, for an error message.
+
+    :param config: a reader's PrefixedConfig, or a plain config section
+    :param option: the reader's option name
+    :return str: the section and the option's name in it
+    """
+    if isinstance(config, PrefixedConfig):
+        config, option = config._source(option)
+    return f"[{config.get_name()}] {option}"
+
+
+#: Every decode key is an AES-128 key: this many hex characters.
+KEY_DIGITS = 32
+
+
+def decode_key(config: Any, option: str) -> Optional[bytes]:
+    """
+    Read a tag decode key.
+
+    :param config: the section the key is read from
+    :param option: the key's option name
+    :return Optional[bytes]: the 16 bytes of the key, None when it is not set
+    :raises config.error: for anything else, without printing the key
+    """
+    digits = "".join((config.get(option, "") or "").split())
+    if not digits:
+        return None
+    if not re.fullmatch("[0-9a-fA-F]+", digits):
+        error_str = (f"{option_name(config, option)} must be {KEY_DIGITS} hex characters, "
+                     f"but has other characters in it")
+        raise config.error(error_str)
+    if len(digits) != KEY_DIGITS:
+        error_str = (f"{option_name(config, option)} must be {KEY_DIGITS} hex characters, "
+                     f"but has {len(digits)}")
+        raise config.error(error_str)
+    return bytes.fromhex(digits)
+
+
+def _entries(config: Any, option: str) -> List[str]:
+    """
+    Split an option that holds a comma-separated list.
+
+    :param config: the reader's config
+    :param option: the option's name
+    :return list: its entries, blank ones left out
+    """
+    return [entry.strip() for entry in (config.get(option, "") or "").split(",") if entry.strip()]
+
+
+def slot_list(config: Any) -> List[int]:
+    """
+    Read the ``slots`` a reader covers, such as ``0, 1``.
+
+    :param config: the reader's config
+    :return list: the slot numbers, as listed
+    :raises config.error: for an entry that is not a slot number
+    """
+    slots = []
+    for entry in _entries(config, "slots"):
+        if not entry.isdecimal():
+            error_str = f"{option_name(config, 'slots')}: {entry!r} is not a slot number"
+            raise config.error(error_str)
+        slots.append(int(entry))
+    return slots
+
+
+def lane_slots(config: Any) -> Dict[str, int]:
+    """
+    Read a ``lane_slot_map``, such as ``lane1:0, lane2:1``.
+
+    :param config: the reader's config
+    :return dict: lane name -> slot number
+    :raises config.error: for an entry that is not a lane and its slot
+    """
+    found = {}
+    for entry in _entries(config, "lane_slot_map"):
+        lane, _, slot = (part.strip() for part in entry.partition(":"))
+        if (not lane
+            or not slot.isdecimal()):
+            error_str = (f"{option_name(config, 'lane_slot_map')}: {entry!r} is not a lane and "
+                         f"its slot number, such as lane1:0")
+            raise config.error(error_str)
+        found[lane] = int(slot)
+    return found

@@ -2062,7 +2062,7 @@ class TestAfcBoxTurtleUSBInit:
         assert isinstance(unit.rfid, AFC_BoxTurtle_rfid)
         assert unit.rfid.unit is unit
         assert unit.rfid.serial_port == "/dev/serial/by-id/usb-pico-if00"
-        assert [(rdr.bus, rdr.lanes) for rdr in unit.rfid._own_readers] == [
+        assert [(rdr.bus, rdr.lanes) for rdr in unit.rfid._readers] == [
             (0, ["lane8", "lane9"]), (1, ["lane10", "lane11"])]
 
 

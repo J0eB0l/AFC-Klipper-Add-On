@@ -79,25 +79,21 @@ class BambuGatePins:
 
 
 class BambuGateLane:
-    """A lane as the buffer reads it: name, buffer, tool_loaded and status."""
+    """A lane as the buffer reads it: name, unit, tool_loaded and status."""
 
-    def __init__(self, name: str, buffer_name: str = BAMBU_GATE_BUFFER,
-                 tool_loaded: bool = False,
+    def __init__(self, name: str, unit_obj: Any = None, tool_loaded: bool = False,
                  status: AFCLaneState = AFCLaneState.LOADED) -> None:
         self.name = name
-        self.buffer_name = buffer_name
+        self.unit_obj = unit_obj
         self.tool_loaded = tool_loaded
         self.status = status
 
 
 class BambuGateUnit:
-    """An AFC_BambuAMS unit as the buffer reads it: name, lanes, odometer."""
+    """An AFC_BambuAMS unit as the buffer reads it: name and odometer."""
 
-    def __init__(self, name: str, buffer_name: str = BAMBU_GATE_BUFFER,
-                 lane_name: str = "lane12") -> None:
+    def __init__(self, name: str) -> None:
         self.name = name
-        self.lanes: Dict[str, BambuGateLane] = {
-            lane_name: BambuGateLane(lane_name, buffer_name)}
         # Metres, as the traces were captured; None until a frame lands.
         self.odom_m: Optional[float] = None
 
@@ -113,10 +109,10 @@ def make_bambu_gate_buffer(options: Optional[Dict[str, Any]] = None,
                            prep_done: bool = True
                            ) -> Tuple[AFCBambuBuffer, List[BambuGateUnit]]:
     """
-    Build an AFCBambuBuffer through its real __init__, with units on the printer.
+    Build an AFCBambuBuffer through its real __init__, with one lane of each unit on it.
 
     :param options: config values over `type: bambu` and the ADC pin
-    :param units: names of AFC_BambuAMS units whose lane names this buffer
+    :param units: names of the AFC_BambuAMS units; their lanes are lane12, lane13, ...
     :param prep_done: whether AFC's PREP has run
     :return: the buffer and its units, in the order given
     """
@@ -124,32 +120,26 @@ def make_bambu_gate_buffer(options: Optional[Dict[str, Any]] = None,
     afc.prep_done = prep_done
     printer = MockPrinter(afc=afc)
     printer._objects["pins"] = BambuGatePins()
-    unit_objs = []
-    for name in units:
-        unit = BambuGateUnit(name)
-        printer._objects[f"AFC_BambuAMS {name}"] = unit
-        unit_objs.append(unit)
     values: Dict[str, Any] = {"type": "bambu", "adc_pin": "bambu_buffer:fps"}
     values.update(options or {})
     config = MockConfig(name=f"AFC_buffer {BAMBU_GATE_BUFFER}", printer=printer,
                         values=values)
-    return AFCBambuBuffer(config), unit_objs
+    buf = AFCBambuBuffer(config)
+    return buf, [add_bambu_gate_unit(buf, name, f"lane{12 + i}") for i, name in enumerate(units)]
 
 
 def add_bambu_gate_unit(buf: AFCBambuBuffer, name: str,
-                        buffer_name: str = BAMBU_GATE_BUFFER,
                         lane_name: str = "lane12") -> BambuGateUnit:
     """
-    Register a unit on the buffer's printer after construction, as a late claim.
+    Put a unit's lane on the buffer, as a claim does.
 
-    :param buf: the buffer whose printer gains the unit
+    :param buf: the buffer
     :param name: the unit's name
-    :param buffer_name: the buffer its lane names
     :param lane_name: its lane's name
     :return: the new unit
     """
-    unit = BambuGateUnit(name, buffer_name, lane_name)
-    buf.printer._objects[f"AFC_BambuAMS {name}"] = unit
+    unit = BambuGateUnit(name)
+    buf.lanes[lane_name] = BambuGateLane(lane_name, unit)
     return unit
 
 
@@ -159,8 +149,7 @@ def spend_bambu_bind_grace(buf: AFCBambuBuffer) -> None:
 
     :param buf: the buffer to age
     """
-    buf._first_sample_t = -(buf.odom_bind_grace_seconds + 1.0)
-    buf._prep_seen_t = buf._first_sample_t
+    buf._prep_seen_t = buf._now_t - buf.odom_bind_grace_seconds
 
 
 def feed_bambu_gate(buf: AFCBambuBuffer, unit: Optional[BambuGateUnit],
@@ -198,9 +187,9 @@ BAMBU_GATE_LOAD3_DETECTED = (
 
 BAMBU_GATE_NO_ODOMETER = (
     "warning",
-    "Bambu_AMS_Buffer: no Bambu unit on this buffer reports an odometer, so a "
-    "load is being judged on buffer pressure alone. Bowden friction can read "
-    "as filament that way. Set odom_required: True to refuse instead.")
+    "Bambu_AMS_Buffer: no Bambu unit on this buffer reports an odometer, so this "
+    "load was judged on buffer pressure alone. Bowden friction can read as "
+    "filament that way. Set odom_required: True to refuse instead.")
 
 
 class TestModuleImport:
@@ -264,7 +253,6 @@ class TestAFCBambuBufferInit:
     def test_the_gate_starts_having_seen_nothing(self):
         buf, _units = make_bambu_gate_buffer()
 
-        assert buf._odom_units is None
         assert buf._odom_prev == {}
         assert buf._first_sample_t is None
         assert buf._prep_seen_t is None
@@ -305,149 +293,43 @@ class TestAFCBambuBufferInit:
 
 
 class TestAFCBambuBufferBoundUnits:
-    """_bound_units: which AFC_BambuAMS units' odometers belong to this buffer."""
+    """_bound_units: the Bambu units whose odometers gate this buffer."""
 
-    class NoOdometerUnit:
-        """A unit-named section whose lane is on this buffer but has no odometer."""
-
-        def __init__(self) -> None:
-            self.name = "Bambu_AMS_2"
-            self.lanes = {"lane20": BambuGateLane("lane20")}
-            self._odom_now_mm: Optional[float] = 12.0
-
-    def test_it_finds_its_units_by_their_lanes_buffer_name(self):
+    def test_each_unit_with_a_lane_on_it_once(self):
         buf, units = make_bambu_gate_buffer(units=("Bambu_AMS_1", "Bambu_AMS_HT_1"))
+        buf.lanes["lane20"] = BambuGateLane("lane20", units[0])
 
         assert buf._bound_units() == units
-        assert buf._odom_units == units
-        assert buf.logger.messages == []
 
-    def test_a_found_set_is_remembered(self):
-        buf, units = make_bambu_gate_buffer()
-        first = buf._bound_units()
-        del buf.printer._objects["AFC_BambuAMS Bambu_AMS_1"]
-
-        assert buf._bound_units() is first
-        assert first == units
-        assert buf.logger.messages == []
-
-    def test_a_scan_that_finds_nothing_is_not_remembered_as_never(self):
-        # Live fault, printer 1, 2026-09-22: the pool claims its units a moment
-        # after klippy:ready, and caching the first empty scan ran the whole
-        # session on pressure alone.
-        buf, _units = make_bambu_gate_buffer(units=())
-        assert buf._bound_units() == []
-        assert buf._odom_units == []
-
-        late = add_bambu_gate_unit(buf, "Bambu_AMS_1")
-
-        assert buf._bound_units() == [late]
-        assert buf._odom_units == [late]
-        assert buf.logger.messages == []
-
-    def test_a_late_unit_clears_the_degrade_warning_latch(self):
-        # So a genuine later loss of every odometer says so again.
-        buf, _units = make_bambu_gate_buffer(units=())
-        spend_bambu_bind_grace(buf)
-        assert buf._odom_confirms() is True
-        assert buf._odom_warned is True
-        late = add_bambu_gate_unit(buf, "Bambu_AMS_1")
-
-        assert buf._bound_units() == [late]
-
-        assert buf._odom_warned is False
-        assert buf.logger.messages == [BAMBU_GATE_NO_ODOMETER]
-
-    def test_an_empty_scan_leaves_the_warning_latch_set(self):
-        buf, _units = make_bambu_gate_buffer(units=())
-        spend_bambu_bind_grace(buf)
-        assert buf._odom_confirms() is True
-
-        assert buf._bound_units() == []
-
-        assert buf._odom_warned is True
-        assert buf.logger.messages == [BAMBU_GATE_NO_ODOMETER]
-
-    def test_a_unit_on_a_different_buffer_is_not_bound(self):
+    def test_a_lane_of_another_unit_type_is_not_a_unit_with_an_odometer(self):
+        # A toolhead that reads this buffer brings its other lanes along.
         buf, (unit,) = make_bambu_gate_buffer()
-        add_bambu_gate_unit(buf, "Bambu_AMS_9", "Some_Other_Buffer", "lane90")
+        buf.lanes["lane30"] = BambuGateLane("lane30", object())
 
         assert buf._bound_units() == [unit]
-        assert buf.logger.messages == []
 
-    def test_only_bambu_units_with_an_odometer_and_lanes_are_bound(self):
+    def test_a_unit_claimed_later_is_found_beside_the_first(self):
         buf, (unit,) = make_bambu_gate_buffer()
-        printer_objects = buf.printer._objects
-        printer_objects["AFC_BambuAMS Bambu_AMS_2"] = self.NoOdometerUnit()
-        laneless = add_bambu_gate_unit(buf, "Bambu_AMS_3")
-        laneless.lanes = None
-        # An odometer-bearing object on this buffer, under another section prefix.
-        printer_objects["AFC_BoxTurtle Turtle_1"] = BambuGateUnit("Turtle_1")
-
         assert buf._bound_units() == [unit]
-        assert buf.logger.messages == []
 
-    def test_a_failing_scan_binds_nothing_and_is_retried(self):
-        buf, units = make_bambu_gate_buffer()
+        late = add_bambu_gate_unit(buf, "Bambu_AMS_2", "lane13")
 
-        def lookup_objects(module: Optional[str] = None) -> list:
-            raise RuntimeError("printer objects unavailable")
+        assert buf._bound_units() == [unit, late]
 
-        buf.printer.lookup_objects = lookup_objects
+    def test_a_unit_whose_lanes_left_is_gone(self):
+        buf, (stays, _leaves) = make_bambu_gate_buffer(units=("Bambu_AMS_1", "Bambu_AMS_HT_1"))
 
+        del buf.lanes["lane13"]
+
+        assert buf._bound_units() == [stays]
+
+    def test_a_buffer_with_no_lane(self):
+        buf, _units = make_bambu_gate_buffer(units=())
         assert buf._bound_units() == []
-        assert buf._odom_units is None
-
-        del buf.printer.lookup_objects       # the printer's own scan again
-        assert buf._bound_units() == units
-        assert buf.logger.messages == []
 
 
 class TestAFCBambuBufferRebind:
-    """
-    rebind: the next _bound_units looks again, after a lane took or left the buffer, and the
-    odometer history starts over.
-    """
-
-    def test_the_remembered_set_is_dropped(self):
-        buf, units = make_bambu_gate_buffer()
-        assert buf._bound_units() == units
-        assert buf._odom_units == units
-
-        buf.rebind()
-
-        assert buf._odom_units is None
-        assert buf.logger.messages == []
-
-    def test_a_unit_whose_lane_took_the_buffer_is_found(self):
-        buf, (unit,) = make_bambu_gate_buffer()
-        late = add_bambu_gate_unit(buf, "Bambu_AMS_9", "Some_Other_Buffer", "lane90")
-        first = buf._bound_units()
-        assert first == [unit]
-        late.lanes["lane90"].buffer_name = BAMBU_GATE_BUFFER
-        # The remembered set still stands: the buffer has not looked again.
-        assert buf._bound_units() is first
-
-        buf.rebind()
-
-        assert buf._odom_units is None
-        assert buf._bound_units() == [unit, late]
-        assert buf._odom_units == [unit, late]
-        assert buf.logger.messages == []
-
-    def test_a_unit_whose_lane_left_the_buffer_is_gone(self):
-        buf, (stays, leaves) = make_bambu_gate_buffer(units=("Bambu_AMS_1", "Bambu_AMS_HT_1"))
-        first = buf._bound_units()
-        assert first == [stays, leaves]
-        leaves.lanes["lane12"].buffer_name = "Some_Other_Buffer"
-        assert buf._bound_units() is first
-
-        buf.rebind()
-
-        assert buf._odom_units is None
-        assert buf._bound_units() == [stays]
-        assert buf._odom_units == [stays]
-        assert buf.logger.messages == []
+    """rebind: the odometer history starts over after a unit took or left the buffer."""
 
     def test_the_odometer_history_starts_over(self):
         buf, (unit,) = make_bambu_gate_buffer()
@@ -463,18 +345,17 @@ class TestAFCBambuBufferRebind:
         assert buf.logger.messages == []
 
     def test_a_move_of_a_unit_that_left_confirms_nothing(self):
-        buf, (stays, leaves) = make_bambu_gate_buffer(units=("Bambu_AMS_1", "Bambu_AMS_HT_1"))
+        buf, (_stays, leaves) = make_bambu_gate_buffer(units=("Bambu_AMS_1", "Bambu_AMS_HT_1"))
         # The unit that leaves moved and went still, which the gate reads as an arrival.
         buf._odom_prev = {leaves.name: 2.5}
         buf._odom_moved = True
         buf._last_move_t = 10.0
         buf._now_t = 10.0 + buf.odom_still_seconds
         assert buf._odom_confirms() is True
-        leaves.lanes["lane12"].buffer_name = "Some_Other_Buffer"
+        del buf.lanes["lane13"]
 
         buf.rebind()
 
-        assert buf._bound_units() == [stays]
         assert buf._odom_confirms() is False
         assert buf.logger.messages == []
 
@@ -490,12 +371,6 @@ class TestAFCBambuBufferRebind:
 
 class TestAFCBambuBufferUpdateOdom:
     """_update_odom: folding each sample's odometer readings into the stillness run."""
-
-    class FailingUnit(BambuGateUnit):
-        """A bound unit whose odometer read raises."""
-
-        def _odom_now_mm(self) -> Optional[float]:
-            raise RuntimeError("bridge frame unreadable")
 
     # The braking tail of load 3, odometer in metres: +5, +4, +1, +2 and 0 mm.
     BRAKE_TAIL = [2.533, 2.538, 2.542, 2.543, 2.545, 2.545]
@@ -579,10 +454,8 @@ class TestAFCBambuBufferUpdateOdom:
         assert buf._odom_prev == {"Bambu_AMS_1": 2005.0}
         assert buf.logger.messages == []
 
-    def test_a_failing_odometer_is_skipped_and_another_unit_still_counts(self):
-        buf, (unit,) = make_bambu_gate_buffer()
-        broken = self.FailingUnit("Bambu_AMS_HT_1")
-        buf.printer._objects["AFC_BambuAMS Bambu_AMS_HT_1"] = broken
+    def test_a_unit_with_no_reading_is_skipped_and_another_one_still_counts(self):
+        buf, (unit, silent) = make_bambu_gate_buffer(units=("Bambu_AMS_1", "Bambu_AMS_HT_1"))
         unit.odom_m = 1.0
         buf._now_t = 1.0
         buf._update_odom()
@@ -591,7 +464,7 @@ class TestAFCBambuBufferUpdateOdom:
 
         buf._update_odom()
 
-        assert buf._bound_units() == [unit, broken]
+        assert silent.odom_m is None
         assert buf._odom_prev == {"Bambu_AMS_1": 1074.0}
         assert buf._odom_moved is True
         assert buf._last_move_t == 1.25
@@ -691,19 +564,16 @@ class TestAFCBambuBufferOdomConfirms:
             buf._adc_callback(t, fps)
         return t
 
-    def test_a_bound_unit_that_has_not_reported_yet_is_not_a_missing_odometer(self):
+    def test_a_unit_that_has_not_reported_yet_is_not_a_missing_odometer(self):
         # Live, printer 1, 2026-09-22, seconds after a restart: the units were
         # bound but no bridge frame had landed, and "nothing read back yet"
-        # took the "no odometer" branch, handing the gate to pressure alone.
+        # handed the gate to pressure alone.
         buf, (unit,) = make_bambu_gate_buffer()
-        # Past the bind wait, an unbound buffer would degrade here.
+        # Past the wait, a buffer without a unit would go by pressure alone here.
         spend_bambu_bind_grace(buf)
-        unit.odom_m = None
 
-        assert buf._bound_units() == [unit]
+        assert unit.odom_m is None
         assert buf._odom_confirms() is False
-        assert buf._odom_prev == {}
-        assert buf._odom_warned is False
         assert buf.logger.messages == []
 
     def test_it_needs_movement_and_then_stillness(self):
@@ -726,56 +596,27 @@ class TestAFCBambuBufferOdomConfirms:
 
     def test_a_buffer_that_has_never_sampled_is_still_waiting(self):
         buf, _units = make_bambu_gate_buffer(units=())
+        buf._now_t = 1000.0
 
+        assert buf._prep_seen_t is None
         assert buf._odom_confirms() is False
 
-        assert buf._first_sample_t is None
-        assert buf._odom_warned is False
+    @pytest.mark.parametrize("waited, confirms", [(-0.25, False), (0.0, True), (0.25, True)])
+    def test_a_buffer_with_no_unit_goes_by_pressure_once_the_wait_is_spent(self, waited, confirms):
+        # Until then the pool may still be claiming its units, so a load that lands in between is
+        # not judged on pressure alone.
+        buf, _units = make_bambu_gate_buffer(units=())
+        buf._prep_seen_t = 0.25
+        buf._now_t = 0.25 + buf.odom_bind_grace_seconds + waited
+
+        assert buf._odom_confirms() is confirms
         assert buf.logger.messages == []
-
-    def test_no_degrade_warning_while_the_pool_is_still_claiming_units(self):
-        # The warning fired in the seconds between Klipper being ready and the
-        # pool binding a unit, on every restart, and read as the gate being
-        # broken.
-        buf, _units = make_bambu_gate_buffer(units=())
-        t = self.sample_until(buf, 0.0, buf.odom_bind_grace_seconds - 0.5)
-        assert t == 9.5
-        assert buf._first_sample_t == 0.25
-        assert buf._prep_seen_t == 0.25
-
-        # It refuses rather than degrading while it waits, so a load landing in
-        # that window is not judged on pressure alone either.
-        assert buf._odom_confirms() is False
-        assert buf._odom_warned is False
-        assert buf.logger.messages == []
-
-    def test_a_buffer_that_really_has_no_unit_still_says_so(self):
-        # The warning must not be lost, only delayed until it is true.
-        buf, _units = make_bambu_gate_buffer(units=())
-        t = self.sample_until(buf, 0.0, buf.odom_bind_grace_seconds + 0.5)
-        assert t == 10.5
-
-        assert buf._odom_confirms() is True
-
-        assert buf._odom_warned is True
-        assert buf.logger.messages == [BAMBU_GATE_NO_ODOMETER]
-
-    def test_the_degrade_warning_is_given_once(self):
-        buf, _units = make_bambu_gate_buffer(units=())
-        spend_bambu_bind_grace(buf)
-        assert buf._odom_confirms() is True
-
-        assert buf._odom_confirms() is True
-
-        assert buf.logger.messages == [BAMBU_GATE_NO_ODOMETER]
 
     def test_odom_required_refuses_quietly(self):
         buf, _units = make_bambu_gate_buffer({"odom_required": True}, units=())
         spend_bambu_bind_grace(buf)
 
         assert buf._odom_confirms() is False
-
-        assert buf._odom_warned is False
         assert buf.logger.messages == []
 
     def test_the_bind_wait_starts_once_prep_has_run(self):
@@ -795,59 +636,15 @@ class TestAFCBambuBufferOdomConfirms:
         # 18 s after the first sample but 3 s after PREP: still waiting.
         assert buf._odom_confirms() is False
 
-        unit = add_bambu_gate_unit(buf, "Bambu_AMS_1")
-        self.sample_until(buf, t, 15.25 + buf.odom_bind_grace_seconds * 2)
+        self.sample_until(buf, t, 15.25 + buf.odom_bind_grace_seconds)
 
-        assert buf._bound_units() == [unit]
-        assert buf._odom_confirms() is False
-        assert buf._odom_warned is False
-        assert buf.logger.messages == []
-
-    def test_a_buffer_with_no_unit_says_so_once_the_wait_after_prep_is_spent(self):
-        buf, _units = make_bambu_gate_buffer(units=(), prep_done=False)
-        t = self.sample_until(buf, 0.0, 5.0)
-        buf.afc.prep_done = True
-        t = self.sample_until(buf, t, 5.25 + buf.odom_bind_grace_seconds - 0.5)
-        assert buf._prep_seen_t == 5.25
-        assert t == 14.75
-        assert buf._odom_confirms() is False
-        assert buf.logger.messages == []
-
-        t = self.sample_until(buf, t, 5.25 + buf.odom_bind_grace_seconds + 0.5)
-
-        assert t == 15.75
         assert buf._odom_confirms() is True
-        assert buf.logger.messages == [BAMBU_GATE_NO_ODOMETER]
-
-
-class TestAFCBambuBufferBindWaitStart:
-    def test_before_any_sample(self):
-        buf, _units = make_bambu_gate_buffer()
-        buf._prep_seen_t = 3.0
-        assert buf._bind_wait_start() is None
-
-    def test_before_prep_has_run(self):
-        buf, _units = make_bambu_gate_buffer()
-        buf._first_sample_t = 3.0
-        assert buf._bind_wait_start() is None
-
-    def test_prep_after_the_first_sample(self):
-        buf, _units = make_bambu_gate_buffer()
-        buf._first_sample_t = 0.25
-        buf._prep_seen_t = 4.0
-        assert buf._bind_wait_start() == 4.0
-
-    def test_prep_before_the_first_sample(self):
-        buf, _units = make_bambu_gate_buffer()
-        buf._first_sample_t = 2.5
-        buf._prep_seen_t = 1.0
-        assert buf._bind_wait_start() == 2.5
+        assert buf.logger.messages == []
 
 
 class TestAFCBambuBufferResetGate:
     def test_forgets_the_gate_and_keeps_the_boot_state(self):
-        buf, (unit,) = make_bambu_gate_buffer()
-        buf._odom_units = [unit]
+        buf, _units = make_bambu_gate_buffer()
         buf._odom_prev = {"Bambu_AMS_1": 2545.0}
         buf._last_move_t = 10.0
         buf._odom_moved = True
@@ -862,7 +659,6 @@ class TestAFCBambuBufferResetGate:
         assert (buf._odom_prev, buf._last_move_t, buf._odom_moved, buf._gate_latched,
                 buf._tension_since, buf._compressed_since) == ({}, None, False, False,
                                                                None, None)
-        assert buf._odom_units == [unit]
         assert buf._first_sample_t == 0.25
         assert buf._record_checked is True
         assert buf.logger.messages == []
@@ -935,7 +731,7 @@ class TestAFCBambuBufferAdcCallback:
         :return: the lane
         """
         lane = BambuGateLane("lane28", tool_loaded=loaded)
-        buf.lanes = {"lane28": lane}
+        buf.lanes["lane28"] = lane
         return lane
 
     def test_movement_stops_counting_once_the_unit_has_long_since_stopped(self):
@@ -1006,9 +802,9 @@ class TestAFCBambuBufferAdcCallback:
         assert gated == [False] * 40 + [True] * 2
         assert buf.logger.messages == [BAMBU_GATE_LOAD3_DETECTED]
         assert plain.logger.messages == [
-            BAMBU_GATE_NO_ODOMETER,
             ("debug", "Bambu_AMS_Buffer: load detected at 8.50 -- fps 0.96 "
-                     "(smoothed 0.79), odometer still for 0.00s []")]
+                     "(smoothed 0.79), odometer still for 0.00s []"),
+            BAMBU_GATE_NO_ODOMETER]
 
     def test_a_bare_value_sample_still_carries_a_moving_clock(self):
         """
@@ -1476,8 +1272,8 @@ class TestAFCBambuBufferAdcCallback:
         # hotend with the unit parked, so the buffer sat compressed and the
         # odometer still, and the resting path called a load mid-unload.
         buf, (unit,) = make_bambu_gate_buffer()
-        buf.lanes = {"lane15": BambuGateLane("lane15", tool_loaded=True,
-                                             status=AFCLaneState.TOOL_UNLOADING)}
+        buf.lanes["lane15"] = BambuGateLane("lane15", tool_loaded=True,
+                                            status=AFCLaneState.TOOL_UNLOADING)
         buf._record_checked = True           # the record route is not under test
         buf.disable_buffer()                 # as TOOL_UNLOAD does, near its top
         unit.odom_m = 2.623
@@ -1514,9 +1310,9 @@ class TestAFCBambuBufferAdcCallback:
         assert buf._odom_warned is True
         assert buf._gate_latched is True
         assert buf.logger.messages == [
-            BAMBU_GATE_NO_ODOMETER,
             ("debug", "Bambu_AMS_Buffer: load detected at 8.50 -- fps 0.96 "
-                     "(smoothed 0.79), odometer still for 0.00s []")]
+                     "(smoothed 0.79), odometer still for 0.00s []"),
+            BAMBU_GATE_NO_ODOMETER]
 
     def test_a_unit_claimed_during_the_grace_is_never_warned_about(self):
         buf, _units = make_bambu_gate_buffer(units=())
@@ -1529,9 +1325,9 @@ class TestAFCBambuBufferAdcCallback:
             t += 0.25
             buf._adc_callback(t, 0.46)
 
-        # Past the wait, an unbound buffer would degrade and warn here.
+        # Past the wait, a buffer without a unit would go by pressure alone here.
         assert buf._odom_confirms() is False
-        assert buf._odom_units == [unit]
+        assert buf._bound_units() == [unit]
         assert buf._odom_warned is False
         assert buf.logger.messages == []
 
@@ -1616,6 +1412,99 @@ class TestAFCBambuBufferAdcCallback:
         assert buf._gate_latched is True
         assert buf.logger.messages == [BAMBU_GATE_LOAD3_DETECTED]
 
+    def test_a_load_from_a_unit_claimed_after_the_first_is_detected_as_quickly(self):
+        """
+        An AMS plugged in while another one is there already: its odometer gates its loads too, or
+        the arrival is only taken once the buffer has been compressed for resting_load_seconds.
+        """
+        buf, (first,) = make_bambu_gate_buffer()
+        first.odom_m = 0.5
+        buf._adc_callback(0.0, 0.02)
+        late = add_bambu_gate_unit(buf, "Bambu_AMS_2", "lane13")
+
+        states = feed_bambu_gate(buf, late, BAMBU_GATE_LOAD3)
+
+        assert states == [False] * 40 + [True] * 2
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
+            "odometer still for 0.50s [Bambu_AMS_1=500.0mm, Bambu_AMS_2=2545.0mm]")]
+
+
+class TestAFCBambuBufferJudgeLoad:
+    """_judge_load: a compressed buffer is a load only when the filament has arrived."""
+
+    @staticmethod
+    def _buffer(units: Sequence[str] = ("Bambu_AMS_1",)) -> AFCBambuBuffer:
+        """A buffer that reads compressed at 20 s, long past the wait for a unit."""
+        buf, _units = make_bambu_gate_buffer(units=units)
+        buf._prep_seen_t = 0.0
+        buf._now_t = 20.0
+        buf._compressed_since = 19.0
+        buf.advance_state = True
+        buf._advance_latched = True
+        buf.fps_value = buf.smoothed_fps = 0.9
+        return buf
+
+    def test_a_unit_that_moved_and_stopped_has_loaded(self):
+        buf = self._buffer()
+        buf._odom_prev = {"Bambu_AMS_1": 2545.0}
+        buf._odom_moved = True
+        buf._last_move_t = 19.5
+
+        buf._judge_load()
+
+        assert buf._gate_latched is True
+        assert buf.advance_state is True
+        assert buf._advance_latched is True
+        assert buf._odom_warned is False
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 20.00 -- fps 0.90 (smoothed 0.90), "
+            "odometer still for 0.50s [Bambu_AMS_1=2545.0mm]")]
+
+    def test_a_buffer_resting_compressed_holds_filament(self):
+        buf = self._buffer()
+        buf._compressed_since = 17.0
+
+        buf._judge_load()
+
+        assert buf._gate_latched is True
+        assert buf.advance_state is True
+        assert buf.logger.messages == [(
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 20.00 -- fps 0.90 (smoothed 0.90), "
+            "filament already at the gears (resting, compressed for 3.0s) "
+            "[Bambu_AMS_1=nanmm]")]
+
+    def test_compressed_without_an_arrival_is_cleared(self):
+        buf = self._buffer()
+
+        buf._judge_load()
+
+        assert buf._gate_latched is False
+        assert buf.advance_state is False
+        # Or the next tick latches again off the pressure alone.
+        assert buf._advance_latched is False
+        assert buf.logger.messages == []
+
+    def test_a_load_with_no_unit_on_the_buffer_warns_once(self):
+        buf = self._buffer(units=())
+        detected = (
+            "debug",
+            "Bambu_AMS_Buffer: load detected at 20.00 -- fps 0.90 (smoothed 0.90), "
+            "odometer still for 0.00s []")
+
+        buf._judge_load()
+
+        assert buf._gate_latched is True
+        assert buf._odom_warned is True
+        assert buf.logger.messages == [detected, BAMBU_GATE_NO_ODOMETER]
+
+        buf._judge_load()
+
+        assert buf.logger.messages == [detected, BAMBU_GATE_NO_ODOMETER, detected]
+
 
 class TestAFCBambuBufferAdoptRecordedLoad:
     @staticmethod
@@ -1668,13 +1557,6 @@ class TestAFCBambuBufferAdoptRecordedLoad:
         assert buf._gate_latched is False
         assert buf.logger.messages == []
 
-    def test_no_lanes_at_all(self):
-        buf = self._buffer()
-        buf.lanes = None
-        buf._adopt_recorded_load()
-        assert buf._record_checked is False
-        assert buf._gate_latched is False
-
     def test_not_asked_again_once_checked(self):
         buf = self._buffer(BambuGateLane("lane28", tool_loaded=True))
         buf._record_checked = True
@@ -1687,14 +1569,6 @@ class TestAFCBambuBufferAdoptRecordedLoad:
         buf._gate_latched = True
         buf._adopt_recorded_load()
         assert buf._record_checked is False
-        assert buf.logger.messages == []
-
-    def test_not_asked_before_the_first_sample(self):
-        buf = self._buffer(BambuGateLane("lane28", tool_loaded=True))
-        buf._first_sample_t = None
-        buf._adopt_recorded_load()
-        assert buf._record_checked is False
-        assert buf._gate_latched is False
         assert buf.logger.messages == []
 
 
@@ -1788,8 +1662,7 @@ class TestAFCBambuBufferUnloading:
         assert buf._unloading() is False
 
     def test_no_lanes(self):
-        buf, _units = make_bambu_gate_buffer()
-        buf.lanes = None
+        buf, _units = make_bambu_gate_buffer(units=())
         assert buf._unloading() is False
 
 
@@ -1808,7 +1681,7 @@ class TestAFCBambuBufferLogDetection:
 
     def test_the_odometer_decided_it(self):
         buf = self._buffer()
-        buf._log_detection(10.25)
+        buf._log_detection(resting=False)
         assert buf.logger.messages == [(
             "debug",
             "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
@@ -1817,36 +1690,21 @@ class TestAFCBambuBufferLogDetection:
     def test_a_resting_compressed_buffer_decided_it(self):
         buf = self._buffer()
         buf._compressed_since = 7.0
-        buf._log_detection(10.25, resting=True)
+        buf._log_detection(resting=True)
         assert buf.logger.messages == [(
             "debug",
             "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
             "filament already at the gears (resting, compressed for 3.2s) "
             "[Bambu_AMS_1=2545.0mm]")]
 
-    def test_resting_without_a_compression_time_names_the_odometer(self):
-        buf = self._buffer()
-        buf._compressed_since = None
-        buf._log_detection(10.25, resting=True)
-        assert buf.logger.messages == [(
-            "debug",
-            "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
-            "odometer still for 0.50s [Bambu_AMS_1=2545.0mm]")]
-
     def test_a_unit_with_no_reading_shows_nan(self):
         buf = self._buffer()
         buf._odom_prev = {}
-        buf._log_detection(10.25)
+        buf._log_detection(resting=False)
         assert buf.logger.messages == [(
             "debug",
             "Bambu_AMS_Buffer: load detected at 10.25 -- fps 0.94 (smoothed 0.94), "
             "odometer still for 0.50s [Bambu_AMS_1=nanmm]")]
-
-    def test_a_line_that_cannot_be_built_is_dropped(self):
-        buf = self._buffer()
-        buf.fps_value = None
-        buf._log_detection(10.25)
-        assert buf.logger.messages == []
 
 
 class TestAFCBambuBufferHoldLatched:
@@ -2001,7 +1859,6 @@ class TestAFCBambuBufferDisableBuffer:
         assert buf._compressed_since is None
         # What the boot already established is kept.
         assert buf._first_sample_t == 0.25
-        assert buf._odom_units == [unit]
         assert buf.logger.messages == [BAMBU_GATE_LOAD3_DETECTED]
 
     def test_the_fps_buffer_is_disabled_too(self):
@@ -2030,7 +1887,7 @@ class TestAFCBambuBufferGetStatus:
     @staticmethod
     def fps_fields(state: str, fps: float, smoothed: float) -> Dict[str, Any]:
         """
-        The FPS buffer's own status fields for an idle buffer with no lane.
+        The FPS buffer's own status fields for an idle buffer with one lane.
 
         :param state: last_state
         :param fps: the raw reading
@@ -2038,7 +1895,7 @@ class TestAFCBambuBufferGetStatus:
         :return: the fields
         """
         return {
-            "state": state, "lanes": [], "enabled": False,
+            "state": state, "lanes": ["lane12"], "enabled": False,
             "rotation_distance": None, "active_lane": None,
             "multiplier_high": 1.15, "multiplier_low": 0.85, "multiplier": 1.0,
             "fault_detection_enabled": False, "error_sensitivity": 0.0,
@@ -2093,3 +1950,12 @@ class TestAFCBambuBufferGetStatus:
             "advance_state": True,
         }
         assert buf.logger.messages == [BAMBU_GATE_LOAD3_DETECTED]
+
+    def test_asking_for_the_status_says_nothing_about_a_missing_unit(self):
+        # Moonraker asks all the time, and a chain whose units are off has none on its buffer.
+        buf, _units = make_bambu_gate_buffer(units=())
+        buf._adc_callback(0.25, 0.46)
+        spend_bambu_bind_grace(buf)
+
+        assert buf.get_status(0.0)["odom_confirms"] is True
+        assert buf.logger.messages == []

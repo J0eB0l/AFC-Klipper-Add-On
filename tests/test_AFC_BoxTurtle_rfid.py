@@ -28,6 +28,8 @@ from tests.bambu_helpers import (
     FakeGcmd,
     FakeReactor,
     FakeSerial,
+    fault_lines,
+    GcmdRecorder,
     LogLine,
     make_bt_bridge_serial,
     Recorder,
@@ -50,7 +52,7 @@ BT_RFID_TURN_MM = 628.3185307179587
 BT_RFID_WALL_TIME = 1700000000.0
 
 
-def bt_rfid_logged(logger: BambuLogger) -> List[LogLine]:
+def bt_rfid_logged(logger: BambuLogger, *faults: str) -> List[LogLine]:
     """
     The logger's (level, message) lines, once its side records are seen empty.
 
@@ -58,13 +60,27 @@ def bt_rfid_logged(logger: BambuLogger) -> List[LogLine]:
     debug or error lands in console_only, file_only or tracebacks instead.
 
     :param logger: the logger the module logs to
+    :param faults: the lines expected to carry a traceback
     :return List[LogLine]: every line logged, in order
     """
     assert logger.console_only == []
     assert logger.file_only == []
-    assert logger.tracebacks == []
+    assert [message for message, _trace in logger.tracebacks] == list(faults)
+    assert all(trace.startswith("Traceback") for _message, trace in logger.tracebacks)
     assert logger.stack_names == []
     return logger.messages
+
+
+def bt_bridge_logged(bridge: "bt_rfid_mod._BridgeSerial") -> List[LogLine]:
+    """
+    What the bridge logged, all of it on the reactor: worker threads use it too.
+
+    :param bridge: the bridge under test
+    :return List[LogLine]: every line logged, in order
+    """
+    assert bt_rfid_logged(bridge.logger) == []
+    bridge.reactor.run_callbacks()
+    return bt_rfid_logged(bridge.logger)
 
 
 def bt_rfid_read_out(lane: str, uid: Optional[str]) -> LogLine:
@@ -83,13 +99,13 @@ def bt_rfid_read_out(lane: str, uid: Optional[str]) -> LogLine:
 
 def bt_rfid_record(uid: Optional[str]) -> Dict[str, Any]:
     """
-    The last-read record such a tag leaves for get_status.
+    The last-read record a tag that gave only its UID leaves for get_status.
 
     :param uid: the tag's UID, or None when it carried none
     :return dict: the record, stamped BT_RFID_WALL_TIME
     """
     record: Dict[str, Any] = {"is_dual_color": False, "diameter": 1.75,
-                              "decoded": True, "scan_time": BT_RFID_WALL_TIME}
+                              "decoded": False, "scan_time": BT_RFID_WALL_TIME}
     if uid:
         record["uid"] = uid
     return record
@@ -229,20 +245,20 @@ class BtRfidSerialModule:
 
 class BtRfidField:
     """
-    The shared ``read_tag`` stack, as the antenna sees it.
+    The shared read stack, as the antenna sees it.
 
-    A call without ``is_excluded`` is the parked-tag probe, answered from
-    ``parked``, or with ``parked_tag`` verbatim when that is set. A read
-    answers ``uid`` while ``present()``: by ``script`` (one bool per read) or
-    while ``lane`` sits in ``[lo, hi]``. A read honours the excluder the way
-    read_tag does: an excluded tag is passed over.
+    ``list_tags`` is the parked-tag probe, answered from ``parked``. A
+    ``read_tag`` call answers ``uid`` while ``present()``: by ``script`` (one
+    bool per read) or while ``lane`` sits in ``[lo, hi]``. A read honours the
+    excluder the way read_tag does: an excluded tag is passed over.
     """
 
     def __init__(self, uid: str = "DEADBEEF") -> None:
         """:param uid: the UID of the tag that answers a read"""
         self.uid = uid
-        self.parked: Optional[str] = None
-        self.parked_tag: Optional[dict] = None
+        #: What the tag decodes to; None for one that gives only its UID.
+        self.filament: Optional[dict] = None
+        self.parked: List[str] = []
         self.lane: Optional["BtRfidLane"] = None
         self.lo = math.inf
         self.hi = math.inf
@@ -289,24 +305,30 @@ class BtRfidField:
         :param link: the reader's register link
         :return Optional[dict]: the tag read, or None
         """
-        probe = "is_excluded" not in kwargs
-        excluder = kwargs.get("is_excluded")
+        excluder = kwargs["is_excluded"]
         with self._lock:
-            self.calls.append((threading.current_thread().name, probe, excluder))
+            self.calls.append((threading.current_thread().name, False, excluder))
         if self.raises is not None:
             raise self.raises
-        if probe:
-            if self.on_probe is not None:
-                self.on_probe()
-            if self.parked_tag is not None:
-                return self.parked_tag
-            return {"uid": self.parked} if self.parked else None
         if not self.present():
             return None
         if (excluder is not None
             and excluder(self.uid)):
             return None
-        return {"uid": self.uid, "sak": 8}
+        tag: Dict[str, Any] = {"uid": self.uid, "sak": 8}
+        if self.filament is not None:
+            tag["filament"] = self.filament
+        return tag
+
+    def list_tags(self) -> List[str]:
+        """:return List[str]: the UIDs parked on the antenna"""
+        with self._lock:
+            self.calls.append((threading.current_thread().name, True, None))
+        if self.raises is not None:
+            raise self.raises
+        if self.on_probe is not None:
+            self.on_probe()
+        return list(self.parked)
 
     def reads(self) -> List[str]:
         """:return List[str]: thread names of the reads (not the probes)"""
@@ -431,6 +453,9 @@ class BtRfidLane:
         self.loaded_to_hub = staged
         self.load_to_hub = True
         self.tool_loaded = tool_loaded
+        self.spool_id: Optional[int] = None
+        self.weight = 0
+        self.send_lane_data = Recorder()
         self.unit_obj = BtRfidUnitObj()
         self.moves: List[Tuple[float, float, float, Any]] = []
         self.homing_moves: List[Tuple[float, Any, Any, bool, Any]] = []
@@ -533,20 +558,14 @@ class BtRfidFlappingLane(BtRfidLane):
 
 
 class BtRfidIdle:
-    """idle_timeout: its state, or a get_status that raises."""
+    """idle_timeout: its state."""
 
-    def __init__(self, state: str, raises: bool = False) -> None:
-        """
-        :param state: "Ready", "Idle" or "Printing"
-        :param raises: get_status raises instead
-        """
+    def __init__(self, state: str) -> None:
+        """:param state: "Ready", "Idle" or "Printing", as Klipper says it"""
         self.state = state
-        self.raises = raises
 
     def get_status(self, eventtime: float) -> Dict[str, str]:
         """:return dict: the idle_timeout status"""
-        if self.raises:
-            raise KeyError("state")
         return {"state": self.state}
 
 
@@ -571,9 +590,12 @@ class BtRfidRig:
         """:return List[LogLine]: the gcode console, where a tag's read-out goes"""
         return self.printer.gcode.messages
 
-    def logged(self) -> List[LogLine]:
-        """:return List[LogLine]: AFC's logger lines, see bt_rfid_logged"""
-        return bt_rfid_logged(self.logger)
+    def logged(self, *faults: str) -> List[LogLine]:
+        """
+        :param faults: the lines expected to carry a traceback
+        :return List[LogLine]: AFC's logger lines, see bt_rfid_logged
+        """
+        return bt_rfid_logged(self.logger, *faults)
 
 
 BtRfidReaderSpec = Tuple[str, int, Tuple[str, ...]]
@@ -589,13 +611,13 @@ def build_bt_rfid(monkeypatch: pytest.MonkeyPatch, *,
                   idle: Optional[BtRfidIdle] = None,
                   port: Optional[BtRfidPico] = None) -> BtRfidRig:
     """
-    Build ``[AFC_BoxTurtle_rfid]`` and its reader sections the way klippy does.
+    Build a BoxTurtle's coordinator and its readers the way ``attach`` does.
 
     The sweep knobs default to 20mm/s, 20mm chunks and a 75mm sister roll.
 
-    :param monkeypatch: patches read_tag and pyserial in the module, and
-        AFC_RFID's wall clock
-    :param readers: (name, bus, lanes) per reader section
+    :param monkeypatch: patches the read stack and pyserial in the module,
+        and AFC_RFID's wall clock
+    :param readers: (name, bus, lanes) per reader
     :param lanes: AFC lanes to register
     :param options: coordinator options over the defaults here
     :param ready: run klippy:ready's handler
@@ -610,24 +632,25 @@ def build_bt_rfid(monkeypatch: pytest.MonkeyPatch, *,
     reactor = BtRfidReactor(now=100.0)
     printer.reactor = printer._reactor = printer.afc.reactor = reactor
     printer.afc.homing_enabled = homing
+    printer.afc.spool.next_spool_id = None
     printer.add_object("idle_timeout", idle or BtRfidIdle("Ready"))
     values: Dict[str, Any] = {"serial": BT_RFID_SERIAL,
                               "tag_sweep_speed": 20.0,
                               "tag_sweep_step_mm": 20.0,
                               "sibling_tag_adjust_dist": 75.0}
     values.update(options or {})
-    unit = AFC_BoxTurtle_rfid(BambuConfig("AFC_BoxTurtle_rfid", printer, values))
-    printer.add_object("AFC_BoxTurtle_rfid", unit)
     built: Dict[str, AFC_BoxTurtle_rfid_reader] = {}
     for name, bus, served in readers:
-        section = f"AFC_BoxTurtle_rfid {name}"
         built[name] = AFC_BoxTurtle_rfid_reader(BambuConfig(
-            section, printer, {"bus": bus, "lanes": ", ".join(served)}))
-        printer.add_object(section, built[name])
+            f"AFC_BoxTurtle_rfid {name}", printer, {"bus": bus, "lanes": ", ".join(served)}))
+    unit = AFC_BoxTurtle_rfid(BambuConfig("AFC_BoxTurtle_rfid", printer, values),
+                              types.SimpleNamespace(name="Turtle_1"), list(built.values()),
+                              printer.gcode)
     for lane in lanes:
         printer.afc.lanes[lane.name] = lane
     field = BtRfidField()
     monkeypatch.setattr(bt_rfid_mod, "read_tag", field)
+    monkeypatch.setattr(bt_rfid_mod, "MifareClassic", lambda mfrc: field)
     monkeypatch.setattr(afc_rfid_mod, "time", BtRfidWallClock(BT_RFID_WALL_TIME))
     port = port or BtRfidPico()
     serial = BtRfidSerialModule(port)
@@ -668,7 +691,7 @@ def bt_rfid_hub_rig(monkeypatch: pytest.MonkeyPatch, *, staged: bool = False,
 
 
 def bt_rfid_sister_rig(monkeypatch: pytest.MonkeyPatch, *,
-                       parked: Optional[str] = "CAFE1234",
+                       parked: Sequence[str] = ("cafe1234",),
                        sib_pos: float = 200.0, dist_hub: float = 200.0,
                        hub_at: Optional[float] = None, slip: float = 0.0,
                        homing: bool = True
@@ -678,7 +701,7 @@ def bt_rfid_sister_rig(monkeypatch: pytest.MonkeyPatch, *,
     her hub: dist_hub past her load switch, short of the hub switch.
 
     :param monkeypatch: for build_bt_rfid
-    :param parked: the UID the parked-tag probe sees, or None for a clear coil
+    :param parked: the UIDs the parked-tag probe sees
     :param sib_pos: where the sister's tip is
     :param dist_hub: the sister's dist_hub
     :param hub_at: where the sister's tip trips her hub; dist_hub + 40 if None
@@ -692,20 +715,30 @@ def bt_rfid_sister_rig(monkeypatch: pytest.MonkeyPatch, *,
                      hub=hub, staged=True)
     hub.watch(sib, dist_hub + 40.0 if hub_at is None else hub_at)
     rig = build_bt_rfid(monkeypatch, lanes=[lane, sib], homing=homing)
-    rig.field.parked = parked
+    rig.field.parked = list(parked)
     return rig, lane, sib
+
+
+class TestLogAsync:
+    def test_the_line_is_logged_on_the_reactor(self):
+        reactor, logger = FakeReactor(), BambuLogger()
+        bt_rfid_mod._log_async(reactor, logger.warning, "from a worker")
+        assert logger.messages == []
+        reactor.run_callbacks()
+        assert bt_rfid_logged(logger) == [("warning", "from a worker")]
 
 
 class TestBridgeSerialInit:
     def test_stores_the_port_and_opens_nothing(self):
-        logger = BambuLogger()
-        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger)
+        logger, reactor = BambuLogger(), FakeReactor()
+        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger, reactor)
         assert bridge.port == "/dev/test"
         assert bridge.logger is logger
+        assert bridge.reactor is reactor
         assert bridge._ser is None
         assert bridge._lock.acquire(blocking=False) is True
         bridge._lock.release()
-        assert bt_rfid_logged(logger) == []
+        assert bt_bridge_logged(bridge) == []
 
 
 class TestBridgeSerialConnected:
@@ -724,42 +757,64 @@ class TestBridgeSerialConnect:
         port = BtRfidPico()
         module = BtRfidSerialModule(port)
         monkeypatch.setattr(bt_rfid_mod, "serial", module)
-        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger)
+        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger, FakeReactor())
         assert bridge.connect() is True
         assert bridge._ser is port
         assert module.opened == [(("/dev/test", 115200),
                                   {"timeout": 0.25, "write_timeout": 0.25})]
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_an_open_port_is_not_reopened(self, monkeypatch):
         logger = BambuLogger()
         module = BtRfidSerialModule(BtRfidPico())
         monkeypatch.setattr(bt_rfid_mod, "serial", module)
-        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger)
+        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger, FakeReactor())
         existing = FakeSerial()
         bridge._ser = existing
         assert bridge.connect() is True
         assert bridge._ser is existing
         assert module.opened == []
-        assert bt_rfid_logged(logger) == []
+        assert bt_bridge_logged(bridge) == []
 
-    def test_a_port_that_will_not_open_is_false(self, monkeypatch):
+    def test_a_port_that_will_not_open_says_why_once(self, monkeypatch):
         logger = BambuLogger()
         module = BtRfidSerialModule(None)
         monkeypatch.setattr(bt_rfid_mod, "serial", module)
-        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger)
-        assert bridge.connect() is False
+        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger, FakeReactor())
+        refused = ("warning", "BT RFID: the bridge port does not open (could not open port), "
+                              "retrying in the background")
+        assert (bridge.connect(), bridge.connect()) == (False, False)
         assert bridge._ser is None
-        assert len(module.opened) == 1
-        assert bt_rfid_logged(logger) == []
+        assert len(module.opened) == 2
+        assert bt_bridge_logged(bridge) == [refused]
+        # Once it has been open, the same reason is said again.
+        module.port = BtRfidPico()
+        assert bridge.connect() is True
+        bridge._ser = module.port = None
+        assert bridge.connect() is False
+        assert logger.messages == [refused]
+        bridge.reactor.run_callbacks()
+        assert bt_rfid_logged(logger) == [refused, self.CONNECTED, refused]
+
+    def test_another_reason_is_said_too(self, monkeypatch):
+        logger = BambuLogger()
+        module = BtRfidSerialModule(None)
+        monkeypatch.setattr(bt_rfid_mod, "serial", module)
+        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger, FakeReactor())
+        assert bridge.connect() is False
+        module.Serial = Recorder(raises=ValueError("not a port"))
+        assert bridge.connect() is False
+        assert bt_bridge_logged(bridge) == [
+            ("warning", f"BT RFID: the bridge port does not open ({why}), retrying in the "
+                        f"background") for why in ("could not open port", "not a port")]
 
     def test_without_pyserial_is_false(self, monkeypatch):
         logger = BambuLogger()
         monkeypatch.setattr(bt_rfid_mod, "serial", None)
-        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger)
+        bridge = bt_rfid_mod._BridgeSerial("/dev/test", logger, FakeReactor())
         assert bridge.connect() is False
         assert bridge._ser is None
-        assert bt_rfid_logged(logger) == []
+        assert bt_bridge_logged(bridge) == []
 
 
 class TestBridgeSerialDrop:
@@ -773,7 +828,7 @@ class TestBridgeSerialDrop:
         bridge._drop()
         assert port.closed is True
         assert bridge._ser is None
-        assert bt_rfid_logged(logger) == [self.CONNECTED, self.DROPPED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED, self.DROPPED]
 
     def test_a_close_that_raises_still_drops_the_port(self):
         logger = BambuLogger()
@@ -781,14 +836,14 @@ class TestBridgeSerialDrop:
         bridge._ser.close = Recorder(raises=OSError("gone"))
         bridge._drop()
         assert bridge._ser is None
-        assert bt_rfid_logged(logger) == [self.CONNECTED, self.DROPPED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED, self.DROPPED]
 
     def test_no_port_is_quiet(self):
         logger = BambuLogger()
         bridge = make_bt_bridge_serial(logger=logger, connect=False)
         bridge._drop()
         assert bridge._ser is None
-        assert bt_rfid_logged(logger) == []
+        assert bt_bridge_logged(bridge) == []
 
 
 class TestBridgeSerialRequest:
@@ -802,14 +857,14 @@ class TestBridgeSerialRequest:
         bridge = make_bt_bridge_serial([b"=92\n"], logger=logger)
         assert bridge.request("r0 37") == "92"
         assert bridge._ser.written == [b"r0 37\n"]
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_a_write_ack_returns_empty_string(self):
         logger = BambuLogger()
         bridge = make_bt_bridge_serial([b"=\n"], logger=logger)
         assert bridge.request("w0 2A 8D") == ""
         assert bridge._ser.written == [b"w0 2A 8D\n"]
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_json_events_on_the_stream_are_skipped(self):
         logger = BambuLogger()
@@ -817,7 +872,7 @@ class TestBridgeSerialRequest:
             [b'{"evt":"hello","fw":"RFID-0.2"}\n', b"=92\n"], logger=logger)
         assert bridge.request("r0 37") == "92"
         assert bridge._ser.lines == []
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_a_reply_past_eight_other_lines_is_none(self):
         logger = BambuLogger()
@@ -826,7 +881,7 @@ class TestBridgeSerialRequest:
         assert bridge.request("r0 37") is None
         assert bridge._ser.lines == [b"=92\n"]
         assert bridge.connected() is True
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_a_nak_is_none(self):
         logger = BambuLogger()
@@ -834,7 +889,7 @@ class TestBridgeSerialRequest:
         assert bridge.request("r0 37") is None
         assert bridge._ser.lines == [b"=92\n"]
         assert bridge.connected() is True
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_a_timeout_is_none(self):
         logger = BambuLogger()
@@ -842,14 +897,14 @@ class TestBridgeSerialRequest:
         assert bridge.request("r0 37") is None
         assert bridge._ser.written == [b"r0 37\n"]
         assert bridge.connected() is True
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_no_port_is_none_not_an_exception(self):
         logger = BambuLogger()
         bridge = make_bt_bridge_serial(logger=logger, connect=False)
         assert bridge.request("r0 37") is None
         assert bridge._ser is None
-        assert bt_rfid_logged(logger) == []
+        assert bt_bridge_logged(bridge) == []
 
     def test_a_dying_port_drops_the_connection(self):
         logger = BambuLogger()
@@ -859,7 +914,7 @@ class TestBridgeSerialRequest:
         assert bridge.request("r0 37") is None
         assert bridge._ser is None
         assert port.closed is True
-        assert bt_rfid_logged(logger) == [
+        assert bt_bridge_logged(bridge) == [
             self.CONNECTED,
             ("warning", "BT RFID: bridge dropped on /dev/test, retrying in the "
                         "background")]
@@ -884,14 +939,14 @@ class TestSerialRegLinkRegRead:
         bridge = make_bt_bridge_serial([b"=92\n"], logger=logger)
         assert _SerialRegLink(bridge, 0).reg_read(0x37) == 146
         assert bridge._ser.written == [b"r0 37\n"]
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_the_bus_number_rides_in_the_line(self):
         logger = BambuLogger()
         bridge = make_bt_bridge_serial([b"=1A\n"], logger=logger)
         assert _SerialRegLink(bridge, 1).reg_read(0x0A) == 26
         assert bridge._ser.written == [b"r1 0A\n"]
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_no_answer_raises_for_the_read_stack_to_catch(self):
         logger = BambuLogger()
@@ -899,7 +954,7 @@ class TestSerialRegLinkRegRead:
         with pytest.raises(OSError) as err:
             _SerialRegLink(bridge, 0).reg_read(0x37)
         assert str(err.value) == "rfid bridge bus 0: no answer reading reg 0x37"
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_an_empty_reply_is_no_answer_for_a_read(self):
         logger = BambuLogger()
@@ -907,7 +962,7 @@ class TestSerialRegLinkRegRead:
         with pytest.raises(OSError) as err:
             _SerialRegLink(bridge, 1).reg_read(0x2A)
         assert str(err.value) == "rfid bridge bus 1: no answer reading reg 0x2A"
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
 
 class TestSerialRegLinkRegWrite:
@@ -921,7 +976,7 @@ class TestSerialRegLinkRegWrite:
         bridge = make_bt_bridge_serial([b"=\n"], logger=logger)
         assert _SerialRegLink(bridge, 0).reg_write(0x2A, 0x8D) is None
         assert bridge._ser.written == [b"w0 2A 8D\n"]
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
     def test_a_failed_write_raises_too(self):
         logger = BambuLogger()
@@ -930,7 +985,7 @@ class TestSerialRegLinkRegWrite:
             _SerialRegLink(bridge, 1).reg_write(0x2A, 0x8D)
         assert str(err.value) == "rfid bridge bus 1: no answer writing reg 0x2A"
         assert bridge._ser.written == [b"w1 2A 8D\n"]
-        assert bt_rfid_logged(logger) == [self.CONNECTED]
+        assert bt_bridge_logged(bridge) == [self.CONNECTED]
 
 
 class TestAFCBoxTurtlerfidreaderInit:
@@ -956,13 +1011,13 @@ class TestAFCBoxTurtlerfidreaderInit:
         with pytest.raises(configparser.Error) as raised:
             self._reader({"bus": 0, "lanes": " , "})
         assert str(raised.value) == (
-            "AFC_BoxTurtle_rfid reader1: 'lanes' must name at least one lane")
+            "[AFC_BoxTurtle_rfid reader1] lanes must name at least one lane")
 
     def test_unset_lanes_is_a_config_error(self):
         with pytest.raises(configparser.Error) as raised:
             self._reader({"lanes": None})
         assert str(raised.value) == (
-            "AFC_BoxTurtle_rfid reader1: 'lanes' must name at least one lane")
+            "[AFC_BoxTurtle_rfid reader1] lanes must name at least one lane")
 
 
 class TestAFCBoxTurtlerfidInit:
@@ -978,11 +1033,16 @@ class TestAFCBoxTurtlerfidInit:
         printer._objects["AFC"] = afc
         serial = BtRfidSerialModule(BtRfidPico())
         monkeypatch.setattr(bt_rfid_mod, "serial", serial)
+        turtle, readers = types.SimpleNamespace(name="Turtle_1"), []
         unit = AFC_BoxTurtle_rfid(BambuConfig("AFC_BoxTurtle_rfid", printer,
-                                              {"serial": BT_RFID_SERIAL}))
+                                              {"serial": BT_RFID_SERIAL}),
+                                  turtle, readers, printer.gcode)
         assert printer.lookup_object("AFC") is None
+        assert unit.unit is turtle
+        assert unit._readers is readers
         assert unit.logger is afc.logger
         assert unit.bridge.logger is afc.logger
+        assert unit.bridge.reactor is printer._reactor
         assert unit.afc is None
         assert unit.bridge.port == BT_RFID_SERIAL
         assert unit.bridge.connected() is False
@@ -1004,22 +1064,21 @@ class TestAFCBoxTurtlerfidInit:
     def test_the_section_knobs_and_keys_are_parsed(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch, ready=False, options={
             "bambu_master_key": " 00112233445566778899aabbccddeeff ",
-            "creality_key": "", "creality_encryption_key": "0102",
+            "creality_key": "", "creality_encryption_key": "0f" * 16,
             "auto_spoolman_create": True, "spool_diameter_mm": 180.0,
-            "tag_sweep_revs": 3.0, "read_timeout_s": 4.5,
+            "tag_sweep_revs": 3.0,
             "retract_after_read": False, "tag_retract_speed": 60.0,
             "scan_on_insert": False, "sibling_tag_adjust": False})
         unit = rig.unit
         assert unit.serial_port == BT_RFID_SERIAL
         assert unit.bambu_master_key == bytes(range(0, 256, 17))
         assert unit.creality_key is None
-        assert unit.creality_encryption_key == b"\x01\x02"
+        assert unit.creality_encryption_key == b"\x0f" * 16
         assert unit.auto_create is True
         assert unit.spool_diameter_mm == 180.0
         assert unit.tag_sweep_revs == 3.0
         assert unit.tag_sweep_speed == 20.0
         assert unit.tag_sweep_step_mm == 20.0
-        assert unit.read_timeout_s == 4.5
         assert unit.retract_after_read is False
         assert unit.tag_retract_speed == 60.0
         assert unit.scan_on_insert is False
@@ -1027,11 +1086,20 @@ class TestAFCBoxTurtlerfidInit:
         assert unit.sibling_tag_adjust_dist == 75.0
         assert rig.logged() == []
 
+    @pytest.mark.parametrize("option", ["bambu_master_key", "creality_key",
+                                        "creality_encryption_key"])
+    def test_a_bad_key_is_a_config_error_naming_the_option(self, monkeypatch, option):
+        with pytest.raises(configparser.Error) as raised:
+            build_bt_rfid(monkeypatch, ready=False, options={option: "0102"})
+        assert str(raised.value) == (
+            f"[AFC_BoxTurtle_rfid] {option} must be 32 hex characters, but has 4")
+
     def test_unset_knobs_take_their_defaults(self, monkeypatch):
         printer = BambuPrinter()
         monkeypatch.setattr(bt_rfid_mod, "serial", BtRfidSerialModule(BtRfidPico()))
         unit = AFC_BoxTurtle_rfid(BambuConfig("AFC_BoxTurtle_rfid", printer,
-                                              {"serial": BT_RFID_SERIAL}))
+                                              {"serial": BT_RFID_SERIAL}),
+                                  types.SimpleNamespace(name="Turtle_1"), [], printer.gcode)
         assert (unit.bambu_master_key, unit.creality_key,
                 unit.creality_encryption_key) == (None, None, None)
         assert unit.auto_create is False
@@ -1039,16 +1107,14 @@ class TestAFCBoxTurtlerfidInit:
         assert unit.tag_sweep_revs == 2.0
         assert unit.tag_sweep_speed == 100.0
         assert unit.tag_sweep_step_mm == 0.0
-        assert unit.read_timeout_s == 6.0
         assert unit.retract_after_read is True
         assert unit.tag_retract_speed == 0.0
         assert unit.scan_on_insert is True
         assert unit.sibling_tag_adjust is True
         assert unit.sibling_tag_adjust_dist == 45.0
-        assert (unit._sweeping, unit._probing, unit._baseline_uid) == (
-            False, False, None)
-        assert (unit._readers, unit._reader_by_lane, unit._last_uid_by_lane) == (
-            [], {}, {})
+        assert (unit._sweeping, unit._probing, unit._baseline_uids) == (
+            False, False, [])
+        assert (unit._reader_by_lane, unit._last_uid_by_lane) == ({}, {})
         assert unit.log_prefix == "BT RFID"
         assert bt_rfid_logged(printer.afc.logger) == []
 
@@ -1132,7 +1198,6 @@ class TestAFCBoxTurtlerfidApplyWrittenTag:
         rig.unit.apply_written_tag("lane9", {"uid": "04AB", "filament": {}}, gcmd)
         assert applied == [gcmd]
         assert rig.console == [bt_rfid_read_out("lane9", "04AB")]
-        assert lane9.weight == 1000
         assert rig.unit.last_reads_status() == {"lane9": bt_rfid_record("04AB")}
         assert rig.unit._last_uid_by_lane == {"lane9": "04ab"}
         assert rig.logged() == []
@@ -1202,7 +1267,7 @@ class TestAFCBoxTurtlerfidStageForWrite:
                                       (200.0, 100.0, 400, False)]
         assert sib.loaded_to_hub is True
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag CAFE1234 is parked on reader0's antenna "
+            ("info", "AFC_BT_RFID: tag cafe1234 parked on reader0's antenna "
                      "while lane8 is read, clearing lane9 off it."),
             ("info", "AFC_BT_RFID: rolled lane9 back 75mm to clear its tag off "
                      "reader0's antenna while lane8 is read."),
@@ -1296,7 +1361,7 @@ class TestAFCBoxTurtlerfidStageForWrite:
         assert sib.loaded_to_hub is True
         assert rig.unit._sweeping is False
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag CAFE1234 is parked on reader0's antenna "
+            ("info", "AFC_BT_RFID: tag cafe1234 parked on reader0's antenna "
                      "while lane8 is read, clearing lane9 off it."),
             ("info", "AFC_BT_RFID: rolled lane9 back 75mm to clear its tag off "
                      "reader0's antenna while lane8 is read."),
@@ -1650,22 +1715,14 @@ class TestAFCBoxTurtlerfidUnstageAfterWrite:
 
 
 class TestAFCBoxTurtlerfidHandleReady:
-    """klippy:ready collects the readers, wires their links, registers them as
-    write targets and starts the connect timer, touching no hardware."""
+    """klippy:ready wires the readers' links, registers them as write targets
+    and starts the connect timer, touching no hardware."""
 
     TWO_READERS = (("reader0", 0, ("lane8", "lane9")),
                    ("reader1", 1, ("lane10", "lane11")))
 
     class _BareAfc:
         """An AFC object with no logger."""
-
-    class _SharedKeys:
-        """``[AFC_RFID]``: the brand keys every reader shares."""
-
-        def __init__(self, bambu: bytes, creality: bytes, enc: bytes) -> None:
-            self.bambu_master_key = bambu
-            self.creality_key = creality
-            self.creality_encryption_key = enc
 
     def test_each_lane_resolves_to_its_reader(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch, readers=self.TWO_READERS, ready=False)
@@ -1757,21 +1814,10 @@ class TestAFCBoxTurtlerfidHandleReady:
         assert rig.unit.logger is before
         assert rig.logged() == []
 
-    def test_shared_keys_fill_only_the_unset_ones(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch, ready=False,
-                            options={"creality_key": "0a0b"})
-        rig.printer.add_object("AFC_RFID",
-                               self._SharedKeys(b"bambu", b"shared", b"enc"))
-        rig.unit._handle_ready()
-        assert rig.unit.bambu_master_key == b"bambu"
-        assert rig.unit.creality_key == b"\x0a\x0b"
-        assert rig.unit.creality_encryption_key == b"enc"
-        assert rig.logged() == []
-
 
 class TestAFCBoxTurtlerfidGetStatus:
-    """get_status lists the lane map, which is how the display offers Scan
-    Tag, and each reader's online state."""
+    """get_status lists the lane map, each reader's online state and the last
+    read of each lane."""
 
     def test_get_status_names_the_reader_for_each_lane(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch, readers=(
@@ -1781,12 +1827,18 @@ class TestAFCBoxTurtlerfidGetStatus:
         assert rig.unit.get_status() == {
             "lane_slot_map": {"lane8": "reader0", "lane9": "reader0",
                               "lane10": "reader1", "lane11": "reader1"},
-            "readers": {"reader0": True, "reader1": False}}
+            "readers": {"reader0": True, "reader1": False}, "last_reads": {}}
         assert rig.logged() == []
 
-    def test_before_ready_there_is_nothing_to_list(self, monkeypatch):
+    def test_the_last_read_of_a_lane_is_listed(self, monkeypatch):
+        rig = build_bt_rfid(monkeypatch, lanes=[BtRfidLane("lane8")])
+        rig.unit.apply_written_tag("lane8", {"uid": "04AB"}, "callback")
+        assert rig.unit.get_status()["last_reads"] == {"lane8": bt_rfid_record("04AB")}
+
+    def test_before_ready_no_lane_has_a_reader(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch, ready=False)
-        assert rig.unit.get_status(100.0) == {"lane_slot_map": {}, "readers": {}}
+        assert rig.unit.get_status(100.0) == {
+            "lane_slot_map": {}, "readers": {"reader0": False}, "last_reads": {}}
         assert rig.logged() == []
 
 
@@ -1843,9 +1895,10 @@ class TestAFCBoxTurtlerfidProbeWorker:
         rig.unit._probing = True
         rig.unit._probe_worker()
         assert rig.unit._probing is False
-        # Nothing latched until the reactor runs the callback.
+        # Nothing latched or logged until the reactor runs the callbacks.
         assert rig.readers["reader0"].version is None
-        assert rig.printer.reactor.run_callbacks() == 1
+        assert rig.logged() == []
+        rig.printer.reactor.run_callbacks()
         assert rig.readers["reader0"].version == 0x92
         assert rig.logged() == [
             ("info", f"BT RFID: bridge connected on {BT_RFID_SERIAL}"), self.VERSION0]
@@ -1874,7 +1927,7 @@ class TestAFCBoxTurtlerfidProbeWorker:
 
         monkeypatch.setattr(bt_rfid_mod, "chelper", _NoFfi)
         rig.unit._probe_worker()
-        assert rig.printer.reactor.run_callbacks() == 1
+        rig.printer.reactor.run_callbacks()
         assert rig.readers["reader0"].version == 0x92
 
 
@@ -1989,7 +2042,7 @@ class TestAFCBoxTurtlerfidConnectTimer:
         assert rig.readers["reader0"].version == 0x92
         assert rig.logged() == [self.CONNECTED, self.VERSION0]
 
-    def test_an_absent_bridge_is_a_quiet_retry(self, monkeypatch):
+    def test_an_absent_bridge_is_tried_again(self, monkeypatch):
         rig = self._rig(monkeypatch, {0: ["=92"]})
         rig.serial.port = None
         rig.readers["reader0"].version = 0x92
@@ -1997,7 +2050,9 @@ class TestAFCBoxTurtlerfidConnectTimer:
         assert rig.port.written == []
         assert rig.readers["reader0"].version is None
         assert rig.unit.bridge.connected() is False
-        assert rig.logged() == []
+        assert rig.logged() == [
+            ("warning", "BT RFID: the bridge port does not open (could not open port), "
+                        "retrying in the background")]
 
     def test_a_host_without_pyserial_is_a_quiet_retry(self, monkeypatch):
         rig = self._rig(monkeypatch, {0: ["=92"]})
@@ -2216,61 +2271,62 @@ class TestAFCBoxTurtlerfidExcluderFor:
         assert rig.unit._excluder_for("lane8", rig.readers["reader0"]) is None
         assert rig.logged() == []
 
+    @pytest.mark.parametrize("prep, excluded", [(True, True), (False, False)])
+    def test_the_uid_of_a_partner_without_a_spool_is_not(self, monkeypatch, prep, excluded):
+        # Its spool may be the one now in this lane.
+        partner = BtRfidLane("lane9")
+        partner.prep_state = prep
+        rig = build_bt_rfid(monkeypatch, lanes=[partner])
+        rig.unit._last_uid_by_lane["lane9"] = "aabbccdd"
+        ex = rig.unit._excluder_for("lane8", rig.readers["reader0"])
+        assert (ex is not None) is excluded
+        assert rig.logged() == []
+
     def test_the_baseline_survives_a_lane_with_no_uid_history(self, monkeypatch):
         rig = self._rig(monkeypatch)
-        rig.unit._baseline_uid = "CAFE1234"
+        rig.unit._baseline_uids = ["cafe1234"]
         ex = rig.unit._excluder_for("lane8", rig.readers["reader0"])
         assert ex("cafe1234") is True
         assert ex("aabbccdd") is False
-        assert rig.unit._baseline_uid == "CAFE1234"
+        assert rig.unit._baseline_uids == ["cafe1234"]
         assert rig.logged() == []
 
 
-class TestAFCBoxTurtlerfidParkedTag:
-    """The parked-tag probe reads whatever is on the coil, unfiltered."""
+class TestAFCBoxTurtlerfidParkedTags:
+    """The parked-tag probe names whatever is on the coil, unfiltered."""
 
     def test_the_probe_is_not_excluded(self, monkeypatch):
         # The sister's UID is exactly what is being looked for, so the probe
-        # passes no excluder even though one would exclude it.
+        # has no excluder even though one would exclude it.
         rig = build_bt_rfid(monkeypatch)
         rig.unit._last_uid_by_lane["lane9"] = "cafe1234"
-        rig.field.parked = "CAFE1234"
-        assert rig.unit._parked_tag(rig.readers["reader0"]) == "CAFE1234"
-        main = threading.current_thread().name
-        assert rig.field.calls == [(main, True, None)]
+        rig.field.parked = ["cafe1234", "deadbeef"]
+        assert rig.unit._parked_tags(rig.readers["reader0"]) == ["cafe1234", "deadbeef"]
+        assert rig.field.probes() == [threading.current_thread().name]
         assert rig.logged() == []
 
-    def test_a_clear_antenna_is_none(self, monkeypatch):
+    def test_the_probe_asks_the_lanes_own_reader(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch)
-        assert rig.unit._parked_tag(rig.readers["reader0"]) is None
-        assert len(rig.field.calls) == 1
-        assert rig.logged() == []
-
-    def test_a_tag_without_a_uid_is_none(self, monkeypatch):
-        # A tag answered, but with a blank UID: no parked tag to clear for.
-        rig = build_bt_rfid(monkeypatch)
-        rig.field.parked_tag = {"uid": "", "sak": 8}
-        assert rig.unit._parked_tag(rig.readers["reader0"]) is None
-        rig.field.parked_tag = {"sak": 8}
-        assert rig.unit._parked_tag(rig.readers["reader0"]) is None
-        main = threading.current_thread().name
-        assert rig.field.calls == [(main, True, None), (main, True, None)]
-        assert rig.logged() == []
+        asked: List[Any] = []
+        monkeypatch.setattr(bt_rfid_mod, "MifareClassic",
+                            lambda mfrc: asked.append(mfrc.l) or rig.field)
+        assert rig.unit._parked_tags(rig.readers["reader0"]) == []
+        assert asked == [rig.readers["reader0"].link]
 
     def test_a_failing_probe_is_no_collision(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch)
-        rig.field.parked = "CAFE1234"
+        rig.field.parked = ["cafe1234"]
         rig.field.raises = OSError("bus gone")
-        assert rig.unit._parked_tag(rig.readers["reader0"]) is None
+        assert rig.unit._parked_tags(rig.readers["reader0"]) == []
         assert rig.logged() == []
 
     def test_an_offline_bridge_or_unwired_reader_is_not_probed(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch, connected=False)
-        rig.field.parked = "CAFE1234"
-        assert rig.unit._parked_tag(rig.readers["reader0"]) is None
+        rig.field.parked = ["cafe1234"]
+        assert rig.unit._parked_tags(rig.readers["reader0"]) == []
         rig.unit.bridge._ser = rig.port
         rig.readers["reader0"].link = None
-        assert rig.unit._parked_tag(rig.readers["reader0"]) is None
+        assert rig.unit._parked_tags(rig.readers["reader0"]) == []
         assert rig.field.calls == []
         assert rig.logged() == []
 
@@ -2308,6 +2364,9 @@ class TestAFCBoxTurtlerfidReadBlocking:
         rig = build_bt_rfid(monkeypatch)
         rig.field.raises = OSError("bus gone")
         assert rig.unit._read_blocking("lane8", rig.readers["reader0"]) is None
+        # The reads run on worker threads, which may not write to the console.
+        assert rig.logged() == []
+        rig.printer.reactor.run_callbacks()
         assert rig.logged() == [("warning", "BT RFID reader0: read failed: bus gone")]
 
 
@@ -2339,28 +2398,28 @@ class TestAFCBoxTurtlerfidReadOnce:
             "uid": "DEADBEEF", "sak": 8}
 
 
-class TestAFCBoxTurtlerfidParkedTagOnce:
+class TestAFCBoxTurtlerfidParkedTagsOnce:
     """The probe is a second of serial round-trips, so it runs on a worker
     thread while the reactor waits."""
 
     def test_the_probe_does_not_run_on_the_reactor(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch)
-        rig.field.parked = "CAFE1234"
-        assert rig.unit._parked_tag_once(rig.readers["reader0"]) == "CAFE1234"
+        rig.field.parked = ["cafe1234"]
+        assert rig.unit._parked_tags_once(rig.readers["reader0"]) == ["cafe1234"]
         assert rig.field.probes() == ["afc_bt_rfid_rd"]
         assert threading.current_thread().name != "afc_bt_rfid_rd"
         assert rig.printer.reactor.async_callbacks == []
         assert rig.logged() == []
 
-    def test_a_clear_antenna_comes_back_as_none(self, monkeypatch):
+    def test_a_clear_antenna_comes_back_empty(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch)
-        assert rig.unit._parked_tag_once(rig.readers["reader0"]) is None
+        assert rig.unit._parked_tags_once(rig.readers["reader0"]) == []
         assert rig.field.probes() == ["afc_bt_rfid_rd"]
         assert rig.logged() == []
 
     def test_a_thread_name_that_cannot_be_set_is_ignored(self, monkeypatch):
         rig = build_bt_rfid(monkeypatch)
-        rig.field.parked = "CAFE1234"
+        rig.field.parked = ["cafe1234"]
 
         class _NoFfi:
             @staticmethod
@@ -2368,7 +2427,7 @@ class TestAFCBoxTurtlerfidParkedTagOnce:
                 raise OSError("no chelper")
 
         monkeypatch.setattr(bt_rfid_mod, "chelper", _NoFfi)
-        assert rig.unit._parked_tag_once(rig.readers["reader0"]) == "CAFE1234"
+        assert rig.unit._parked_tags_once(rig.readers["reader0"]) == ["cafe1234"]
 
 
 class TestAFCBoxTurtlerfidApply:
@@ -2406,20 +2465,6 @@ class TestAFCBoxTurtlerfidApply:
         assert gcmd.messages == [(
             "respond_info", "AFC_BT_RFID: read uid None but lane lane8 is not an AFC "
                             "lane, nothing applied.")]
-
-
-class TestAFCBoxTurtlerfidMap:
-    def test_maps_a_read_to_slot_info(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch)
-        tag = {"uid": "DEADBEEF", "filament": {
-            "type": "PLA", "color_argb": 0xFFFF0000, "manufacturer": "Elegoo",
-            "hotend_min_c": 190, "hotend_max_c": 230, "bed_temp_c": 60}}
-        assert rig.unit._map(tag) == {
-            "material": "PLA", "color_hex": "ff0000", "multi_color": ["ff0000"],
-            "is_dual_color": False, "sku": "", "brand": "Elegoo", "sub_type": "",
-            "diameter": 1.75, "extruder_temp": 210, "bed_temp": 60, "mfg_date": "",
-            "uid": "DEADBEEF", "weight_g": None, "extruder_temp_min": 190,
-            "extruder_temp_max": 230}
 
 
 class TestAFCBoxTurtlerfidRequireLaneReader:
@@ -2495,11 +2540,25 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDRead:
         gcmd = FakeGcmd({"LANE": "lane8"})
         rig.unit.cmd_AFC_BT_RFID_READ(gcmd)
         assert rig.console == [bt_rfid_read_out("lane8", "04A1B2C3")]
-        assert lane8.weight == 1000
         assert rig.unit.last_reads_status() == {"lane8": bt_rfid_record("04A1B2C3")}
         assert rig.unit._last_uid_by_lane == {"lane8": "04a1b2c3"}
         assert gcmd.messages == []
         assert lane8.moves == []
+        assert rig.logged() == []
+
+    def test_a_spool_set_for_the_next_load_does_not_stop_a_decoded_tag(self, monkeypatch):
+        lane8 = BtRfidLane("lane8")
+        rig = build_bt_rfid(monkeypatch, lanes=[lane8])
+        rig.field.script, rig.field.filament = [True], {"type": "PLA"}
+        afc = rig.printer.afc
+        afc.spoolman, afc.spool.next_spool_id = "http://spoolman", 7
+        synced = GcmdRecorder()
+        monkeypatch.setattr(afc_rfid_mod, "sync_rfid_to_spoolman", synced)
+        rig.unit.cmd_AFC_BT_RFID_READ(FakeGcmd({"LANE": "lane8"}))
+        assert lane8.material == "PLA"
+        assert afc.spool.calls == [("clear_values", (lane8,), {}),
+                                   ("set_snapmaker_filament_params", (lane8,), {})]
+        assert synced.call_count == 1
         assert rig.logged() == []
 
     def test_the_sister_lanes_known_tag_is_passed_over(self, monkeypatch):
@@ -2617,12 +2676,33 @@ class TestAFCBoxTurtlerfidOnLanePrepLoaded:
         assert applied == ["callback"]
         assert lane.gcmds == ["callback"] * (len(lane.moves) + len(lane.homing_moves))
         assert rig.console == [self.READ_OUT]
-        assert lane.weight == 1000
         assert rig.unit.last_reads_status() == {"lane8": bt_rfid_record("AA")}
         assert rig.unit._last_uid_by_lane == {"lane8": "aa"}
         assert lane.feeds() == [20.0, 20.0]
         assert rig.unit._sweeping is False
         assert rig.logged() == [self.READ]
+
+    def test_a_decoded_tag_replaces_what_the_lane_showed(self, monkeypatch):
+        rig, lane = self._rig(monkeypatch)
+        rig.field.filament = {"type": "PLA"}
+        rig.unit._on_lane_prep_loaded(lane)
+        assert lane.material == "PLA"
+        assert rig.printer.afc.spool.calls == [
+            ("clear_values", (lane,), {}), ("set_snapmaker_filament_params", (lane,), {})]
+        assert rig.logged() == [self.READ]
+
+    def test_a_spool_set_for_this_load_is_kept(self, monkeypatch):
+        rig, lane = self._rig(monkeypatch)
+        rig.field.filament = {"type": "PLA"}
+        afc = rig.printer.afc
+        afc.spoolman, afc.spool.next_spool_id = "http://spoolman", 7
+        rig.unit._on_lane_prep_loaded(lane)
+        assert lane.material == "PLA"
+        assert afc.spool.calls == []
+        assert afc.spool.next_spool_id == 7             # the load itself uses it up
+        assert rig.logged() == [
+            ("info", "BT RFID: lane8 keeps spool #7, which was set for this load"),
+            self.READ]
 
     def test_the_filament_is_put_back_where_it_started(self, monkeypatch):
         rig, lane = self._rig(monkeypatch)
@@ -2721,9 +2801,9 @@ class TestAFCBoxTurtlerfidOnLanePrepLoaded:
         rig.unit._on_lane_prep_loaded(lane)            # must not raise
         assert rig.unit._sweeping is False
         assert rig.console == []
-        assert rig.logged() == [
-            ("warning", "AFC_BT_RFID: tag scan failed for lane8 (stepper gone), the "
-                        "insert carries on without it.")]
+        fault = ("AFC_BT_RFID: tag scan failed for lane8 (stepper gone), the insert carries on "
+                 "without it.")
+        assert rig.logged(fault) == fault_lines(fault)
 
     def test_a_lane_with_no_name_is_ignored(self, monkeypatch):
         rig, lane = self._rig(monkeypatch)
@@ -2780,7 +2860,7 @@ class TestAFCBoxTurtlerfidOnLanePrepLoaded:
         assert rig.unit._sweeping is False
         assert rig.console == []
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag CAFE1234 is parked on reader0's antenna "
+            ("info", "AFC_BT_RFID: tag cafe1234 parked on reader0's antenna "
                      "while lane8 is read, clearing lane9 off it."),
             ("info", "AFC_BT_RFID: rolled lane9 back 75mm to clear its tag off "
                      "reader0's antenna while lane8 is read."),
@@ -2798,7 +2878,7 @@ class TestAFCBoxTurtlerfidOnLanePrepLoaded:
         assert rig.unit._sweeping is False
         assert rig.console == []
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag CAFE1234 is parked on reader0's antenna "
+            ("info", "AFC_BT_RFID: tag cafe1234 parked on reader0's antenna "
                      "while lane8 is read, clearing lane9 off it."),
             ("info", "AFC_BT_RFID: rolled lane9 back 75mm to clear its tag off "
                      "reader0's antenna while lane8 is read."),
@@ -2831,12 +2911,14 @@ class TestAFCBoxTurtlerfidClearSibling:
     this lane's. When the probe sees a tag the sister owns, she is rolled back
     off the coil, or, when a gate forbids moving her, her tag is excluded."""
 
-    PARKED = ("info", "AFC_BT_RFID: tag CAFE1234 is parked on reader0's antenna "
+    STUCK = ("AFC_BT_RFID: could not roll lane9 back off the shared antenna (stepper gone); "
+             "reading lane8 anyway.")
+    PARKED = ("info", "AFC_BT_RFID: tag cafe1234 parked on reader0's antenna "
                       "while lane8 is read, clearing lane9 off it.")
     ROLLED = ("info", "AFC_BT_RFID: rolled lane9 back 75mm to clear its tag off "
                       "reader0's antenna while lane8 is read.")
     ROLL_BACK = [(-10.0, 100.0, 400, True)] * 7 + [(-5.0, 100.0, 400, True)]
-    UNSEATED = ("info", "AFC_BT_RFID: tag CAFE1234 on reader0's antenna, but lane9 "
+    UNSEATED = ("info", "AFC_BT_RFID: tag cafe1234 on reader0's antenna, but lane9 "
                         "holds no seated spool: it is lane8's own, reading it.")
 
     @staticmethod
@@ -2849,21 +2931,21 @@ class TestAFCBoxTurtlerfidClearSibling:
         return rig.unit._clear_sibling("lane8", rig.readers["reader0"], gcmd=gcmd)
 
     def test_a_clear_antenna_means_the_sister_is_not_touched(self, monkeypatch):
-        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=None)
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=())
         assert self._clear(rig) is None
         assert sib.moves == [] and sib.homing_moves == []
         assert rig.field.probes() == ["afc_bt_rfid_rd"]
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.logged() == []
 
     def test_this_lanes_own_parked_tag_is_not_a_collision(self, monkeypatch):
-        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked="7BF0AFFF")
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=["7bf0afff"])
         rig.unit._last_uid_by_lane = {"lane8": "7bf0afff"}
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag 7BF0AFFF on reader0's antenna is lane8's "
+            ("info", "AFC_BT_RFID: tag 7bf0afff on reader0's antenna is lane8's "
                      "own, no collision, leaving lane9 alone.")]
 
     def test_the_sisters_known_tag_still_is_one(self, monkeypatch):
@@ -2876,16 +2958,33 @@ class TestAFCBoxTurtlerfidClearSibling:
         assert rig.logged() == [self.PARKED, self.ROLLED]
 
     def test_an_unknown_parked_tag_is_treated_as_a_collision(self, monkeypatch):
-        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked="DEADBEEF")
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=["deadbeef"])
         assert self._clear(rig) == (sib, 75.0, 100.0)
         assert sib.moves == self.ROLL_BACK
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag DEADBEEF is parked on reader0's antenna "
+            ("info", "AFC_BT_RFID: tag deadbeef parked on reader0's antenna "
+                     "while lane8 is read, clearing lane9 off it."),
+            self.ROLLED]
+
+    def test_of_two_parked_tags_only_the_sisters_is_cleared(self, monkeypatch):
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=["7bf0afff", "cafe1234"])
+        rig.unit._last_uid_by_lane = {"lane8": "7bf0afff"}
+        sib.tool_loaded = True                    # so hers stays excluded
+        assert self._clear(rig) is None
+        assert rig.unit._baseline_uids == ["cafe1234"]
+        assert rig.logged() == [self.PARKED]
+
+    def test_of_two_unknown_parked_tags_either_may_be_the_sisters(self, monkeypatch):
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=["7bf0afff", "cafe1234"])
+        assert self._clear(rig) == (sib, 75.0, 100.0)
+        assert rig.unit._baseline_uids == []
+        assert rig.logged() == [
+            ("info", "AFC_BT_RFID: tag 7bf0afff and cafe1234 parked on reader0's antenna "
                      "while lane8 is read, clearing lane9 off it."),
             self.ROLLED]
 
     def test_attribution_is_case_insensitive(self, monkeypatch):
-        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked="7bf0afff")
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=["7bf0afff"])
         rig.unit._last_uid_by_lane = {"lane8": "7BF0AFFF"}
         assert self._clear(rig) is None
         assert sib.moves == []
@@ -2913,47 +3012,47 @@ class TestAFCBoxTurtlerfidClearSibling:
         sib.tool_loaded = True                    # a gate that refuses to move
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid == "CAFE1234"
+        assert rig.unit._baseline_uids == ["cafe1234"]
         ex = rig.unit._excluder_for("lane8", rig.readers["reader0"])
         assert ex("cafe1234") is True
         assert rig.logged() == [self.PARKED]
 
     def test_an_empty_sister_never_gets_this_lanes_tag_excluded(self, monkeypatch):
-        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked="04782696DD2A81")
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=["04782696dd2a81"])
         sib.prep_state = False
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.unit._excluder_for("lane8", rig.readers["reader0"]) is None
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag 04782696DD2A81 on reader0's antenna, but "
+            ("info", "AFC_BT_RFID: tag 04782696dd2a81 on reader0's antenna, but "
                      "lane9 holds no seated spool: it is lane8's own, reading "
                      "it.")]
 
     def test_a_sister_off_her_load_switch_excludes_nothing(self, monkeypatch):
         rig, lane, sib = bt_rfid_sister_rig(monkeypatch, sib_pos=-50.0,
-                                            parked="04782696DD2A81")
+                                            parked=["04782696dd2a81"])
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.unit._excluder_for("lane8", rig.readers["reader0"]) is None
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag 04782696DD2A81 on reader0's antenna, but "
+            ("info", "AFC_BT_RFID: tag 04782696dd2a81 on reader0's antenna, but "
                      "lane9 holds no seated spool: it is lane8's own, reading "
                      "it.")]
 
     def test_a_cleared_sister_needs_no_baseline(self, monkeypatch):
         rig, lane, sib = bt_rfid_sister_rig(monkeypatch)
         assert self._clear(rig) == (sib, 75.0, 100.0)
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.unit._excluder_for("lane8", rig.readers["reader0"]) is None
         assert rig.logged() == [self.PARKED, self.ROLLED]
 
     def test_a_clear_antenna_leaves_no_baseline_behind(self, monkeypatch):
-        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=None)
-        rig.unit._baseline_uid = "CAFE1234"       # left by an earlier scan
+        rig, lane, sib = bt_rfid_sister_rig(monkeypatch, parked=())
+        rig.unit._baseline_uids = ["cafe1234"]       # left by an earlier scan
         assert self._clear(rig) is None
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.logged() == []
 
     def test_an_idle_hub_staged_sister_is_rolled_back(self, monkeypatch):
@@ -2971,7 +3070,7 @@ class TestAFCBoxTurtlerfidClearSibling:
         assert self._clear(rig) == (sib, 10.0, 100.0)
         assert sib.moves == [(-10.0, 100.0, 400, True)]
         assert sib.pos == -5.0
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.logged() == [
             self.PARKED,
             ("info", "AFC_BT_RFID: rolled lane9 back 10mm to clear its tag off "
@@ -2984,10 +3083,10 @@ class TestAFCBoxTurtlerfidClearSibling:
         sib = BtRfidFlappingLane("lane9", [True, False], pos=200.0, dist_hub=200.0, hub=hub,
                                  staged=True)
         rig = build_bt_rfid(monkeypatch, lanes=[BtRfidLane("lane8"), sib])
-        rig.field.parked = "CAFE1234"
+        rig.field.parked = ["cafe1234"]
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid == "CAFE1234"
+        assert rig.unit._baseline_uids == ["cafe1234"]
         assert rig.logged() == [self.PARKED]
 
     def test_a_sister_already_off_its_load_switch_is_not_touched(self, monkeypatch):
@@ -3009,7 +3108,7 @@ class TestAFCBoxTurtlerfidClearSibling:
         sib.loaded_to_hub = False
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid == "CAFE1234"
+        assert rig.unit._baseline_uids == ["cafe1234"]
         assert rig.logged() == [self.PARKED]
 
     def test_an_empty_sister_lane_is_left_alone(self, monkeypatch):
@@ -3017,7 +3116,7 @@ class TestAFCBoxTurtlerfidClearSibling:
         sib.prep_state = False
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid is None
+        assert rig.unit._baseline_uids == []
         assert rig.logged() == [self.UNSEATED]
 
     def test_nothing_moves_during_a_print(self, monkeypatch):
@@ -3025,15 +3124,8 @@ class TestAFCBoxTurtlerfidClearSibling:
         rig.printer.set_print_state("printing")
         assert self._clear(rig) is None
         assert sib.moves == []
-        assert rig.unit._baseline_uid == "CAFE1234"
+        assert rig.unit._baseline_uids == ["cafe1234"]
         assert rig.logged() == [self.PARKED]
-
-    def test_a_print_state_that_cannot_be_read_does_not_block(self, monkeypatch):
-        rig, lane, sib = bt_rfid_sister_rig(monkeypatch)
-        rig.printer.afc.function.is_printing = Recorder(raises=KeyError("state"))
-        assert self._clear(rig) == (sib, 75.0, 100.0)
-        assert sib.moves == self.ROLL_BACK
-        assert rig.logged() == [self.PARKED, self.ROLLED]
 
     def test_the_feature_can_be_turned_off(self, monkeypatch):
         rig, lane, sib = bt_rfid_sister_rig(monkeypatch)
@@ -3047,7 +3139,7 @@ class TestAFCBoxTurtlerfidClearSibling:
         lane = BtRfidLane("lane8")
         rig = build_bt_rfid(monkeypatch, readers=(("reader0", 0, ("lane8",)),),
                             lanes=[lane])
-        rig.field.parked = "CAFE1234"
+        rig.field.parked = ["cafe1234"]
         assert self._clear(rig) is None
         assert rig.field.calls == []
         assert rig.logged() == []
@@ -3064,21 +3156,15 @@ class TestAFCBoxTurtlerfidClearSibling:
         rig, lane, sib = bt_rfid_sister_rig(monkeypatch)
         sib.fail_after = 0
         assert self._clear(rig) is None
-        assert rig.unit._baseline_uid == "CAFE1234"
-        assert rig.logged() == [
-            self.PARKED,
-            ("warning", "AFC_BT_RFID: could not roll lane9 back off the shared "
-                        "antenna (stepper gone); reading lane8 anyway.")]
+        assert rig.unit._baseline_uids == ["cafe1234"]
+        assert rig.logged(self.STUCK) == [self.PARKED, *fault_lines(self.STUCK)]
 
     def test_a_failure_part_way_returns_what_was_moved(self, monkeypatch):
         rig, lane, sib = bt_rfid_sister_rig(monkeypatch)
         sib.fail_after = 2
         assert self._clear(rig) == (sib, 20.0, 100.0)
         assert sib.pos == 180.0
-        assert rig.logged() == [
-            self.PARKED,
-            ("warning", "AFC_BT_RFID: could not roll lane9 back off the shared "
-                        "antenna (stepper gone); reading lane8 anyway.")]
+        assert rig.logged(self.STUCK) == [self.PARKED, *fault_lines(self.STUCK)]
 
 
 class TestAFCBoxTurtlerfidRestoreSibling:
@@ -3193,9 +3279,9 @@ class TestAFCBoxTurtlerfidRestoreSibling:
         sib.fail_after = 0
         rig.unit._restore_sibling(token, gcmd="callback")           # must not raise
         assert sib.loaded_to_hub is False
-        assert rig.logged() == [
-            ("warning", "AFC_BT_RFID: could not restore lane9 after the read "
-                        "(stepper gone); its next load will re-home it.")]
+        fault = ("AFC_BT_RFID: could not restore lane9 after the read (stepper gone); its next "
+                 "load will re-home it.")
+        assert rig.logged(fault) == fault_lines(fault)
 
     def test_it_says_so_when_the_sister_cannot_be_recovered(self, monkeypatch):
         rig, sib, token = self._rolled(monkeypatch)
@@ -3323,27 +3409,6 @@ class TestAFCBoxTurtlerfidHomeBackToLoad:
         assert rig.logged() == []
 
 
-class TestAFCBoxTurtlerfidHomingAvailable:
-    def test_move_to_and_homing_on(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch, homing=True)
-        assert rig.unit._homing_available(BtRfidLane("lane8")) is True
-
-    def test_homing_off_in_afc(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch, homing=False)
-        assert rig.unit._homing_available(BtRfidLane("lane8")) is False
-
-    def test_a_lane_without_move_to(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch, homing=True)
-        lane = BtRfidLane("lane8")
-        lane.move_to = None
-        assert rig.unit._homing_available(lane) is False
-
-    def test_an_afc_without_the_setting(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch)
-        rig.unit.afc = object()
-        assert rig.unit._homing_available(BtRfidLane("lane8")) is False
-
-
 class TestAFCBoxTurtlerfidRestageSibling:
     RESTAGED = ("info", "AFC_BT_RFID: re-staged lane9 the way a load does: homed to its load "
                         "switch, then fed dist_hub (200mm). The hub is untouched.")
@@ -3425,21 +3490,6 @@ class TestAFCBoxTurtlerfidRestageSibling:
         assert rig.logged() == [(
             "warning", "AFC_BT_RFID: lane9 would not come back to its load switch, so it is "
                        "not staged. Check the spool. Its next load will re-home it.")]
-
-
-class TestAFCBoxTurtlerfidSeated:
-    def test_the_raw_reading_wins(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch)
-        lane = BtRfidLane("lane8", pos=-5.0)
-        lane.load_state = True
-        assert rig.unit._seated(lane) is False
-        assert rig.unit._seated(BtRfidLane("lane8", pos=5.0)) is True
-
-    def test_without_a_raw_reading_the_debounced_one_is_used(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch)
-        assert rig.unit._seated(types.SimpleNamespace(load_state=True)) is True
-        assert rig.unit._seated(types.SimpleNamespace(load_state=False)) is False
-        assert rig.unit._seated(types.SimpleNamespace()) is False
 
 
 class TestAFCBoxTurtlerfidRestore:
@@ -3777,13 +3827,6 @@ class TestAFCBoxTurtlerfidHubBusy:
         rig = self._rig(monkeypatch, lane)
         assert rig.unit._hub_busy(lane) is None
 
-    def test_a_switch_that_cannot_be_read_says_nothing(self, monkeypatch):
-        hub = BtRfidHub(state=True)
-        hub.is_virtual_pin = Recorder(raises=RuntimeError("pin gone"))
-        lane = BtRfidLane("lane8", hub=hub)
-        rig = self._rig(monkeypatch, lane)
-        assert rig.unit._hub_busy(lane) is None
-
     def test_an_afc_without_lanes_checks_only_the_switch(self, monkeypatch):
         lane = BtRfidLane("lane8", hub=BtRfidHub(state=False))
         rig = self._rig(monkeypatch, lane)
@@ -3827,15 +3870,6 @@ class TestAFCBoxTurtlerfidSweepRoom:
     def test_enough_room_before_a_busy_hub_cuts_nothing(self, monkeypatch):
         rig, lane = bt_rfid_hub_rig(monkeypatch, busy=True, dist_hub=1100.0)
         assert rig.unit._sweep_room(lane, 1000.0) == (1000.0, None)
-        assert rig.logged() == []
-
-    def test_a_hub_that_cannot_say_if_it_is_virtual_is_not_evidence(
-            self, monkeypatch):
-        rig, lane = bt_rfid_hub_rig(monkeypatch)
-        lane.hub_obj.state = True
-        lane.hub_obj.is_virtual_pin = Recorder(raises=RuntimeError("no pin"))
-        assert rig.unit._sweep_room(lane, 1000.0) == (1000.0, None)
-        assert lane.hub_obj.is_virtual_pin.call_count == 1
         assert rig.logged() == []
 
     def test_a_clear_hub_cuts_nothing(self, monkeypatch):
@@ -3966,21 +4000,9 @@ class TestAFCBoxTurtlerfidRefuseIfBusy:
                                                         else lookup(name, default)))
         assert rig.unit._refuse_if_busy(FakeGcmd()) is None
 
-    def test_an_unreadable_idle_timeout_is_not_refused(self, monkeypatch):
-        rig = build_bt_rfid(monkeypatch, idle=BtRfidIdle("Printing", raises=True))
-        assert rig.unit._refuse_if_busy(FakeGcmd()) is None
-
 
 class TestAFCBoxTurtlerfidLaneMove:
     """_lane_move issues one lane move, with the espooler only when asked."""
-
-    class _AssistLane(BtRfidLane):
-        """A lane that decides its own assist mode."""
-
-        def __init__(self, name: str, result: Any = False,
-                     raises: Optional[Exception] = None) -> None:
-            super().__init__(name)
-            self.get_active_assist = Recorder(result=result, raises=raises)
 
     def test_a_blind_retract_would_have_pulled_it_out(self, monkeypatch):
         # A slipping feed is short of what was asked, so retracting the
@@ -3996,27 +4018,11 @@ class TestAFCBoxTurtlerfidLaneMove:
         assert lane.raw_load_state is False
         assert rig.logged() == []
 
-    def test_the_lane_decides_the_assist_for_a_retract(self, monkeypatch):
-        lane = self._AssistLane("lane8", result=False)
-        rig = build_bt_rfid(monkeypatch, lanes=[lane])
-        rig.unit._lane_move(lane, -50.0, 60.0, assist=True, gcmd="callback")
-        assert lane.get_active_assist.calls == [((-50.0, AssistActive.YES), {})]
-        assert lane.moves == [(-50.0, 60.0, 400, False)]
-        assert rig.logged() == []
-
-    def test_an_assist_lookup_that_fails_runs_the_espooler(self, monkeypatch):
-        lane = self._AssistLane("lane8", raises=ValueError("no spooler"))
-        rig = build_bt_rfid(monkeypatch, lanes=[lane])
-        rig.unit._lane_move(lane, -50.0, 60.0, assist=True, gcmd="callback")
-        assert lane.moves == [(-50.0, 60.0, 400, True)]
-        assert rig.logged() == []
-
-    def test_a_feed_never_asks_for_assist(self, monkeypatch):
-        lane = self._AssistLane("lane8", result=True)
+    def test_the_lanes_own_accel_is_used(self, monkeypatch):
+        lane = BtRfidLane("lane8")
         lane.long_moves_accel = 250
         rig = build_bt_rfid(monkeypatch, lanes=[lane])
         rig.unit._lane_move(lane, 50.0, 60.0, assist=False, gcmd="callback")
-        assert lane.get_active_assist.calls == []
         assert lane.moves == [(50.0, 60.0, 250, False)]
         assert rig.logged() == []
 
@@ -4257,7 +4263,6 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
         assert lane.feeds() == [20.0, 20.0, 20.0]       # not the 1257mm bound
         assert lane.gcmds == [gcmd] * (len(lane.moves) + len(lane.homing_moves))
         assert rig.console == [self.READ8]
-        assert lane.weight == 1000
         assert rig.unit.last_reads_status() == {"lane8": bt_rfid_record("DEADBEEF")}
         assert rig.unit._last_uid_by_lane == {"lane8": "deadbeef"}
         assert rig.unit._sweeping is False
@@ -4455,7 +4460,7 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
         assert gcmd.messages == [self._announce("lane8", "40", "0.1", "20", "100"),
                                  self._no_tag("40", self._short("0.1"))]
         assert rig.logged() == [
-            ("info", "AFC_BT_RFID: tag CAFE1234 is parked on reader0's antenna "
+            ("info", "AFC_BT_RFID: tag cafe1234 parked on reader0's antenna "
                      "while lane8 is read, clearing lane9 off it."),
             ("info", "AFC_BT_RFID: rolled lane9 back 75mm to clear its tag off "
                      "reader0's antenna while lane8 is read."),
@@ -4536,15 +4541,6 @@ class TestAFCBoxTurtlerfidCmdAFCBTRFIDStage:
     def test_no_idle_timeout_object_does_not_block_the_command(self, monkeypatch):
         rig, lane = self._rig(monkeypatch, tag_after=20.0)
         rig.printer._objects["idle_timeout"] = None
-        gcmd = self._stage(rig)
-        assert rig.console == [self.READ8]
-        assert gcmd.messages == [self.ANNOUNCE, self.TAG20]
-        assert rig.logged() == []
-
-    def test_an_idle_timeout_that_raises_does_not_block_the_command(
-            self, monkeypatch):
-        rig, lane = self._rig(monkeypatch, tag_after=20.0,
-                                       idle=BtRfidIdle("Printing", raises=True))
         gcmd = self._stage(rig)
         assert rig.console == [self.READ8]
         assert gcmd.messages == [self.ANNOUNCE, self.TAG20]
@@ -4792,7 +4788,7 @@ class TestAttach:
         assert coordinator.tag_sweep_speed == 40.0
         assert coordinator.unit is unit
         assert printer.lookup_object("AFC_BoxTurtle_rfid").members == [(coordinator, unit)]
-        readers = [(obj.name, obj.bus, obj.lanes) for obj in coordinator._own_readers]
+        readers = [(obj.name, obj.bus, obj.lanes) for obj in coordinator._readers]
         assert readers == [("Turtle_1_reader0", 0, ["lane1", "lane2"]),
                            ("Turtle_1_reader1", 1, ["lane3", "lane4"])]
 

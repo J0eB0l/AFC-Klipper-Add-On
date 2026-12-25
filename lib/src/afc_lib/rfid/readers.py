@@ -18,17 +18,23 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # MFRC522 register map (subset used)
 CommandReg, ComIrqReg, ErrorReg, Status2Reg = 0x01, 0x04, 0x06, 0x08
-FIFODataReg, FIFOLevelReg, ControlReg, BitFramingReg, CollReg = 0x09, 0x0A, 0x0C, 0x0D, 0x0E
+FIFODataReg, FIFOLevelReg, ControlReg, BitFramingReg = 0x09, 0x0A, 0x0C, 0x0D
+CollReg = 0x0E
 TxControlReg = 0x14
 # commands
-PCD_IDLE, PCD_AUTHENT, PCD_TRANSCEIVE, PCD_MFAUTHENT = 0x00, 0x0E, 0x0C, 0x0E
+PCD_IDLE, PCD_TRANSCEIVE, PCD_MFAUTHENT = 0x00, 0x0C, 0x0E
 # PICC (card) commands
 PICC_REQA, PICC_WUPA = 0x26, 0x52
 PICC_ANTICOLL, PICC_SELECT = 0x93, 0x93          # cascade level 1
 PICC_ANTICOLL_CL2, PICC_SELECT_CL2 = 0x95, 0x95  # cascade level 2
 SAK_UID_INCOMPLETE = 0x04              # "keep cascading", not a tag type
 CASCADE_TAG = 0x88                     # stands in for the UID bytes CL1 lacks
-PICC_AUTH_KEY_A, PICC_AUTH_KEY_B = 0x60, 0x61
+ERR_COLL = 0x08                        # ErrorReg: CollErr
+# ErrorReg: BufferOvfl and ProtocolErr. Tags that answer at once set the others.
+ERR_FRAME = 0x11
+# Tags told apart in one field. A reader covers two slots at the most.
+MAX_FIELD_TAGS = 4
+PICC_AUTH_KEY_A = 0x60
 PICC_READ = 0x30
 PICC_WRITE_PAGE = 0xA2                 # NTAG / Ultralight 4-byte page write
 PICC_WRITE_CLASSIC = 0xA0              # MIFARE Classic 16-byte block write
@@ -67,6 +73,8 @@ class Mfrc522:
         :param link: the register link
         """
         self.l = link
+        self.error = 0                         # ErrorReg after the last answer
+        self.collided = False                  # several tags answered the last request
 
     def _set(self, reg: int, mask: int) -> None:
         """
@@ -122,7 +130,6 @@ class Mfrc522:
         :param err_mask: ErrorReg bits that abort the exchange
         :return Tuple[bool, bytes, int]: (ok, rx_bytes, rx_last_bits)
         """
-        irq_en, wait_irq = (0x12, 0x10) if command == PCD_TRANSCEIVE else (0x12, 0x10)
         self.l.reg_write(CommandReg, PCD_IDLE)
         self._set(FIFOLevelReg, 0x80)                      # flush FIFO
         for b in send:
@@ -138,7 +145,8 @@ class Mfrc522:
                 self._clr(BitFramingReg, 0x80)
                 return False, b"", 0
         self._clr(BitFramingReg, 0x80)
-        if self.l.reg_read(ErrorReg) & err_mask:            # see err_mask above
+        self.error = self.l.reg_read(ErrorReg)
+        if self.error & err_mask:
             return False, b"", 0
         rx = b""
         if command == PCD_TRANSCEIVE:
@@ -153,27 +161,56 @@ class Mfrc522:
         Send REQA/WUPA to wake a tag.
 
         :param req: request command byte
-        :return Optional[bytes]: the 2-byte ATQA, None when nothing answered
+        :return Optional[bytes]: the ATQA, cut short when tags of different kinds answer at once;
+        None when nothing answered
         """
+        self.collided = False
         self.l.reg_write(BitFramingReg, 0x07)              # 7-bit frame
-        ok, atqa, _ = self._to_card(PCD_TRANSCEIVE, bytes([req]), 7)
-        return atqa if ok and len(atqa) == 2 else None
+        ok, atqa, _ = self._to_card(PCD_TRANSCEIVE, bytes([req]), 7, err_mask=ERR_FRAME)
+        return atqa if (ok
+                        and atqa) else None
 
     def anticoll(self, cmd: int = PICC_ANTICOLL) -> Optional[bytes]:
         """
         Run one anticollision cascade level.
 
+        Tags that answer at once are heard up to the first bit they differ in. Asking again with
+        that bit set leaves the ones that have it, until a single tag answers.
+
         :param cmd: PICC_ANTICOLL for level 1, PICC_ANTICOLL_CL2 for level 2
         :return Optional[bytes]: the 4 UID bytes this level carries, None on failure
         """
-        self.l.reg_write(BitFramingReg, 0x00)
-        ok, uid5, _ = self._to_card(PCD_TRANSCEIVE, bytes([cmd, 0x20]))
-        if (not ok
-            or len(uid5) != 5):
-            return None
-        if uid5[0] ^ uid5[1] ^ uid5[2] ^ uid5[3] != uid5[4]:  # BCC
-            return None
-        return uid5[:4]
+        uid5 = known = 0                       # 40 bits, the first on air is the lowest
+        for _ in range(MAX_FIELD_TAGS):
+            whole, part = divmod(known, 8)
+            frame = bytes([cmd, 0x20 + 16 * whole + part])
+            frame += uid5.to_bytes(5, "little")[:(known + 7) // 8]
+            # Send so many bits of the last byte, and store the answer from there on.
+            self.l.reg_write(BitFramingReg, part << 4 | part)
+            ok, rx, last = self._to_card(PCD_TRANSCEIVE, frame, err_mask=ERR_FRAME)
+            if (not ok
+                or (known
+                    and not rx)):
+                return None
+            heard = 8 * (whole + len(rx)) - (-last % 8 if rx else 0)
+            uid5 |= int.from_bytes(rx, "little") >> part << known
+            if (heard == 40
+                and not self.error & ERR_COLL):
+                uid = uid5.to_bytes(5, "little")
+                if uid[0] ^ uid[1] ^ uid[2] ^ uid[3] == uid[4]:  # BCC
+                    if part:
+                        self.l.reg_write(BitFramingReg, 0x00)
+                    return uid[:4]
+            # Some chips flag the collision, others only end the answer there.
+            coll = self.l.reg_read(CollReg)
+            if not coll & 0x20:                # CollPosNotValid
+                heard = 8 * whole + (coll & 0x1F or 32) - 1
+            if not known <= heard < 32:
+                return None
+            self.collided = True
+            uid5 = uid5 & ((1 << heard) - 1) | 1 << heard
+            known = heard + 1
+        return None
 
     def select(self, uid4: bytes, cmd: int = PICC_SELECT) -> Optional[int]:
         """
@@ -186,7 +223,8 @@ class Mfrc522:
         buf = bytes([cmd, 0x70]) + uid4 + bytes([uid4[0]^uid4[1]^uid4[2]^uid4[3]])
         buf += struct.pack("<H", self._crc_a(buf))
         ok, sak, _ = self._to_card(PCD_TRANSCEIVE, buf)
-        return sak[0] if ok and len(sak) >= 1 else None
+        return sak[0] if (ok
+                          and len(sak) >= 1) else None
 
     def auth(self, key_type: int, block: int, key6: bytes, uid4: bytes) -> bool:
         """
@@ -200,7 +238,8 @@ class Mfrc522:
         """
         send = bytes([key_type, block]) + key6 + uid4
         ok, _, _ = self._to_card(PCD_MFAUTHENT, send)
-        return ok and bool(self.l.reg_read(Status2Reg) & 0x08)  # MFCrypto1On
+        return (ok
+                and bool(self.l.reg_read(Status2Reg) & 0x08))  # MFCrypto1On
 
     def read_block(self, block: int) -> Optional[bytes]:
         """
@@ -212,7 +251,8 @@ class Mfrc522:
         buf = bytes([PICC_READ, block])
         buf += struct.pack("<H", self._crc_a(buf))
         ok, data, _ = self._to_card(PCD_TRANSCEIVE, buf)
-        return data[:16] if ok and len(data) >= 16 else None
+        return data[:16] if (ok
+                             and len(data) >= 16) else None
 
     def _short_ack(self) -> bool:
         """
@@ -367,11 +407,11 @@ class MifareClassic:
 
         :param is_excluded: ``uid_hex -> bool`` predicate for tags to skip
         :param seen: list to append ``(uid_hex, sak, excluded)`` to for every tag detected, so
-        callers can tell a halted neighbour from an empty field
+        callers can tell a halted neighbor from an empty field
         :param reset: False re-selects the same card without a SoftReset, keeping the RF field up
         between decode schemes
         :return Tuple[Optional[bytes], Optional[int]]: (uid, sak), or (None, None) when no tag
-        answers
+        answers, or several do and there is no predicate to tell them apart
         """
         if reset:
             self.m.reset()          # bring up a cold, host-powered reader
@@ -380,6 +420,8 @@ class MifareClassic:
         self.m.antenna_on()
         if is_excluded is None:
             uid, sak = self._activate_once(wake=True)
+            if self.m.collided:
+                return None, None
             if (seen is not None
                 and uid is not None):
                 seen.append((uid.hex(), sak, False))
@@ -392,17 +434,51 @@ class MifareClassic:
             if seen is not None:
                 seen.append((uid.hex(), sak, excluded))
             if excluded:
-                self.m.halt()       # sleep the neighbour.
+                self.m.halt()       # sleep the neighbor.
                 continue
             return uid, sak
         return None, None
+
+    def list_tags(self) -> List[str]:
+        """
+        Name every tag in the field. They stay halted until the field drops, so next_tag() then
+        names only one that comes.
+
+        :return List[str]: UIDs, hex
+        """
+        self.m.reset()
+        self.m.antenna_on()
+        uids: List[str] = []
+        misses = 0
+        while (misses < 3
+               and len(uids) < MAX_FIELD_TAGS):
+            uid = self.next_tag(wake=not uids)
+            if (uid is None
+                or uid in uids):
+                misses += 1
+            else:
+                uids.append(uid)
+        return uids
+
+    def next_tag(self, wake: bool = False) -> Optional[str]:
+        """
+        Name a tag that is not halted yet, and halt it.
+
+        :param wake: True to ask the halted ones too
+        :return Optional[str]: UID, hex; None when none answered
+        """
+        uid, _ = self._activate_once(wake)
+        if uid is None:
+            return None
+        self.m.halt()
+        return uid.hex()
 
     def _activate_once(self, wake: bool) -> Tuple[Optional[bytes], Optional[int]]:
         """
         Run one REQA/anticoll/select, following a second cascade level if needed.
 
         :param wake: use WUPA (wakes halted tags too) for first detection; otherwise REQA, which a
-        halted neighbour ignores
+        halted neighbor ignores
         :return Tuple[Optional[bytes], Optional[int]]: (uid, sak), or (None, None) on failure
         """
         if wake:
@@ -511,28 +587,6 @@ class MifareClassic:
                         f"{blk[j:j + 4].hex()}, not {want[j:j + 4].hex()}")
         return None
 
-    def read_all(self, uid: bytes, keys_a: List[List[int]], sectors: int = 16) -> Optional[bytes]:
-        """
-        Read the first ``sectors`` sectors (auth + 4 blocks each).
-
-        :param uid: tag UID
-        :param keys_a: 16 per-sector Key A entries
-        :param sectors: number of sectors to read (clamped to 1-16)
-        :return Optional[bytes]: ``sectors*64`` bytes, None when any read fails
-        """
-        sectors = max(1, min(int(sectors), 16))
-        data = bytearray(sectors * 64)
-        for sector in range(sectors):
-            if not self.m.auth(PICC_AUTH_KEY_A, sector * 4, bytes(keys_a[sector]), uid):
-                return None
-            for b in range(4):
-                block = sector * 4 + b
-                blk = self.m.read_block(block)
-                if blk is None:
-                    return None
-                data[block * 16:block * 16 + 16] = blk
-        return bytes(data)
-
     def read_blocks(self, uid: bytes, keys_a: List[List[int]], blocks: Any) -> Optional[bytes]:
         """
         Read only the given blocks into a 1024-byte image (rest zero).
@@ -575,8 +629,6 @@ def hkdf_sha256(salt: bytes, ikm: bytes, info: bytes, length: int) -> bytes:
         t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
         okm += t
     return okm[:length]
-
-BAMBU_SALT_HASH = "19cc3c63cb8802668800c3b3bf3fee05b3c59bf59fc5fd256b68e868084ec304"
 
 
 def bambu_keys(uid: bytes, master_key: bytes) -> List[List[int]]:
@@ -648,7 +700,7 @@ def decode_bambu(d: bytes) -> dict:
         bed_temp_c=_u16(d, 102), hotend_max_c=_u16(d, 104), hotend_min_c=_u16(d, 106),
         nozzle_diameter=nozzle if 0 < nozzle < 2 else None,
         spool_width_mm=round(spool_width / 100.0, 2) if spool_width else None,
-        length_m=_u16(d, 228) or None,                # blk14 @228, metres
+        length_m=_u16(d, 228) or None,                # blk14 @228, meters
         tray_uid=d[144:160].hex(), production=_s(d, 192, 16),
     )
 
@@ -721,7 +773,7 @@ def anycubic_length_for_weight(weight_g: Optional[int]) -> int:
     The length that makes decode_anycubic report a given spool weight.
 
     :param weight_g: desired weight in grams
-    :return int: length in metres, 0 when the weight has no encoding
+    :return int: length in meters, 0 when the weight has no encoding
     """
     return _ANY_LENGTH.get(int(weight_g or 0), 0)
 
@@ -737,7 +789,7 @@ def encode_anycubic(manufacturer: str = "", sku: str = "", ftype: str = "",
     :param manufacturer: brand string, 16 bytes
     :param sku: SKU / part number, 16 bytes
     :param ftype: material name such as PLA or PETG, 16 bytes
-    :param color_argb: packed ARGB colour
+    :param color_argb: packed ARGB color
     :param diameter_mm: filament diameter
     :param weight_g: spool weight; stored as the length that decodes back to it when one of the five
     standard sizes, otherwise left blank here and carried exactly by the AFC block (see
@@ -774,8 +826,6 @@ AFC_BLOCK_VERSION = 1
 AFC_BLOCK_PAGE = 32
 AFC_BLOCK_OFFSET = AFC_BLOCK_PAGE * 4          # 0x80
 AFC_BLOCK_LEN = 32                             # pages 32-39
-#: Bytes a full NTAG scan reads: through the end of the block.
-NTAG_SCAN_BYTES = AFC_BLOCK_OFFSET + AFC_BLOCK_LEN
 
 
 def encode_afc_block(weight_g: Optional[int] = None, spool_id: Optional[int] = None,
@@ -853,7 +903,6 @@ def encode_tag_payload(weight_g: Optional[int] = None, spool_id: Optional[int] =
 
 # Snapmaker U1 (MIFARE Classic, HKDF-derived keys), port of DnG-Crafts U1.
 SNAPMAKER_SALT_A = b"Snapmaker_qwertyuiop[,.;]"
-SNAPMAKER_SALT_B = b"Snapmaker_qwertyuiop[,.;]_1q2w3e"
 SNAPMAKER_MAIN_TYPE = {1: "PLA", 2: "PETG", 3: "ABS", 4: "TPU", 5: "PVA"}
 SNAPMAKER_SUB_TYPE = {1: "Basic", 2: "Matte", 3: "SnapSpeed", 4: "Silk", 5: "Support", 6: "HF",
                       7: "95A", 8: "95A-HF"}
@@ -1042,7 +1091,7 @@ def _aes_cbc_decrypt(data: bytes, key: bytes, iv: bytes = b"\x00" * 16) -> bytes
 
     :param data: ciphertext
     :param key: 16-byte key
-    :param iv: initialisation vector
+    :param iv: initialization vector
     :return bytes: the plaintext
     """
     out, prev = bytearray(), iv
@@ -1138,14 +1187,10 @@ def decode_elegoo(d: bytes) -> Optional[dict]:
 
 # Unified entry: read the UID of any tag, decode the brand when we can
 SAK_CLASSIC_1K = 0x08
-SAK_ULTRALIGHT = 0x00
 # The exact blocks decode_bambu reads (variant and material ids@16=blk1, type@32=blk2,
 # detailed@64=blk4, color/weight/diameter@80=blk5, temps@96=blk6, nozzle@140=blk8,
 # tray_uid@144=blk9, spool-width@164=blk10, production@192=blk12, length@228=blk14).
 BAMBU_READ_BLOCKS = (1, 2, 4, 5, 6, 8, 9, 10, 12, 14)
-# Max tags to enumerate/halt in one shared-reader activation (2 slots per reader, so at most the
-# neighbour + this lane's tag.
-MAX_FIELD_TAGS = 4
 
 
 def _bambu_apply_multicolor(fil: dict, block16: Optional[bytes]) -> None:
@@ -1166,7 +1211,7 @@ def _bambu_apply_multicolor(fil: dict, block16: Optional[bytes]) -> None:
             if a2 | b2 | g2 | r2:                 # block 16 actually present
                 colors.append((a2 << 24) | (r2 << 16) | (g2 << 8) | b2)
             else:
-                # No second colour to list, so count it as the single colour it is.
+                # No second color to list, so count it as the single color it is.
                 count = 1
     fil["color_count"] = count
     fil["colors_argb"] = colors
@@ -1187,7 +1232,7 @@ def _classic_bambu(mc: MifareClassic, uid: bytes, master_key: bytes, blocks: Any
     if not data:
         return None
     fil = decode_bambu(data)
-    # A dual/gradient spool's second colour is in block 16 (sector 4).
+    # A dual/gradient spool's second color is in block 16 (sector 4).
     try:
         block16 = mc.read_blocks(uid, keys, (16,))
     except Exception:
@@ -1304,7 +1349,9 @@ def decode_qidi(d: bytes) -> Optional[dict]:
         return None
     sector = d[64:112]
     material, color, maker = sector[0], sector[1], sector[2]
-    if (not (material and color and maker)
+    if (not (material
+             and color
+             and maker)
         or any(sector[3:])):
         return None
     if (material not in QIDI_MATERIALS
@@ -1352,7 +1399,8 @@ def decode_tigertag(d: bytes) -> Optional[dict]:
     ftype, name, density = TIGERTAG_MATERIALS.get(material_id,
                                                   (f"Unknown({material_id})", "", None))
     aspects = [TIGERTAG_ASPECTS[a] for a in (u[10], u[11]) if a in TIGERTAG_ASPECTS]
-    detailed = ([name] if name and name != ftype else []) + aspects
+    detailed = ([name] if (name
+                           and name != ftype) else []) + aspects
     r, g, b, a = u[16], u[17], u[18], u[19]
     amount = (u[20] << 16) | (u[21] << 8) | u[22]
     weight = amount * _TIGERTAG_UNITS.get(u[23], 1.0)
@@ -1492,7 +1540,7 @@ def _int_or(v: Any, default: Any = None) -> Any:
 def _hex_rgb(v: Any) -> Optional[int]:
     """
     :param v: "RRGGBB" or "#RRGGBB"
-    :return Optional[int]: the colour, None when not six hex digits
+    :return Optional[int]: the color, None when not six hex digits
     """
     s = str(v or "").strip().lstrip("#")
     if len(s) != 6:
@@ -1566,7 +1614,7 @@ _SPOOLEASE_ALIASES = {"ABS-S": "ABS", "PA-S": "PA", "PLA-S": "PLA", "TPU-AMS": "
 def decode_spoolease(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
     """
     Decode a SpoolEase tag: a URI record to tag.spoolease.io/S1?... whose query carries M
-    (material), MS (subtype), B (brand), CC (colours, RRGGBB or RRGGBBAA, ';'-separated), NN / NX
+    (material), MS (subtype), B (brand), CC (colors, RRGGBB or RRGGBBAA, ';'-separated), NN / NX
     (nozzle min / max) and WL (weight).
 
     :param records: ndef_records() output
@@ -1649,7 +1697,9 @@ def decode_opentag3d(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
                 v[key] = raw.split(b"\x00", 1)[0].decode("utf-8", "ignore").strip()
             elif kind == "date":
                 y, m, dd = struct.unpack_from(">H", raw, 0)[0], raw[2], raw[3]
-                v[key] = f"{y:04d}-{m:02d}-{dd:02d}" if y and m and dd else ""
+                v[key] = f"{y:04d}-{m:02d}-{dd:02d}" if (y
+                                                         and m
+                                                         and dd) else ""
             else:
                 v[key] = int.from_bytes(raw, "big") * scale
         colors = []
@@ -1722,7 +1772,7 @@ def read_tag(link: Any, bambu_master_key: Optional[bytes] = None,
     :param link: reader link exposing reg_read / reg_write
     :param bambu_master_key: Bambu master key, None to skip Bambu
     :param bambu_blocks: blocks to read for a Bambu decode
-    :param is_excluded: uid_hex -> bool, halts neighbour tags on a shared reader
+    :param is_excluded: uid_hex -> bool, halts neighbor tags on a shared reader
     :param creality_key: Creality UID key
     :param creality_encryption_key: Creality data key
     :param seen: list collecting every detected (uid, sak, excluded)
@@ -1779,7 +1829,7 @@ def read_tag(link: Any, bambu_master_key: Optional[bytes] = None,
         if (dump_blocks
             and bambu_master_key):
             try:
-                u2 = mc.activate(reset=True)[0]
+                u2 = mc.activate(is_excluded=_not_this_tag)[0]
                 if u2 is not None:
                     img = mc.read_blocks(u2, bambu_keys(u2, bambu_master_key), dump_blocks)
                     if img:
@@ -1819,10 +1869,27 @@ def _is_writable_classic_block(block: int) -> bool:
     :param block: absolute block number
     :return bool: True for a data block other than block 0
     """
-    return block > 0 and (block % 4) != 3
+    return (block > 0
+            and (block % 4) != 3)
 
 
 CLASSIC_DEFAULT_KEY = b"\xff" * 6      # a blank / magic card ships with this
+
+
+def _select_only(mc: MifareClassic, is_excluded: Callable[[str], bool]
+                 ) -> Tuple[Optional[bytes], Optional[int], Optional[str]]:
+    """
+    Select the tag to write. With two in the field there is no telling which one is meant.
+
+    :param mc: the reader
+    :param is_excluded: uid_hex -> bool, tags to pass over
+    :return tuple: (uid, sak, None), or (None, None, why there is no tag to write)
+    """
+    tags = [uid for uid in mc.list_tags() if not is_excluded(uid)]
+    if len(tags) > 1:
+        return None, None, f"{len(tags)} tags in the reader's field, leave only the one to write"
+    uid, sak = mc.activate(is_excluded=is_excluded)
+    return uid, sak, "no tag in the reader's field" if uid is None else None
 
 
 def classic_write_block(link: Any, block: int, data16: bytes, key6: bytes = CLASSIC_DEFAULT_KEY,
@@ -1834,7 +1901,7 @@ def classic_write_block(link: Any, block: int, data16: bytes, key6: bytes = CLAS
     :param block: absolute block number (a data block)
     :param data16: exactly 16 bytes
     :param key6: 6-byte sector key
-    :param key_type: PICC_AUTH_KEY_A or PICC_AUTH_KEY_B
+    :param key_type: 0x60 to authenticate with the sector's key A, 0x61 with its key B
     :return tuple: (uid hex or None, error or None)
     """
     if len(data16) != 16:
@@ -1842,10 +1909,9 @@ def classic_write_block(link: Any, block: int, data16: bytes, key6: bytes = CLAS
     if not _is_writable_classic_block(block):
         return None, f"block {block} is a sector trailer or block 0; refusing to write it"
     mfrc = Mfrc522(link)
-    mc = MifareClassic(mfrc)
-    uid, sak = mc.activate()
-    if uid is None:
-        return None, "no tag in the reader's field"
+    uid, sak, error = _select_only(MifareClassic(mfrc), lambda uid: False)
+    if error:
+        return None, error
     if not sak & SAK_CLASSIC_1K:
         return uid.hex(), f"that is not a MIFARE Classic tag (sak 0x{sak:02X})"
     if not mfrc.auth(key_type, (block // 4) * 4, bytes(key6), uid):
@@ -1862,73 +1928,6 @@ def classic_write_block(link: Any, block: int, data16: bytes, key6: bytes = CLAS
     return uid.hex(), None
 
 
-def bambu_classic_write_test(link: Any, master_key: bytes, block: int = 13) -> dict:
-    """
-    Prove the MIFARE Classic write works on a genuine Bambu tag without permanently changing it.
-
-    :param link: reader link exposing reg_read / reg_write
-    :param master_key: the Bambu master key
-    :param block: absolute block to test on (a data block)
-    :return dict: {uid, block, wrote, changed, restored, orig, modified, ...}
-    """
-    if not _is_writable_classic_block(block):
-        return {"error": f"block {block} is a sector trailer or block 0; refusing to write it"}
-    mfrc = Mfrc522(link)
-    mc = MifareClassic(mfrc)
-    uid, sak = mc.activate()
-    if uid is None:
-        return {"error": "no tag in the field"}
-    if not sak & SAK_CLASSIC_1K:
-        return {"error": f"not a MIFARE Classic tag (sak 0x{sak:02X})", "uid": uid.hex()}
-    sector = block // 4
-    key6 = bytes(bambu_keys(uid, master_key)[sector])
-    if not mfrc.auth(PICC_AUTH_KEY_A, sector * 4, key6, uid):
-        mfrc.stop_crypto()
-        return {"error": f"Key A did not authenticate sector {sector}", "uid": uid.hex()}
-    orig = mfrc.read_block(block)
-    if orig is None:
-        mfrc.stop_crypto()
-        return {"error": f"could not read block {block}", "uid": uid.hex()}
-    # The trailer's access bytes (6-8) show whether a write NAK is a lock rather than a bad frame.
-    trailer = mfrc.read_block(sector * 4 + 3)
-    access = trailer[6:9].hex() if trailer is not None else None
-    modified = bytes([orig[0] ^ 0xFF]) + orig[1:]
-    out = {"uid": uid.hex(), "block": block, "orig": orig.hex(), "modified": modified.hex(),
-           "access": access}
-    # Write the flipped copy and confirm it landed.
-    out["wrote"] = mfrc.write_classic_block(block, modified)
-    back = mfrc.read_block(block)
-    out["changed"] = back == modified
-    out["read_after_write"] = back.hex() if back is not None else None
-    # Restore the original, always, and confirm.
-    out["restored_ack"] = mfrc.write_classic_block(block, orig)
-    final = mfrc.read_block(block)
-    out["restored"] = final == orig
-    out["read_after_restore"] = final.hex() if final is not None else None
-    mfrc.stop_crypto()
-    return out
-
-
-def read_bambu(link: Any, master_key: bytes) -> Optional[dict]:
-    """
-    Convenience Bambu-only read (used by tests).
-
-    :param link: reader link exposing reg_read / reg_write
-    :param master_key: Bambu master key
-    :return Optional[dict]: decoded fields plus uid, None on failure
-    """
-    mc = MifareClassic(Mfrc522(link))
-    uid, sak = mc.activate()
-    if uid is None:
-        return None
-    data = mc.read_all(uid, bambu_keys(uid, master_key))
-    if data is None:
-        return None
-    out = decode_bambu(data)
-    out["uid"] = uid.hex()
-    return out
-
-
 def write_tag(link: Any, payload: bytes,
               is_excluded: Optional[Callable[[str], bool]] = None,
               ) -> Tuple[Optional[str], Optional[str]]:
@@ -1937,14 +1936,14 @@ def write_tag(link: Any, payload: bytes,
 
     :param link: reader link exposing reg_read / reg_write
     :param payload: bytes from encode_anycubic
-    :param is_excluded: uid_hex -> bool, halts a neighbour tag on a shared reader so this station's
+    :param is_excluded: uid_hex -> bool, halts a neighbor tag on a shared reader so this station's
     own tag is the one written
     :return tuple: (uid hex or None, error message or None)
     """
     mc = MifareClassic(Mfrc522(link))
-    uid, sak = mc.activate(is_excluded=is_excluded)
-    if uid is None:
-        return None, "no tag in the reader's field"
+    uid, sak, error = _select_only(mc, is_excluded or (lambda uid: False))
+    if error:
+        return None, error
     if sak & SAK_CLASSIC_1K:
         return uid.hex(), ("that is a MIFARE Classic tag, not an NTAG; this writer only "
                            "programs blank NTAG stickers")

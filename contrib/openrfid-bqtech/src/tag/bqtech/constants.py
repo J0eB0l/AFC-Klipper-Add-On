@@ -4,7 +4,7 @@
 # klippy/extras/mms/hardware/mfrc522.py, RFIDDict._fields) expresses field
 # offsets/lengths in HEX CHARACTERS (nibbles); they are halved to bytes here.
 # All numeric fields are little-endian u16; strings are ASCII (null-stripped);
-# color_code is a raw RRGGBB triple (single colour, no alpha). These offsets
+# color_code is a raw RRGGBB triple (single color, no alpha). These offsets
 # mirror the tested decode_btt() in the AFC ACE2 reader stack.
 
 TAG_TOTAL_SIZE = 1024
