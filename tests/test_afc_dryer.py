@@ -6,7 +6,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler
 import io
 import json
-import logging
+import re
 import sys
 import threading
 from types import SimpleNamespace
@@ -35,7 +35,8 @@ from extras.afc_dryer import (
     PAGE_VERSION,
 )
 import extras.afc_dryer as dryer_mod
-from tests.conftest import MockConfig, MockLogger, MockPrinter
+from tests.bambu_helpers import BambuLogger
+from tests.conftest import MockConfig, MockPrinter
 
 
 DRYER_ACE_BACKEND = _BACKENDS[1]
@@ -50,14 +51,16 @@ class DryerBambuUnit:
     PREFIX = "AFC_BambuAMS"
 
     def __init__(self, name: str = "AMS_2", status: Optional[Dict[str, Any]] = None,
-                 model: Any = "ams2", heater: bool = True, max_temp: Any = 65,
-                 slots: Any = 4) -> None:
+                 model: str = "ams2", heater: bool = True, max_temp: int = 65,
+                 slots: int = 4) -> None:
         self.name = name
         self.ams_model = model
         self.has_heater = heater
         self.dry_max_temp = max_temp
         self.unit_slots = slots
-        self.status = status if status is not None else {}
+        self.pool = False
+        self.lanes: Dict[str, Any] = {}
+        self.status = {"slots": [], **(status or {})}
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         return self.status
@@ -70,11 +73,14 @@ class DryerAceUnit:
     SLOTS_PER_UNIT = 4
 
     def __init__(self, name: str = "Ace_1", status: Optional[Dict[str, Any]] = None,
-                 max_temp: Any = 55.0, printer: Any = None) -> None:
+                 max_temp: float = 55.0, printer: Optional[MockPrinter] = None) -> None:
         self.name = name
         self.max_dryer_temperature = max_temp
-        self.status = status if status is not None else {}
-        self.printer = printer
+        self.lanes: Dict[str, Any] = {}
+        self.environment_sensor: Optional[str] = None
+        self.status = {"ace_slots": [], **(status or {})}
+        self.printer = printer or MockPrinter()
+        self.reactor = self.printer.get_reactor()
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         return self.status
@@ -89,23 +95,30 @@ class DryerAce2Unit(DryerAceUnit):
 class DryerOtherUnit:
     """A BoxTurtle-like unit: registered with AFC, no dryer, no vendor backend."""
 
-    def __init__(self, name: str = "Turtle_1", type_: Optional[str] = "BoxTurtle",
-                 lanes: Optional[Dict[str, Any]] = None, printer: Any = None,
+    def __init__(self, name: str = "Turtle_1", type_: str = "BoxTurtle",
+                 lanes: Optional[Dict[str, Any]] = None, printer: Optional[MockPrinter] = None,
                  oams_name: Optional[str] = None) -> None:
         self.name = name
         self.type = type_
         self.lanes = lanes if lanes is not None else {}
-        self.printer = printer
-        self.oams_name = oams_name
+        self.environment_sensor: Optional[str] = None
+        self.printer = printer or MockPrinter()
+        self.reactor = self.printer.get_reactor()
+        # Only an OpenAMS unit names a controller.
+        if oams_name is not None:
+            self.oams_name = oams_name
+
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+        return {}
 
 
 class DryerLane:
     """The lane attributes the panel reads for bay colour and the tooltip."""
 
-    def __init__(self, index: Any = 1, color: Any = "", material: str = "",
+    def __init__(self, index: int = 1, color: str = "", material: str = "",
                  load_state: bool = False, filament_name: str = "", sub_type: str = "",
                  spool_vendor: str = "", spool_id: Optional[int] = None,
-                 weight: Any = 0.0, extruder_temp: Optional[int] = None) -> None:
+                 weight: float = 0.0, extruder_temp: Optional[int] = None) -> None:
         self.index = index
         self.color = color
         self.material = material
@@ -119,17 +132,20 @@ class DryerLane:
 
 
 class DryerSensor:
-    """A Klipper sensor object: returns a copy of its status, or raises."""
+    """A Klipper sensor object with this status."""
 
-    def __init__(self, status: Optional[Dict[str, Any]] = None,
-                 error: Optional[Exception] = None) -> None:
+    def __init__(self, status: Dict[str, Any]) -> None:
         self.status = status
-        self.error = error
 
-    def get_status(self, eventtime: Optional[float] = None) -> Optional[Dict[str, Any]]:
-        if self.error is not None:
-            raise self.error
-        return None if self.status is None else dict(self.status)
+    def get_status(self, eventtime: float) -> Dict[str, Any]:
+        return dict(self.status)
+
+
+class DryerHeater(DryerSensor):
+    """A Klipper heater: it does arithmetic with the event time, so None makes it raise."""
+
+    def get_status(self, eventtime: float) -> Dict[str, Any]:
+        return {**self.status, "power": min(1.0, eventtime - 5.0)}
 
 
 class DryerSock:
@@ -187,11 +203,11 @@ def make_dryer_panel(*units: Any, values: Optional[Dict[str, Any]] = None,
 def discovered_dryer_panel(*units: Any, values: Optional[Dict[str, Any]] = None,
                            afc_units: Optional[Dict[str, Any]] = None
                            ) -> Tuple[AFCDryer, MockPrinter]:
-    """A panel that has run discovery, holding a fresh MockLogger afterwards."""
+    """A panel that has run discovery, holding a fresh BambuLogger afterwards."""
     panel, printer = make_dryer_panel(*units, values=values, afc_units=afc_units)
-    panel.logger = MockLogger()
+    panel.logger = BambuLogger()
     panel._discover()
-    panel.logger = MockLogger()
+    panel.logger = BambuLogger()
     return panel, printer
 
 
@@ -231,7 +247,6 @@ def dryer_fake_net(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             self.handler = handler
             self.daemon_threads = False
             self.calls: List[str] = []
-            self.shutdown_error: Optional[Exception] = None
             rec.servers.append(self)
 
         def serve_forever(self) -> None:
@@ -239,8 +254,6 @@ def dryer_fake_net(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
         def shutdown(self) -> None:
             self.calls.append("shutdown")
-            if self.shutdown_error is not None:
-                raise self.shutdown_error
 
         def server_close(self) -> None:
             self.calls.append("server_close")
@@ -288,7 +301,7 @@ def dryer_app_headers(headers: Dict[str, str]) -> Dict[str, str]:
 def dryer_json_headers(body: bytes) -> Dict[str, str]:
     """The headers the panel sends with a JSON body."""
     return {"Content-Type": "application/json", "Content-Length": str(len(body)),
-            "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+            "Cache-Control": "no-store"}
 
 
 def dryer_request(panel: AFCDryer, method: str, path: str, headers: Iterable[str] = (),
@@ -351,9 +364,8 @@ class TestLaneBays:
 
     @staticmethod
     def _one(lane: DryerLane) -> Dict[str, Any]:
-        """The single bay a one-bay unit gets from this lane, mapped to bay 0."""
-        unit = SimpleNamespace(lanes={"lane1": lane}, _slot_map={"lane1": 0})
-        bays = _lane_bays(unit, 1)
+        """The single bay a one-bay unit gets from this lane."""
+        bays = _lane_bays(DryerOtherUnit(lanes={"lane1": lane}), 1)
         assert len(bays) == 1
         return bays[0]
 
@@ -386,10 +398,6 @@ class TestLaneBays:
         lane = DryerLane(color="#ff0000", material="PLA", weight=0.0)
         assert self._one(lane) == self._bay("lane1", weight=None)
 
-    def test_a_junk_weight_does_not_raise(self):
-        lane = DryerLane(color="#ff0000", material="PLA", weight="n/a")
-        assert self._one(lane) == self._bay("lane1")
-
     def test_the_extruder_temp_is_carried(self):
         lane = DryerLane(color="#ff0000", material="PLA", extruder_temp=230)
         assert self._one(lane) == self._bay("lane1", temp=230)
@@ -399,9 +407,7 @@ class TestLaneBays:
                  "lane2": DryerLane(2, "#00ff00", "PETG", spool_id=2, weight=200.0),
                  "lane3": DryerLane(3, "#0000ff", "ABS", spool_id=3, weight=300.0),
                  "lane4": DryerLane(4, "#ffff00", "TPU", spool_id=4, weight=400.0)}
-        unit = SimpleNamespace(
-            lanes=lanes, _slot_map={"lane1": 0, "lane2": 1, "lane3": 2, "lane4": 3})
-        assert _lane_bays(unit, 4) == [
+        assert _lane_bays(DryerOtherUnit(lanes=lanes), 4) == [
             self._bay("lane1", spool_id=1, weight=100.0),
             self._bay("lane2", color="#00ff00", material="PETG", spool_id=2,
                       weight=200.0),
@@ -410,34 +416,30 @@ class TestLaneBays:
             self._bay("lane4", color="#ffff00", material="TPU", spool_id=4,
                       weight=400.0)]
 
-    def test_the_index_fallback_also_separates_them(self):
-        # No _slot_map: the lane's 1-based index decides, listed out of order.
-        unit = SimpleNamespace(lanes={"b": DryerLane(2, "#00ff00", "PETG"),
-                                      "a": DryerLane(1, "#ff0000", "PLA")})
+    def test_the_index_decides_not_the_order(self):
+        unit = DryerOtherUnit(lanes={"b": DryerLane(2, "#00ff00", "PETG"),
+                                     "a": DryerLane(1, "#ff0000", "PLA")})
         assert _lane_bays(unit, 2) == [
             self._bay("a"), self._bay("b", color="#00ff00", material="PETG")]
 
-    def test_a_lane_with_no_index_is_skipped(self):
-        unit = SimpleNamespace(lanes={
-            "bad": SimpleNamespace(index=None, color="#FF0000"),
-            "good": SimpleNamespace(index=1, color="#00FF00", material="PLA")})
-        assert _lane_bays(unit, 2) == [
-            self._bay("good", color="#00FF00"), self.BLANK]
-
-    def test_a_lane_with_a_junk_index_is_skipped(self):
-        unit = SimpleNamespace(lanes={
-            "bad": SimpleNamespace(index="first", color="#FF0000"),
-            "good": SimpleNamespace(index=1, color="#00FF00", material="PLA")})
-        assert _lane_bays(unit, 2) == [
-            self._bay("good", color="#00FF00"), self.BLANK]
-
     def test_index_zero_does_not_wrap_to_the_last_bay(self):
         # Index 0 gives slot -1, which would otherwise write bays[-1].
-        unit = SimpleNamespace(lanes={
-            "zero": SimpleNamespace(index=0, color="#FF0000"),
-            "one": SimpleNamespace(index=1, color="#00FF00", material="PLA")})
+        unit = DryerOtherUnit(lanes={"zero": DryerLane(0, "#FF0000"),
+                                     "one": DryerLane(1, "#00FF00", "PLA")})
         assert _lane_bays(unit, 2) == [
             self._bay("one", color="#00FF00"), self.BLANK]
+
+    def test_an_index_past_the_last_bay_is_skipped(self):
+        unit = DryerOtherUnit(lanes={"one": DryerLane(1, "#00FF00", "PLA"),
+                                     "three": DryerLane(3, "#FF0000")})
+        assert _lane_bays(unit, 2) == [
+            self._bay("one", color="#00FF00"), self.BLANK]
+
+    def test_text_a_lane_does_not_have_reads_as_blank(self):
+        # Spoolman can leave each of these out, which AFC keeps as None.
+        lane = DryerLane(color="#ff0000")
+        lane.material = lane.filament_name = lane.sub_type = lane.spool_vendor = None
+        assert self._one(lane) == self._bay("lane1", material="")
 
 
 class TestMergeBays:
@@ -479,7 +481,6 @@ class TestSecs:
 
     def test_none_is_none(self):
         assert _secs(None) is None
-
 
 
 class TestMinutesToS:
@@ -531,18 +532,14 @@ class TestReading:
 
 
 class TestBackendFind:
-    def test_a_failing_prefix_does_not_hide_the_next_one(self, monkeypatch):
+    def test_a_backend_without_a_prefix_finds_nothing(self):
+        printer = dryer_sensor_printer({"AFC_ACE Ace_1": DryerAceUnit("Ace_1")})
+        assert _Backend().find(printer) == []
+
+    def test_the_units_come_in_the_order_of_the_prefixes(self):
         ace1, ace2 = DryerAceUnit("Ace_1"), DryerAce2Unit("Ace2_1")
-        printer = dryer_sensor_printer({"AFC_ACE Ace_1": ace1, "AFC_ACE2 Ace2_1": ace2})
-        real = printer.lookup_objects
-
-        def lookup(module: Optional[str] = None) -> List[Tuple[str, Any]]:
-            if module == "AFC_ACE":
-                raise RuntimeError("bus busy")
-            return real(module)
-
-        monkeypatch.setattr(printer, "lookup_objects", lookup)
-        assert _AceBackend().find(printer) == [ace2]
+        printer = dryer_sensor_printer({"AFC_ACE2 Ace2_1": ace2, "AFC_ACE Ace_1": ace1})
+        assert _AceBackend().find(printer) == [ace1, ace2]
 
 
 class TestBackendHasHeater:
@@ -582,24 +579,20 @@ class TestBackendStopScript:
 
 
 class TestBambuBackendDescribe:
-    def test_a_blank_model_reads_as_an_ams_2_pro(self):
-        unit = SimpleNamespace(ams_model=None)
-        assert _BambuBackend().describe(unit) == {
+    def test_an_ams_2_pro(self):
+        assert _BambuBackend().describe(DryerBambuUnit()) == {
             "model": "ams2", "label": "AMS 2 Pro", "max_temp": 65, "slots": 4}
 
-    def test_the_model_is_lowercased_before_lookup(self):
-        unit = SimpleNamespace(ams_model="HT", dry_max_temp="85", unit_slots="1")
-        assert _BambuBackend().describe(unit) == {
+    def test_an_ams_ht(self):
+        assert _BambuBackend().describe(DryerBambuUnit(model="ht", max_temp=85, slots=1)) == {
             "model": "ht", "label": "AMS HT", "max_temp": 85, "slots": 1}
 
     def test_an_ams_lite_is_labelled_as_one(self):
-        unit = SimpleNamespace(ams_model="lite", dry_max_temp=65, unit_slots=4)
-        assert _BambuBackend().describe(unit) == {
+        assert _BambuBackend().describe(DryerBambuUnit(model="lite")) == {
             "model": "lite", "label": "AMS Lite", "max_temp": 65, "slots": 4}
 
-    def test_an_unknown_model_is_labelled_ams(self):
-        unit = SimpleNamespace(ams_model="ams1", dry_max_temp=0, unit_slots=4)
-        assert _BambuBackend().describe(unit) == {
+    def test_any_other_model_is_labelled_ams(self):
+        assert _BambuBackend().describe(DryerBambuUnit(model="ams1", max_temp=0)) == {
             "model": "ams1", "label": "AMS", "max_temp": 0, "slots": 4}
 
 
@@ -662,17 +655,13 @@ class TestBambuBackendSnapshot:
 
 
 class TestBambuBackendSlots:
-    def test_a_missing_slot_record_reads_as_empty(self):
-        st = {"slots": [None, {"present": 1, "color": [255, 0, 0], "material": None},
+    def test_a_bay_the_unit_has_not_reported_reads_as_empty(self):
+        st = {"slots": [{"scanning": False}, {"present": True, "color": None, "material": None},
                         {"present": True, "color": "FF8800", "material": "PLA"}]}
         assert _BambuBackend().slots(DryerBambuUnit(), st) == [
             DRYER_EMPTY_BAY,
-            {"present": True, "color": "rgb(255,0,0)", "material": ""},
+            {"present": True, "color": "", "material": ""},
             {"present": True, "color": "#FF8800", "material": "PLA"}]
-
-    def test_no_slot_list_gives_no_bays(self):
-        assert _BambuBackend().slots(DryerBambuUnit(), {"slots": None}) == []
-
 
 
 class TestBambuBackendHasHeater:
@@ -681,9 +670,6 @@ class TestBambuBackendHasHeater:
 
     def test_a_unit_without_one(self):
         assert _BambuBackend().has_heater(DryerBambuUnit(heater=False)) is False
-
-    def test_a_unit_that_does_not_say(self):
-        assert _BambuBackend().has_heater(SimpleNamespace()) is False
 
 
 class TestBambuBackendStartScript:
@@ -713,13 +699,10 @@ class TestAceBackendFind:
 
 class TestAceBackendHasHeater:
     def test_a_ceiling_above_zero(self):
-        assert _AceBackend().has_heater(DryerAceUnit(max_temp="40")) is True
+        assert _AceBackend().has_heater(DryerAceUnit(max_temp=40.0)) is True
 
     def test_zero_opts_a_unit_out(self):
-        assert _AceBackend().has_heater(DryerAceUnit(max_temp=0)) is False
-
-    def test_no_ceiling_reads_as_the_default(self):
-        assert _AceBackend().has_heater(SimpleNamespace()) is True
+        assert _AceBackend().has_heater(DryerAceUnit(max_temp=0.0)) is False
 
 
 class TestAceBackendIsV2:
@@ -742,16 +725,12 @@ class TestAceBackendIsV2:
 
 class TestAceBackendDescribe:
     def test_a_v1_ace(self):
-        assert _AceBackend().describe(DryerAceUnit(max_temp="60.5")) == {
+        assert _AceBackend().describe(DryerAceUnit(max_temp=60.5)) == {
             "model": "ace", "label": "ACE", "max_temp": 60, "slots": 4}
 
     def test_an_ace_2_pro(self):
         assert _AceBackend().describe(DryerAce2Unit(max_temp=65.0)) == {
             "model": "ace", "label": "ACE 2", "max_temp": 65, "slots": 4}
-
-    def test_defaults_for_what_the_unit_does_not_say(self):
-        assert _AceBackend().describe(SimpleNamespace()) == {
-            "model": "ace", "label": "ACE", "max_temp": 55, "slots": 4}
 
 
 class TestAceBackendStartScript:
@@ -865,62 +844,73 @@ class TestAceBackendSnapshot:
 class TestAceBackendSlots:
     def test_each_status_word_decides_presence(self):
         st = {"ace_slots": [
-            None,
+            {"status": "", "color": [0, 0, 0], "material": ""},
             {"status": "Ready", "color": [10, 20, 30], "material": "PLA"},
             {"status": "EMPTY", "color": [40, 50, 60], "material": "PETG"},
-            {"status": None, "material": None}]}
+            {"status": None, "color": None, "material": None}]}
         assert _AceBackend().slots(DryerAceUnit(), st) == [
             DRYER_EMPTY_BAY,
             {"present": True, "color": "rgb(10,20,30)", "material": "PLA"},
             {"present": False, "color": "rgb(40,50,60)", "material": "PETG"},
             DRYER_EMPTY_BAY]
 
-    def test_no_slot_list_gives_no_bays(self):
-        assert _AceBackend().slots(DryerAceUnit(), {}) == []
-
 
 class TestEnvReading:
     EMPTY = {"temperature": None, "humidity": None}
 
-    def test_a_printer_that_cannot_enumerate_gives_nothing(self, monkeypatch):
-        printer = dryer_sensor_printer({"aht10 ams_1": DryerSensor({"humidity": 40.0})})
-
-        def broken(module: Optional[str] = None) -> List[Tuple[str, Any]]:
-            raise RuntimeError("not ready")
-
-        monkeypatch.setattr(printer, "lookup_objects", broken)
-        unit = SimpleNamespace(printer=printer, name="ams_1")
-        assert _env_reading(unit) == self.EMPTY
+    @staticmethod
+    def _read(objects: Dict[str, Any], sensor: Optional[str] = None,
+              oams_name: Optional[str] = None) -> Dict[str, Optional[float]]:
+        """The reading of the unit ams_1 beside the given printer objects."""
+        unit = DryerOtherUnit("ams_1", printer=dryer_sensor_printer(objects),
+                              oams_name=oams_name)
+        unit.environment_sensor = sensor
+        return _env_reading(unit)
 
     def test_an_object_name_without_a_type_prefix_is_ignored(self):
         # "ams_1" alone has no "<type> <name>" split, so it never matches.
-        printer = dryer_sensor_printer({"ams_1": DryerSensor({"temperature": 30.0,
-                                                              "humidity": 40.0})})
-        unit = SimpleNamespace(printer=printer, name="ams_1")
-        assert _env_reading(unit) == self.EMPTY
+        assert self._read({"ams_1": DryerSensor({"temperature": 30.0,
+                                                 "humidity": 40.0})}) == self.EMPTY
 
-    def test_an_empty_status_is_skipped_for_the_next_object(self):
-        printer = dryer_sensor_printer({
-            "aht10 ams_1": DryerSensor(None),
-            "temperature_sensor ams_1": DryerSensor({"temperature": 29.0})})
-        unit = SimpleNamespace(printer=printer, name="ams_1")
-        assert _env_reading(unit) == {"temperature": 29.0, "humidity": None}
+    def test_an_object_without_a_status_is_skipped_for_the_next_one(self):
+        assert self._read({
+            "board_pins ams_1": SimpleNamespace(),
+            "temperature_sensor ams_1": DryerSensor({"temperature": 29.0})}) == {
+                "temperature": 29.0, "humidity": None}
+
+    def test_a_heater_is_asked_with_a_real_event_time(self):
+        assert self._read({
+            "heater_generic ams_1": DryerHeater({"temperature": 41.5, "target": 45.0})}) == {
+                "temperature": 41.5, "humidity": None}
+
+    def test_the_declared_sensor_comes_first(self):
+        # Then the controller, then the unit's own name.
+        objects = {"aht10 ams_1": DryerSensor({"temperature": 1.0, "humidity": 10.0}),
+                   "aht10 oams1": DryerSensor({"temperature": 2.0, "humidity": 20.0}),
+                   "aht10 box_env": DryerSensor({"temperature": 3.0, "humidity": 30.0})}
+        assert self._read(objects, sensor="box_env", oams_name="oams1") == {
+            "temperature": 3.0, "humidity": 30.0}
+        assert self._read(objects, oams_name="oams1") == {"temperature": 2.0, "humidity": 20.0}
+        assert self._read(objects) == {"temperature": 1.0, "humidity": 10.0}
+
+    def test_a_declared_sensor_with_nothing_to_show_leaves_the_next_name(self):
+        assert self._read({
+            "aht10 box_env": DryerSensor({"temperature": 0.0, "humidity": 0.0}),
+            "aht10 ams_1": DryerSensor({"temperature": 28.0, "humidity": 44.0})},
+            sensor="box_env") == {"temperature": 28.0, "humidity": 44.0}
 
     def test_the_first_temperature_only_match_is_kept(self):
-        printer = dryer_sensor_printer({
+        assert self._read({
             "temperature_sensor ams_1": DryerSensor({"temperature": 29.0}),
-            "thermistor ams_1": DryerSensor({"temperature": 35.0})})
-        unit = SimpleNamespace(printer=printer, name="ams_1")
-        assert _env_reading(unit) == {"temperature": 29.0, "humidity": None}
+            "thermistor ams_1": DryerSensor({"temperature": 35.0})}) == {
+                "temperature": 29.0, "humidity": None}
 
     def test_an_unread_temperature_does_not_block_a_later_one(self):
         # An unread 0.0 must not lock in an empty fallback ahead of a real reading.
-        printer = dryer_sensor_printer({
+        assert self._read({
             "thermistor ams_1": DryerSensor({"temperature": 0.0}),
-            "temperature_sensor ams_1": DryerSensor({"temperature": 29.0})})
-        unit = SimpleNamespace(printer=printer, name="ams_1")
-        assert _env_reading(unit) == {"temperature": 29.0, "humidity": None}
-
+            "temperature_sensor ams_1": DryerSensor({"temperature": 29.0})}) == {
+                "temperature": 29.0, "humidity": None}
 
 
 class DryerToolchangerUnit(DryerOtherUnit):
@@ -935,20 +925,8 @@ class TestGenericBackendFind:
                               "Owl_1": night}
         assert _GenericBackend().find(printer) == [turtle, night]
 
-    def test_no_afc(self):
-        printer = MockPrinter()
-        printer._afc = None
-        assert _GenericBackend().find(printer) == []
-
-    def test_afc_without_units(self):
-        printer = MockPrinter()
-        printer._afc = SimpleNamespace()
-        assert _GenericBackend().find(printer) == []
-
-    def test_afc_with_no_units_yet(self):
-        printer = MockPrinter()
-        printer._afc = SimpleNamespace(units={})
-        assert _GenericBackend().find(printer) == []
+    def test_afc_with_no_units(self):
+        assert _GenericBackend().find(MockPrinter()) == []
 
 
 class TestGenericBackendIsExcluded:
@@ -973,9 +951,7 @@ class TestGenericBackendDescribe:
             "model": "generic", "label": "BoxTurtle", "max_temp": 0, "slots": 2}
 
     def test_no_declared_type_uses_the_class_name(self):
-        unit = DryerOtherUnit(type_=None)
-        unit.lanes = None
-        assert _GenericBackend().describe(unit) == {
+        assert _GenericBackend().describe(DryerOtherUnit(type_="")) == {
             "model": "generic", "label": "DryerOtherUnit", "max_temp": 0, "slots": 0}
 
 
@@ -1067,14 +1043,6 @@ class TestGenericBackendSnapshot:
     def test_no_sensor_at_all_is_unchanged(self):
         assert self._snap({}) == self._view(None, None, "no dryer")
 
-    def test_a_unit_with_no_printer_does_not_raise(self):
-        snap = _GenericBackend().snapshot(DryerOtherUnit(printer=None), {})
-        assert snap == self._view(None, None, "no dryer")
-
-    def test_a_raising_sensor_is_survived(self):
-        snap = self._snap({"aht10 oams1": DryerSensor(error=RuntimeError("i2c down"))})
-        assert snap == self._view(None, None, "no dryer")
-
     def test_temperature_alone_counts_as_a_reading(self):
         snap = self._snap({"aht10 Turtle_1": DryerSensor({"temperature": 29.0})},
                           name="Turtle_1", oams_name=None)
@@ -1091,7 +1059,7 @@ class TestGenericBackendSlots:
     def test_slots_report_lane_load_state(self):
         unit = DryerOtherUnit(lanes={
             "l1": DryerLane(color="#ff0000", material="PLA", load_state=True),
-            "l2": DryerLane(color=None, load_state=False)})
+            "l2": DryerLane(load_state=False)})
         assert _GenericBackend().slots(unit, {}) == [
             {"present": True, "color": "#ff0000", "material": "PLA"},
             DRYER_EMPTY_BAY]
@@ -1113,32 +1081,31 @@ class TestGenericBackendStopScript:
 
 
 class TestAFCDryerInit:
-    def test_defaults_and_registrations(self, caplog):
-        caplog.set_level(logging.DEBUG, logger="afc_dryer")
+    def test_defaults_and_registrations(self):
         printer = MockPrinter()
         panel = AFCDryer(MockConfig(printer=printer, values={}))
         assert (panel.port, panel.bind, panel.poll, panel.show_heaterless) == (
             8093, "0.0.0.0", 2.0, False)
         assert panel.printer is printer
         assert panel.reactor is printer._reactor
-        assert panel.logger is logging.getLogger("afc_dryer")
+        assert panel.afc is printer._afc
+        assert panel.logger is printer._afc.logger
         assert (panel._server, panel._thread, panel._timer) == (None, None, None)
         assert isinstance(panel._lock, type(threading.Lock()))
-        assert panel._units == []
+        assert (panel._units, panel._faults) == ([], {})
         assert panel._state == {"units": [], "ready": False}
         assert printer._gcode._commands == {"AFC_DRYER_STATUS": panel.cmd_STATUS}
         assert printer._event_handlers == {
             "klippy:ready": [panel._handle_ready],
             "klippy:disconnect": [panel._handle_disconnect]}
-        assert [r for r in caplog.records if r.name == "afc_dryer"] == []
+        assert panel.logger.messages == []
 
-    def test_config_values_override_the_defaults(self, caplog):
-        caplog.set_level(logging.DEBUG, logger="afc_dryer")
+    def test_config_values_override_the_defaults(self):
         panel, _ = make_dryer_panel(values={"port": 18093, "bind": "127.0.0.1",
                                             "poll": 0.5, "show_heaterless": True})
         assert (panel.port, panel.bind, panel.poll, panel.show_heaterless) == (
             18093, "127.0.0.1", 0.5, True)
-        assert [r for r in caplog.records if r.name == "afc_dryer"] == []
+        assert panel.logger.messages == []
 
 
 class TestAFCDryerHandleReady:
@@ -1148,12 +1115,11 @@ class TestAFCDryerHandleReady:
     WEBCAM_HINT = ("  Mainsail/Fluidd: add a webcam, service 'iframe', URL "
                    "http://<printer-host>:8093/")
 
-    def test_it_adopts_the_afc_logger_and_starts_everything(self, dryer_fake_net):
+    def test_it_finds_the_units_and_starts_everything(self, dryer_fake_net):
         unit = DryerBambuUnit("AMS_2")
         panel, printer = make_dryer_panel(unit)
         panel._handle_ready()
-        assert panel.logger is printer._afc.logger
-        assert [u["name"] for u in panel._units] == ["AMS_2"]
+        assert panel._units == [(_BACKENDS[0], unit)]
         printer._reactor.register_timer.assert_called_once_with(
             panel._snapshot, printer._reactor.NOW)
         assert panel._timer == "timer"
@@ -1166,9 +1132,8 @@ class TestAFCDryerHandleReady:
             ("info", self.WEBCAM_HINT)]
 
     def test_an_empty_roster_warns(self, dryer_fake_net):
-        panel, printer = make_dryer_panel()
+        panel, _ = make_dryer_panel()
         panel._handle_ready()
-        assert panel.logger is printer._afc.logger
         assert panel._units == []
         assert panel._timer == "timer"
         assert panel._server is dryer_fake_net.servers[0]
@@ -1178,43 +1143,15 @@ class TestAFCDryerHandleReady:
             ("info", "afc_dryer: serving on http://0.0.0.0:8093/"),
             ("info", self.WEBCAM_HINT)]
 
-    def test_without_afc_the_stdlib_logger_is_kept(self, dryer_fake_net, caplog):
-        panel, printer = make_dryer_panel()
-        printer._afc = None
-        caplog.set_level(logging.DEBUG, logger="afc_dryer")
-        panel._handle_ready()
-        assert panel.logger is logging.getLogger("afc_dryer")
-        assert panel._units == []
-        assert panel._timer == "timer"
-        assert panel._server is dryer_fake_net.servers[0]
-        records = [(r.levelname, r.getMessage()) for r in caplog.records
-                   if r.name == "afc_dryer"]
-        assert records == [
-            ("INFO", "afc_dryer: 0 dryer(s): none"),
-            ("WARNING", self.NO_UNITS_WARNING),
-            ("INFO", "afc_dryer: serving on http://0.0.0.0:8093/"),
-            ("INFO", self.WEBCAM_HINT)]
-
 
 class TestAFCDryerHandleDisconnect:
     def test_a_running_server_is_shut_down_and_closed(self, dryer_fake_net):
         panel, _ = discovered_dryer_panel()
         panel._start_server()
-        panel.logger = MockLogger()
+        panel.logger = BambuLogger()
         server = dryer_fake_net.servers[0]
         panel._handle_disconnect()
         assert server.calls == ["shutdown", "server_close"]
-        assert panel._server is None
-        assert panel.logger.messages == []
-
-    def test_a_failing_shutdown_still_forgets_the_server(self, dryer_fake_net):
-        panel, _ = discovered_dryer_panel()
-        panel._start_server()
-        panel.logger = MockLogger()
-        server = dryer_fake_net.servers[0]
-        server.shutdown_error = OSError("already closed")
-        panel._handle_disconnect()
-        assert server.calls == ["shutdown"]
         assert panel._server is None
         assert panel.logger.messages == []
 
@@ -1226,294 +1163,93 @@ class TestAFCDryerHandleDisconnect:
 
 
 class TestAFCDryerDiscover:
-    BAMBU_BACKEND = _BACKENDS[0]
-    GENERIC_BACKEND = _BACKENDS[2]
-
-    @classmethod
-    def _bambu(cls, unit: DryerBambuUnit, **over: Any) -> Dict[str, Any]:
-        """The descriptor of a heated AMS 2 Pro unit, with the given fields replaced."""
-        desc = {"model": "ams2", "label": "AMS 2 Pro", "max_temp": 65, "slots": 4,
-                "name": unit.name, "kind": "bambu", "has_heater": True,
-                "rotate": True, "_obj": unit, "_backend": cls.BAMBU_BACKEND}
-        desc.update(over)
-        return desc
-
-    @staticmethod
-    def _ace(unit: DryerAceUnit, **over: Any) -> Dict[str, Any]:
-        """The descriptor of a V1 ACE at the 55 C default, with fields replaced."""
-        desc = {"model": "ace", "label": "ACE", "max_temp": 55, "slots": 4,
-                "name": unit.name, "kind": "ace", "has_heater": True,
-                "rotate": True, "_obj": unit, "_backend": DRYER_ACE_BACKEND}
-        desc.update(over)
-        return desc
-
-    @classmethod
-    def _generic(cls, unit: DryerOtherUnit, **over: Any) -> Dict[str, Any]:
-        """The descriptor of a read-only BoxTurtle, with the given fields replaced."""
-        desc = {"model": "generic", "label": "BoxTurtle", "max_temp": 0, "slots": 0,
-                "name": unit.name, "kind": "generic", "has_heater": False,
-                "rotate": False, "_obj": unit, "_backend": cls.GENERIC_BACKEND}
-        desc.update(over)
-        return desc
+    BAMBU, ACE, GENERIC = _BACKENDS
 
     @staticmethod
     def _run(*units: Any, values: Optional[Dict[str, Any]] = None,
              afc_units: Optional[Dict[str, Any]] = None) -> AFCDryer:
-        """Build a panel and run _discover with a fresh MockLogger."""
+        """Build a panel and run _discover with a fresh BambuLogger."""
         panel, _ = make_dryer_panel(*units, values=values, afc_units=afc_units)
-        panel.logger = MockLogger()
+        panel.logger = BambuLogger()
         panel._discover()
         return panel
 
-    def test_finds_both_vendors(self):
-        bambu, ace = DryerBambuUnit("AMS_2"), DryerAceUnit("Ace2_1")
-        panel = self._run(bambu, ace)
-        assert panel._units == [self._ace(ace), self._bambu(bambu)]
+    def test_both_vendors_are_listed_by_kind_then_name(self):
+        ams2, ams1 = DryerBambuUnit("AMS_2"), DryerBambuUnit("AMS_1")
+        ace2, ace = DryerAce2Unit("Ace2_1"), DryerAceUnit("Ace_1")
+        panel = self._run(ams2, ams1, ace, ace2)
+        assert panel._units == [(self.ACE, ace2), (self.ACE, ace),
+                                (self.BAMBU, ams1), (self.BAMBU, ams2)]
         assert panel.logger.messages == [
-            ("info", "afc_dryer: 2 dryer(s): Ace2_1 (ACE), AMS_2 (AMS 2 Pro)")]
+            ("info", "afc_dryer: 4 dryer(s): Ace2_1 (ACE 2), Ace_1 (ACE), "
+                     "AMS_1 (AMS 2 Pro), AMS_2 (AMS 2 Pro)")]
 
     def test_heaterless_unit_is_hidden_by_default(self):
-        ams1 = DryerBambuUnit("AMS_1", model="ams1", heater=False)
         ams2 = DryerBambuUnit("AMS_2")
-        panel = self._run(ams1, ams2)
-        assert panel._units == [self._bambu(ams2)]
+        panel = self._run(DryerBambuUnit("AMS_1", model="ams1", heater=False), ams2)
+        assert panel._units == [(self.BAMBU, ams2)]
         assert panel.logger.messages == [
             ("info", "afc_dryer: 1 dryer(s): AMS_2 (AMS 2 Pro)")]
 
-    def test_show_heaterless_lists_it_read_only(self):
+    def test_show_heaterless_lists_it(self):
         ams1 = DryerBambuUnit("AMS_1", model="ams1", heater=False)
         panel = self._run(ams1, values={"show_heaterless": True})
-        assert panel._units == [
-            self._bambu(ams1, model="ams1", label="AMS", has_heater=False)]
+        assert panel._units == [(self.BAMBU, ams1)]
         assert panel.logger.messages == [("info", "afc_dryer: 1 dryer(s): AMS_1 (AMS)")]
-
-    def test_model_drives_label_slots_and_ceiling(self):
-        ht = DryerBambuUnit("HT", model="ht", max_temp=85, slots=1)
-        panel = self._run(ht)
-        assert panel._units == [
-            self._bambu(ht, model="ht", label="AMS HT", max_temp=85, slots=1)]
-        assert panel.logger.messages == [("info", "afc_dryer: 1 dryer(s): HT (AMS HT)")]
-
-    def test_ace_descriptor_from_its_own_config(self):
-        ace = DryerAceUnit("Ace2_1", max_temp=60.5)
-        panel = self._run(ace)
-        assert panel._units == [self._ace(ace, max_temp=60)]
-        assert panel.logger.messages == [("info", "afc_dryer: 1 dryer(s): Ace2_1 (ACE)")]
-
-    def test_bambu_and_ace_advertise_rotation(self):
-        panel = self._run(DryerBambuUnit("AMS_2"), DryerAceUnit("Ace2_1"))
-        assert {u["name"]: u["rotate"] for u in panel._units} == {
-            "AMS_2": True, "Ace2_1": True}
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 2 dryer(s): Ace2_1 (ACE), AMS_2 (AMS 2 Pro)")]
 
     def test_ace_with_zero_ceiling_opts_out(self):
         panel = self._run(DryerAceUnit("Ace2_1", max_temp=0.0))
         assert panel._units == []
         assert panel.logger.messages == [("info", "afc_dryer: 0 dryer(s): none")]
 
-    def test_a_broken_unit_does_not_sink_discovery(self):
-        class Exploding(DryerBambuUnit):
-            @property
-            def ams_model(self) -> str:
-                raise RuntimeError("boom")
-
-            @ams_model.setter
-            def ams_model(self, value: Any) -> None:
-                pass
-
-        good = DryerBambuUnit("good")
-        panel = self._run(Exploding("bad"), good)
-        assert panel._units == [self._bambu(good)]
-        assert panel.logger.messages == [
-            ("warning", "afc_dryer: skipping a bambu unit: boom"),
-            ("info", "afc_dryer: 1 dryer(s): good (AMS 2 Pro)")]
-
     def test_a_heaterless_pool_slot_is_kept_for_a_future_claim(self):
         # A pool slot's heater is provisional, so it stays for a live claim.
         slot = DryerBambuUnit("AMS_1", model="ams1", heater=False)
         slot.pool = True
         panel = self._run(slot)
-        assert panel._units == [
-            self._bambu(slot, model="ams1", label="AMS", has_heater=False)]
+        assert panel._units == [(self.BAMBU, slot)]
         assert panel.logger.messages == [("info", "afc_dryer: 1 dryer(s): AMS_1 (AMS)")]
 
-    def test_a_heaterless_NON_pool_unit_is_still_hidden(self):
-        slot = DryerBambuUnit("AMS_1", model="ams1", heater=False)
-        slot.pool = False
-        panel = self._run(slot)
+    def test_a_hot_swap_boxturtle_is_no_dryer(self):
+        # It is a pool unit at startup too, but no claim gives it a heater.
+        unit = DryerOtherUnit()
+        unit.pool = True
+        panel = self._run(afc_units={"Turtle_1": unit})
         assert panel._units == []
         assert panel.logger.messages == [("info", "afc_dryer: 0 dryer(s): none")]
 
-    def test_ace2_prefix_is_discovered(self):
-        ace2 = DryerAce2Unit("Ace2_1")
-        panel = self._run(ace2)
-        assert panel._units == [self._ace(ace2, label="ACE 2")]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): Ace2_1 (ACE 2)")]
-
-    def test_a_unit_matching_two_prefixes_is_listed_once(self):
-        # The same object answers both ACE lookups.
-        unit = DryerAce2Unit("Ace2_1")
-        panel, printer = make_dryer_panel()
-        printer._objects.update({"AFC_ACE Ace2_1": unit, "AFC_ACE2 Ace2_1": unit})
-        panel.logger = MockLogger()
-        panel._discover()
-        assert panel._units == [self._ace(unit, label="ACE 2")]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): Ace2_1 (ACE 2)")]
-
-    def test_v1_says_ace(self):
-        ace = DryerAceUnit("Ace_1")
-        panel = self._run(ace)
-        assert panel._units == [self._ace(ace)]
-        assert panel.logger.messages == [("info", "afc_dryer: 1 dryer(s): Ace_1 (ACE)")]
-
-    def test_v2_says_ace_2(self):
-        # The ACE 2 class subclasses the V1 one, so isinstance would say "ACE".
-        ace2 = DryerAce2Unit("Ace2_1")
-        assert isinstance(ace2, DryerAceUnit)
-        panel = self._run(ace2)
-        assert panel._units == [self._ace(ace2, label="ACE 2")]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): Ace2_1 (ACE 2)")]
-
     def test_a_boxturtle_is_listed_when_heaterless_is_on(self):
-        unit = DryerOtherUnit()
+        unit = DryerOtherUnit(type_="Box_Turtle")
         panel = self._run(values={"show_heaterless": True}, afc_units={"Turtle_1": unit})
-        assert panel._units == [self._generic(unit)]
+        assert panel._units == [(self.GENERIC, unit)]
         assert panel.logger.messages == [
             ("info", "afc_dryer: 1 dryer(s): Turtle_1 (BoxTurtle)")]
 
-    def test_it_is_hidden_by_default(self):
+    def test_a_boxturtle_is_hidden_by_default(self):
         panel = self._run(afc_units={"Turtle_1": DryerOtherUnit()})
         assert panel._units == []
         assert panel.logger.messages == [("info", "afc_dryer: 0 dryer(s): none")]
 
-    def test_it_is_labelled_by_its_configured_type(self):
-        unit = DryerOtherUnit(type_="HTLF")
-        panel = self._run(values={"show_heaterless": True}, afc_units={"Turtle_1": unit})
-        assert panel._units == [self._generic(unit, label="HTLF")]
-        assert panel.logger.messages == [("info", "afc_dryer: 1 dryer(s): Turtle_1 (HTLF)")]
-
-    def test_a_unit_with_no_type_falls_back_to_its_class_name(self):
-        unit = DryerOtherUnit(type_=None)
-        panel = self._run(values={"show_heaterless": True}, afc_units={"Turtle_1": unit})
-        assert panel._units == [self._generic(unit, label="DryerOtherUnit")]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): Turtle_1 (DryerOtherUnit)")]
-
-    def test_an_underscored_type_reads_as_its_camelcase_prefix(self):
-        # Box_Turtle reads as BoxTurtle, matching the AFC_BoxTurtle section.
-        unit = DryerOtherUnit(type_="Box_Turtle")
-        panel = self._run(values={"show_heaterless": True}, afc_units={"Turtle_1": unit})
-        assert panel._units == [self._generic(unit, label="BoxTurtle")]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): Turtle_1 (BoxTurtle)")]
-
-    def test_slot_count_comes_from_the_lanes(self):
-        unit = DryerOtherUnit(lanes={"l1": DryerLane(), "l2": DryerLane(),
-                                     "l3": DryerLane()})
-        panel = self._run(values={"show_heaterless": True}, afc_units={"Turtle_1": unit})
-        assert panel._units == [self._generic(unit, slots=3)]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): Turtle_1 (BoxTurtle)")]
-
-    def test_no_afc_section_is_not_an_error(self):
-        panel, printer = make_dryer_panel(values={"show_heaterless": True})
-        printer._afc = None
-        panel.logger = MockLogger()
-        panel._discover()
-        assert panel._units == []
-        assert panel.logger.messages == [("info", "afc_dryer: 0 dryer(s): none")]
-
-    def test_a_bambu_unit_keeps_its_own_backend(self):
-        # afc.units holds the Bambu unit too.
-        bambu = DryerBambuUnit("BambuAMS_1")
-        panel = self._run(bambu, values={"show_heaterless": True},
-                          afc_units={bambu.name: bambu})
-        assert panel._units == [self._bambu(bambu)]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): BambuAMS_1 (AMS 2 Pro)")]
-
-    def test_the_unit_is_listed_once(self):
-        bambu = DryerBambuUnit("BambuAMS_1")
-        turtle = DryerOtherUnit()
+    def test_a_unit_afc_lists_too_keeps_its_own_backend(self):
+        bambu, turtle = DryerBambuUnit("BambuAMS_1"), DryerOtherUnit()
         panel = self._run(bambu, values={"show_heaterless": True},
                           afc_units={bambu.name: bambu, "Turtle_1": turtle})
-        assert panel._units == [self._bambu(bambu), self._generic(turtle)]
+        assert panel._units == [(self.BAMBU, bambu), (self.GENERIC, turtle)]
         assert panel.logger.messages == [
             ("info", "afc_dryer: 2 dryer(s): BambuAMS_1 (AMS 2 Pro), "
                      "Turtle_1 (BoxTurtle)")]
 
-    class AfcToolchanger:
+    class AfcToolchanger(DryerOtherUnit):
         """A tool-changer registered in afc.units; its class name is what matches."""
 
-        def __init__(self) -> None:
-            self.name = "Tools"
-            self.type = "Toolchanger"
-            self.lanes: Dict[str, Any] = {}
-
-    class _Sub(AfcToolchanger):
-        """A fork subclassing it must be excluded too."""
-
-    def test_it_is_not_listed(self):
-        panel = self._run(values={"show_heaterless": True},
-                          afc_units={"Tools": self.AfcToolchanger()})
-        assert panel._units == []
-        assert panel.logger.messages == [("info", "afc_dryer: 0 dryer(s): none")]
-
-    def test_a_subclass_is_also_excluded(self):
-        panel = self._run(values={"show_heaterless": True}, afc_units={"Tools": self._Sub()})
-        assert panel._units == []
-        assert panel.logger.messages == [("info", "afc_dryer: 0 dryer(s): none")]
-
-    def test_real_units_alongside_it_are_still_listed(self):
-        turtle = DryerOtherUnit()
-        panel = self._run(values={"show_heaterless": True},
-                          afc_units={"Tools": self.AfcToolchanger(), "Turtle_1": turtle})
-        assert panel._units == [self._generic(turtle)]
-        assert panel.logger.messages == [
-            ("info", "afc_dryer: 1 dryer(s): Turtle_1 (BoxTurtle)")]
-
-    def test_the_match_ignores_the_operator_settable_type_string(self):
-        # `type` is config-settable, so renaming it must not bring one back.
-        tc = self.AfcToolchanger()
-        tc.type = "Box_Turtle"
-        panel = self._run(values={"show_heaterless": True}, afc_units={"Tools": tc})
-        assert panel._units == []
-        assert panel.logger.messages == [("info", "afc_dryer: 0 dryer(s): none")]
-        # Nor may a real unit typed "Toolchanger" be dropped for it.
-        unit = DryerOtherUnit(type_="Toolchanger")
-        panel = self._run(values={"show_heaterless": True}, afc_units={"Turtle_1": unit})
-        assert panel._units == [self._generic(unit, label="Toolchanger")]
+    def test_a_toolchanger_is_not_listed(self):
+        # `type` is config-settable, so its class name decides.
+        turtle = DryerOtherUnit(type_="Toolchanger")
+        panel = self._run(values={"show_heaterless": True}, afc_units={
+            "Tools": self.AfcToolchanger("Tools", type_="Box_Turtle"), "Turtle_1": turtle})
+        assert panel._units == [(self.GENERIC, turtle)]
         assert panel.logger.messages == [
             ("info", "afc_dryer: 1 dryer(s): Turtle_1 (Toolchanger)")]
-
-    def test_a_failing_backend_is_logged_and_the_rest_are_sorted(self):
-        class BrokenRegistry:
-            @property
-            def units(self) -> Dict[str, Any]:
-                raise RuntimeError("registry gone")
-
-        bambu, ace = DryerBambuUnit("AMS_2"), DryerAceUnit("Ace_1")
-        panel, printer = make_dryer_panel(bambu, ace)
-        printer._afc = BrokenRegistry()
-        panel.logger = MockLogger()
-        panel._discover()
-        assert panel._units == [self._ace(ace), self._bambu(bambu)]
-        assert panel.logger.messages == [
-            ("warning", "afc_dryer: could not enumerate generic units: registry gone"),
-            ("info", "afc_dryer: 2 dryer(s): Ace_1 (ACE), AMS_2 (AMS 2 Pro)")]
-
-    def test_a_unit_that_cannot_be_described_is_skipped_with_a_warning(self):
-        good = DryerBambuUnit("AMS_2")
-        panel = self._run(DryerBambuUnit("AMS_1", max_temp="hot"), good)
-        assert panel._units == [self._bambu(good)]
-        assert panel.logger.messages == [
-            ("warning", "afc_dryer: skipping a bambu unit: invalid literal for "
-                        "int() with base 10: 'hot'"),
-            ("info", "afc_dryer: 1 dryer(s): AMS_2 (AMS 2 Pro)")]
 
 
 class TestAFCDryerStartServer:
@@ -1546,6 +1282,8 @@ class TestAFCDryerStartServer:
         assert panel.logger.messages == [
             ("error", "afc_dryer: failed to start HTTP server on 127.0.0.1:18093: "
                       "[Errno 98] Address already in use")]
+        [(_, trace)] = panel.logger.tracebacks
+        assert trace.splitlines()[-1] == "OSError: [Errno 98] Address already in use"
 
     def test_a_thread_failure_closes_the_built_server(self, dryer_fake_net):
         dryer_fake_net.start_error = RuntimeError("can't start new thread")
@@ -1560,11 +1298,13 @@ class TestAFCDryerStartServer:
         assert panel.logger.messages == [
             ("error", "afc_dryer: failed to start HTTP server on 0.0.0.0:8093: "
                       "can't start new thread")]
+        [(_, trace)] = panel.logger.tracebacks
+        assert trace.splitlines()[-1] == "RuntimeError: can't start new thread"
 
     def test_the_thread_names_itself_then_serves(self, dryer_fake_net):
         panel, _ = discovered_dryer_panel()
         panel._start_server()
-        panel.logger = MockLogger()
+        panel.logger = BambuLogger()
         dryer_fake_net.threads[0].target()
         assert dryer_fake_net.names == [b"worker-7"]
         assert dryer_fake_net.servers[0].calls == ["serve_forever"]
@@ -1573,7 +1313,7 @@ class TestAFCDryerStartServer:
     def test_a_naming_failure_still_serves(self, dryer_fake_net):
         panel, _ = discovered_dryer_panel()
         panel._start_server()
-        panel.logger = MockLogger()
+        panel.logger = BambuLogger()
         dryer_fake_net.ffi_error = OSError("no libc")
         dryer_fake_net.threads[0].target()
         assert dryer_fake_net.names == []
@@ -1606,14 +1346,12 @@ class TestAFCDryerSnapshot:
         return panel._state["units"]
 
     @staticmethod
-    def _lane_unit(lanes: Dict[str, DryerLane], slot_map: Optional[Dict[str, int]] = None,
+    def _lane_unit(lanes: Dict[str, DryerLane],
                    slots: Optional[List[Dict[str, Any]]] = None) -> DryerBambuUnit:
-        """An AMS 2 Pro carrying AFC lanes, optionally with a lane -> bay map."""
+        """An AMS 2 Pro carrying AFC lanes."""
         unit = DryerBambuUnit("AMS_2", status={"slots": (
             slots if slots is not None else TestAFCDryerSnapshot.LANE_SLOTS)})
         unit.lanes = lanes
-        if slot_map is not None:
-            unit._slot_map = slot_map
         return unit
 
     @staticmethod
@@ -1638,7 +1376,56 @@ class TestAFCDryerSnapshot:
         slot.pool = False
         slot.ams_model, slot.has_heater, slot.dry_max_temp = "ams2", True, 65
         assert self._snap(panel) == [dryer_bambu_row("AMS_1")]
-        assert (panel._units[0]["model"], panel._units[0]["has_heater"]) == ("ams1", False)
+        assert panel.logger.messages == []
+
+    def test_a_claim_by_a_unit_with_no_heater_is_hidden(self):
+        slot = DryerBambuUnit("AMS_1", model="ams2")
+        slot.pool = True
+        panel, _ = discovered_dryer_panel(slot, DryerBambuUnit("AMS_2"))
+        slot.pool = False
+        slot.ams_model, slot.has_heater = "ams1", False
+        assert self._snap(panel) == [dryer_bambu_row()]
+        assert panel.logger.messages == []
+
+    def test_show_heaterless_keeps_a_claim_with_no_heater(self):
+        slot = DryerBambuUnit("AMS_1", model="ams2")
+        slot.pool = True
+        panel, _ = discovered_dryer_panel(slot, values={"show_heaterless": True})
+        slot.pool = False
+        slot.ams_model, slot.has_heater = "ams1", False
+        assert self._snap(panel) == [
+            dryer_bambu_row("AMS_1", model="ams1", label="AMS", has_heater=False)]
+        assert panel.logger.messages == []
+
+    def test_a_claim_refreshes_the_bay_count(self):
+        # A slot built with four bays, claimed by an AMS HT, which has one.
+        slot = DryerBambuUnit("AMS_1", status={"slots": [{"present": True}] * 4})
+        slot.pool = True
+        panel, _ = discovered_dryer_panel(slot)
+        slot.pool = False
+        slot.ams_model, slot.dry_max_temp, slot.unit_slots = "ht", 85, 1
+        assert self._snap(panel) == [dryer_bambu_row(
+            "AMS_1", model="ht", label="AMS HT", max_temp=85, slots=1,
+            bays=[{"present": True, "color": "", "material": ""}])]
+        assert panel.logger.messages == []
+
+    def test_a_hot_swap_boxturtle_gets_its_bays_once_it_is_in(self):
+        # Its lanes are out of AFC at startup.
+        unit = DryerOtherUnit()
+        unit.pool = True
+        panel, _ = discovered_dryer_panel(values={"show_heaterless": True},
+                                          afc_units={"Turtle_1": unit})
+        assert self._snap(panel) == []
+        unit.pool = False
+        unit.lanes = {"lane1": DryerLane(1, "#FF0000", load_state=True),
+                      "lane2": DryerLane(2, "#00FF00")}
+        assert self._snap(panel) == [
+            {"name": "Turtle_1", "kind": "generic", "model": "generic", "label": "BoxTurtle",
+             "max_temp": 0, "slots": 2, "has_heater": False, "rotate": False,
+             "online": True, "drying": False, "temperature": None, "humidity": None,
+             "target": None, "remaining": None, "duration": None, "note": "no dryer",
+             "error": "", "bays": [self._lane_bay("lane1", "#FF0000"),
+                                   self._lane_bay("lane2", "#00FF00", present=False)]}]
         assert panel.logger.messages == []
 
     def test_bambu_fields_are_mapped(self):
@@ -1771,15 +1558,33 @@ class TestAFCDryerSnapshot:
             bays=[{"present": True, "color": "", "material": ""}])]
         assert panel.logger.messages == []
 
-    def test_status_failure_degrades_to_offline(self):
+    def test_a_failing_status_reads_as_offline_and_is_logged_once(self):
         class Broken(DryerBambuUnit):
-            def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
-                raise RuntimeError("bus down")
+            error: Optional[Exception] = None
 
-        panel, _ = discovered_dryer_panel(Broken("AMS_2", status={"bridge_online": True}))
-        assert self._snap(panel) == [dryer_bambu_row()]
+            def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+                if self.error is not None:
+                    raise self.error
+                return self.status
+
+        unit = Broken("AMS_2", status={"bridge_online": True})
+        unit.error = RuntimeError("bus down")
+        panel, _ = discovered_dryer_panel(unit)
+        assert self._snap(panel, 0.0) == [dryer_bambu_row()]
+        assert self._snap(panel, 2.0) == [dryer_bambu_row()]
         assert panel.logger.messages == [
             ("debug", "afc_dryer: status failed for AMS_2: bus down")]
+        # Another error is a new fault, and so is the same one after a good read.
+        unit.error = KeyError("slots")
+        assert self._snap(panel, 4.0) == [dryer_bambu_row()]
+        unit.error = None
+        assert self._snap(panel, 6.0) == [dryer_bambu_row(online=True)]
+        unit.error = KeyError("slots")
+        assert self._snap(panel, 8.0) == [dryer_bambu_row()]
+        assert panel.logger.messages == [
+            ("debug", "afc_dryer: status failed for AMS_2: bus down"),
+            ("debug", "afc_dryer: status failed for AMS_2: 'slots'"),
+            ("debug", "afc_dryer: status failed for AMS_2: 'slots'")]
 
     def test_snapshot_publishes_only_primitives(self):
         # The HTTP thread reads these rows.
@@ -1793,28 +1598,7 @@ class TestAFCDryerSnapshot:
 
     def test_lane_colour_reaches_the_bay(self):
         unit = self._lane_unit(
-            {"lane1": DryerLane(1, "#FF0000"), "lane2": DryerLane(2, "00FF00")},
-            slot_map={"lane1": 0, "lane2": 1})
-        panel, _ = discovered_dryer_panel(unit)
-        assert self._snap(panel) == [dryer_bambu_row(bays=[
-            self._lane_bay("lane1", "#FF0000"), self._lane_bay("lane2", "#00FF00"),
-            DRYER_EMPTY_BAY, DRYER_EMPTY_BAY])]
-        assert panel.logger.messages == []
-
-    def test_slot_map_decides_which_bay(self):
-        # Lane order and index are not assumed.
-        unit = self._lane_unit(
-            {"lane1": DryerLane(1, "#FF0000"), "lane2": DryerLane(2, "#00FF00")},
-            slot_map={"lane1": 1, "lane2": 0})
-        panel, _ = discovered_dryer_panel(unit)
-        assert self._snap(panel) == [dryer_bambu_row(bays=[
-            self._lane_bay("lane2", "#00FF00"), self._lane_bay("lane1", "#FF0000"),
-            DRYER_EMPTY_BAY, DRYER_EMPTY_BAY])]
-        assert panel.logger.messages == []
-
-    def test_falls_back_to_the_lane_index_without_a_map(self):
-        unit = self._lane_unit(
-            {"lane2": DryerLane(2, "#00FF00"), "lane1": DryerLane(1, "#FF0000")})
+            {"lane2": DryerLane(2, "00FF00"), "lane1": DryerLane(1, "#FF0000")})
         panel, _ = discovered_dryer_panel(unit)
         assert self._snap(panel) == [dryer_bambu_row(bays=[
             self._lane_bay("lane1", "#FF0000"), self._lane_bay("lane2", "#00FF00"),
@@ -1822,7 +1606,7 @@ class TestAFCDryerSnapshot:
         assert panel.logger.messages == []
 
     def test_vendor_colour_is_the_fallback_not_the_winner(self):
-        unit = self._lane_unit({"lane1": DryerLane(1, "")}, slot_map={"lane1": 0},
+        unit = self._lane_unit({"lane1": DryerLane(1, "")},
                                slots=[{"present": True, "color": "0000FF"}])
         panel, _ = discovered_dryer_panel(unit)
         assert self._snap(panel) == [dryer_bambu_row(bays=[
@@ -1831,7 +1615,7 @@ class TestAFCDryerSnapshot:
         assert panel.logger.messages == []
 
     def test_lane_colour_beats_the_vendors(self):
-        unit = self._lane_unit({"lane1": DryerLane(1, "#FF0000")}, slot_map={"lane1": 0},
+        unit = self._lane_unit({"lane1": DryerLane(1, "#FF0000")},
                                slots=[{"present": True, "color": "0000FF"}])
         panel, _ = discovered_dryer_panel(unit)
         assert self._snap(panel) == [dryer_bambu_row(bays=[
@@ -1842,7 +1626,7 @@ class TestAFCDryerSnapshot:
     def test_presence_still_comes_from_the_vendor(self):
         # A lane can carry a colour for a spool that has been taken out.
         unit = self._lane_unit({"lane1": DryerLane(1, "#FF0000", load_state=True)},
-                               slot_map={"lane1": 0}, slots=[{"present": False}])
+                               slots=[{"present": False}])
         panel, _ = discovered_dryer_panel(unit)
         assert self._snap(panel) == [dryer_bambu_row(bays=[
             self._lane_bay("lane1", "#FF0000", present=False),
@@ -1863,13 +1647,31 @@ class TestAFCDryerSnapshot:
         assert self._snap(panel) == [dryer_bambu_row()]
         assert panel.logger.messages == []
 
-    def test_a_failing_live_describe_keeps_the_boot_identity(self):
-        unit = DryerBambuUnit("AMS_2", status={"bridge_online": True})
-        panel, _ = discovered_dryer_panel(unit, values={"poll": 0.5})
-        unit.ams_model, unit.has_heater, unit.dry_max_temp = "ht", False, "hot"
-        assert panel._snapshot(10.0) == 10.5
-        assert panel._state == {"units": [dryer_bambu_row(online=True)], "ready": True}
-        assert panel.logger.messages == []
+
+class TestAFCDryerLogFault:
+    @staticmethod
+    def _failed(panel: AFCDryer, name: str, error: Exception) -> None:
+        """Hand the panel this error as a status read raises it."""
+        try:
+            raise error
+        except Exception as e:
+            panel._log_fault(name, e)
+
+    def test_the_line_carries_the_traceback(self):
+        panel, _ = discovered_dryer_panel()
+        self._failed(panel, "AMS_2", RuntimeError("bus down"))
+        assert panel.logger.messages == [
+            ("debug", "afc_dryer: status failed for AMS_2: bus down")]
+        [(_, trace)] = panel.logger.tracebacks
+        assert trace.splitlines()[-1] == "RuntimeError: bus down"
+
+    def test_the_same_fault_is_logged_once_for_each_unit(self):
+        panel, _ = discovered_dryer_panel()
+        for name in ("AMS_1", "AMS_2", "AMS_1", "AMS_2"):
+            self._failed(panel, name, RuntimeError("bus down"))
+        assert panel.logger.messages == [
+            ("debug", "afc_dryer: status failed for AMS_1: bus down"),
+            ("debug", "afc_dryer: status failed for AMS_2: bus down")]
 
 
 class TestAFCDryerGetState:
@@ -1968,17 +1770,17 @@ class TestAFCDryerRequestDry:
         self._assert_queued(printer, script)
         assert panel.logger.messages == []
 
-    def test_time_is_clamped_to_the_protocol_field(self):
+    def test_time_is_clamped_to_a_day(self):
         panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
         script = panel.request_dry("AMS_2", "start", 55, 999999, 0)
-        assert script == "AFC_BAMBU_HEATER_START UNIT=AMS_2 TEMP=55 TIME=65535 ROTATE=0"
+        assert script == "AFC_BAMBU_HEATER_START UNIT=AMS_2 TEMP=55 TIME=1440 ROTATE=0"
         self._assert_queued(printer, script)
         assert panel.logger.messages == []
 
-    def test_negative_values_floor_at_zero(self):
+    def test_negative_values_are_clamped(self):
         panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
         script = panel.request_dry("AMS_2", "start", -20, -5, 0)
-        assert script == "AFC_BAMBU_HEATER_START UNIT=AMS_2 TEMP=0 TIME=0 ROTATE=0"
+        assert script == "AFC_BAMBU_HEATER_START UNIT=AMS_2 TEMP=0 TIME=1 ROTATE=0"
         self._assert_queued(printer, script)
         assert panel.logger.messages == []
 
@@ -2062,39 +1864,11 @@ class TestAFCDryerRequestDry:
         assert dryer_queued_callbacks(printer) == []
         assert panel.logger.messages == []
 
-    def test_other_vendors_keep_their_boot_descriptor(self):
-        ace = DryerAceUnit("Ace2_1", max_temp=55.0)
-        panel, printer = discovered_dryer_panel(ace)
-        ace.max_dryer_temperature = 70.0
-        script = panel.request_dry("Ace2_1", "start", 70, 60, 0)
-        assert script == "AFC_ACE_DRY UNIT=Ace2_1 TEMP=55 DURATION=60"
-        self._assert_queued(printer, script)
-        assert panel.logger.messages == []
-
     def test_generation_does_not_change_the_commands(self):
         panel, printer = discovered_dryer_panel(DryerAce2Unit("Ace2_1"))
         script = panel.request_dry("Ace2_1", "start", 50, 240, 0)
         assert script == "AFC_ACE_DRY UNIT=Ace2_1 TEMP=50 DURATION=240"
         self._assert_queued(printer, script)
-        assert panel.logger.messages == []
-
-    def test_a_failing_live_describe_keeps_the_boot_ceiling(self):
-        unit = DryerBambuUnit("AMS_2", max_temp=65)
-        panel, printer = discovered_dryer_panel(unit)
-        unit.dry_max_temp = "hot"
-        script = panel.request_dry("AMS_2", "start", 80, 60, 0)
-        assert script == "AFC_BAMBU_HEATER_START UNIT=AMS_2 TEMP=65 TIME=60 ROTATE=0"
-        self._assert_queued(printer, script)
-        assert panel.logger.messages == []
-
-    def test_the_live_heater_read_lands_before_describe_fails(self):
-        unit = DryerBambuUnit("AMS_2")
-        panel, printer = discovered_dryer_panel(unit)
-        unit.has_heater, unit.dry_max_temp = False, "hot"
-        with pytest.raises(ValueError) as excinfo:
-            panel.request_dry("AMS_2", "start", 55, 60, 0)
-        assert str(excinfo.value) == "AMS_2 has no drying heater"
-        assert dryer_queued_callbacks(printer) == []
         assert panel.logger.messages == []
 
     def test_rotate_reaches_an_ace_unit(self, monkeypatch):
@@ -2119,6 +1893,8 @@ class TestAFCDryerRunScript:
         assert panel.logger.messages == [
             ("error", "afc_dryer: 'AFC_BAMBU_HEATER_STOP UNIT=AMS_2' failed: "
                       "klipper is shut down")]
+        [(_, trace)] = panel.logger.tracebacks
+        assert trace.splitlines()[-1] == "RuntimeError: klipper is shut down"
 
     def test_the_script_runs_through_gcode(self):
         panel, printer = discovered_dryer_panel()
@@ -2136,6 +1912,8 @@ class TestAFCDryerRunScript:
         assert panel.logger.messages == [
             ("error", "afc_dryer: 'AFC_BAMBU_HEATER_STOP UNIT=AMS_2' failed: "
                       "klipper is shut down")]
+        [(_, trace)] = panel.logger.tracebacks
+        assert trace.splitlines()[-1] == "RuntimeError: klipper is shut down"
 
 
 class TestAFCDryerCmdStatus:
@@ -2166,7 +1944,7 @@ class TestAFCDryerCmdStatus:
             values={"bind": "127.0.0.1", "port": 18093})
         panel._start_server()
         panel._snapshot(0.0)
-        panel.logger = MockLogger()
+        panel.logger = BambuLogger()
         gcmd = self._Gcmd()
         panel.cmd_STATUS(gcmd)
         assert gcmd.responses == [
@@ -2186,7 +1964,7 @@ class TestAFCDryerGetStatus:
         panel, _ = discovered_dryer_panel(DryerBambuUnit("AMS_2"), values={"port": 18093})
         panel._start_server()
         panel._snapshot(0.0)
-        panel.logger = MockLogger()
+        panel.logger = BambuLogger()
         assert panel.get_status(5.0) == {"running": True, "port": 18093,
                                          "units": [dryer_bambu_row()]}
         assert panel.logger.messages == []
@@ -2211,6 +1989,15 @@ class TestMakeHandler:
         assert busy.logger.messages == []
         assert idle.logger.messages == []
 
+    def test_a_preflight_from_another_site_is_refused(self):
+        panel, _ = discovered_dryer_panel()
+        _, (status, headers, _) = dryer_request(panel, "OPTIONS", "/api/dry", [
+            "Origin: http://example.com", "Access-Control-Request-Method: POST",
+            "Access-Control-Request-Headers: content-type"])
+        assert status == "HTTP/1.0 501 Unsupported method ('OPTIONS')"
+        assert [name for name in headers if name.startswith("Access-Control")] == []
+        assert panel.logger.messages == []
+
     def test_the_server_header_names_the_panel(self):
         panel, _ = discovered_dryer_panel()
         _, (_, headers, _) = dryer_request(panel, "GET", "/api/options")
@@ -2219,15 +2006,14 @@ class TestMakeHandler:
 
 
 class TestLoadConfig:
-    def test_it_builds_the_panel_from_the_section(self, caplog):
-        caplog.set_level(logging.DEBUG, logger="afc_dryer")
+    def test_it_builds_the_panel_from_the_section(self):
         printer = MockPrinter()
         panel = load_config(MockConfig(printer=printer, values={"port": 9000}))
         assert isinstance(panel, AFCDryer)
         assert panel.printer is printer
         assert panel.port == 9000
         assert printer._gcode._commands == {"AFC_DRYER_STATUS": panel.cmd_STATUS}
-        assert [r for r in caplog.records if r.name == "afc_dryer"] == []
+        assert panel.logger.messages == []
 
 
 class TestHandlerJson:
@@ -2261,7 +2047,7 @@ class TestHandlerSend:
         assert body == b"h\xc3\xa9llo"
         assert dryer_app_headers(headers) == {
             "Content-Type": "text/plain", "Content-Length": "6",
-            "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+            "Cache-Control": "no-store"}
         assert panel.logger.messages == []
 
     def test_a_bytes_body_is_sent_as_is(self):
@@ -2272,7 +2058,7 @@ class TestHandlerSend:
         assert body == b"\x00\x01"
         assert dryer_app_headers(headers) == {
             "Content-Type": "application/octet-stream", "Content-Length": "2",
-            "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+            "Cache-Control": "no-store"}
         assert panel.logger.messages == []
 
     def test_a_client_that_left_mid_body_is_ignored(self):
@@ -2283,7 +2069,7 @@ class TestHandlerSend:
         assert status == "HTTP/1.0 200 OK"
         assert dryer_app_headers(headers) == {
             "Content-Type": "text/html", "Content-Length": "4",
-            "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+            "Cache-Control": "no-store"}
         assert body == b""
         assert panel.logger.messages == []
 
@@ -2300,7 +2086,7 @@ class TestHandlerDoGet:
         assert dryer_app_headers(headers) == {
             "Content-Type": "text/html; charset=utf-8",
             "Content-Length": str(len(page.encode("utf-8"))),
-            "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"}
+            "Cache-Control": "no-store"}
         assert panel.logger.messages == []
 
     @staticmethod
@@ -2419,6 +2205,18 @@ class TestHandlerDoGet:
         assert 'aria-label="AMS">' not in page
         assert panel.logger.messages == []
 
+    def test_a_card_is_rebuilt_when_anything_it_draws_changes(self):
+        # card() runs once per key, so what the key leaves out stays as first drawn. An AMS 2 Pro
+        # is claimed as a unit without a heater and gets one, at the same ceiling, seconds later.
+        page, panel = self._served_page()
+        card = self._js_function(page, "function card(u){")
+        key = self._js_function(page, "function render(state){").split(
+            "var key = ", 1)[1].split(".join('|');", 1)[0]
+        drawn = set(re.findall(r"\bu\.(\w+)", card))
+        assert drawn == {"name", "label", "max_temp", "has_heater", "rotate"}
+        assert set(re.findall(r"\bu\.(\w+)", key)) == drawn
+        assert panel.logger.messages == []
+
     def test_it_uses_a_native_svg_title(self):
         # No JS positioning, and screen readers get it for free.
         page, panel = self._served_page()
@@ -2434,15 +2232,13 @@ class TestHandlerDoGet:
         page, panel = self._served_page()
         tip = self._js_function(page, "function spoolTip(s){")
         returns = [ln.strip() for ln in tip.splitlines() if ln.strip().startswith("return")]
-        escs = [part.split("\n}\n", 1)[0] for part in page.split("function esc(")[1:]]
-        assert "function esc(" in page
+        esc = self._js_function(page, "function esc(v){")
+        assert page.count("function esc(") == 1
         assert page.count("return esc(out.join(") == 1
         assert returns == ["return out.length ? esc(out[0] + ', empty') : '';",
                            "return esc(out.join('\\n'));"]
-        assert escs
-        for esc in escs:
-            marks = [esc.index(m) for m in ("'&amp;'", "'&lt;'", "'&gt;'", "'&quot;'")]
-            assert marks == sorted(marks)
+        marks = [esc.index(m) for m in ("'&amp;'", "'&lt;'", "'&gt;'", "'&quot;'")]
+        assert marks == sorted(marks)
         assert panel.logger.messages == []
 
     def test_an_empty_bay_still_names_its_lane(self):
@@ -2480,26 +2276,21 @@ class TestHandlerDoGet:
         assert panel.logger.messages == []
 
 
-class TestHandlerDoOptions:
-    def test_the_preflight_allows_the_iframe(self):
-        panel, _ = discovered_dryer_panel()
-        _, (status, headers, body) = dryer_request(panel, "OPTIONS", "/api/dry")
-        assert status == "HTTP/1.0 204 No Content"
-        assert dryer_app_headers(headers) == {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, POST",
-            "Access-Control-Allow-Headers": "Content-Type"}
-        assert body == b""
-        assert panel.logger.messages == []
-
-
 class TestHandlerDoPost:
     @staticmethod
     def _post(panel: AFCDryer, payload: Any, path: str = "/api/dry"
               ) -> Tuple[BaseHTTPRequestHandler, Tuple[str, Dict[str, str], bytes]]:
         """POST a JSON payload with a correct Content-Length."""
         body = json.dumps(payload).encode("utf-8")
-        return dryer_request(panel, "POST", path, [f"Content-Length: {len(body)}"], body)
+        return TestHandlerDoPost._post_raw(panel, body, f"Content-Length: {len(body)}",
+                                           path=path)
+
+    @staticmethod
+    def _post_raw(panel: AFCDryer, body: bytes, *headers: str, path: str = "/api/dry",
+                  ctype: str = "application/json"
+                  ) -> Tuple[BaseHTTPRequestHandler, Tuple[str, Dict[str, str], bytes]]:
+        """POST raw bytes with this Content-Type and these further headers."""
+        return dryer_request(panel, "POST", path, [f"Content-Type: {ctype}", *headers], body)
 
     @staticmethod
     def _answer(response: Tuple[str, Dict[str, str], bytes]) -> Tuple[str, Any]:
@@ -2557,10 +2348,50 @@ class TestHandlerDoPost:
         assert dryer_queued_callbacks(printer) == []
         assert panel.logger.messages == []
 
+    @pytest.mark.parametrize("ctype", ["text/plain", "application/x-www-form-urlencoded",
+                                       "multipart/form-data; boundary=x"])
+    def test_what_another_site_can_send_is_refused(self, ctype):
+        # The three types a page may send to another site without a preflight.
+        raw = b'{"unit": "AMS_2", "action": "stop"}'
+        panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
+        _, response = self._post_raw(panel, raw, f"Content-Length: {len(raw)}", ctype=ctype)
+        assert self._answer(response) == ("HTTP/1.0 415 Unsupported Media Type", {
+            "error": "send the request as application/json"})
+        assert dryer_queued_callbacks(printer) == []
+        assert panel.logger.messages == []
+
+    def test_no_content_type_is_refused(self):
+        raw = b'{"unit": "AMS_2", "action": "stop"}'
+        panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
+        _, response = dryer_request(panel, "POST", "/api/dry",
+                                    [f"Content-Length: {len(raw)}"], raw)
+        assert self._answer(response) == ("HTTP/1.0 415 Unsupported Media Type", {
+            "error": "send the request as application/json"})
+        assert dryer_queued_callbacks(printer) == []
+        assert panel.logger.messages == []
+
+    def test_a_charset_after_the_type_is_fine(self):
+        raw = b'{"unit": "AMS_2", "action": "stop"}'
+        panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
+        _, response = self._post_raw(panel, raw, f"Content-Length: {len(raw)}",
+                                     ctype="application/json; charset=utf-8")
+        assert self._answer(response) == ("HTTP/1.0 200 OK", {
+            "ok": True, "queued": "AFC_BAMBU_HEATER_STOP UNIT=AMS_2"})
+        assert len(dryer_queued_callbacks(printer)) == 1
+        assert panel.logger.messages == []
+
+    def test_the_page_sends_its_own_requests_as_json(self):
+        panel, _ = discovered_dryer_panel()
+        _, (_, _, page) = dryer_request(panel, "GET", "/")
+        assert page.count(b"method:'POST'") == 1
+        assert page.count(b"fetch('api/dry', {method:'POST', "
+                          b"headers:{'Content-Type':'application/json'},") == 1
+        assert panel.logger.messages == []
+
     def test_no_body_reads_as_an_empty_object(self):
         # No Content-Length: nothing is read and {} reaches request_dry.
         panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
-        _, response = dryer_request(panel, "POST", "/api/dry")
+        _, response = self._post_raw(panel, b"")
         assert self._answer(response) == ("HTTP/1.0 400 Bad Request",
                                           {"error": "unknown unit ''"})
         assert dryer_queued_callbacks(printer) == []
@@ -2568,7 +2399,7 @@ class TestHandlerDoPost:
 
     def test_a_junk_content_length_is_a_bad_body(self):
         panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
-        _, response = dryer_request(panel, "POST", "/api/dry", ["Content-Length: abc"])
+        _, response = self._post_raw(panel, b"", "Content-Length: abc")
         assert self._answer(response) == ("HTTP/1.0 400 Bad Request", {
             "error": "bad request body: invalid literal for int() with base 10: 'abc'"})
         assert dryer_queued_callbacks(printer) == []
@@ -2581,8 +2412,7 @@ class TestHandlerDoPost:
         except ValueError as err:
             detail = str(err)
         panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
-        _, response = dryer_request(panel, "POST", "/api/dry",
-                                    [f"Content-Length: {len(raw)}"], raw)
+        _, response = self._post_raw(panel, raw, f"Content-Length: {len(raw)}")
         assert self._answer(response) == ("HTTP/1.0 400 Bad Request",
                                           {"error": f"bad request body: {detail}"})
         assert dryer_queued_callbacks(printer) == []
@@ -2592,9 +2422,36 @@ class TestHandlerDoPost:
         # A valid stop follows.
         raw = b'{"unit": "AMS_2", "action": "stop"}'
         panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
-        _, response = dryer_request(panel, "POST", "/api/dry", ["Content-Length: -1"], raw)
+        _, response = self._post_raw(panel, raw, "Content-Length: -1")
         assert self._answer(response) == ("HTTP/1.0 400 Bad Request", {
-            "error": "bad request body: negative Content-Length -1"})
+            "error": "bad request body: Content-Length -1 is not 0 to 4096"})
+        assert dryer_queued_callbacks(printer) == []
+        assert panel.logger.messages == []
+
+    def test_a_body_too_large_for_a_request_is_a_bad_body(self):
+        raw = b'{"unit": "AMS_2", "action": "stop"}'
+        panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
+        _, response = self._post_raw(panel, raw.ljust(4097), "Content-Length: 4097")
+        assert self._answer(response) == ("HTTP/1.0 400 Bad Request", {
+            "error": "bad request body: Content-Length 4097 is not 0 to 4096"})
+        assert dryer_queued_callbacks(printer) == []
+        # The largest one that is read.
+        _, response = self._post_raw(panel, raw.ljust(4096), "Content-Length: 4096")
+        assert self._answer(response) == ("HTTP/1.0 200 OK", {
+            "ok": True, "queued": "AFC_BAMBU_HEATER_STOP UNIT=AMS_2"})
+        assert panel.logger.messages == []
+
+    def test_a_deeply_nested_body_is_a_bad_body(self, monkeypatch):
+        # Python's own message differs between versions.
+        def too_deep(_raw: bytes) -> None:
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr(dryer_mod, "json", SimpleNamespace(loads=too_deep,
+                                                               dumps=json.dumps))
+        panel, printer = discovered_dryer_panel(DryerBambuUnit("AMS_2"))
+        _, response = self._post_raw(panel, b"[[", "Content-Length: 2")
+        assert self._answer(response) == ("HTTP/1.0 400 Bad Request", {
+            "error": "bad request body: maximum recursion depth exceeded"})
         assert dryer_queued_callbacks(printer) == []
         assert panel.logger.messages == []
 
