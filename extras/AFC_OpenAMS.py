@@ -3345,8 +3345,7 @@ class afcAMS(afcUnit):
             td1_data = self.afc.moonraker.get_td1_data()
         except Exception:
             return None
-        if (not td1_data
-            or cur_lane.td1_device_id not in td1_data):
+        if not td1_data or cur_lane.td1_device_id not in td1_data:
             return None
         data = td1_data[cur_lane.td1_device_id]
         scan_time = data.get("scan_time")

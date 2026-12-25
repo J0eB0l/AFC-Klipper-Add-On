@@ -38,8 +38,8 @@ def uninstall_afc(
 
     The AFC directory is moved to `AFC.backup.<date>`, never deleted. On a Snapmaker the
     original Klipper files come back and the fluidd macros are uncommented. With
-    `ctx.configs_only` Klipper's modules folder stays as it is. Klipper is restarted if
-    the printer is idle.
+    `ctx.configs_only` Klipper's modules folder and `afc_lib` stay as they are. Klipper is
+    restarted if the printer is idle.
 
     :param ctx: installer context
     :param console: where messages go
@@ -50,8 +50,8 @@ def uninstall_afc(
     """
     if not ctx.configs_only:
         unlink_extensions(ctx, console)
+        uninstall_afc_lib(ctx, console, runner, euid)
     manage_include(ctx.printer_config_dir / "printer.cfg", "remove")
-    uninstall_afc_lib(ctx, console, runner, euid)
     if ctx.is_snapmaker:
         if not ctx.configs_only:
             move_lite_files_back(ctx)
