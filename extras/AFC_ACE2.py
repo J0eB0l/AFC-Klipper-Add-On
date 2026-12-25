@@ -1057,9 +1057,15 @@ class ACE2Connection(ACEConnection):
         """
         Free the bus when the awaited reply is in, route it, then send the next frame.
 
+        A stale reply can land on a reused wire id with the right id but the
+        wrong opcode, see `_response_matches_pending`. The bus must stay held for
+        that case too, or the request actually on the wire is abandoned.
+
         :param response: the decoded response
         """
-        if response.get("id") == self._bus_request_id:
+        response_id = response.get("id")
+        if (response_id == self._bus_request_id
+            and self._response_matches_pending(response_id, response)):
             self._bus_request_id = None
         super()._handle_response(response)
         self._bus_pump()
@@ -1492,7 +1498,8 @@ class afcACE2(afcACE):
         self.afc.move_e_pos(tool_stn, cur_extruder.tool_load_speed, "tool stn")
 
     def _wait_for_feed_complete(self, slot_index: int, length_mm: float, speed_mm_s: float,
-                                lane: Optional[AFCLane] = None, poll_interval: float = 0.5) -> bool:
+                                lane: Optional[AFCLane] = None, poll_interval: float = 0.5,
+                                command_timed_out: bool = False) -> bool:
         """
         Wait for a feed or unwind to finish. A load feed for a lane whose
         toolhead sensor is the unit's buffer is watched meanwhile
@@ -1505,6 +1512,8 @@ class afcACE2(afcACE):
         :param speed_mm_s: Move speed in mm/s.
         :param lane: Lane a load feed is for, else None.
         :param poll_interval: Status poll interval in seconds.
+        :param command_timed_out: True when the reply to the move's command was
+            lost, so an idle slot does not count as a short move that is done.
         :return bool: True once the move ended or was stopped; False on
             no-start or timeout.
         """
@@ -1512,8 +1521,9 @@ class afcACE2(afcACE):
         if (lane is None
             or buf is None):
             return super()._wait_for_feed_complete(slot_index, length_mm, speed_mm_s, lane,
-                                                   poll_interval)
-        done, stall = self._watch_feed(slot_index, length_mm, speed_mm_s, buf, poll_interval)
+                                                   poll_interval, command_timed_out)
+        done, stall = self._watch_feed(slot_index, length_mm, speed_mm_s, buf, poll_interval,
+                                       command_timed_out)
         if stall is None:
             return done
         left = length_mm - stall["length"]
@@ -1527,7 +1537,8 @@ class afcACE2(afcACE):
         return True
 
     def _watch_feed(self, slot: int, length_mm: float, speed_mm_s: float, buf: Any,
-                    poll_interval: float = 0.5) -> Tuple[bool, Optional[Dict[str, Any]]]:
+                    poll_interval: float = 0.5,
+                    command_timed_out: bool = False) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """
         Wait for a feed to finish as `_wait_for_feed_complete` does, and stop
         it as soon as the slot's buffer is pressed forward and the drive turns
@@ -1539,6 +1550,7 @@ class afcACE2(afcACE):
         :param speed_mm_s: Feed speed in mm/s, used to bound the wait.
         :param buf: The lane's ACE buffer, for its poll interval.
         :param poll_interval: Status poll interval in seconds.
+        :param command_timed_out: True when the reply to the feed command was lost.
         :return tuple: (True once the feed ended or was stopped, False on
             no-start or timeout; the buffer read it was stopped on, None when
             it was not stopped)
@@ -1594,8 +1606,10 @@ class afcACE2(afcACE):
                 status_due = now + (poll_interval if started else 0.2)
             if (not started
                 and now - start >= self.feed_departure_timeout):
-                # A short feed can start and finish between polls.
+                # A short feed can start and finish between polls. With the reply to
+                # its command lost, the unit may as well never have got it.
                 if (expected <= 2.0
+                    and not command_timed_out
                     and hw_status is not None
                     and not self._slot_in_error(hw_status, slot)):
                     self.logger.debug(f"ACE wait: slot {slot} short feed ({length_mm:.0f}mm) "
