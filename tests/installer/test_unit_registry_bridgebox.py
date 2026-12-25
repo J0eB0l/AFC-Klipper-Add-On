@@ -7,6 +7,7 @@ from installer.platform_core.console import NC, RED
 from installer.platform_core.context import Context
 from installer.platform_core.errors import InstallerExit
 from installer.unit_registry.extruders import apply_unit_extruder
+from installer.unit_registry.naming import verify_name_not_in_use
 from installer.unit_registry.registry import (
     additional_buffer_supported,
     additional_default_name,
@@ -88,6 +89,12 @@ class TestBridgeBoxCopyFiles:
         assert "connection: wifi" not in lines
         template = (printer_tree.afc_path / "templates" / TEMPLATE).read_text()
         assert (ctx.afc_config_dir / TEMPLATE).read_text() == template
+
+    def test_a_boxturtle_beside_it_keeps_its_default_name(
+        self, printer_tree: PrinterTree
+    ) -> None:
+        ctx = install(printer_tree, selection())
+        assert verify_name_not_in_use(ctx, "Turtle_1") is False
 
     def test_the_counts_and_the_port_are_written(self, printer_tree: PrinterTree) -> None:
         port = "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_AA-if00"
