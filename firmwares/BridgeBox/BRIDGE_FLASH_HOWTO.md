@@ -15,8 +15,8 @@ your BridgeBox board (`AFC_BRIDGEBOX_STATUS` names it):
 | ESP32-S3 | `signed_s3.bin` | `signed_s3.bin.manifest.json` |
 | ESP32-C3 | `signed_c3.bin` | `signed_c3.bin.manifest.json` |
 
-All four are included in this folder, `firmwares/BridgeBox/`: the S3
-image is AFC-3.06, the C3 image AFC-2.97. The BridgeBox runs only signed
+All four are included in this folder, `firmwares/BridgeBox/`: both
+images are AFC-3.15. The BridgeBox runs only signed
 images, and the manifest is the signature. AFC checks that the image is for
 your board and that the manifest belongs to it before anything is sent.
 
@@ -47,7 +47,7 @@ units if you leave it out.
 
        AFC_BAMBU_UIDS
 
-   The first line names it, such as `firmware AFC-3.06`.
+   The first line names it, such as `firmware AFC-3.15`.
 
 3. **Upload both files** for your board into your Klipper config folder, the
    one that holds `printer.cfg`. In Mainsail or Fluidd that is the Machine
