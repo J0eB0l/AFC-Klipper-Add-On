@@ -26763,6 +26763,26 @@ class TestAfcBambuAMSStaging:
         unit._maybe_auto_scan(0, False, {}, "callback")
         assert unit._staged_out(0) == 920.0
 
+    @pytest.mark.parametrize("told, out, unsure", [(True, 920.0, set()), (False, 0.0, {0})],
+                             ids=["told", "not told yet"])
+    def test_a_spool_put_in_before_it_was_told_is_at_its_home(self, monkeypatch, told, out,
+                                                              unsure):
+        unit, _ = self._unit(monkeypatch)
+        unit.lanes["lane1"].dist_hub = 1040.0
+        unit._bmcu_unsure.clear()
+        if told:
+            unit._check_staging(1.0)
+        unit._spool_put_in(0)
+        unit._check_staging(2.0)
+        assert unit._bmcu_stage[0] == (1040, 1040)
+        assert (unit._staged_out(0), unit._bmcu_unsure) == (out, unsure)
+
+    def test_one_that_is_told_no_length_leaves_a_spool_at_its_home(self, monkeypatch):
+        unit, _ = self._unit(monkeypatch, "10.50.00.00")
+        unit._bmcu_unsure.clear()
+        unit._spool_put_in(0)
+        assert (unit._bmcu_out, unit._bmcu_unsure) == ({}, set())
+
     @pytest.mark.parametrize("off", ["link", "unit", "reconnect"])
     def test_one_that_was_off_is_told_again(self, monkeypatch, off):
         unit, told = self._unit(monkeypatch)
