@@ -2087,6 +2087,7 @@ class BambuBridge:
         cmd = obj["cmd"]
         if self._serial is None:
             if (not self.held()
+                and not self.restarting()
                 and self._drop_logged_epoch != self._down_epoch):
                 self._drop_logged_epoch = self._down_epoch
                 log = self.logger.info if self._down_epoch == 0 else self.logger.warning
