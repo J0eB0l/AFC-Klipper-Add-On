@@ -926,6 +926,8 @@ _P5_NARRATED = ("Bambu_AMS_1: AMS reported a stall on lane1, motor "
 _P6_FINISH = [{"cmd": "raw", "hex": "3DC50CC803000900A502800C"},
               {"cmd": "raw", "hex": "3DC50CC8030007000002514C"},
               {"cmd": "raw", "hex": "3DC50CC8030007007F023654"}]
+#: The same for a BMCU, which stays in its feed when the first of them is lost.
+_P6_BMCU_FINISH = _P6_FINISH[:1] * 2 + _P6_FINISH[1:2] * 2 + _P6_FINISH[2:]
 
 
 #: The stage markers a load that reaches the toolhead sensor writes, with no bite, no settle gap and
@@ -24288,6 +24290,15 @@ class TestAfcBambuAMSBridgeFinish:
         assert unit._bridge.sent == _P6_FINISH
         assert unit.logger.messages == []
 
+    @pytest.mark.parametrize("version", ["11.00.00.06", "10.40.00.01"], ids=["ours", "stock"])
+    def test_a_bmcu_gets_the_frames_that_end_its_feed_twice(self, monkeypatch, version):
+        # One is lost now and then, and without the first it feeds on at the extruder gears.
+        unit = _bambu_p5_unit(monkeypatch, bridge=FakeBridge(), lanes=[LaneSpec("lane1", 0)])
+        unit.fw_version, unit.fw_model = version, "AMS08"
+        assert unit.bridge_finish(unit.lanes["lane1"]) is True
+        assert unit._bridge.sent == _P6_BMCU_FINISH
+        assert unit.logger.messages == []
+
     def test_an_ams_lite_gets_no_boxed_frames(self, monkeypatch):
         # Its finish is the hold the stop at the sensor left it in.
         unit = _bambu_p5_unit(monkeypatch, model="lite", bridge=FakeBridge())
@@ -27122,8 +27133,9 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
                 pushed.append(any(m[2] == "tool stn" for m in unit.afc.e_moves))
         unit._bridge.on_send = on_send
         assert unit._unit_load_lane(lane, gcmd="callback") is True
-        assert unit._bridge.sent == [self.SELECT, self.BULK] + self.ARRIVAL
-        assert pushed == [True] * 4
+        assert unit._bridge.sent == ([self.SELECT, self.BULK, self.KICK, self.STOP]
+                                     + _P6_BMCU_FINISH + [self.ASSIST])
+        assert pushed == [True] * 6
         assert lane.status == AFCLaneState.TOOL_LOADED
 
     def _bmcu_on_buffer(self, monkeypatch: pytest.MonkeyPatch, *, to: float,
@@ -27298,6 +27310,28 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert lane.status == AFCLaneState.TOOL_LOADED
         assert unit._lite_stall_mm == pytest.approx(fed)
         assert unit.afc_bowden_length == pytest.approx(path)
+
+    def test_a_bmcu_that_missed_the_end_of_its_feed_is_told_again(self, monkeypatch):
+        # Else it pushes on at the gears, and the extruder's pull cannot be told from that.
+        unit, lane = self._bmcu_that_slips(
+            monkeypatch, self._bmcu_on_buffer(monkeypatch, to=9000.0),
+            lambda mm: 78 if mm > 1450.0 else 55)
+        rig_send, lost = unit._bridge.on_send, []
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            if (frame["cmd"] == "raw"
+                and frame in _P6_FINISH[:1]
+                and len(lost) < 2):
+                lost.append(frame)
+                return
+            rig_send(br, frame)
+        monkeypatch.setattr(unit._bridge, "on_send", on_send)
+        assert unit._unit_load_lane(lane, gcmd="callback") is True
+        assert len(lost) == 2
+        assert unit._bmcu_tried == [(pytest.approx(1458.0), 78)]
+        assert [m for m in unit.logger.messages if "still feeds" in m[1]] == [
+            ("debug", "Bambu_AMS_1: the BMCU says that it still feeds lane1; telling it to stop "
+                      "again")]
 
     @pytest.mark.parametrize("to_gears,stn,tries", [
         (False, 10.0, True), (False, 9.0, False), (True, 40.0, False)],
@@ -27474,6 +27508,8 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: None)
         assert unit._odom_grip_check(lane, lane.extruder_obj, before) == (
             "The BMCU did not say whether the extruder took lane1.")
+        # It is pulled back next, and not against an extruder that still turns.
+        assert unit.afc.toolhead.wait_moves_calls == 1
 
     @pytest.mark.parametrize("version, model, unsure", [
         ("10.50.00.00", "AMS08", {0}), ("11.00.00.04", "AMS08", set()),
@@ -38663,15 +38699,22 @@ class TestAfcBambuAMSGripOdomMm:
     #: Holding its filament still, with its buffer at 56 percent.
     HOLDS = LaneStatus(True, True, False, 444, 56)
 
-    def test_an_answer_from_before_its_feed_was_stopped_does_not_count(self, monkeypatch):
-        # A WiFi link that held it up delivers it after the stop.
-        feeds = LaneStatus(True, True, False, 410, 57, feeding=True)
-        unit, lane = self._unit(monkeypatch, [feeds, None, feeds, self.HOLDS])
-        assert unit._grip_odom_mm(lane) == 388.0
+    #: Still in its feed.
+    FEEDS = LaneStatus(True, True, False, 410, 57, feeding=True)
 
-    @pytest.mark.parametrize("lost,odom", [(9, 388.0), (10, None)])
-    def test_it_is_asked_ten_times(self, monkeypatch, lost, odom):
-        unit, lane = self._unit(monkeypatch, [None] * lost + [self.HOLDS])
+    def test_one_that_says_it_still_feeds_is_told_to_stop_again(self, monkeypatch):
+        # The frames that end its feed were lost, or a slow link delivers what it said before them.
+        unit, lane = self._unit(monkeypatch, [self.FEEDS, None, self.FEEDS, self.HOLDS])
+        assert unit._grip_odom_mm(lane) == 388.0
+        assert unit._bridge.sent == _P6_BMCU_FINISH * 2
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: the BMCU says that it still feeds lane1; telling it to stop "
+                      "again")] * 2
+
+    @pytest.mark.parametrize("said", [None, FEEDS], ids=["nothing", "that it feeds"])
+    @pytest.mark.parametrize("times,odom", [(9, 388.0), (10, None)])
+    def test_it_is_asked_ten_times(self, monkeypatch, said, times, odom):
+        unit, lane = self._unit(monkeypatch, [said] * times + [self.HOLDS])
         assert unit._grip_odom_mm(lane) == odom
 
 
