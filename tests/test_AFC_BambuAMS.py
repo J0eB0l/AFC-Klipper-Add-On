@@ -8502,6 +8502,19 @@ class TestAfcBambuAMSAnnounceAfterSettle:
         assert [at for _cb, at in unit.reactor.callbacks] == [100.6, 101.0]
         assert unit.logger.messages == []
 
+    def test_a_spare_bay_does_not_look_for_its_absent_unit(self, monkeypatch):
+        # A bay whose saved unit is not connected would call its unit_uid wrong a minute later.
+        unit = self._unit(monkeypatch, uid="AABB")
+        unit.pool = True
+        unit._id_resolved = False
+        unit._announce_after_settle()
+        assert unit._bridge.sent == [{"cmd": "status"}]
+        # The loaded-lane restore only.
+        assert [at for _cb, at in unit.reactor.callbacks] == [101.0]
+        assert unit.logger.messages == [
+            ("debug", "AMS: chain index not resolved yet (UID AABB); holding this unit's "
+                      "registrations until the chain map arrives")]
+
     def test_a_unit_released_meanwhile_is_not_announced(self, monkeypatch):
         unit = self._unit(monkeypatch, uid="AABB")
         unit._bridge = None
