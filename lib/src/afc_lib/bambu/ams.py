@@ -8672,7 +8672,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         """
         Pull a BMCU's lane that stopped on its length on until it is `hub_clear_move_dis` past the
         switch at the splitter, as every other unit leaves its hub. One that still sees the
-        filament gets a few short pulls to clear, with the extruder turning back too.
+        filament gets a few short pulls to clear, with the extruder turning back too. A lane the
+        BMCU calls home while that switch still sees it is pulled home again.
 
         :param lane: the lane that was pulled back
         :param extruder_back: turns the extruder back
@@ -8682,10 +8683,19 @@ class afcBambuAMS(FaultGuard, afcUnit):
         slot = self._slot_of(lane)
         clear_mm = getattr(lane.hub_obj, "hub_clear_move_dis", HUB_CLEAR_MM)
         for _try in range(HUB_CLEAR_TRIES):
-            # One that is back in its bay has nothing left to pull.
-            if slot not in self._bmcu_parked:
-                break
             where = self._splitter_holds(lane)
+            if slot not in self._bmcu_parked:
+                # One that is back in its bay has nothing left to pull.
+                if not where:
+                    break
+                # The lane's own switch let go for a moment on the way, and the BMCU took that for
+                # the end of the filament.
+                self.logger.debug(f"{self.name}: the BMCU calls {lane.name} home, but {where} "
+                                  f"still sees it; pulling it back again")
+                if not self._pull_home(lane, extruder_back=extruder_back, take_out=True,
+                                       select=True):
+                    break
+                continue
             at = self._bmcu_ended
             clear_at = at if (where
                               or self._bmcu_clear_at is None) else self._bmcu_clear_at
