@@ -1472,7 +1472,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         # What a BMCU was asked to stage each slot to, and what it answered, in mm. It forgets it
         # when it is powered off.
         self._bmcu_stage: Dict[int, Tuple[int, int]] = {}
-        # Slots staged less or more than that, by how far past their home, in mm.
+        # Slots staged less or more than that, by how far past their home, in mm, less than 0 for
+        # one moved back from there.
         self._bmcu_out: Dict[int, float] = {}
         # Slots a BMCU still holds in use after their spool ran out, and those whose next spool went
         # in meanwhile. It stages no spool in a slot that it holds.
@@ -8232,7 +8233,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         How far past its home, where a BMCU stages a lane by itself, the BMCU last staged a slot.
 
         :param slot: the slot, 0-based
-        :return float: the length, in mm
+        :return float: the length, in mm, less than 0 for one moved back from there
         """
         _asked, now = self._bmcu_stage.get(slot, STAGE_MM[:1] * 2)
         return self._bmcu_out.get(slot, max(0.0, float(now - STAGE_MM[0])))
@@ -8275,6 +8276,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         if (not bridge.is_connected()
             or not self._unit_online(bridge.latest_status())):
             self._bmcu_stage = {}
+            # One that is back is asked for its pull back length again.
+            self._pull_back_misses = 0
             return
         if (self._bmcu_telling
             or eventtime < self._bmcu_tell_at
@@ -8323,10 +8326,10 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
     def _wait_staged(self, lane: Any) -> None:
         """
-        Wait until a BMCU has staged a lane, so that a load of a spool that just went in begins
-        where the BMCU leaves it.
+        Wait until a BMCU has staged a lane, so that a load or a move of a spool that just went in
+        begins where the BMCU leaves it.
 
-        :param lane: the lane that is loaded
+        :param lane: the lane that is loaded or moved
         """
         slot = self._slot_of(lane)
         if (slot is None
@@ -8371,7 +8374,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
     def _pull_home(self, lane: Any, short_of: float = 0.0,
                    extruder_back: Optional[Callable[[], None]] = None,
-                   take_out: bool = False) -> Optional[bool]:
+                   take_out: bool = False, select: bool = False) -> Optional[bool]:
         """
         Pull a BMCU's lane back until its own inner switch lets go and it stages the filament again.
         Its odometer can count short, so a length does not bring the tip back to the same place.
@@ -8381,6 +8384,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         :param extruder_back: turns the extruder back; called once the BMCU has answered, right
         before it pulls, so that neither waits for the other
         :param take_out: stage it no farther than its home, to be taken out
+        :param select: select the lane first, right before it pulls: until it is told to pull, a
+        BMCU feeds a selected lane forward
         :return bool: True once it is staged or that far back, False when it did not get there, None
         when this BMCU cannot do it
         """
@@ -8397,15 +8402,26 @@ class afcBambuAMS(FaultGuard, afcUnit):
         unit_id = mc_id_for_index(self.ams_index)
         frame = lane_status_frame(unit_id)
         reactor = self.afc.reactor
+        for other, at in enumerate(self._bmcu_lanes or []):
+            if (other != slot
+                and (at.jammed
+                     or (at.busy
+                         and not at.staging))):
+                # The BMCU pulls back the lane it holds, whichever one is asked for.
+                self.logger.debug(f"{self.name}: having the BMCU let go of slot {other + 1}")
+                self._ask_bmcu(lane_status_frame(unit_id, reset=other),
+                               lambda rx: lane_status_answer(rx, unit_id))
         if extruder_back is not None:
             extruder_back()
+        if select:
+            self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
         self.retract(lane, want)
         now = sent = reactor.monotonic()
         began = None if self._bmcu_lanes is None else self._bmcu_lanes[slot].mm
         start_by = now + BMCU_PULL_START_S
         end = now + (limit + self._stage_mm(lane)) / PULL_BACK_MMPS + PULL_BACK_MARGIN_S
         started, still, let_go = False, 0, False
-        top: Optional[int] = None
+        top: Optional[int] = began
         low: Optional[int] = None
         now_at: Optional[LaneStatus] = None
         levels: List[str] = []
@@ -8435,8 +8451,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
                     self.retract(lane, want)
                     sent = now
+                # Its switch can be open too shortly to be seen, but not its staging.
                 let_go = (let_go
-                          or not now_at.staged)
+                          or now_at.staging)
                 # It is idle for a moment between the pull back and the staging.
                 still = 0 if now_at.busy else still + 1
                 if (started
@@ -8448,9 +8465,12 @@ class afcBambuAMS(FaultGuard, afcUnit):
             reactor.pause(now + BMCU_STATUS_S)
             now = reactor.monotonic()
         self.stop()
+        # One moved back a length can end right at its switch, where the BMCU leaves it.
         home = (started
                 and now_at is not None
-                and now_at.staged
+                and (now_at.staged
+                     or (take_out
+                         and short_of > 0))
                 and not now_at.busy
                 and not now_at.failed)
         moved = (top or 0) - (low or 0)
@@ -8466,12 +8486,12 @@ class afcBambuAMS(FaultGuard, afcUnit):
         elif home:
             self._bmcu_parked.pop(slot, None)
             self._bmcu_out.pop(slot, None)
+            self._bmcu_unstaged.discard(slot)
             if take_out:
                 self._bmcu_out[slot] = 0.0
         if home:
             self._bmcu_unsure.discard(slot)
             self._bmcu_held.discard(slot)
-            self._bmcu_unstaged.discard(slot)
         self.logger.debug(f"{self.name}: {lane.name} pulled back {moved}mm {how}; "
                           f"mm:percent {' '.join(levels[::4])}")
         return home
@@ -8548,21 +8568,6 @@ class afcBambuAMS(FaultGuard, afcUnit):
         """
         slot = self._slot_of(lane)
         clear_mm = getattr(lane.hub_obj, "hub_clear_move_dis", HUB_CLEAR_MM)
-
-        def select() -> None:
-            """
-            Select the lane again. A BMCU then feeds forward until it is told to pull, so not any
-            sooner.
-            """
-            self._bridge.send({"cmd": "select", "unit": self.ams_index, "slot": slot})
-
-        def select_and_turn() -> None:
-            """
-            Turn the extruder back, then select the lane again.
-            """
-            extruder_back()
-            select()
-
         for _try in range(HUB_CLEAR_TRIES):
             # One that is back in its bay has nothing left to pull.
             if slot not in self._bmcu_parked:
@@ -8578,7 +8583,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
                               f"{f', {where} still sees it' if where else ''}; pulling back "
                               f"{more:.0f}mm more")
             parked = self._bmcu_parked.pop(slot)
-            done = self._pull_home(lane, more, select_and_turn if where else select)
+            done = self._pull_home(lane, more, extruder_back if where else None, select=True)
             if not done:
                 self._bmcu_parked[slot] = parked
                 break
@@ -9557,12 +9562,14 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
     def lane_move(self, lane: Any, distance: float, speed_mode: Any = None) -> bool:
         """
-        Firmware-driven lane move for a stepperless lane. Returns once a forward one was stopped.
+        Firmware-driven lane move for a stepperless lane. Returns once a forward one was stopped,
+        and once a BMCU has ended a backward one.
 
         :param lane: The lane to move
         :param distance: Signed distance in mm (>0 feed, <0 retract)
         :param speed_mode: AFC SpeedMode (unused; the AMS uses its own rate)
-        :return bool: True if the command was issued
+        :return bool: True if the command was issued, for a BMCU's lane moved back only once it is
+        there
         """
         slot = self._slot_of(lane)
         if (slot is None
@@ -9571,19 +9578,74 @@ class afcBambuAMS(FaultGuard, afcUnit):
             return False
         # The BridgeBox takes whole mm, and a move of none runs until it is stopped.
         mm = max(abs(distance), 1.0)
-        sure = slot not in self._bmcu_unsure
-        if self._is_bmcu():
-            # Until it is known how far it went, which a move back does not say.
-            self._bmcu_unsure.add(slot)
+        # A spool that just went in is still on its way to where a BMCU stages it.
+        self._wait_staged(lane)
+        bmcu = self._is_bmcu()
         if distance < 0:
-            self._set_pull_back(mm)
-            return self.retract(lane, mm)
+            return self._bmcu_move_back(lane, slot, mm) if bmcu else self.retract(lane, mm)
+        sure = slot not in self._bmcu_unsure
+        if bmcu:
+            # Until it is known how far it went.
+            self._bmcu_unsure.add(slot)
         fed = self._feed_mm(lane, mm)
-        if (self._is_bmcu()
+        if (bmcu
             and sure
             and fed is not None):
             self._bmcu_moved(slot, fed)
             self._bmcu_unsure.discard(slot)
+        return True
+
+    def _bmcu_move_back(self, lane: Any, slot: int, mm: float) -> bool:
+        """
+        Pull a BMCU's lane back a length, at the most to its home.
+
+        :param lane: the lane to pull back
+        :param slot: the lane's slot, 0-based
+        :param mm: how far to pull it back, in mm; it goes no less than a BMCU can pull back
+        :return bool: True once it is that far back, or home
+        """
+        held = _lane_in_toolhead(self)
+        why = ""
+        if held is not None:
+            # The BMCU would pull that one back, against the extruder gears.
+            why = f"{held.name} is in the toolhead. Unload {held.name} first."
+        elif not pulls_home(self.fw_version, self.fw_model):
+            # Any other pulls back a length of its own.
+            why = "that needs BMCU firmware 11.00.00.04 or later."
+        elif (self._presence_ok
+              and not self._slots[slot].get("present")):
+            why = "its bay is empty."
+        if why:
+            self.logger.warning(f"{self.name}: {lane.name} was not moved back, because {why}")
+            return False
+        least = float(PULL_BACK_MM[0])
+        if mm < least:
+            self.logger.info(f"{self.name}: a BMCU pulls back {least:.0f}mm at the least, so "
+                             f"{lane.name} goes back that far")
+            mm = least
+        sure = slot not in self._bmcu_unsure
+        parked = self._bmcu_parked.get(slot)
+        self._unload_in_progress = True
+        try:
+            done = self._pull_home(lane, mm, take_out=True, select=True)
+        finally:
+            self._unload_in_progress = False
+        if (done
+            and slot not in self._bmcu_parked):
+            # It came home, and is staged there again.
+            return True
+        back = self._bmcu_parked.pop(slot, 0.0)
+        if parked is not None:
+            self._bmcu_parked[slot] = parked
+        if not (done
+                and sure):
+            self._bmcu_unsure.add(slot)
+        if not done:
+            self.logger.warning(f"{self.name}: the BMCU did not pull {lane.name} back "
+                                f"{mm:.0f}mm. Check its cable and that its filament is free, then "
+                                f"try again.")
+            return False
+        self._bmcu_moved(slot, -back)
         return True
 
     #: The longest the BridgeBox keeps one feed up, and how long a unit gets to report its odometer
@@ -10752,13 +10814,15 @@ class afcBambuAMS(FaultGuard, afcUnit):
                                 and slot not in self._bmcu_unsure)
         out = self._staged_out(slot)
         self._bmcu_out.pop(slot, None)
-        # One staged before this start is likely staged as far, but the path is not measured by it.
+        # One staged before this start is likely as far out as `dist_hub` says now. That does for a
+        # first path, measured from its home, not to replace one.
         self._bmcu_load_out = out
         if slot in self._bmcu_parked:
             self._bmcu_load_out = 0.0
         elif (pulls_home(self.fw_version, self.fw_model)
               and (slot not in self._bmcu_stage
-                   or (out
+                   or ((out
+                        or path_known)
                        and slot in self._bmcu_unsure))):
             self._bmcu_load_out = None
         if by_odom:
@@ -12426,7 +12490,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # Kept as how far back from the toolhead it is.
             self._bmcu_parked[slot] = max(0.0, self._bmcu_parked[slot] - mm)
         else:
-            self._bmcu_out[slot] = max(0.0, self._staged_out(slot) + mm)
+            self._bmcu_out[slot] = self._staged_out(slot) + mm
 
     def _tag_read(self, slot: int) -> bool:
         """
