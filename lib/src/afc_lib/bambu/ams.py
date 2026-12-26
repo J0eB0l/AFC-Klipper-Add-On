@@ -960,6 +960,23 @@ BMCU_OVERFEED_SHARE = 0.5
 #: A BMCU lane's buffer pressed this far (percent, 50 at rest) during a feed is at the extruder
 #: gears, where its firmware stops. A splitter's drag presses it up to 76 percent.
 BMCU_FULL_PCT = 80
+#: A BMCU's drive gear can slip before its buffer is that full, which grinds the filament at the
+#: extruder gears. So from this many percent on, the feed is stopped for the extruder to try to take
+#: the filament, and goes on when it does not.
+BMCU_TRY_PCT = 75
+#: Fed this many mm past its path, a load is stopped for that with its buffer pressed less.
+BMCU_PAST_MM = 30.0
+#: How many percent it has to be pressed all that way. Its firmware feeds slower from there on.
+BMCU_PRESSED_PCT = 62
+#: The same while the path is not known. Drag on the way seldom presses it this far for as long.
+BMCU_HARD_PCT = 72
+#: The first try after one that failed is BMCU_PAST_MM on, each later one this many times as far.
+BMCU_PAST_TIMES = 3
+#: The share of its pull that the extruder has to get at such a try. A buffer pressed by drag alone
+#: gives way a little by itself.
+BMCU_TRY_SHARE = 0.5
+#: The slowest a BMCU feeds, in mm/s, with its buffer pressed.
+BMCU_SLOW_MMPS = 10.0
 #: How long an AMS Lite's odometer may stand still mid-feed before the feed counts as stopped, in
 #: seconds.
 LITE_STALL_S = 1.2
@@ -1504,6 +1521,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._bmcu_unstaged: Set[int] = set()
         # How far past its home this load of a BMCU began, None when that is not known.
         self._bmcu_load_out: Optional[float] = 0.0
+        # How far this load had fed, and how far its buffer was pressed, each time the extruder
+        # tried to take it before the buffer was full. None when nothing could tell if it did.
+        self._bmcu_tried: Optional[List[Tuple[float, int]]] = None
+        # How long the feed could still have run at the last of them, None when it ended by itself.
+        self._bmcu_left_s: Optional[float] = None
         # Whether it is being told, and when to try again after it did not answer.
         self._bmcu_telling = False
         self._bmcu_tell_at = 0.0
@@ -10116,7 +10138,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
                   if self._is_bmcu() else None)
         if before is None:
             return unsure
-        need = max(2 * LITE_ODOM_STEP_MM, LITE_GRIP_SHARE * stn)
+        share = LITE_GRIP_SHARE if self._bmcu_left_s is None else BMCU_TRY_SHARE
+        need = max(2 * LITE_ODOM_STEP_MM, share * stn)
         reactor = self.afc.reactor
         self.afc.toolhead.wait_moves()
         missed = self._splitter_misses(cur_lane) if self._is_bmcu() else ""
@@ -10283,7 +10306,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
     def _grip_refeed(self, cur_lane: Any, cur_extruder: Any, feed_dist: float,
                      timeout: float, gcmd: AFCGcmd,
-                     expect_mm: Optional[float] = None) -> Any:
+                     limit_mm: Optional[float] = None,
+                     expect_mm: Optional[float] = None) -> Tuple[bool, Any]:
         """
         Back a lane off the gears and hand it to the extruder again.
 
@@ -10292,23 +10316,24 @@ class afcBambuAMS(FaultGuard, afcUnit):
         :param feed_dist: how far the feed may run
         :param timeout: how long the feed may take to reach the sensor
         :param gcmd: command context the lane select runs through
+        :param limit_mm: how far the whole load may feed, or None for no limit
         :param expect_mm: how far the whole load should feed, or None when that is not known
-        :return: the _grip_mark taken before the new advance (the odometer where that ends the
-        load), or None when the feed never arrived
+        :return tuple: whether the feed arrived, and the _grip_mark taken before the new advance
+        (the odometer where that ends the load)
         """
         self._grip_back_off(cur_lane, cur_extruder, gcmd)
         self._load_full_path = False
         self._load_retried = True
         self.feed(cur_lane, feed_dist)
-        if not self._feed_until_sensor(cur_lane, timeout, expect_mm=expect_mm):
+        if not self._feed_until_sensor(cur_lane, timeout, limit_mm, expect_mm):
             self._stop_feed(cur_lane)
-            return None
+            return False, None
         if not self._is_bmcu():
             self.bridge_finish(cur_lane)
         mark: Any = (self._grip_mark() if self._load_ends_at_sensor(cur_lane)
                      else self._grip_odom_mm(cur_lane))
         self._advance_into_extruder(cur_lane, cur_extruder)
-        return mark
+        return True, mark
 
     def _ams_fault_seq(self) -> int:
         """
@@ -10377,6 +10402,42 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._declared_fault_text = text
         return True
 
+    def _past_gears(self, level: int, fed: Optional[float], free_mm: float,
+                    expect_mm: Optional[float]) -> Optional[float]:
+        """
+        How far a BMCU's feed has gone on since its filament seems to have reached the extruder
+        gears, with its buffer not full yet. The extruder then tries to take it, and does not try
+        again before BMCU_PAST_MM more, which gets longer with each try.
+
+        :param level: how far its buffer is pressed, in percent
+        :param fed: how far the load has fed, in mm
+        :param free_mm: how far it had fed when its buffer was last not pressed
+        :param expect_mm: how far the whole load should feed, in mm
+        :return float: how far, in mm, or None to feed on
+        """
+        tried = self._bmcu_tried
+        if (tried is None
+            or fed is None
+            or expect_mm is None):
+            return None
+        past = fed - max(free_mm, expect_mm)
+        there = (level >= BMCU_TRY_PCT
+                 and self.afc_bowden_length != DEFAULT_BOWDEN_MM
+                 and fed >= LITE_JAM_SHARE * expect_mm)
+        if there:
+            past = 0.0
+        elif past < BMCU_PAST_MM:
+            return None
+        # Tries that drag alone brought about hold up none with the buffer pressed that far.
+        before = [mm for mm, pct in tried
+                  if (not there
+                      or pct >= BMCU_TRY_PCT)]
+        if (before
+            and fed < before[-1] + BMCU_PAST_MM * BMCU_PAST_TIMES ** (len(before) - 1)):
+            return None
+        tried.append((fed, level))
+        return past
+
     def _feed_until_sensor(self, cur_lane: Any, timeout: Optional[float] = None,
                            limit_mm: Optional[float] = None,
                            expect_mm: Optional[float] = None) -> bool:
@@ -10388,7 +10449,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         :param limit_mm: Stop once the unit's odometer shows the load has fed this far (sets
         ``_load_overfed``); None for no limit but a boxed unit's (see `_fed_out_mm`)
         :param expect_mm: How far an AMS Lite or BMCU lane should feed before it arrives, when that
-        is known; None for no jam call
+        is known; None for no jam call, and for no end on a BMCU's buffer before it is full
         :return bool: True once the sensor triggers (AMS stopped), else False
         """
         if timeout is None:
@@ -10398,6 +10459,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         lite = self._is_lite()
         sensor = self._load_ends_at_sensor(cur_lane)
         self._bmcu_stop_mm = None
+        self._bmcu_left_s = None
         self._lite_fault_err = None
         self._lite_stall_mm = None
         if (sensor
@@ -10421,12 +10483,19 @@ class afcBambuAMS(FaultGuard, afcUnit):
                        and self._tells_lanes())
         asked_t = attempt_t0
         levels: List[str] = []
+        # How far it had fed when its buffer was last not pressed.
+        free_mm = 0.0
+        pressed_pct = (BMCU_HARD_PCT if self.afc_bowden_length == DEFAULT_BOWDEN_MM
+                       else BMCU_PRESSED_PCT)
+        # After a try with its buffer pressed this hard it may have been at the gears already, with
+        # its wheel counting on. Then this load does not tell the path.
+        counts = all(pct < BMCU_HARD_PCT for _, pct in self._bmcu_tried or [])
 
         def _at_gears(pos: Optional[float], fed: Optional[float]) -> bool:
             """
             End a feed no sensor ends where its odometer stopped.
 
-            :param pos: the odometer there, kept for the path measurement
+            :param pos: the odometer at the gears, kept for the path measurement
             :param fed: how far this load had fed
             :return bool: True
             """
@@ -10439,7 +10508,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 self.bridge_finish(cur_lane)
             # Another BMCU goes on holding the filament at the gears. The bridge reads its odometer
             # only during a feed, and the grip check needs it, so the feed stays on until then.
-            self._load_odom_at_sensor = pos
+            self._load_odom_at_sensor = pos if counts else None
             self._lite_stall_mm = fed
             self.logger.debug(f"{self.name}: {cur_lane.name} stopped "
                               f"{fed or 0.0:.0f}mm in by the {self._odom_unit_word()}'s odometer; "
@@ -10528,11 +10597,19 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     pos = self._feed_odom_mm(cur_lane)
                     fed = self._load_fed_mm(cur_lane)
                     levels.append(f"{fed or 0.0:.0f}:{level}")
+                    if level < pressed_pct:
+                        free_mm = fed or free_mm
                     if (level >= BMCU_FULL_PCT
                         and (fed or 0.0) >= LITE_JAM_SHARE * (expect_mm or 0.0)):
                         self.logger.debug(f"{self.name}: {cur_lane.name} pressed its buffer to "
                                           f"{level}%")
                         return _at_gears(pos, fed)
+                    past = self._past_gears(level, fed, free_mm, expect_mm)
+                    if past is not None:
+                        self.logger.debug(f"{self.name}: {cur_lane.name} may be at the extruder "
+                                          f"with its buffer at {level}%; seeing if it takes it")
+                        self._bmcu_left_s = deadline - now
+                        return _at_gears(None if pos is None else pos - past, fed)
             fed_out = self._fed_out_mm()
             if fed_out is not None:
                 self._load_overfed = fed_out
@@ -10921,6 +10998,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # Until its unload says where the tip is again.
             self._bmcu_unsure.add(slot)
         self._load_overfed = None
+        self._bmcu_tried = (None if (load_to_gears
+                                     or cur_extruder.tool_stn < LITE_GRIP_MIN_STN_MM) else [])
         self._hold_odom_start(cur_lane)
         self._load_odom_at_sensor = None
         # So a reading left from an earlier load is not adopted as this one's.
@@ -11151,27 +11230,40 @@ class afcBambuAMS(FaultGuard, afcUnit):
             tries = 0
             fed_to = self._lite_stall_mm or 0.0
             gained = 0.0
+            arrived = True
             while (cause is not None
                    and (tries < retries
+                        or self._bmcu_left_s is not None
                         or (retries
                             and by_odom
                             and gained >= GRIP_BACK_MM
                             and tries < BMCU_REFEEDS_MAX))):
-                tries += 1
-                routine_info(self.logger, f"{self.name}: {cause} Backing it off "
-                                          f"{GRIP_BACK_MM:.0f}mm and feeding it again "
-                                          f"(try {tries}).")
-                mark = self._grip_refeed(cur_lane, cur_extruder, feed_dist, timeout, gcmd,
-                                         expect_mm)
-                if mark is None:
+                again_s = timeout
+                if self._bmcu_left_s is None:
+                    tries += 1
+                    routine_info(self.logger, f"{self.name}: {cause} Backing it off "
+                                              f"{GRIP_BACK_MM:.0f}mm and feeding it again "
+                                              f"(try {tries}).")
+                else:
+                    # It was only stopped to see if the extruder takes it, so its feed goes on.
+                    again_s = min(timeout, self._bmcu_left_s + GRIP_BACK_MM / BMCU_SLOW_MMPS)
+                    routine_info(self.logger, f"{self.name}: the extruder does not have "
+                                              f"{cur_lane.name} yet. Backing it off "
+                                              f"{GRIP_BACK_MM:.0f}mm and feeding on.")
+                arrived, mark = self._grip_refeed(cur_lane, cur_extruder, feed_dist, again_s, gcmd,
+                                                  limit_mm, expect_mm)
+                if not arrived:
+                    end = (f"within {again_s:.0f}s" if self._load_overfed is None
+                           else f"before the load had fed {self._load_overfed:.0f}mm")
                     cause = (f"was backed off "
                              f"{GRIP_BACK_MM:.0f}mm because the extruder did "
                              f"not take it, and the feed did not bring it "
                              f"back to the {'extruder' if by_odom else 'toolhead sensor'} "
-                             f"within {timeout:.0f}s.")
+                             f"{end}.")
                     break
-                gained = (self._lite_stall_mm or 0.0) - fed_to
-                fed_to += gained
+                if self._bmcu_left_s is None:
+                    gained = (self._lite_stall_mm or 0.0) - fed_to
+                    fed_to += gained
                 cause = grip_check(cur_lane, cur_extruder, mark)
             if cause is not None:
                 # Reeled into the bay, as after a declared fault.
@@ -11179,7 +11271,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     where = (" It could not be reeled back into the bay, so "
                              "clear the path by hand.")
                 elif (tries
-                      and mark is not None):
+                      and arrived):
                     where = (" Feeding it again did not help, so it was "
                              "reeled back into the bay.")
                 else:
