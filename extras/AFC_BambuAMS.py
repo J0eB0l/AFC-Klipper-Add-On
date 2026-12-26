@@ -8238,10 +8238,15 @@ class afcBambuAMS(FaultGuard, afcUnit):
             return self._feed_odom_mm(lane)
         for _ in range(BMCU_GRIP_ASKS):
             told = self._bmcu_lane(lane)
-            # One that says it still feeds comes late, from before its feed was stopped.
-            if (told is not None
-                and not told.feeding):
+            if told is None:
+                continue
+            if not told.feeding:
                 return float(told.mm - told.buffer)
+            # The answer is from before its feed was stopped, or the frames that stop it were lost
+            # and it is pushing at the extruder gears. Sent again, they do no harm.
+            self.logger.debug(f"{self.name}: the BMCU says that it still feeds {lane.name}; "
+                              f"telling it to stop again")
+            self.bridge_finish(lane)
         return None
 
     def _stage_mm(self, lane: Any) -> int:
@@ -9498,7 +9503,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # The bridge's own arrival window sends the printer's 09 -> 07 handoff.
             return True
         slot = self._slot_of(lane) if lane is not None else None
-        self._send_motions(slot or 0, self._FINISH_STEPS)
+        steps: Tuple[Tuple[int, int], ...] = self._FINISH_STEPS
+        if self._is_bmcu():
+            # Its feed has to end first, or it goes on pushing at the extruder gears.
+            steps = self._END_FEED_STEPS + steps[-1:]
+        self._send_motions(slot or 0, steps)
         return True
 
     def _send_motions(self, slot: int, steps: Tuple[Tuple[int, int], ...]) -> None:
@@ -10062,12 +10071,13 @@ class afcBambuAMS(FaultGuard, afcUnit):
         # A BMCU that does not answer may have stopped anywhere, so that is no load.
         unsure = (f"The BMCU did not say whether the extruder took {cur_lane.name}."
                   if self._is_bmcu() else None)
+        # A miss is followed by a pull back, and the extruder has to be done by then.
+        self.afc.toolhead.wait_moves()
         if before is None:
             return unsure
         share = LITE_GRIP_SHARE if self._bmcu_left_s is None else BMCU_TRY_SHARE
         need = max(2 * LITE_ODOM_STEP_MM, share * stn)
         reactor = self.afc.reactor
-        self.afc.toolhead.wait_moves()
         missed = self._splitter_misses(cur_lane) if self._is_bmcu() else ""
         if missed:
             return (f"The BMCU stopped feeding {cur_lane.name}, but {missed} never saw it, so the "
