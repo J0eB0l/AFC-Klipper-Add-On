@@ -1039,6 +1039,9 @@ BMCU_PRESS_STILL_S = 0.6
 #: Feeding this much more than the extruder drew means something else had stopped it: over a 36mm
 #: draw one fed 40 to 61mm at the gears, and 78 to 84mm short of them.
 BMCU_GRIP_OVER_MM = 34.0
+#: How often a BMCU is asked for a lane's odometer before and after that draw, about 0.2s apart. An
+#: answer can be lost on a busy bus, or held up for a second or two by a WiFi link.
+BMCU_GRIP_ASKS = 10
 #: Drag can stop a BMCU anywhere in a long tube. While each try gets GRIP_BACK_MM farther than the
 #: one before, a load is fed again up to this often.
 BMCU_REFEEDS_MAX = 20
@@ -8285,10 +8288,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
         """
         if not self._tells_lanes():
             return self._feed_odom_mm(lane)
-        for _ in range(3):
-            # An answer can be lost on a busy bus.
+        for _ in range(BMCU_GRIP_ASKS):
             told = self._bmcu_lane(lane)
-            if told is not None:
+            # One that says it still feeds comes late, from before its feed was stopped.
+            if (told is not None
+                and not told.feeding):
                 return float(told.mm - told.buffer)
         return None
 
@@ -10101,12 +10105,17 @@ class afcBambuAMS(FaultGuard, afcUnit):
         :param cur_lane: the lane just loaded
         :param cur_extruder: its extruder, for tool_stn
         :param before: the odometer before the advance (_grip_odom_mm)
-        :return str: the failure, or None when it gripped or cannot be told
+        :return str: the failure, or None when it gripped, when the advance is too short to tell,
+        and when an AMS Lite does not answer
         """
         stn = cur_extruder.tool_stn
-        if (before is None
-            or stn < LITE_GRIP_MIN_STN_MM):
+        if stn < LITE_GRIP_MIN_STN_MM:
             return None
+        # A BMCU that does not answer may have stopped anywhere, so that is no load.
+        unsure = (f"The BMCU did not say whether the extruder took {cur_lane.name}."
+                  if self._is_bmcu() else None)
+        if before is None:
+            return unsure
         need = max(2 * LITE_ODOM_STEP_MM, LITE_GRIP_SHARE * stn)
         reactor = self.afc.reactor
         self.afc.toolhead.wait_moves()
@@ -10136,7 +10145,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         if moved is None:
             self.logger.debug(f"{self.name}: no grip check for {cur_lane.name}: "
                               f"the {self._odom_unit_word()}'s odometer stopped reporting")
-            return None
+            return unsure
         return (f"The extruder did not take {cur_lane.name}: it pulled "
                 f"{stn:.0f}mm, but the {self._odom_unit_word()}'s odometer saw only "
                 f"{max(moved, 0.0):.0f}mm leave the tray, so the filament is "
@@ -10400,10 +10409,10 @@ class afcBambuAMS(FaultGuard, afcUnit):
         last_kick = -1.0
         kicks = 0
         latched_since = None  # when ustate first read STALLED
-        # The odometer an AMS Lite or a load with no sensor goes by, when it last moved, and whether
-        # this attempt saw an AMS Lite fault-free.
+        # The odometer an AMS Lite or a load with no sensor goes by, how long the bridge had been
+        # heard when it last moved, and whether this attempt saw an AMS Lite fault-free.
         odom_pos: Optional[float] = None
-        odom_t = attempt_t0
+        odom_t = 0.0
         odom_moved = False
         lite_clear = False
         gate_peak: Optional[float] = None
@@ -10538,14 +10547,15 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 or not sensor):
                 pos = self._feed_odom_mm(cur_lane)
                 fed = self._load_fed_mm(cur_lane)
+                heard = self._heard_s()
                 if pos is not None:
                     if odom_pos is None:
-                        odom_pos, odom_t = pos, now
+                        odom_pos, odom_t = pos, heard
                     elif abs(pos - odom_pos) >= LITE_ODOM_STEP_MM / 2:
-                        odom_pos, odom_t, odom_moved = pos, now, True
+                        odom_pos, odom_t, odom_moved = pos, heard, True
                 wait = LITE_STALL_S if odom_moved else LITE_START_S
                 stalled = (odom_pos is not None
-                           and now - odom_t >= wait)
+                           and heard - odom_t >= wait)
                 short = (expect_mm is not None
                          and fed is not None
                          and fed < LITE_JAM_SHARE * expect_mm)
@@ -12005,6 +12015,14 @@ class afcBambuAMS(FaultGuard, afcUnit):
             return None
         return odom if bmcu else -odom
 
+    def _heard_s(self) -> float:
+        """
+        How long the bridge has been heard so far, for how long a wheel has stood still.
+
+        :return float: seconds, 0 without a bridge
+        """
+        return 0.0 if self._bridge is None else self._bridge.heard_s()
+
     def _wait_pull_back_step(self, lane: Any, max_s: float = BMCU_STEP_MAX_S,
                              start_s: float = BMCU_STEP_START_S
                              ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
@@ -12022,10 +12040,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
         now = reactor.monotonic()
         end = now + max_s
         top = ref = low = last = self._feed_odom_mm(lane)
-        since, moved = now, False
+        since, moved = self._heard_s(), False
         while now < end:
             reactor.pause(now + 0.1)
             now = reactor.monotonic()
+            heard = self._heard_s()
             pos = self._feed_odom_mm(lane)
             if pos is None:
                 continue
@@ -12038,8 +12057,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 # Pulled past its own lane switch, it feeds forward to find the filament again.
                 break
             if abs(pos - ref) > BMCU_PRESS_STILL_MM:
-                ref, since, moved = pos, now, True
-            elif now - since >= (BMCU_STEP_STILL_S if moved else start_s):
+                ref, since, moved = pos, heard, True
+            elif heard - since >= (BMCU_STEP_STILL_S if moved else start_s):
                 break
         return top, low, last
 
