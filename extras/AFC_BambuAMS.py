@@ -6829,6 +6829,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
         if self._is_lite():
             # It pulls a new spool's tip to its outlet, so the first load runs the path.
             self._lite_fresh.add(slot)
+        if (slot not in self._bmcu_stage
+            and pulls_home(self.fw_version, self.fw_model)):
+            # Its BMCU did not know yet how far to stage it, so it may be no farther than its home.
+            self._bmcu_out[slot] = 0.0
+            self._bmcu_unsure.add(slot)
         # A follower left pushing this bay would feed the new spool on.
         if (self._runout_drain is not None
             and self._slot_of(self._runout_drain) == slot):
