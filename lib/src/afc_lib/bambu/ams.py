@@ -4767,7 +4767,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # Released meanwhile.
             return
         self._announce_unit()
-        if self.unit_uid:
+        # A spare bay's index is resolved when its unit is claimed.
+        if not self.pool:
             self._resolve_uid_index(0)
         self._bridge.send({"cmd": "status"})
         # The rebooted Pico forgot which tray is threaded.
