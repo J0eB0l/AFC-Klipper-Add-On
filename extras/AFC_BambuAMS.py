@@ -1076,6 +1076,14 @@ BMCU_PULL_START_S = 10.0
 #: further back has.
 BMCU_PULL_AGAIN_S = 1.0
 BMCU_PULLED_MM = 5
+#: A gear that slips on filament that stands still keeps the buffer pulled out at a level that
+#: hardly changes. Filament that moves jerks at it, or on a smooth path keeps it nearer to 50. So
+#: the gear slips when over BMCU_SPIN_MM of the odometer the buffer stays in this range of percent,
+#: with no more than BMCU_SPIN_BAND_PCT between its lowest and its highest level. It can take hold
+#: again by itself after some 350mm. At 0 the buffer is pulled out all the way, which tells nothing.
+BMCU_SPIN_MM = 600
+BMCU_SPIN_PCT = (1, 20)
+BMCU_SPIN_BAND_PCT = 5
 #: How often a BMCU that answers the lane status op is asked while it moves filament. Asked every
 #: 0.1s it left the bridge no room to read the odometer, which then seemed to stand still.
 BMCU_STATUS_S = 0.25
@@ -8421,6 +8429,37 @@ class afcBambuAMS(FaultGuard, afcUnit):
             self._bmcu_unsure.add(slot)
         self._bmcu_unstaged.discard(slot)
 
+    def _end_pull_back(self, slot: int) -> None:
+        """
+        Have a BMCU end the pull back of a lane, which a stop does not do.
+
+        :param slot: the lane, 0-based
+        """
+        unit_id = mc_id_for_index(self.ams_index)
+        frame = lane_status_frame(unit_id, reset=slot)
+        # The frame or its answer can be lost on a busy bus.
+        for _send in range(PULL_BACK_SENDS):
+            lanes = self._ask_bmcu(frame, lambda rx: lane_status_answer(rx, unit_id))
+            if (lanes is not None
+                and not lanes[slot].busy):
+                break
+
+    @staticmethod
+    def _pull_slips(told: List[LaneStatus]) -> bool:
+        """
+        Whether a BMCU's gear slips on the filament it pulls back. Its odometer turns with the gear
+        and goes on counting, so only the buffer can tell.
+
+        :param told: what the BMCU said of the lane since the pull back began, the latest last
+        :return bool: True when the gear has slipped over the last BMCU_SPIN_MM
+        """
+        now = told[-1].mm
+        levels = [at.buffer for at in told if at.mm - now <= BMCU_SPIN_MM]
+        return (told[0].mm - now >= BMCU_SPIN_MM
+                and min(levels) >= BMCU_SPIN_PCT[0]
+                and max(levels) <= BMCU_SPIN_PCT[1]
+                and max(levels) - min(levels) <= BMCU_SPIN_BAND_PCT)
+
     def _pull_home(self, lane: Any, short_of: float = 0.0,
                    extruder_back: Optional[Callable[[], None]] = None,
                    take_out: bool = False, select: bool = False) -> Optional[bool]:
@@ -8474,6 +8513,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         low: Optional[int] = None
         now_at: Optional[LaneStatus] = None
         levels: List[str] = []
+        told: List[LaneStatus] = []
+        slips = False
         while now < end:
             lanes = self._ask_bmcu(frame, lambda rx: lane_status_answer(rx, unit_id))
             now = reactor.monotonic()
@@ -8488,6 +8529,10 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     self._bmcu_clear_at = now_at.mm
                 if began is None:
                     began = now_at.mm
+                told.append(lanes[slot])
+                slips = self._pull_slips(told)
+                if slips:
+                    break
                 # A short pull back can be over between two answers.
                 started = (started
                            or now_at.busy
@@ -8514,8 +8559,14 @@ class afcBambuAMS(FaultGuard, afcUnit):
             reactor.pause(now + BMCU_STATUS_S)
             now = reactor.monotonic()
         self.stop()
+        if slips:
+            self.logger.warning(f"{self.name}: the BMCU's gear slips on {lane.name}'s filament, so "
+                                f"its pull back was stopped. A little pull by hand can free the "
+                                f"filament. Clean the gear, and look for drag in the tube.")
+            self._end_pull_back(slot)
         # One moved back a length can end right at its switch, where the BMCU leaves it.
         home = (started
+                and not slips
                 and now_at is not None
                 and (now_at.staged
                      or (take_out
@@ -12681,10 +12732,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
                                     f"again.\nAMS said: {_fault_reason(latched)}")
             elif (not finished
                   and not ran_out):
-                # _wait_move may return on its deadline short of the bay.
+                # _wait_move may return on its deadline short of the bay, and a BMCU's pull back is
+                # ended when its gear slips.
                 self.logger.warning(f"{self.name}: "
-                                    f"{lane.name} eject stopped on a "
-                                    f"timeout, not on the AMS's own completion report -- the "
+                                    f"{lane.name} eject ended "
+                                    f"without the AMS's own completion report -- the "
                                     f"filament may not be fully back in the bay. Check the "
                                     f"bay before loading it again.")
             else:
