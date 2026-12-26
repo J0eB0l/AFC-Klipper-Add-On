@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import struct
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -45,7 +46,8 @@ NTAG_USER_FIRST_PAGE = 4
 NTAG213_LAST_PAGE = 39
 
 #: Capability-container size byte -> chip name, for the NTAG21x family.
-NTAG_CC_CHIPS = {0x12: "NTAG213", 0x3E: "NTAG215", 0x6D: "NTAG216"}
+NTAG_CC_CHIPS = {0x12: "NTAG213", 0x3E: "NTAG215", 0x3F: "NTAG215", 0x6D: "NTAG216",
+                 0x6F: "NTAG216"}
 
 
 def ntag_chip(data: bytes) -> Tuple[Optional[str], Optional[int]]:
@@ -677,6 +679,24 @@ def _f32(d: bytes, p: int) -> float:
     return struct.unpack_from("<f", d, p)[0]
 
 
+def _add_colors(fil: Dict[str, Any], colors: List[int],
+                direction: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Add the colors of a multi-color spool to a decoded filament.
+
+    :param fil: decoded filament dict, updated in place
+    :param colors: every color of the spool, ARGB
+    :param direction: Spoolman's multi_color_direction, None when the tag doesn't say
+    :return dict: fil
+    """
+    if len(colors) > 1:
+        fil["color_count"] = len(colors)
+        fil["colors_argb"] = colors
+        if direction:
+            fil["multi_color_direction"] = direction
+    return fil
+
+
 def decode_bambu(d: bytes) -> dict:
     """
     Decode a Bambu MIFARE Classic 1K tag image.
@@ -707,6 +727,7 @@ def decode_bambu(d: bytes) -> dict:
 
 # Anycubic (MIFARE Ultralight/NTAG, no auth), port of OpenRFID/DnG-Crafts
 ANYCUBIC_MAGIC = b"\x7b\x00\x65\x00"
+# length_m -> weight, on Creality tags too.
 _ANY_WEIGHT = {330: 1000, 247: 750, 198: 600, 165: 500, 82: 250}
 
 
@@ -901,14 +922,20 @@ def encode_tag_payload(weight_g: Optional[int] = None, spool_id: Optional[int] =
                                drying_time_h=drying_time_h))
 
 
-# Snapmaker U1 (MIFARE Classic, HKDF-derived keys), port of DnG-Crafts U1.
+# Snapmaker U1 (MIFARE Classic, HKDF-derived keys), port of DnG-Crafts U1. The codes are those of
+# filament_protocol.py in Snapmaker's U1 firmware 2.2.0.
 SNAPMAKER_SALT_A = b"Snapmaker_qwertyuiop[,.;]"
-SNAPMAKER_MAIN_TYPE = {1: "PLA", 2: "PETG", 3: "ABS", 4: "TPU", 5: "PVA"}
+SNAPMAKER_MAIN_TYPE = {1: "PLA", 2: "PETG", 3: "ABS", 4: "TPU", 5: "PVA", 6: "ASA", 9: "PA",
+                       10: "PA-CF", 11: "PA-GF", 12: "PC", 17: "PETG-CF", 20: "PLA-CF",
+                       22: "PEBA", 23: "TPE", 24: "PAHT-CF", 25: "PA6-CF", 26: "PA6-GF",
+                       27: "ASA-CF"}
 SNAPMAKER_SUB_TYPE = {1: "Basic", 2: "Matte", 3: "SnapSpeed", 4: "Silk", 5: "Support", 6: "HF",
-                      7: "95A", 8: "95A-HF"}
+                      7: "95A", 8: "95A HF", 9: "90A", 10: "85A", 11: "Wood", 12: "Translucent",
+                      13: "Full Spectrum", 14: "Glow", 15: "Rainbow", 16: "Marble",
+                      17: "Starlight", 18: "Aero", 19: "Gradient"}
 # Blocks holding the fields decode_snapmaker reads (vendor@16=blk1, manufacturer@32=blk2,
-# version/type/color-nums/alpha@64=blk4, RGB@80=blk5, SKU@96=blk6, diameter/weight@128=blk8,
-# temps@144=blk9, mfg-date@160=blk10).
+# version/type/color-nums/alpha@64=blk4, RGB@80=blk5, SKU@96=blk6, diameter/weight/length@128=blk8,
+# drying/temps@144=blk9, mfg-date@160=blk10).
 SNAPMAKER_READ_BLOCKS = (1, 2, 4, 5, 6, 8, 9, 10)
 
 
@@ -936,20 +963,25 @@ def decode_snapmaker(d: bytes) -> Optional[dict]:
     if main is None:                                 # wrong keys / not Snapmaker
         return None
     alpha = 0xFF - d[73]
-    rgb1 = (d[80] << 16) | (d[81] << 8) | d[82]
+    # Up to five colors of three bytes each, sharing one alpha.
+    count = max(1, min(d[72], 5))
+    colors = [(alpha << 24) | int.from_bytes(d[p:p + 3], "big")
+              for p in range(80, 80 + 3 * count, 3)]
     sku = d[96] | (d[97] << 8) | (d[98] << 16) | (d[99] << 24)
     diameter = _u16(d, 128)
     hot_max, hot_min = _u16(d, 148), _u16(d, 150)
-    return dict(
+    fil = dict(
         manufacturer=_s(d, 16, 16) or "Snapmaker",
         type=main, detailed=SNAPMAKER_SUB_TYPE.get(_u16(d, 68), ""),
-        color_argb=(alpha << 24) | rgb1,
-        weight_g=_u16(d, 130) or 1000,
+        color_argb=colors[0],
+        weight_g=_u16(d, 130) or 1000, length_m=_u16(d, 132) or None,
         diameter_mm=round(diameter / 100.0, 2) if diameter else 1.75,
+        drying_temp_c=_u16(d, 144) or None, drying_time_h=_u16(d, 146) or None,
         hotend_max_c=hot_max or None, hotend_min_c=hot_min or None,
         bed_temp_c=_u16(d, 154) or None,
         sku=str(sku) if sku else "", production=_s(d, 160, 8),
     )
+    return _add_colors(fil, colors, "longitudinal" if d[74] else "coaxial")
 
 
 # AES-128 for Creality CFS tags.
@@ -1085,28 +1117,20 @@ def _aes_decrypt_block(ct: bytes, key: bytes) -> bytes:
     return bytes(s[r][c] for c in range(4) for r in range(4))
 
 
-def _aes_cbc_decrypt(data: bytes, key: bytes, iv: bytes = b"\x00" * 16) -> bytes:
+def _aes_ecb_decrypt(data: bytes, key: bytes) -> bytes:
     """
-    AES-128-CBC decrypt the whole blocks of a buffer.
+    AES-128-ECB decrypt a buffer.
 
-    :param data: ciphertext
+    :param data: ciphertext, a multiple of 16 bytes
     :param key: 16-byte key
-    :param iv: initialization vector
     :return bytes: the plaintext
     """
-    out, prev = bytearray(), iv
-    for i in range(0, len(data) - len(data) % 16, 16):
-        blk = data[i:i + 16]
-        out += bytes(d ^ p for d, p in zip(_aes_decrypt_block(blk, key), prev))
-        prev = blk
-    return bytes(out)
+    return b"".join(_aes_decrypt_block(data[i:i + 16], key) for i in range(0, len(data), 16))
 
 
-# Creality CFS: the 48-byte payload is in sector 1 (blocks 4-6).
+# Creality CFS: the 48-byte payload is in sector 1 (blocks 4-6), port of OpenRFID/DnG-Crafts.
 CREALITY_READ_BLOCKS = (4, 5, 6)
-CREALITY_FILM_ID = {"101001": "PLA", "101002": "PETG", "101003": "ABS", "101004": "TPU",
-                    "101005": "PA", "E00003": "PLA"}
-CREALITY_LENGTH_WEIGHT = {130: 250, 357: 500, 408: 600, 583: 750, 816: 1000}
+CREALITY_VENDOR = "0276"
 
 
 def creality_mifare_key(uid: bytes, u_key: bytes) -> bytes:
@@ -1129,38 +1153,31 @@ def decode_creality(data48: bytes) -> Optional[dict]:
     :return Optional[dict]: decoded fields, None when it does not look like a Creality tag (wrong
     keys give garbage)
     """
+    from afc_lib.rfid.tables import CREALITY_MATERIALS
     if len(data48) < 34:
         return None
     s = data48.decode("ascii", "replace")
-    vendor = s[5:9]
-    film = s[11:17]
-    material = CREALITY_FILM_ID.get(film, "")
-    if (vendor != "0276"
-        and not material):            # not a Creality payload
+    code = s[12:17].strip("\x00 ")                   # a "1" stands before it
+    if (s[5:9] != CREALITY_VENDOR
+        and code not in CREALITY_MATERIALS):         # not a Creality payload
         return None
-    color = s[17:24]                                 # "0RRGGBB"
-    argb = None
-    try:
-        argb = 0xFF000000 | (int(color[1:7], 16) & 0xFFFFFF)
-    except ValueError:
-        pass
-    try:
-        length_m = int(s[24:28], 16)
-    except ValueError:
-        length_m = 0
+    brand, ftype, modifiers = CREALITY_MATERIALS.get(code, ("Creality", f"Unknown({code})", ""))
+    rgb = _hex_rgb(s[18:24])                         # after a "0"
+    length_m = int(s[24:28]) if s[24:28].isdigit() else 0
     return dict(
-        manufacturer="Creality", type=material, detailed="",
-        color_argb=argb, sku=film.strip("\x00 ") or "",
+        manufacturer=brand, type=ftype, detailed=modifiers,
+        color_argb=None if rgb is None else 0xFF000000 | rgb, sku=code,
         diameter_mm=1.75,                            # not on the tag
-        weight_g=CREALITY_LENGTH_WEIGHT.get(length_m),
+        weight_g=_ANY_WEIGHT.get(length_m),
         length_m=length_m or None,
         serial=s[28:34], production=s[0:5],
     )
 
 
-# Elegoo (NTAG213, plain EPC-256, no auth), ELEGOO-3D/ELEGOO-RFID-Tag-Guide.
-ELEGOO_HEADER = 0x36
-ELEGOO_MFR = b"\xee\xee\xee\xee"
+# Elegoo (NTAG213, no auth), port of OpenRFID/DnG-Crafts. Elegoo's own tag guide describes another
+# layout, which its spools don't carry.
+ELEGOO_OFFSET = 0x40
+ELEGOO_MAGIC = b"\x36\xee\xee\xee\xee"
 
 
 def decode_elegoo(d: bytes) -> Optional[dict]:
@@ -1170,18 +1187,21 @@ def decode_elegoo(d: bytes) -> Optional[dict]:
     :param d: tag image
     :return Optional[dict]: decoded fields, None without the Elegoo header
     """
-    if (len(d) < 40
-        or d[16] != ELEGOO_HEADER
-        or d[17:21] != ELEGOO_MFR):
+    from afc_lib.rfid.tables import ELEGOO_MATERIALS
+    rec = d[ELEGOO_OFFSET:]
+    if (len(rec) < 32
+        or not rec.startswith(ELEGOO_MAGIC)):
         return None
-    rgb = (d[31] << 16) | (d[32] << 8) | d[33]
+    code = _u16be(rec, 12)
+    # A code newer than the table reads as its family's plain material.
+    ftype, modifiers = (ELEGOO_MATERIALS.get(code) or ELEGOO_MATERIALS.get(code & 0xFF00)
+                        or (f"Unknown({code:04X})", ""))
     return dict(
-        manufacturer="Elegoo",
-        type=_s(d, 23, 4).strip(), detailed=_s(d, 27, 4).strip(),
-        color_argb=0xFF000000 | rgb,
-        diameter_mm=round(((d[34] << 8) | d[35]) / 100.0, 2),
-        weight_g=(d[36] << 8) | d[37],
-        production=f"{(d[38] << 8) | d[39]:04d}",
+        manufacturer="Elegoo", type=ftype, detailed=modifiers,
+        color_argb=(rec[19] << 24) | int.from_bytes(rec[16:19], "big"),
+        diameter_mm=round(_u16be(rec, 28) / 100.0, 2) or 1.75,
+        weight_g=_u16be(rec, 30) or None,
+        hotend_min_c=_u16be(rec, 20) or None, hotend_max_c=_u16be(rec, 22) or None,
     )
 
 
@@ -1267,7 +1287,9 @@ def _classic_creality(mc: MifareClassic, uid: bytes, u_key: bytes, d_key: bytes)
     data = mc.read_blocks(uid, [list(keyA)] * 16, CREALITY_READ_BLOCKS)
     if not data:
         return None
-    return decode_creality(_aes_cbc_decrypt(data[64:112], bytes(d_key)))
+    payload = data[64:112]
+    # Creality encrypts it. A tag written by other tools may hold it in the clear.
+    return decode_creality(_aes_ecb_decrypt(payload, bytes(d_key))) or decode_creality(payload)
 
 
 # BigTreeTech MMS / ViViD "BQ Tech", port of BIGTREETECH_MMS mfrc522.py.
@@ -1377,33 +1399,40 @@ def _classic_qidi(mc: MifareClassic, uid: bytes) -> Optional[dict]:
 # TigerTag (NTAG, binary), port of OpenRFID.
 TIGERTAG_IDS = (0x5BF59264, 0xBC0FCB97)          # TigerTag, TigerTag+
 _TIGERTAG_EPOCH = 946684800
-#: unit id -> grams per unit (g, kg, mg.
+#: unit id -> grams per unit. The other units measure volume, length or area.
 _TIGERTAG_UNITS = {1: 1.0, 21: 1.0, 2: 1000.0, 35: 1000.0, 10: 0.001}
+#: Tricolor, Rainbow and Bicolor: aspect id -> (colors, Spoolman's multi_color_direction).
+_TIGERTAG_MULTI = {24: (3, "coaxial"), 145: (3, "longitudinal"), 252: (2, "coaxial")}
 
 
 def decode_tigertag(d: bytes) -> Optional[dict]:
     """
     Decode a TigerTag / TigerTag+ NTAG image read from page 0.
 
-    :param d: tag image from page 0, at least 52 bytes
+    :param d: tag image from page 0, at least 62 bytes
     :return Optional[dict]: decoded fields, None without a TigerTag id
     """
     from afc_lib.rfid.tables import (TIGERTAG_ASPECTS, TIGERTAG_BRANDS, TIGERTAG_DIAMETERS,
                                         TIGERTAG_MATERIALS)
     u = d[16:]
-    if (len(u) < 36
+    if (len(u) < 46
         or struct.unpack_from(">I", u, 0)[0] not in TIGERTAG_IDS):
         return None
     material_id = struct.unpack_from(">H", u, 8)[0]
     brand_id = struct.unpack_from(">H", u, 14)[0]
     ftype, name, density = TIGERTAG_MATERIALS.get(material_id,
                                                   (f"Unknown({material_id})", "", None))
-    aspects = [TIGERTAG_ASPECTS[a] for a in (u[10], u[11]) if a in TIGERTAG_ASPECTS]
+    # The name may say an aspect already, as "PLA Silk" does.
+    aspects = [TIGERTAG_ASPECTS[a] for a in (u[10], u[11])
+               if (a in TIGERTAG_ASPECTS
+                   and TIGERTAG_ASPECTS[a] not in name)]
     detailed = ([name] if (name
                            and name != ftype) else []) + aspects
-    r, g, b, a = u[16], u[17], u[18], u[19]
+    # The second aspect is the one for the colors, the first may hold them too.
+    count, direction = (_TIGERTAG_MULTI.get(u[11]) or _TIGERTAG_MULTI.get(u[10]) or (1, None))
+    colors = [(u[19] << 24) | int.from_bytes(u[p:p + 3], "big") for p in (16, 36, 40)[:count]]
     amount = (u[20] << 16) | (u[21] << 8) | u[22]
-    weight = amount * _TIGERTAG_UNITS.get(u[23], 1.0)
+    weight = amount * _TIGERTAG_UNITS.get(u[23], 0)
     stamp = struct.unpack_from(">I", u, 32)[0]
     production = ""
     if stamp:
@@ -1412,11 +1441,11 @@ def decode_tigertag(d: bytes) -> Optional[dict]:
                                                 tz=timezone.utc).strftime("%Y-%m-%d")
         except (OSError, OverflowError, ValueError):
             production = ""
-    td = struct.unpack_from(">H", u, 44)[0] / 10.0 if len(u) >= 46 else 0.0
-    return dict(
+    td = _u16be(u, 44) / 10.0
+    fil = dict(
         manufacturer=TIGERTAG_BRANDS.get(brand_id, f"Unknown({brand_id})"),
         type=ftype, detailed=" ".join(detailed),
-        color_argb=(a << 24) | (r << 16) | (g << 8) | b,
+        color_argb=colors[0],
         weight_g=int(round(weight)) or None,
         diameter_mm=TIGERTAG_DIAMETERS.get(u[13], 1.75),
         density=density,
@@ -1425,11 +1454,12 @@ def decode_tigertag(d: bytes) -> Optional[dict]:
         bed_temp_c=u[30] or u[31] or None,
         production=production, td=td or None,
     )
+    return _add_colors(fil, colors, direction)
 
 
 def _u16be(d: bytes, p: int) -> int:
     """
-    Big-endian u16 at p (TigerTag; the other layouts here are little-endian).
+    Big-endian u16 at p, as Elegoo and TigerTag tags hold them.
 
     :param d: buffer
     :param p: offset
@@ -1438,8 +1468,8 @@ def _u16be(d: bytes, p: int) -> int:
     return struct.unpack_from(">H", d, p)[0]
 
 
-# NDEF (NTAG): OpenSpool as JSON, OpenTag3D as a binary MIME record, SpoolEase as a URL, each an
-# NDEF message from page 4. ndef_bytes_needed says how much to read.
+# NDEF (NTAG): OpenSpool and FilaMan as JSON, OpenTag3D as a binary MIME record, SpoolEase as a URL,
+# each an NDEF message from page 4. ndef_bytes_needed says how much to read.
 NTAG_MAX_BYTES = 16 + 888
 #: NDEF URI prefix codes (NFC Forum RTD-URI), the ones a tag URL uses.
 _URI_PREFIXES = {0x00: "", 0x01: "http://www.", 0x02: "https://www.", 0x03: "http://",
@@ -1512,6 +1542,8 @@ def ndef_records(d: bytes) -> List[Tuple[int, str, bytes]]:
             i += 4
         id_len = 0
         if hdr & 0x08:
+            if i >= len(msg):
+                break
             id_len = msg[i]
             i += 1
         end = i + type_len + id_len + payload_len
@@ -1525,16 +1557,27 @@ def ndef_records(d: bytes) -> List[Tuple[int, str, bytes]]:
     return out
 
 
+def _float_or(v: Any, default: Any = None) -> Any:
+    """
+    :param v: a JSON or query value
+    :param default: returned when v is not a finite number
+    :return Any: v as a float, else default
+    """
+    try:
+        number = float(v)
+    except (OverflowError, TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
 def _int_or(v: Any, default: Any = None) -> Any:
     """
     :param v: a JSON or query value
-    :param default: returned when v is not a number
+    :param default: returned when v is not a finite number
     :return Any: v as an int, else default
     """
-    try:
-        return int(float(v))
-    except (TypeError, ValueError):
-        return default
+    number = _float_or(v)
+    return default if number is None else int(number)
 
 
 def _hex_rgb(v: Any) -> Optional[int]:
@@ -1551,14 +1594,18 @@ def _hex_rgb(v: Any) -> Optional[int]:
         return None
 
 
+#: color_type of an OpenSpool or FilaMan tag -> Spoolman's multi_color_direction.
+_OPENSPOOL_DIRECTIONS = {0: "longitudinal", 1: "coaxial"}
+
+
 def decode_openspool(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
     """
-    Decode an OpenSpool JSON record, with the U1 extended firmware's fields (subtype, alpha,
-    additional_color_hexes, bed_min/max_temp, weight, diameter), so a tag reads the same here as on
-    a U1.
+    Decode an OpenSpool or FilaMan JSON record, with the U1 extended firmware's fields (subtype,
+    alpha, additional_color_hexes, color_type, bed_min/max_temp, weight, diameter, sku), so a tag
+    reads the same here as on a U1.
 
     :param records: ndef_records() output
-    :return Optional[dict]: decoded fields, None without an OpenSpool record
+    :return Optional[dict]: decoded fields, None without such a record
     """
     for tnf, rtype, payload in records:
         if (tnf != 0x02
@@ -1569,46 +1616,42 @@ def decode_openspool(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
         except (UnicodeDecodeError, ValueError):
             continue
         if (not isinstance(data, dict)
-            or data.get("protocol") != "openspool"):
+            or data.get("protocol") not in ("openspool", "filaman")):
             continue
         alpha = data.get("alpha", "FF")
         try:
             alpha = int(alpha, 16) if isinstance(alpha, str) else int(alpha)
-        except (TypeError, ValueError):
+        except (OverflowError, TypeError, ValueError):
             alpha = 0xFF
         alpha = max(0, min(0xFF, alpha))
         rgb = _hex_rgb(data.get("color_hex"))
         colors = [(alpha << 24) | (0xFFFFFF if rgb is None else rgb)]
-        for extra in list(data.get("additional_color_hexes") or [])[:4]:
+        more = data.get("additional_color_hexes")
+        for extra in more[:4] if isinstance(more, list) else []:
             c = _hex_rgb(extra)
             if c is not None:
                 colors.append(0xFF000000 | c)
-        try:
-            diameter = float(data.get("diameter", 1.75))
-        except (TypeError, ValueError):
-            diameter = 1.75
         bed_min = _int_or(data.get("bed_min_temp"), 0)
         bed_max = _int_or(data.get("bed_max_temp"), 0)
         fil = dict(
             manufacturer=str(data.get("brand") or "Generic"),
             type=str(data.get("type") or "PLA").upper(),
             detailed=str(data.get("subtype") or ""),
-            color_argb=colors[0],
-            diameter_mm=diameter or 1.75,
+            color_argb=colors[0], sku=str(data.get("sku") or ""),
+            diameter_mm=_float_or(data.get("diameter")) or 1.75,
             weight_g=_int_or(data.get("weight")) or None,
             hotend_min_c=_int_or(data.get("min_temp")) or None,
             hotend_max_c=_int_or(data.get("max_temp")) or None,
             bed_temp_c=bed_min or bed_max or None,
         )
-        if len(colors) > 1:
-            fil["color_count"] = len(colors)
-            fil["colors_argb"] = colors
-        return fil
+        direction = _OPENSPOOL_DIRECTIONS.get(_int_or(data.get("color_type")))
+        return _add_colors(fil, colors, direction)
     return None
 
 
-#: SpoolEase material codes for AMS-only variants, as their base material.
-_SPOOLEASE_ALIASES = {"ABS-S": "ABS", "PA-S": "PA", "PLA-S": "PLA", "TPU-AMS": "TPU"}
+#: SpoolEase material codes for AMS-only variants, as their base material and sub-type.
+_SPOOLEASE_ALIASES = {"ABS-S": ("ABS", "Support"), "PA-S": ("PA", "Support"),
+                      "PLA-S": ("PLA", "Support"), "TPU-AMS": ("TPU", "AMS")}
 
 
 def decode_spoolease(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
@@ -1628,7 +1671,10 @@ def decode_spoolease(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
             continue
         url = (_URI_PREFIXES.get(payload[0], "")
                + payload[1:].decode("utf-8", "ignore")).strip()
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            continue
         if (parsed.netloc.lower() != "tag.spoolease.io"
             or not parsed.path.startswith("/S1")):
             continue
@@ -1644,20 +1690,17 @@ def decode_spoolease(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
                     colors.append((int(code[6:], 16) << 24) | int(code[:6], 16))
             except ValueError:
                 continue
+        ftype, sub_type = _SPOOLEASE_ALIASES.get(material, (material, ""))
         fil = dict(
             manufacturer=q.get("B") or "Generic",
-            type=_SPOOLEASE_ALIASES.get(material, material),
-            detailed=q.get("MS") or "",
+            type=ftype, detailed=q.get("MS") or sub_type,
             color_argb=colors[0] if colors else 0xFFFFFFFF,
             diameter_mm=1.75,
             weight_g=_int_or(q.get("WL")) or None,
             hotend_min_c=_int_or(q.get("NN")) or None,
             hotend_max_c=_int_or(q.get("NX")) or None,
         )
-        if len(colors) > 1:
-            fil["color_count"] = len(colors)
-            fil["colors_argb"] = colors
-        return fil
+        return _add_colors(fil, colors)
     return None
 
 
@@ -1722,10 +1765,7 @@ def decode_opentag3d(records: List[Tuple[int, str, bytes]]) -> Optional[dict]:
             serial=v["serial"], sku=v["sku"], production=v["mfg_date"],
             td=round(v["td"], 1) or None,
         )
-        if len(colors) > 1:
-            fil["color_count"] = len(colors)
-            fil["colors_argb"] = colors
-        return fil
+        return _add_colors(fil, colors)
     return None
 
 
