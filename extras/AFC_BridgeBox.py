@@ -73,6 +73,9 @@ _SLOTS_BY_MODEL = {m: (1 if m in _HT_MODELS else 4) for m in _AMS_MODELS}
 #: A Bambu bus addresses at most 4 boxed units.
 _MAX_AMS_BAYS = 4
 
+#: Polls, 0.1 s apart, the bridge is given to answer a question about the filament switch.
+_SWITCH_POLLS = 10
+
 
 def _norm_model(name: Optional[str]) -> str:
     """
@@ -2558,6 +2561,25 @@ class afcBridgeBox(FaultGuard):
                 "position": flag & 3,
                 "inlets": [bool(flag & 4), bool(flag & 8)],
                 "values": list(fs.get("val") or [])}
+
+    def switch_read(self) -> Optional[Dict[str, Any]]:
+        """
+        Ask for the filament switch's state and wait up to a second for the answer. The answer
+        comes in behind every status the link held up, so unlike `switch_state` it is not old.
+
+        :return dict: as `switch_state` gives it, or None when no answer came in time
+        """
+        bridge = self._chain_bridge()
+        if bridge is None:
+            return None
+        reactor = self.printer.get_reactor()
+        seq = bridge.fswitch_seq()
+        bridge.send({"cmd": "fswitch"})
+        for _poll in range(_SWITCH_POLLS):
+            reactor.pause(reactor.monotonic() + 0.1)
+            if bridge.fswitch_seq() != seq:
+                return self.switch_state()
+        return None
 
     def switch_answers(self) -> Optional[bool]:
         """

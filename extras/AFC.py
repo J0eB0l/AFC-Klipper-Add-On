@@ -2297,6 +2297,11 @@ class afc:
                         self.error.handle_lane_failure(cur_lane, message, gcmd=gcmd)
                         return False
 
+            # A full buffer or a virtual sensor can't tell that the filament got through. Modules
+            # that saw it stop on the way say so here, a False answer fails the load.
+            if False in self.printer.send_event("afc:tool_load_check", cur_lane, gcmd):
+                return False
+
             self.afcDeltaTime.log_with_time("Filament loaded to pre-sensor")
 
             # Synchronize lane's extruder stepper and finalize tool loading.

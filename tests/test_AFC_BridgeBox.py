@@ -19341,6 +19341,49 @@ class TestAfcBridgeBoxUnitsArriving:
         assert m.units_arriving() is True
 
 
+class TestAfcBridgeBoxSwitchRead:
+    OLD = dict(TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS, flag=0x03)
+    NOW = TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS
+
+    @staticmethod
+    def _read(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+              bridge: FakeBridge) -> Tuple[Optional[Dict[str, Any]], List[float]]:
+        """:return tuple: what the chain of ``bridge`` reads, and the seconds of each wait"""
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {WIFI_USB: bridge})
+        reactor = m.printer.get_reactor()
+        waits: List[float] = []
+        monkeypatch.setattr(reactor, "monotonic", lambda: 50.0)
+        monkeypatch.setattr(reactor, "pause", lambda until: waits.append(round(until - 50.0, 3)))
+        return m.switch_read(), waits
+
+    def test_no_bridge(self, tmp_path, monkeypatch):
+        m = _wifi_master(tmp_path, monkeypatch)
+        use_bridges(monkeypatch, {})
+        assert m.switch_read() is None
+
+    def test_it_asks_once_and_gives_what_the_answer_says(self, tmp_path, monkeypatch):
+        def answer(bridge: FakeBridge, _frame: dict) -> None:
+            bridge.status = {"fs": self.NOW}
+            bridge.fswitch_answers += 1
+
+        bridge = FakeBridge(status={"fs": self.OLD}, on_send=answer)
+        bridge.fswitch_answers = 4
+        state, waits = self._read(tmp_path, monkeypatch, bridge)
+        assert state == {"on": True, "route": 3, "position": 3, "inlets": [False, True],
+                         "values": [2142, 1878, 2384, 3281, 5395, 5285]}
+        assert bridge.sent == [{"cmd": "fswitch"}]
+        assert waits == [0.1]
+
+    @pytest.mark.parametrize("connected", [True, False], ids=["no answer", "no link"])
+    def test_a_status_alone_is_no_answer(self, tmp_path, monkeypatch, connected):
+        bridge = FakeBridge(status={"fs": self.OLD}, connected=connected)
+        bridge.fswitch_answers = 4
+        state, waits = self._read(tmp_path, monkeypatch, bridge)
+        assert state is None
+        assert waits == [0.1] * 10
+
+
 class TestAfcBridgeBoxSwitchAnswers:
     FS = TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS
 

@@ -1226,6 +1226,7 @@ class BambuBridge:
         self._buff_pos: Optional[float] = None
         self._buff_refill: Optional[Tuple[float, float, Optional[float]]] = None
         self._buff_refill_seq: int = 0
+        self._fswitch_seq: int = 0
         self._mot_unit: Optional[int] = None
         self._reconnect_cbs: List[Callable[[], None]] = []
         self._fw_up_ms: Optional[int] = None
@@ -1245,7 +1246,7 @@ class BambuBridge:
             "sniff": self._on_sniff, "sniff_mode": self._on_sniff_mode, "info": self._on_info,
             "wifi": self._on_wifi, "chain": self._on_chain, "scan": self._on_scan_answer,
             "capscan": self._on_scan_answer, "cali": self._on_scan_answer,
-            "reid": self._on_scan_answer, "fswitch": self._on_scan_answer}
+            "reid": self._on_scan_answer, "fswitch": self._on_fswitch}
 
     def add_listener(self, cb: Callable[[dict], None]) -> None:
         """
@@ -1642,6 +1643,15 @@ class BambuBridge:
         """
         with self._lock:
             return self._buff_refill_seq
+
+    def fswitch_seq(self) -> int:
+        """
+        How many answers about the filament switch have come in, to tell a new one apart.
+
+        :return int: the count
+        """
+        with self._lock:
+            return self._fswitch_seq
 
     def motion_unit(self) -> Optional[int]:
         """
@@ -2727,6 +2737,20 @@ class BambuBridge:
         """
         self.logger.debug(f"BridgeBox: bridge answered {json.dumps(obj, sort_keys=True)}",
                           only_debug=True)
+
+    def _on_fswitch(self, obj: dict) -> None:
+        """
+        Fold the bridge's answer about the filament switch into the latest status frame.
+
+        :param obj: the `fswitch` frame
+        """
+        with self._lock:
+            self._fswitch_seq += 1
+            # Like the status frame, which leaves out a switch that never answered.
+            if (self._latest is not None
+                and obj["seen"]):
+                self._latest = dict(self._latest, fs=obj)
+        self._on_scan_answer(obj)
 
     def _on_chain(self, obj: dict) -> None:
         """

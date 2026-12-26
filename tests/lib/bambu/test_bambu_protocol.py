@@ -3368,6 +3368,15 @@ class TestBambuBridgeSaidSince:
         assert bambu_bridge.said_since(0.0, 0) == []
 
 
+class TestBambuBridgeFswitchSeq:
+    def test_none_heard(self, bambu_bridge):
+        assert bambu_bridge.fswitch_seq() == 0
+
+    def test_the_count_heard(self, bambu_bridge):
+        bambu_bridge._fswitch_seq = 3
+        assert bambu_bridge.fswitch_seq() == 3
+
+
 class TestBambuBridgeMotionUnit:
     def test_no_motion_report_yet_is_none(self, bambu_bridge):
         assert bambu_bridge.motion_unit() is None
@@ -3569,8 +3578,8 @@ class TestBambuBridgeSend:
         assert bambu_bridge.logger.file_only == [sent, answer]
 
     def test_a_filament_switchs_answer_lands_in_the_log(self, bambu_bridge):
-        bambu_bridge.handle_line('{"evt":"fswitch","ok":1,"to":2}')
-        answer = 'BridgeBox: bridge answered {"evt": "fswitch", "ok": 1, "to": 2}'
+        bambu_bridge.handle_line('{"evt":"fswitch","seen":true,"route":2}')
+        answer = 'BridgeBox: bridge answered {"evt": "fswitch", "route": 2, "seen": true}'
         assert bambu_bridge.logger.messages == [("debug", answer)]
         assert bambu_bridge.logger.file_only == [answer]
 
@@ -4770,6 +4779,28 @@ class TestBambuBridgeOnInfo:
         bridge.reactor.run_callbacks()
         assert calls == [1] * runs
         assert bridge.consume_reboot() is True
+
+
+class TestBambuBridgeOnFswitch:
+    ANSWER = {"evt": "fswitch", "seen": True, "on": True, "route": 2, "flag": 6,
+              "val": [1370, 928, 3281, 2433, 5471, 5379]}
+
+    def test_an_answer_is_folded_into_the_frame(self, bambu_bridge):
+        frame = {"evt": "status", "units": [], "fs": {"on": True, "route": 2, "flag": 2}}
+        bambu_bridge._latest = frame
+        bambu_bridge._fswitch_seq = 4
+        bambu_bridge.handle_line(json.dumps(self.ANSWER))
+        assert bambu_bridge.latest_status() == {"evt": "status", "units": [], "fs": self.ANSWER}
+        assert frame["fs"] == {"on": True, "route": 2, "flag": 2}
+        assert bambu_bridge.fswitch_seq() == 5
+
+    @pytest.mark.parametrize("frame", [None, {"evt": "status", "units": []}],
+                             ids=["before any status frame", "no switch was ever seen"])
+    def test_an_answer_that_is_only_counted(self, bambu_bridge, frame):
+        bambu_bridge._latest = frame
+        bambu_bridge._on_fswitch(dict(self.ANSWER, seen=frame is None))
+        assert bambu_bridge._latest == frame
+        assert bambu_bridge.fswitch_seq() == 1
 
 
 class TestBambuBridgeOnChain:

@@ -1819,6 +1819,8 @@ class FakeBridge:
         #: buff_refill_seq() and last_buff_refill().
         self.refill_seq = 0
         self.refill: Optional[tuple] = None
+        #: fswitch_seq().
+        self.fswitch_answers = 0
         #: motion_unit().
         self.mot_unit: Optional[int] = None
         self.fault = fault
@@ -2105,6 +2107,10 @@ class FakeBridge:
     def buff_refill_seq(self) -> int:
         """:return int: the buffer refill count"""
         return self.refill_seq
+
+    def fswitch_seq(self) -> int:
+        """:return int: ``fswitch_answers``, the answers about the filament switch"""
+        return self.fswitch_answers
 
     def last_buff_pos(self) -> Optional[float]:
         """:return Optional[float]: ``buff_pos``, the last buffer position heard"""

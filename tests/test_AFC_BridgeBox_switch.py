@@ -822,6 +822,7 @@ class TestAfcBridgeBoxSwitchInit:
             "afc:prep": [switch.handle_prep],
             "afc:tool_change_unload": [switch.handle_tool_change_unload],
             "afc:tool_load_prepare": [switch.handle_tool_load_prepare],
+            "afc:tool_load_check": [switch.handle_tool_load_check],
             "afc:tool_loaded": [switch.handle_tool_loaded],
             "afc:lane_reaches_extruder": [switch.handle_lane_reaches_extruder],
             "afc:save_vars": [switch.handle_save_vars],
@@ -1058,8 +1059,8 @@ class TestAfcBridgeBoxSwitchHandleConnect:
         assert lane_of(switch, "Ace2_1").extruder_obj is extruder_of(switch, "extruder1")
         assert list(switch.printer._event_handlers) == [
             "klippy:connect", "klippy:ready", "afc:prep", "afc:tool_change_unload",
-            "afc:tool_load_prepare", "afc:tool_loaded", "afc:lane_reaches_extruder",
-            "afc:save_vars", "afc:calibration_buttons"]
+            "afc:tool_load_prepare", "afc:tool_load_check", "afc:tool_loaded",
+            "afc:lane_reaches_extruder", "afc:save_vars", "afc:calibration_buttons"]
 
     def test_a_unit_that_connects_later_is_started_then(self):
         printer = make_printer(connected=False)
@@ -4800,6 +4801,130 @@ class TestAfcBridgeBoxSwitchWaitClear:
         assert str(err.value) == "Switch_1: the filament switch is not answering"
 
 
+class TestAfcBridgeBoxSwitchReadsEmpty:
+    @staticmethod
+    def _reads(status: Optional[Dict[str, Any]], answers: List[Optional[Dict[str, Any]]],
+               inlet: str = "A") -> Tuple[bool, int]:
+        """
+        :return tuple: what a switch says about ``inlet`` that last reported ``status`` and gives
+        ``answers`` when asked, None for no answer and the last one again and again, and how
+        often it was asked
+        """
+        left = list(answers)
+        switch = plumbed(FakeChain(state=status))
+        switch.chain.switch_read = MagicMock(
+            side_effect=lambda: left.pop(0) if len(left) > 1 else left[0])
+        return switch._reads_empty(inlet), switch.chain.switch_read.call_count
+
+    @staticmethod
+    def _answer(value: int, **state: bool) -> Dict[str, Any]:
+        """:return dict: a switch state with this raw reading"""
+        return dict(fs(**state), values=[value])
+
+    @pytest.mark.parametrize("inlet,status", [
+        ("A", fs(a=True)), ("B", fs(b=True)), ("A", None)],
+        ids=["filament at inlet A", "filament at inlet B", "no switch"])
+    def test_a_status_that_says_it_already(self, inlet, status):
+        assert self._reads(status, [self._answer(70)], inlet) == (False, 0)
+
+    @pytest.mark.parametrize("answers,asked", [
+        ([70, 71], 2), ([70, 70, 70, 71], 4), ([None, 70, None, 71], 4)],
+        ids=["another reading", "the same reading at first", "answers that did not come"])
+    def test_it_takes_two_empty_readings(self, answers, asked):
+        states = [value and self._answer(value, b=True) for value in answers]
+        assert self._reads(fs(b=True), states) == (True, asked)
+
+    @pytest.mark.parametrize("last", [{"a": True}, {"on": False}],
+                             ids=["filament", "a switch that stopped answering"])
+    @pytest.mark.parametrize("before", [0, 1])
+    def test_an_answer_that_ends_it(self, before, last):
+        states = [self._answer(70)] * before + [self._answer(71, **last)]
+        assert self._reads(fs(), states) == (False, before + 1)
+
+    @pytest.mark.parametrize("answer", [70, None],
+                             ids=["a reading that never changes", "no answers"])
+    def test_it_is_given_up_on(self, answer):
+        states = [answer and self._answer(answer)]
+        assert self._reads(fs(), states) == (False, 15)
+
+
+class TestAfcBridgeBoxSwitchPlumbingHint:
+    BLOCKED = "Check that Turtle_1 is plumbed into inlet A and that nothing blocks the way to it."
+    MIXED_UP = "Inlet B reads filament, so Turtle_1 looks plumbed into it."
+
+    @pytest.mark.parametrize("state,loaded,hint", [
+        (fs(), False, BLOCKED), (fs(b=True), True, BLOCKED), (None, False, BLOCKED),
+        (fs(b=True), False, MIXED_UP)],
+        ids=["both empty", "the other inlet's lane is loaded", "no switch",
+             "filament no lane accounts for"])
+    def test_what_it_says(self, state, loaded, hint):
+        switch = plumbed(FakeChain(state=state))
+        lane_of(switch, "Ace2_1").tool_loaded = loaded
+        assert switch._plumbing_hint(lane_of(switch, "Turtle_1"), "A") == hint
+
+
+class TestAfcBridgeBoxSwitchHandleToolLoadCheck:
+    @staticmethod
+    def _switch(chain: FakeChain, empty: bool = True) -> afcBridgeBoxSwitch:
+        """:return afcBridgeBoxSwitch: one with a hub on Turtle_1, whose inlets read ``empty``"""
+        switch = plumbed(chain)
+        switch._reads_empty = MagicMock(return_value=empty)
+        lane = lane_of(switch, "Turtle_1")
+        lane.hub, lane.current_map = "Turtle_1", "T5"
+        return switch
+
+    def test_a_lane_that_is_not_on_the_switch_is_not_checked(self):
+        switch = plumbed()
+        switch._reads_empty = MagicMock(return_value=True)
+        stranger = add_lane(switch.printer, "lane0", "AMS_9")
+        assert switch.handle_tool_load_check(stranger, MagicMock()) is True
+        switch._reads_empty.assert_not_called()
+
+    def test_a_lane_whose_inlet_does_not_read_empty_loads(self):
+        switch = self._switch(SimChain(route=2, a=True), empty=False)
+        assert switch.handle_tool_load_check(lane_of(switch, "Turtle_1"), MagicMock()) is True
+        switch._reads_empty.assert_called_once_with("A")
+        switch.afc.error.handle_lane_failure.assert_not_called()
+
+    def test_a_lane_that_loads_with_the_switch_out_is_not_checked(self):
+        switch = self._switch(SimChain(route=2))
+        switch.present = False
+        assert switch.handle_tool_load_check(lane_of(switch, "Turtle_1"), MagicMock()) is True
+        switch._reads_empty.assert_not_called()
+
+    @pytest.mark.parametrize("reads", [True, False])
+    def test_a_toolhead_sensor_that_sees_the_lane_is_enough(self, reads):
+        switch = self._switch(SimChain(route=2))
+        give_sensor(switch, "extruder", reads=reads)
+        answer = switch.handle_tool_load_check(lane_of(switch, "Turtle_1"), MagicMock())
+        assert answer is reads
+        assert switch._reads_empty.call_count == (0 if reads else 1)
+
+    @pytest.mark.parametrize("printing,resume", [
+        (False, ""), (True, "\nOnce it is loaded, click resume to continue printing.")])
+    @pytest.mark.parametrize("other_inlet,hint", [
+        (False, TestAfcBridgeBoxSwitchPlumbingHint.BLOCKED),
+        (True, TestAfcBridgeBoxSwitchPlumbingHint.MIXED_UP)])
+    @pytest.mark.parametrize("hub,reset", [
+        ("Turtle_1", "Run AFC_RESET and select lane_Turtle_1 to bring it back to its hub. "),
+        ("direct", "")])
+    def test_a_lane_whose_inlet_reads_empty_fails(self, printing, resume, other_inlet, hint, hub,
+                                                  reset):
+        switch, gcmd = self._switch(SimChain(route=2, b=other_inlet)), MagicMock()
+        switch.afc.function.in_print.return_value = printing
+        lane = lane_of(switch, "Turtle_1")
+        lane.hub = hub
+        assert switch.handle_tool_load_check(lane, gcmd) is False
+        switch.afc.error.handle_lane_failure.assert_called_once_with(
+            lane,
+            f"is not loaded: inlet A of filament switch Switch_1 reads empty. {hint}"
+            f"\n{reset}Then load it again with T5."
+            "\nIf its filament is at the extruder, the inlet's sensor is at fault: run "
+            "SET_LANE_LOADED LANE=lane_Turtle_1, then extrude until the color has changed."
+            f"{resume}", pause=printing, gcmd=gcmd)
+        assert switch.confirmed == []
+
+
 class TestAfcBridgeBoxSwitchHandleToolLoaded:
     def test_a_lane_that_is_not_on_the_switch(self):
         switch = plumbed(FakeChain(state=fs(route=0, a=True)))
@@ -4834,7 +4959,7 @@ class TestAfcBridgeBoxSwitchHandleToolLoaded:
         switch.handle_tool_loaded(lane_of(switch, "Turtle_1"))
         assert switch.logger.messages == [
             ("warning", "Switch_1: lane_Turtle_1 is loaded and inlet A reads empty. Check that "
-                        "Turtle_1 is plumbed into inlet A.")]
+                        "Turtle_1 is plumbed into inlet A and that nothing blocks the way to it.")]
         assert switch.confirmed == []
         switch.afc.save_vars.assert_not_called()
 
@@ -4853,7 +4978,7 @@ class TestAfcBridgeBoxSwitchHandleToolLoaded:
         switch.handle_tool_loaded(lane_of(switch, "Turtle_1"))
         assert switch.logger.messages == [
             ("warning", "Switch_1: lane_Turtle_1 is loaded and inlet A reads empty. Check that "
-                        "Turtle_1 is plumbed into inlet A.")]
+                        "Turtle_1 is plumbed into inlet A and that nothing blocks the way to it.")]
 
     def test_a_lane_of_inlet_b_is_checked_at_inlet_b(self):
         switch = plumbed(SimChain(route=2, a=True))
