@@ -25489,7 +25489,7 @@ class TestAfcBambuAMSFeedUntilSensor:
                       "the extruder gears; mm:percent 18:55 36:55 54:55 72:55 90:55 108:78")]
 
     @pytest.mark.parametrize("known,level,end", [
-        (True, 75, 90.0), (True, 74, 144.0), (True, 62, 144.0), (True, 61, None),
+        (True, 75, 90.0), (True, 69, 144.0), (True, 62, 144.0), (True, 61, None),
         (False, 79, 144.0), (False, 72, 144.0), (False, 71, None)],
         ids=["75 in the last quarter", "less past its path", "just pressed", "not pressed",
              "path not known", "path not known, just enough", "path not known, not enough"])
@@ -25500,19 +25500,47 @@ class TestAfcBambuAMSFeedUntilSensor:
         assert unit._lite_stall_mm == (None if end is None else pytest.approx(end))
         assert (unit._bmcu_left_s is None) is (end is None)
 
+    @pytest.mark.parametrize("level,between,end,began", [
+        (70, 70, 198.0, 178.0), (74, None, 198.0, 178.0), (70, 69, 234.0, 214.0),
+        (69, 69, 270.0, 236.0)],
+        ids=["held", "an answer lost", "eased", "pressed less"])
+    def test_a_bmcus_gear_can_slip_before_75_percent(self, monkeypatch, level, between, end, began):
+        # Its buffer stays pressed that far while the wheel turns on.
+        unit, lane = self._bmcu_fed(monkeypatch, lambda fed: (
+            65 if fed < 150.0 else between if 170.0 < fed < 190.0 else level))
+        assert unit._feed_until_sensor(lane, 60.0, 400.0, 236.0) is True
+        assert unit._lite_stall_mm == pytest.approx(end)
+        # It turned on at the gears, so they are where its buffer got that far.
+        assert unit._load_odom_at_sensor == pytest.approx(1000.0 + began)
+
+    def test_a_bmcus_buffer_pressed_hard_from_the_start_counts_from_the_first_reading(self,
+                                                                                      monkeypatch):
+        unit, lane = self._bmcu_fed(monkeypatch, lambda _fed: 70)
+        assert unit._feed_until_sensor(lane, 60.0, 400.0, 40.0) is True
+        assert unit._lite_stall_mm == pytest.approx(54.0)
+
+    def test_a_bmcu_that_misses_an_odometer_reading_is_held_from_the_next(self, monkeypatch):
+        unit, lane = self._bmcu_fed(monkeypatch, lambda fed: 72 if fed > 150.0 else 55)
+        reading = unit._feed_odom_mm
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda lane: (
+            None if 1160.0 < reading(lane) < 1170.0 else reading(lane)))
+        assert unit._feed_until_sensor(lane, 60.0, 400.0, 200.0) is True
+        assert unit._lite_stall_mm == pytest.approx(216.0)
+        assert unit._load_odom_at_sensor == pytest.approx(1196.0)
+
     @pytest.mark.parametrize("between,end", [(55, 162.0), (None, 144.0)],
                              ids=["let go", "an answer lost"])
     def test_a_bmcus_buffer_has_to_stay_pressed_past_its_path(self, monkeypatch, between, end):
         # Drag on the way comes and goes.
         unit, lane = self._bmcu_fed(monkeypatch,
-                                    lambda fed: between if 120.0 < fed < 130.0 else 70)
+                                    lambda fed: between if 120.0 < fed < 130.0 else 69)
         assert unit._feed_until_sensor(lane, 60.0, 400.0, 100.0) is True
         assert unit._lite_stall_mm == pytest.approx(end)
         # The path ends where the buffer was pressed.
         assert unit._load_odom_at_sensor == pytest.approx(1126.0 if between else 1100.0)
 
     def test_a_bmcu_that_misses_an_odometer_reading_goes_by_the_one_before(self, monkeypatch):
-        unit, lane = self._bmcu_fed(monkeypatch, lambda fed: 70 if fed > 150.0 else 55)
+        unit, lane = self._bmcu_fed(monkeypatch, lambda fed: 69 if fed > 150.0 else 55)
         reading = unit._feed_odom_mm
         monkeypatch.setattr(unit, "_feed_odom_mm", lambda lane: (
             None if 1130.0 < reading(lane) < 1150.0 else reading(lane)))
@@ -25521,15 +25549,17 @@ class TestAfcBambuAMSFeedUntilSensor:
         assert unit._load_odom_at_sensor == pytest.approx(1126.0)
 
     @pytest.mark.parametrize("tried,level,end,told", [
-        ((80.0, 78), 78, 126.0, False), ((80.0, 72), 78, 90.0, False), ((80.0, 71), 78, 90.0, True),
-        ((80.0, 78), 80, 90.0, False)],
-        ids=["at 75 before", "pressed hard before", "pressed less before", "its buffer is full"])
+        ([(88.0, 70)], 70, 90.0, None), ([(88.0, 69)], 78, 90.0, 1070.0),
+        ([(88.0, 70)], 69, 144.0, None), ([(88.0, 78), (87.0, 70)], 78, 126.0, None),
+        ([(88.0, 78), (87.0, 70)], 80, 90.0, None)],
+        ids=["pressed hard again", "pressed less before", "pressed less now", "missed twice",
+             "its buffer is full"])
     def test_a_bmcu_the_extruder_did_not_take_feeds_on(self, monkeypatch, tried, level, end, told):
         # At the gears already its wheel counted on there, so this load does not tell the path.
-        unit, lane = self._bmcu_fed(monkeypatch, lambda _fed: level, tried=[tried])
+        unit, lane = self._bmcu_fed(monkeypatch, lambda _fed: level, tried=tried)
         assert unit._feed_until_sensor(lane, 60.0, 400.0, 100.0) is True
         assert unit._lite_stall_mm == pytest.approx(end)
-        assert unit._load_odom_at_sensor == (pytest.approx(1000.0 + end) if told else None)
+        assert unit._load_odom_at_sensor == (None if told is None else pytest.approx(told))
 
     def test_a_bmcu_is_not_stopped_early_where_nothing_checks_the_extruder(self, monkeypatch):
         unit, lane = self._bmcu_fed(monkeypatch, lambda fed: 80 if fed > 200.0 else 78)
@@ -27046,6 +27076,27 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert [m for m in unit.logger.messages if "Backing" in m[1]] == [
             ("info", "Bambu_AMS_1: the extruder does not have lane1 yet. Backing it off 50mm and "
                      "feeding on.")] * 2 + [
+            ("info", "Bambu_AMS_1: not taken. Backing it off 50mm and feeding it again (try 1).")]
+
+    @pytest.mark.parametrize("taken", [True, False], ids=["taken in the end", "never taken"])
+    def test_a_lane_missed_again_and_again_at_its_paths_end_gets_one_retry(self, monkeypatch,
+                                                                          taken):
+        # Feeding it on for as long as it had left would only grind it at the gears.
+        unit, lane, got = self._bmcu_fed_in(monkeypatch, [
+            (1200.0, 45.0, False), (1455.0, 40.0, False), (1450.0, 35.0, False),
+            (1485.0, 30.0, False), (1515.0, 25.0, taken)])
+        rig_feed = unit._feed_until_sensor
+
+        def feed(*args: Any) -> bool:
+            arrived = rig_feed(*args)
+            unit._bmcu_tried.append((unit._lite_stall_mm, 76))
+            return arrived
+        monkeypatch.setattr(unit, "_feed_until_sensor", feed)
+        assert unit._unit_load_lane(lane, gcmd="callback") is taken
+        assert [g[0] for g in got] == [46.0, 46.0, 45.0, 40.0, 46.0]
+        assert [m for m in unit.logger.messages if "Backing" in m[1]] == [
+            ("info", "Bambu_AMS_1: the extruder does not have lane1 yet. Backing it off 50mm and "
+                     "feeding on.")] * 3 + [
             ("info", "Bambu_AMS_1: not taken. Backing it off 50mm and feeding it again (try 1).")]
 
     def test_a_lane_stopped_by_drag_gains_past_a_stop_to_try(self, monkeypatch):
@@ -30519,44 +30570,92 @@ class TestAfcBambuAMSPastGears:
         unit._bmcu_tried = list(tried)
         return unit
 
-    @pytest.mark.parametrize("level,fed,free,expect,past", [
-        (75, 1125.0, 0.0, 1500.0, 0.0), (75, 1124.0, 0.0, 1500.0, None),
-        (74, 1200.0, 0.0, 1500.0, None), (74, 1530.0, 0.0, 1500.0, 30.0),
-        (74, 1529.0, 0.0, 1500.0, None), (74, 1575.0, 1540.0, 1500.0, 35.0),
-        (74, 1569.0, 1540.0, 1500.0, None), (75, None, 0.0, 1500.0, None),
-        (75, 1530.0, 0.0, None, None)],
-        ids=["in the last quarter", "before it", "pressed less", "past its path", "not yet",
-             "pressed past its path", "not for long enough", "no odometer", "no length to go by"])
-    def test_where_the_filament_may_be_at_the_gears(self, level, fed, free, expect, past):
+    @pytest.mark.parametrize("level,fed,free,hard,expect,past", [
+        (75, 1125.0, 0.0, 1121.0, 1500.0, 4.0), (75, 1124.0, 0.0, 1121.0, 1500.0, None),
+        (74, 1125.0, 0.0, 1106.0, 1500.0, None), (70, 1125.0, 0.0, 1105.0, 1500.0, 20.0),
+        (70, 1124.0, 0.0, 1000.0, 1500.0, None), (75, 1125.0, 0.0, 1000.0, 1500.0, 20.0),
+        (69, 1200.0, 0.0, None, 1500.0, None), (69, 1530.0, 0.0, None, 1500.0, 30.0),
+        (69, 1529.0, 0.0, None, 1500.0, None), (69, 1575.0, 1540.0, None, 1500.0, 35.0),
+        (69, 1569.0, 1540.0, None, 1500.0, None), (75, None, 0.0, None, 1500.0, None),
+        (75, 1530.0, 0.0, 1500.0, None, None)],
+        ids=["in the last quarter", "before it", "slips, not for long enough", "slips",
+             "slips before the last quarter", "pressed hard since before it", "pressed less",
+             "past its path", "not yet", "pressed past its path", "not for long enough",
+             "no odometer", "no length to go by"])
+    def test_where_the_filament_may_be_at_the_gears(self, level, fed, free, hard, expect, past):
         unit = self._unit()
-        assert unit._past_gears(level, fed, free, expect) == past
+        assert unit._past_gears(level, fed, free, hard, expect) == past
         assert unit._bmcu_tried == ([] if past is None else [(fed, level)])
 
     def test_a_path_not_known_yet_has_no_last_quarter(self):
         unit = self._unit(path=bambu_mod.DEFAULT_BOWDEN_MM)
-        assert unit._past_gears(79, 329.0, 0.0, 300.0) is None
-        assert unit._past_gears(79, 330.0, 0.0, 300.0) == 30.0
+        assert unit._past_gears(79, 329.0, 0.0, 300.0, 300.0) is None
+        assert unit._past_gears(79, 330.0, 0.0, 300.0, 300.0) == 30.0
 
-    @pytest.mark.parametrize("level,stops", [
-        (75, [1125, 1155, 1245, 1515, 2325]), (74, [1530, 1560, 1650, 1920, 2730])],
-        ids=["in the last quarter", "past its path"])
-    def test_each_try_is_further_on(self, level, stops):
-        unit = self._unit()
-        assert [mm for mm in range(1000, 3000)
-                if unit._past_gears(level, float(mm), 0.0, 1500.0) is not None] == stops
+    @pytest.mark.parametrize("level,hard,path,stops", [
+        (75, 1000.0, 1500.0, [1125, 1126, 1156, 1246, 1500, 1530, 1560, 1590]),
+        (70, 1000.0, 1500.0, [1125, 1126, 1156, 1246, 1500, 1530, 1560, 1590]),
+        (69, None, 1500.0, [1530, 1560]),
+        (75, 1000.0, bambu_mod.DEFAULT_BOWDEN_MM, [1530, 1560])],
+        ids=["at 75 percent", "a gear that slips", "past its path", "path not known"])
+    def test_each_try_is_further_on(self, level, hard, path, stops):
+        # Pressed hard again it is tried at once, and where its path ends in short steps.
+        unit = self._unit(path=path)
+        assert [mm for mm in range(1000, 1620)
+                if unit._past_gears(level, float(mm), 0.0, hard, 1500.0) is not None] == stops
 
-    @pytest.mark.parametrize("tried,level,fed,past", [
-        ([(1530.0, 66), (1560.0, 74)], 75, 1561.0, 0.0), ([(1530.0, 75)], 75, 1559.0, None),
-        ([(1530.0, 75)], 74, 1559.0, None), ([(1530.0, 75)], 74, 1560.0, 60.0)],
-        ids=["drag before", "at 75 before", "pressed less now", "far enough on"])
-    def test_a_try_that_drag_brought_about_does_not_hold_up_75_percent(self, tried, level, fed,
-                                                                      past):
-        assert self._unit(tried)._past_gears(level, fed, 0.0, 1500.0) == past
+    @pytest.mark.parametrize("tried,level,fed,hard,past", [
+        ([(1530.0, 66), (1560.0, 69)], 75, 1561.0, 1561.0, 0.0),
+        ([(1530.0, 66), (1560.0, 69)], 70, 1561.0, 1561.0, None),
+        ([(1530.0, 70)], 70, 1525.0, 1525.0, 0.0),
+        ([(1530.0, 70), (1525.0, 70)], 70, 1559.0, 1550.0, None),
+        ([(1530.0, 70), (1525.0, 70)], 70, 1560.0, 1550.0, 10.0),
+        ([(1530.0, 75)], 69, 1559.0, None, None), ([(1530.0, 75)], 69, 1560.0, None, 60.0),
+        ([(1530.0, 75), (1560.0, 69)], 69, 1589.0, None, None),
+        ([(1530.0, 75), (1560.0, 69)], 69, 1590.0, None, 90.0)],
+        ids=["drag before", "drag before, not for long enough", "missed once", "missed twice",
+             "missed twice, far enough on", "pressed less now", "pressed less now, far enough on",
+             "missed twice, pressed less now", "missed twice, pressed less now, far enough on"])
+    def test_what_the_extruder_missed_before_holds_up_the_next_try(self, tried, level, fed, hard,
+                                                                  past):
+        assert self._unit(tried)._past_gears(level, fed, 0.0, hard, 1500.0) == past
 
     def test_where_nothing_can_tell_there_is_no_try(self):
         unit = self._unit()
         unit._bmcu_tried = None
-        assert unit._past_gears(78, 1530.0, 0.0, 1500.0) is None
+        assert unit._past_gears(78, 1530.0, 0.0, 1500.0, 1500.0) is None
+
+
+class TestAfcBambuAMSBmcuMissed:
+    @pytest.mark.parametrize("tried,missed", [
+        (None, []), ([], []), ([(1300.0, 69)], []), ([(1300.0, 70)], [1300.0]),
+        ([(1300.0, 69), (1400.0, 75), (1390.0, 69)], [1400.0, 1390.0])],
+        ids=["nothing can tell", "not tried yet", "drag", "pressed hard", "from then on"])
+    def test_where_it_was_missed_since_its_buffer_was_pressed_hard(self, tried, missed):
+        unit = make_bambu_unit()
+        unit._bmcu_tried = tried
+        assert unit._bmcu_missed() == missed
+
+
+class TestAfcBambuAMSBmcuFeedLeftS:
+    @pytest.mark.parametrize("missed,path,expect,left", [
+        ([1450.0, 1450.0], 1500.0, 1500.0, 12.0), ([1450.0] * 3, 1500.0, 1500.0, None),
+        ([1450.0, 1450.0, 1449.0], 1500.0, 1500.0, 12.0),
+        ([1449.0, 1450.0, 1450.0, 1450.0], 1500.0, 1500.0, None),
+        ([1450.0] * 3, bambu_mod.DEFAULT_BOWDEN_MM, 1500.0, 12.0)],
+        ids=["twice", "three times", "once on the way", "three times after one on the way",
+             "path not known"])
+    def test_a_lane_missed_three_times_at_its_paths_end_is_not_fed_on(self, missed, path, expect,
+                                                                     left):
+        unit = make_bambu_unit()
+        unit.afc_bowden_length = path
+        unit._bmcu_tried = [(mm, 76) for mm in missed]
+        unit._bmcu_left_s = 12.0
+        assert unit._bmcu_feed_left_s(expect) == left
+
+    def test_a_feed_that_ended_by_itself_has_nothing_left(self):
+        unit = make_bambu_unit()
+        assert unit._bmcu_feed_left_s(None) is None
 
 
 class TestAfcBambuAMSPathMeasurement:

@@ -948,6 +948,14 @@ BMCU_FULL_PCT = 80
 #: extruder gears. So from this many percent on, the feed is stopped for the extruder to try to take
 #: the filament, and goes on when it does not.
 BMCU_TRY_PCT = 75
+#: The gear can slip even sooner, but drag on the way does not press the buffer this many percent
+#: for BMCU_SLIP_MM, so that stops the feed as well. Once the extruder has missed the filament, the
+#: percentage alone is enough.
+BMCU_SLIP_PCT = 70
+BMCU_SLIP_MM = 20.0
+#: How often the extruder may miss it like that where its path ends, before the load gets no more
+#: than the retry of any other load.
+BMCU_END_TRIES = 3
 #: Fed this many mm past its path, a load is stopped for that with its buffer pressed less.
 BMCU_PAST_MM = 30.0
 #: How many percent it has to be pressed all that way. Its firmware feeds slower from there on.
@@ -10339,15 +10347,18 @@ class afcBambuAMS(FaultGuard, afcUnit):
         return True
 
     def _past_gears(self, level: int, fed: Optional[float], free_mm: float,
-                    expect_mm: Optional[float]) -> Optional[float]:
+                    hard_mm: Optional[float], expect_mm: Optional[float]) -> Optional[float]:
         """
         How far a BMCU's feed has gone on since its filament seems to have reached the extruder
-        gears, with its buffer not full yet. The extruder then tries to take it, and does not try
-        again before BMCU_PAST_MM more, which gets longer with each try.
+        gears, with its buffer not full yet. The extruder then tries to take it. One that missed it
+        tries again as soon as the buffer is pressed hard again, since feeding on would grind the
+        filament at its gears. After that it does not try before BMCU_PAST_MM more, which gets
+        longer with each try up to where the path ends.
 
         :param level: how far its buffer is pressed, in percent
         :param fed: how far the load has fed, in mm
         :param free_mm: how far it had fed when its buffer was last not pressed
+        :param hard_mm: how far it had fed when its buffer got to BMCU_SLIP_PCT, None below that
         :param expect_mm: how far the whole load should feed, in mm
         :return float: how far, in mm, or None to feed on
         """
@@ -10357,22 +10368,58 @@ class afcBambuAMS(FaultGuard, afcUnit):
             or expect_mm is None):
             return None
         past = fed - max(free_mm, expect_mm)
-        there = (level >= BMCU_TRY_PCT
-                 and self.afc_bowden_length != DEFAULT_BOWDEN_MM
+        known = self.afc_bowden_length != DEFAULT_BOWDEN_MM
+        missed = self._bmcu_missed()
+        held = 0.0 if hard_mm is None else fed - hard_mm
+        there = (known
+                 and hard_mm is not None
+                 and (level >= BMCU_TRY_PCT
+                      or held >= BMCU_SLIP_MM
+                      or bool(missed))
                  and fed >= LITE_JAM_SHARE * expect_mm)
         if there:
-            past = 0.0
+            past = min(held, BMCU_SLIP_MM)
         elif past < BMCU_PAST_MM:
             return None
-        # Tries that drag alone brought about hold up none with the buffer pressed that far.
-        before = [mm for mm, pct in tried
-                  if (not there
-                      or pct >= BMCU_TRY_PCT)]
-        if (before
-            and fed < before[-1] + BMCU_PAST_MM * BMCU_PAST_TIMES ** (len(before) - 1)):
-            return None
+        # Tries that drag alone brought about hold up none with the buffer pressed hard, and the
+        # second one of those comes at once.
+        before = missed if there else [mm for mm, _ in tried]
+        waits = len(before) - (1 if there else 0)
+        if waits > 0:
+            due = max(before) + BMCU_PAST_MM * BMCU_PAST_TIMES ** (waits - 1)
+            if (known
+                and missed):
+                due = min(due, max(max(before) + BMCU_PAST_MM, expect_mm))
+            if fed < due:
+                return None
         tried.append((fed, level))
         return past
+
+    def _bmcu_missed(self) -> List[float]:
+        """
+        Where the extruder missed a BMCU's lane during this load, from the first time on that its
+        buffer was pressed hard.
+
+        :return list: how far the load had fed each time, in mm
+        """
+        tried = self._bmcu_tried or []
+        first = next((i for i, (_, pct) in enumerate(tried) if pct >= BMCU_SLIP_PCT), len(tried))
+        return [mm for mm, _ in tried[first:]]
+
+    def _bmcu_feed_left_s(self, expect_mm: Optional[float]) -> Optional[float]:
+        """
+        How long a BMCU's feed has left that was only stopped for the extruder to try, so it goes on
+        when the extruder misses the filament. Missed BMCU_END_TRIES times where a known path ends,
+        the lane is at the gears and would only be ground there.
+
+        :param expect_mm: how far the whole load should feed, in mm
+        :return float: the time, in seconds, or None when the feed does not go on
+        """
+        end_mm = (expect_mm or 0.0) - GRIP_BACK_MM
+        if (self.afc_bowden_length != DEFAULT_BOWDEN_MM
+            and sum(mm >= end_mm for mm in self._bmcu_missed()) >= BMCU_END_TRIES):
+            return None
+        return self._bmcu_left_s
 
     def _feed_until_sensor(self, cur_lane: Any, timeout: Optional[float] = None,
                            limit_mm: Optional[float] = None,
@@ -10419,13 +10466,14 @@ class afcBambuAMS(FaultGuard, afcUnit):
                        and self._tells_lanes())
         asked_t = attempt_t0
         levels: List[str] = []
-        # How far it had fed when its buffer was last not pressed.
+        # How far it had fed when its buffer was last not pressed, and when it got pressed hard.
         free_mm = 0.0
+        hard_mm: Optional[float] = None
         pressed_pct = (BMCU_HARD_PCT if self.afc_bowden_length == DEFAULT_BOWDEN_MM
                        else BMCU_PRESSED_PCT)
         # After a try with its buffer pressed this hard it may have been at the gears already, with
         # its wheel counting on. Then this load does not tell the path.
-        counts = all(pct < BMCU_HARD_PCT for _, pct in self._bmcu_tried or [])
+        counts = not self._bmcu_missed()
 
         def _at_gears(pos: Optional[float], fed: Optional[float]) -> bool:
             """
@@ -10535,12 +10583,16 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     levels.append(f"{fed or 0.0:.0f}:{level}")
                     if level < pressed_pct:
                         free_mm = fed or free_mm
+                    if level < BMCU_SLIP_PCT:
+                        hard_mm = None
+                    elif hard_mm is None:
+                        hard_mm = fed
                     if (level >= BMCU_FULL_PCT
                         and (fed or 0.0) >= LITE_JAM_SHARE * (expect_mm or 0.0)):
                         self.logger.debug(f"{self.name}: {cur_lane.name} pressed its buffer to "
                                           f"{level}%")
                         return _at_gears(pos, fed)
-                    past = self._past_gears(level, fed, free_mm, expect_mm)
+                    past = self._past_gears(level, fed, free_mm, hard_mm, expect_mm)
                     if past is not None:
                         self.logger.debug(f"{self.name}: {cur_lane.name} may be at the extruder "
                                           f"with its buffer at {level}%; seeing if it takes it")
@@ -11169,20 +11221,21 @@ class afcBambuAMS(FaultGuard, afcUnit):
             arrived = True
             while (cause is not None
                    and (tries < retries
-                        or self._bmcu_left_s is not None
+                        or self._bmcu_feed_left_s(expect_mm) is not None
                         or (retries
                             and by_odom
                             and gained >= GRIP_BACK_MM
                             and tries < BMCU_REFEEDS_MAX))):
                 again_s = timeout
-                if self._bmcu_left_s is None:
+                left_s = self._bmcu_feed_left_s(expect_mm)
+                if left_s is None:
                     tries += 1
                     routine_info(self.logger, f"{self.name}: {cause} Backing it off "
                                               f"{GRIP_BACK_MM:.0f}mm and feeding it again "
                                               f"(try {tries}).")
                 else:
                     # It was only stopped to see if the extruder takes it, so its feed goes on.
-                    again_s = min(timeout, self._bmcu_left_s + GRIP_BACK_MM / BMCU_SLOW_MMPS)
+                    again_s = min(timeout, left_s + GRIP_BACK_MM / BMCU_SLOW_MMPS)
                     routine_info(self.logger, f"{self.name}: the extruder does not have "
                                               f"{cur_lane.name} yet. Backing it off "
                                               f"{GRIP_BACK_MM:.0f}mm and feeding on.")
