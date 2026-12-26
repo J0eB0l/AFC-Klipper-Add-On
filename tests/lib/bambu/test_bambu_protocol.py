@@ -3659,6 +3659,23 @@ class TestBambuBridgeSend:
             ("warning", "BridgeBox: the link is down -- dropped feed, and anything else sent until "
                         "it is back")]
 
+    def test_a_board_that_restarts_as_asked_drops_a_send_without_a_word(self, bambu_bridge):
+        # The restart itself is in the log, so a send going nowhere is expected.
+        bambu_bridge._restart_began()
+        bambu_bridge._drop_port()
+        bambu_bridge.logger.messages.clear()
+        bambu_bridge.reactor.advance(29.9)
+        bambu_bridge.send({"cmd": "status"})
+        assert bambu_bridge._wq.empty()
+        assert bambu_bridge.logger.messages == []
+        # One that stays away is worth a warning.
+        bambu_bridge.reactor.advance(0.1)
+        bambu_bridge.send({"cmd": "feed"})
+        assert bambu_bridge._wq.empty()
+        assert bambu_bridge.logger.messages == [
+            ("warning", "BridgeBox: the link is down -- dropped feed, and anything else sent until "
+                        "it is back")]
+
     def test_a_hold_alone_does_not_drop_a_send_on_an_open_port(self, bambu_bridge):
         # A hold landing while the reader opens a port: until the reader drops it, sends go out.
         bambu_bridge.hold(30.0)
