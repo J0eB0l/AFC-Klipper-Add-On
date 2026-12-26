@@ -27048,8 +27048,9 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
             if raw[4] != 0x7D:
                 rig_send(br, frame)
                 return
-            drew = 40 if any(m[2] == "tool stn" for m in unit.afc.e_moves) else 0
-            br._last_raw_reply = bmcu_lanes_reply(1 if feeding[0] else 2, 0x47, drew,
+            drew = (lane.extruder_obj.tool_stn
+                    if any(m[2] == "tool stn" for m in unit.afc.e_moves) else 0)
+            br._last_raw_reply = bmcu_lanes_reply(1 if feeding[0] else 2, 0x47, int(drew),
                                                   levels(unit._load_fed_mm(lane) or 0.0))
         monkeypatch.setattr(unit._bridge, "on_send", on_send)
         return unit, lane
@@ -27233,17 +27234,25 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
             f"so it was reeled back into the bay.\nCheck that the filament reaches the extruder "
             f"gears and that they turn. {_P6_RETRY}.")
 
-    @pytest.mark.parametrize("left,level,taken", [
-        (5.0, 58, False), (5.0, 57, True), (None, 67, True)],
-        ids=["eased by itself", "half its pull", "at the gears for sure"])
-    def test_a_try_has_to_get_half_of_the_pull(self, monkeypatch, left, level, taken):
-        # A buffer that drag pressed on the way gives way a little by itself.
+    @pytest.mark.parametrize("fed,cause", [
+        (23, "The extruder did not take lane1: it pulled 40mm, but the BMCU's odometer saw only "
+             "23mm leave the tray, so the filament is not in the extruder gears.\nCheck that it "
+             f"reached the extruder and that the spool turns freely. {_P6_RETRY}."),
+        (24, None), (56, None),
+        (57, "The BMCU fed lane1 on after it stopped, so the filament was not at the extruder.")],
+        ids=["too little", "little enough", "much enough", "too much"])
+    def test_a_bmcu_has_to_feed_what_the_extruder_pulled(self, monkeypatch, fed, cause):
         unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1400.0)
         unit.fw_version = "11.00.00.06"
-        unit._bmcu_left_s = left
-        monkeypatch.setattr(unit, "_bmcu_lane",
-                            lambda _lane: LaneStatus(True, True, False, 2400, level))
-        assert (unit._odom_grip_check(lane, lane.extruder_obj, 2400.0 - 77) is None) is taken
+        pressed: List[float] = []
+        monkeypatch.setattr(unit, "_press_again", lambda _lane, most: pressed.append(most))
+        monkeypatch.setattr(unit, "_bmcu_lane", lambda _lane: LaneStatus(
+            True, True, False, 2400 + (fed if pressed else 0), 78))
+        assert unit._odom_grip_check(lane, lane.extruder_obj, 2400.0) == cause
+        assert pressed == [2456.0]
+        assert unit.logger.messages == ([] if cause else [
+            ("debug", f"Bambu_AMS_1: the extruder took lane1: {fed}mm left the BMCU over its "
+                      f"40mm")])
 
     @pytest.mark.parametrize("staged,out,parked,sure,known,path", [
         ((1040, 1040), None, None, True, True, 2020.0),
@@ -27372,6 +27381,39 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert "was backed off 50mm because the extruder did not take it" in said
         assert "mm into the 1500mm path" in said
 
+    @pytest.mark.parametrize("level,end", [(72, 72), (None, 75)], ids=["told", "not told"])
+    def test_a_bmcus_feed_keeps_how_far_its_buffer_was_pressed(self, monkeypatch, level, end):
+        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1400.0)
+        unit.fw_version = "11.00.00.07"
+        unit._bmcu_end_pct = 40     # left by the load before
+        monkeypatch.setattr(unit, "_bmcu_buffer", lambda _lane: level)
+        assert unit._feed_until_sensor(lane, 60.0) is True
+        assert unit._bmcu_end_pct == end
+
+    def test_a_bmcu_lane_stuck_on_its_way_is_not_loaded(self, monkeypatch):
+        # Its pressed buffer eases as the extruder turns, as if the extruder drew on it.
+        unit, lane, feeding = self._bmcu_on_buffer(monkeypatch, to=700.0)
+        unit.fw_version = "11.00.00.07"
+        monkeypatch.setattr(unit, "_grip_refeed", lambda *_a: (False, None))
+        monkeypatch.setattr(unit, "_grip_reel_back", lambda *_a: True)
+        rig_send = unit._bridge.on_send
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            raw = bytes.fromhex(frame["hex"]) if frame["cmd"] == "raw" else bytes(5)
+            if raw[4] != 0x7D:
+                rig_send(br, frame)
+                return
+            br._last_raw_reply = bmcu_lanes_reply(
+                1 if feeding[0] else 2, 0x47, 700,
+                54 if unit.afc.e_moves and not feeding[0] else 78)
+        monkeypatch.setattr(unit._bridge, "on_send", on_send)
+        assert unit._unit_load_lane(lane, gcmd="callback") is False
+        assert unit.logger.messages[-1] == (
+            "info", f"Bambu_AMS_1: The extruder did not take lane1: it pulled 40mm, but the BMCU's "
+                    f"odometer saw only 0mm leave the tray, so the filament is not in the extruder "
+                    f"gears.\nCheck that it reached the extruder and that the spool turns freely. "
+                    f"{_P6_RETRY}. Backing it off 50mm and feeding it again (try 1).")
+
     @pytest.mark.parametrize("backs", [0, 1], ids=["taken at once", "on the second try"])
     def test_a_bmcu_leaves_its_feed_before_the_extruder_turns(self, monkeypatch, backs):
         # Left in it, it grinds the filament at the gears, and its odometer counts that as fed.
@@ -27379,12 +27421,18 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         unit.fw_version = "11.00.00.04"
         monkeypatch.setattr(unit, "_set_pull_back", lambda mm: mm)
         rig_send = unit._bridge.on_send
-        follows: List[bool] = []
+        fed_on: List[bool] = []
         backed: List[int] = []
 
         def back_off(*_a: Any) -> None:
             backed.append(1)
         monkeypatch.setattr(unit, "_grip_back_off", back_off)
+        advance = unit._advance_into_extruder
+
+        def turn(*args: Any) -> None:
+            fed_on.append(feeding[0])
+            advance(*args)
+        monkeypatch.setattr(unit, "_advance_into_extruder", turn)
 
         def draws() -> int:
             return sum(1 for m in unit.afc.e_moves if m[2] == "tool stn")
@@ -27393,33 +27441,15 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
             raw = bytes.fromhex(frame["hex"]) if frame["cmd"] == "raw" else bytes(9)
             if raw[4] == 0x7D:
                 fed = unit._load_fed_mm(lane) or 0.0
-                level = 91 if fed > 1400.0 else 55
-                # The extruder draws most of it from the pressed buffer.
-                took = draws() > backs
                 br._last_raw_reply = bmcu_lanes_reply(1 if feeding[0] else 2, 0x47,
-                                                      2407 if took else 2400,
-                                                      54 if took else level)
+                                                      2440 if draws() > backs else 2400,
+                                                      91 if fed > 1400.0 else 55)
                 return
-            if (raw[6], raw[8]) == (0x07, 0x7F):
-                follows.append(draws() == len(backed))
             rig_send(br, frame)
         unit._bridge.on_send = on_send
         assert unit._unit_load_lane(lane, gcmd="callback") is True
         assert len(backed) == backs
-        assert follows[:backs + 1] == [True] * (backs + 1)
-
-    @pytest.mark.parametrize("mm,level,taken", [
-        (2408, 54, True), (2426, 91, True), (2400, 91, False), (2404, 54, False)],
-        ids=["mostly from its buffer", "all from its reel", "held still", "only filled its buffer"])
-    def test_what_leaves_a_bmcus_buffer_counts_as_taken(self, monkeypatch, mm, level, taken):
-        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1400.0)
-        unit.fw_version = "11.00.00.04"
-        told = [(2400, 50 if mm == 2404 else 91), (mm, level)]
-        monkeypatch.setattr(unit, "_bmcu_lane",
-                            lambda _lane: LaneStatus(True, True, False, *told[0]))
-        before = unit._grip_odom_mm(lane)
-        del told[0]
-        assert (unit._odom_grip_check(lane, lane.extruder_obj, before) is None) is taken
+        assert fed_on == [False] * (backs + 1)
 
     @pytest.mark.parametrize("sees,gripped", [(False, False), (True, True), (None, True)],
         ids=["never saw it", "sees it", "switch does not answer"])
@@ -27436,6 +27466,14 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert (cause is None) is gripped
         if not gripped:
             assert "inlet B of filament switch Chain_1 never saw it" in cause
+
+    def test_a_bmcu_does_not_press_a_lane_the_splitter_never_saw(self, monkeypatch):
+        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1400.0)
+        unit.fw_version = "11.00.00.07"
+        monkeypatch.setattr(unit, "_splitter_misses", lambda _lane: "the hub switch")
+        assert "the hub switch never saw it" in unit._odom_grip_check(
+            lane, lane.extruder_obj, 600.0)
+        assert unit._bridge.sent == []
 
     @pytest.mark.parametrize("stops,loads,fed_again", [
         ([600.0, 1000.0, 1400.0], True, 3), ([600.0, 620.0, 1400.0], False, 2)],
@@ -37401,6 +37439,11 @@ class TestAfcBambuAMSLiteGripCheck:
         assert unit.reactor.now == pytest.approx(100.5, abs=0.06)
         assert unit.logger.messages == []
 
+    def test_one_that_feeds_on_is_a_grip(self, monkeypatch):
+        # Only a BMCU that had stopped at the extruder is refused for that.
+        unit = self._unit(monkeypatch, lambda now: 600.0)
+        assert unit._odom_grip_check(unit.lanes["lane1"], self._ext(), 500.0) is None
+
     def test_a_short_advance_needs_two_steps(self, monkeypatch):
         unit = self._unit(monkeypatch, lambda now: 502.9)
         result = unit._odom_grip_check(unit.lanes["lane1"], self._ext(10.0), 500.0)
@@ -37451,17 +37494,83 @@ class TestAfcBambuAMSGripOdomMm:
     def test_one_that_says_it_still_feeds_is_told_to_stop_again(self, monkeypatch):
         # The frames that end its feed were lost, or a slow link delivers what it said before them.
         unit, lane = self._unit(monkeypatch, [self.FEEDS, None, self.FEEDS, self.HOLDS])
-        assert unit._grip_odom_mm(lane) == 388.0
+        assert unit._grip_odom_mm(lane) == 444.0
         assert unit._bridge.sent == _P6_BMCU_FINISH * 2
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: the BMCU says that it still feeds lane1; telling it to stop "
                       "again")] * 2
 
     @pytest.mark.parametrize("said", [None, FEEDS], ids=["nothing", "that it feeds"])
-    @pytest.mark.parametrize("times,odom", [(9, 388.0), (10, None)])
+    @pytest.mark.parametrize("times,odom", [(9, 444.0), (10, None)])
     def test_it_is_asked_ten_times(self, monkeypatch, said, times, odom):
         unit, lane = self._unit(monkeypatch, [said] * times + [self.HOLDS])
         assert unit._grip_odom_mm(lane) == odom
+
+
+class TestAfcBambuAMSPressAgain:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *told: Optional[Tuple[int, int, bool]],
+              end: int = 80) -> afcBambuAMS:
+        """
+        A BMCU right after the extruder drew on its lane1.
+
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param told: what it says of the lane each time it is asked: its odometer, how far its
+        buffer is pressed and whether it feeds, or None for a lost answer; the last one stays
+        :param end: how far its buffer was pressed at the end of its feed, in percent
+        :return afcBambuAMS: the unit
+        """
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.fw_version, unit.fw_model = "11.00.00.07", "AMS08"
+        unit._bmcu_end_pct = end
+        said = list(told)
+
+        def answer(_lane: Any) -> Optional[LaneStatus]:
+            now = said.pop(0) if len(said) > 1 else said[0]
+            return (None if now is None
+                    else LaneStatus(True, True, False, now[0], now[1], feeding=now[2]))
+        monkeypatch.setattr(unit, "_bmcu_lane", answer)
+        return unit
+
+    def test_it_feeds_until_its_buffer_is_pressed_again(self, monkeypatch):
+        # One answer is lost, and the first is from before the extruder drew.
+        unit = self._unit(monkeypatch, (500, 78, False), None, (517, 53, True), (529, 69, True),
+                          (533, 70, True), (540, 80, True))
+        began = unit.reactor.now
+        unit._press_again(unit.lanes["lane1"], 550.0)
+        assert unit._bridge.sent == [
+            {"cmd": "feed", "unit": 0, "slot": 0, "mm": 100.0, "mmps": 20.0},
+            {"cmd": "stop"}] + _P6_BMCU_FINISH
+        assert unit.reactor.now - began == pytest.approx(5 * 0.25)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: pressed lane1 to 70% again; mm:percent 517:53 529:69 533:70")]
+
+    @pytest.mark.parametrize("end,pressed", [(80, 70), (75, 70), (74, 69), (62, 57), (50, 57)],
+                             ids=["full", "tried", "less", "past the path", "stood still"])
+    def test_it_is_pressed_a_little_less_than_at_the_end_of_the_feed(self, monkeypatch, end,
+                                                                     pressed):
+        unit = self._unit(monkeypatch, (500, pressed - 1, True), (501, pressed, True),
+                          (502, 99, True), end=end)
+        unit._press_again(unit.lanes["lane1"], 550.0)
+        assert unit.logger.messages == [
+            ("debug", f"Bambu_AMS_1: pressed lane1 to {pressed}% again; mm:percent "
+                      f"500:{pressed - 1} 501:{pressed}")]
+
+    def test_one_that_runs_on_is_stopped(self, monkeypatch):
+        unit = self._unit(monkeypatch, (550, 55, True), (551, 55, True), (552, 55, True))
+        unit._press_again(unit.lanes["lane1"], 550.0)
+        assert unit._bridge.sent[1:] == [{"cmd": "stop"}] + _P6_BMCU_FINISH
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: pressed lane1 to 70% again; mm:percent 550:55 551:55")]
+
+    def test_one_that_does_not_feed_is_given_up(self, monkeypatch):
+        unit = self._unit(monkeypatch, (500, 78, False))
+        began = unit.reactor.now
+        unit._press_again(unit.lanes["lane1"], 550.0)
+        assert unit._bridge.sent[1:] == [{"cmd": "stop"}] + _P6_BMCU_FINISH
+        assert unit.reactor.now - began == pytest.approx(5.0)
+        assert unit.logger.messages == [
+            ("debug", "Bambu_AMS_1: pressed lane1 to 70% again; mm:percent ")]
 
 
 class TestAfcBambuAMSGripMark:
