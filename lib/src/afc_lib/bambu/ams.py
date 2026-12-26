@@ -980,9 +980,13 @@ BMCU_PRESSED_PCT = 62
 BMCU_HARD_PCT = 72
 #: The first try after one that failed is BMCU_PAST_MM on, each later one this many times as far.
 BMCU_PAST_TIMES = 3
-#: The share of its pull that the extruder has to get at such a try. A buffer pressed by drag alone
-#: gives way a little by itself.
-BMCU_TRY_SHARE = 0.5
+#: After each pull of the extruder a BMCU feeds until its buffer is pressed again, this many percent
+#: less than at the end of its feed, so that neither its gear slips nor a lane that only drag held
+#: moves on.
+BMCU_AGAIN_PCT = 5
+#: What it feeds for that is what the extruder drew, give or take this share of the pull. A tip that
+#: is stuck on the way moves on a little by itself, and one that comes free runs on.
+BMCU_AGAIN_SHARE = 0.4
 #: The slowest a BMCU feeds, in mm/s, with its buffer pressed.
 BMCU_SLOW_MMPS = 10.0
 #: How long an AMS Lite's odometer may stand still mid-feed before the feed counts as stopped, in
@@ -1534,6 +1538,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._bmcu_tried: Optional[List[Tuple[float, int]]] = None
         # How long the feed could still have run at the last of them, None when it ended by itself.
         self._bmcu_left_s: Optional[float] = None
+        # How far the last feed had pressed the buffer when it ended, in percent.
+        self._bmcu_end_pct = BMCU_TRY_PCT
         # Whether it is being told, and when to try again after it did not answer.
         self._bmcu_telling = False
         self._bmcu_tell_at = 0.0
@@ -8315,12 +8321,10 @@ class afcBambuAMS(FaultGuard, afcUnit):
     def _grip_odom_mm(self, lane: Any) -> Optional[float]:
         """
         A lane's odometer around the extruder's draw. The bridge reads it only during a feed, which
-        a BMCU that tells its lanes has left by then, so that one is asked. Its pressed buffer gives
-        the extruder about 1mm a percent before its odometer moves, so that counts as well.
+        a BMCU that tells its lanes has left by then, so that one is asked.
 
         :param lane: the lane being loaded
-        :return float: the odometer in mm, less what the buffer holds, or None when it cannot be
-        read
+        :return float: the odometer in mm, or None when it cannot be read
         """
         if not self._tells_lanes():
             return self._feed_odom_mm(lane)
@@ -8329,7 +8333,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
             if told is None:
                 continue
             if not told.feeding:
-                return float(told.mm - told.buffer)
+                return float(told.mm)
             # The answer is from before its feed was stopped, or the frames that stop it were lost
             # and it is pushing at the extruder gears. Sent again, they do no harm.
             self.logger.debug(f"{self.name}: the BMCU says that it still feeds {lane.name}; "
@@ -10152,10 +10156,40 @@ class afcBambuAMS(FaultGuard, afcUnit):
         return (f"The AMS Lite stopped feeding {cur_lane.name}{where} before "
                 f"the toolhead sensor saw it: {words}{tray}.\n{hint} {_RETRY_HINT}.")
 
+    def _press_again(self, lane: Any, most: float) -> None:
+        """
+        Have a BMCU feed until its buffer is pressed again after the extruder drew on it, so that
+        its odometer tells how much that was. The buffer does not, as it also eases by itself.
+
+        :param lane: the lane the extruder drew on
+        :param most: the odometer past which the feed ends in any case, in mm
+        """
+        pressed = min(max(self._bmcu_end_pct, BMCU_PRESSED_PCT), BMCU_TRY_PCT) - BMCU_AGAIN_PCT
+        levels: List[str] = []
+        reactor = self.afc.reactor
+        end = reactor.monotonic() + BMCU_PRESS_MAX_S
+        self.feed(lane, BMCU_PRESS_MAX_MM)
+        while reactor.monotonic() < end:
+            reactor.pause(reactor.monotonic() + BMCU_STATUS_S)
+            told = self._bmcu_lane(lane)
+            # An answer that does not say it feeds may be from before the extruder drew.
+            if (told is None
+                or not told.feeding):
+                continue
+            levels.append(f"{told.mm}:{told.buffer}")
+            if (told.buffer >= pressed
+                or told.mm > most):
+                break
+        self.stop()
+        self.bridge_finish(lane)
+        self.logger.debug(f"{self.name}: pressed {lane.name} to {pressed}% again; mm:percent "
+                          f"{' '.join(levels)}")
+
     def _odom_grip_check(self, cur_lane: Any, cur_extruder: Any,
                          before: Optional[float]) -> Optional[str]:
         """
-        Whether the extruder has hold of a lane's filament, by the unit's odometer.
+        Whether the extruder has hold of a lane's filament, by the unit's odometer. A BMCU that
+        tells its lanes first presses its buffer again.
 
         :param cur_lane: the lane just loaded
         :param cur_extruder: its extruder, for tool_stn
@@ -10173,21 +10207,28 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self.afc.toolhead.wait_moves()
         if before is None:
             return unsure
-        share = LITE_GRIP_SHARE if self._bmcu_left_s is None else BMCU_TRY_SHARE
-        need = max(2 * LITE_ODOM_STEP_MM, share * stn)
         reactor = self.afc.reactor
         missed = self._splitter_misses(cur_lane) if self._is_bmcu() else ""
         if missed:
             return (f"The BMCU stopped feeding {cur_lane.name}, but {missed} never saw it, so the "
                     f"filament is not at the extruder.")
+        need = LITE_GRIP_SHARE * stn
+        most: Optional[float] = None
+        if self._tells_lanes():
+            need = (1 - BMCU_AGAIN_SHARE) * stn
+            most = (1 + BMCU_AGAIN_SHARE) * stn
+            self._press_again(cur_lane, before + most)
+        elif self._bmcu_stop_mm is not None:
+            most = stn + BMCU_GRIP_OVER_MM
+        need = max(2 * LITE_ODOM_STEP_MM, need)
         deadline = reactor.monotonic() + LITE_GRIP_WAIT_S
         moved: Optional[float] = None
         while True:
             pos = self._grip_odom_mm(cur_lane)
             if pos is not None:
                 moved = pos - before
-                if (self._bmcu_stop_mm is not None
-                    and moved > stn + BMCU_GRIP_OVER_MM):
+                if (most is not None
+                    and moved > most):
                     return (f"The BMCU fed {cur_lane.name} on after it stopped, so the filament "
                             f"was not at the extruder.")
                 if moved >= need:
@@ -10533,6 +10574,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         sensor = self._load_ends_at_sensor(cur_lane)
         self._bmcu_stop_mm = None
         self._bmcu_left_s = None
+        self._bmcu_end_pct = BMCU_TRY_PCT
         self._lite_fault_err = None
         self._lite_stall_mm = None
         if (sensor
@@ -10668,6 +10710,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 asked_t = now
                 level = self._bmcu_buffer(cur_lane)
                 if level is not None:
+                    self._bmcu_end_pct = level
                     pos = self._feed_odom_mm(cur_lane)
                     fed = self._load_fed_mm(cur_lane)
                     levels.append(f"{fed or 0.0:.0f}:{level}")
