@@ -26219,6 +26219,37 @@ class TestAfcBambuAMSUnitLoadLane:
         assert "gcmd" in inspect.signature(afcBambuAMS.unit_load_lane).parameters
 
 
+class TestAfcBambuAMSEndPullBack:
+    @pytest.mark.parametrize("busy,asks", [
+        ([False], 1), ([None, True, False], 3), ([None] * 9, 5), ([True] * 9, 5)],
+        ids=["ends at once", "one answer lost, one from before", "no answer", "pulls on"])
+    def test_it_is_told_until_the_lane_is_idle(self, monkeypatch, busy, asks):
+        unit, _lane = TestAfcBambuAMSUnitUnloadLane()._bmcu(monkeypatch, version="11.00.00.04")
+        sent: List[str] = []
+
+        def ask(frame: str, _answer: Callable[[str], Any]) -> Optional[List[LaneStatus]]:
+            now = busy[len(sent)]
+            sent.append(frame)
+            return None if now is None else [LaneStatus(at, True, False, 900)
+                                             for at in (True, now)]
+        monkeypatch.setattr(unit, "_ask_bmcu", ask)
+        unit._end_pull_back(1)
+        assert sent == [lane_status_frame(0, reset=1)] * asks
+
+
+class TestAfcBambuAMSPullSlips:
+    @pytest.mark.parametrize("told,slips", [
+        ([(900, 5), (600, 10), (300, 8)], True), ([(900, 5), (600, 7), (301, 8)], False),
+        ([(900, 1), (600, 3), (300, 4)], True), ([(900, 1), (600, 0), (300, 4)], False),
+        ([(900, 20), (600, 17), (300, 19)], True), ([(900, 20), (600, 21), (300, 19)], False),
+        ([(900, 5), (600, 11), (300, 8)], False), ([(901, 48), (900, 5), (300, 8)], True)],
+        ids=["steady", "not that far yet", "nearly all the way out", "all the way out",
+             "higher", "too high", "jumps", "jumped before"])
+    def test_a_steady_buffer_tells_it(self, told, slips):
+        assert afcBambuAMS._pull_slips(
+            [LaneStatus(True, True, False, mm, level) for mm, level in told]) is slips
+
+
 def bmcu_lanes_reply(state: int, flags: int, mm: int, level: int = 50,
                      second: Tuple[int, int] = (0, 0)) -> str:
     """
@@ -26255,6 +26286,8 @@ class TestAfcBambuAMSPullHome:
     #: Pulled back 100mm: both switches still held, and its inner one just open.
     BACK_100 = [(4, 0x47, 900), (4, 0x47, 850), (0, 0x47, 800), (0, 0x47, 800)]
     AT_SWITCH = [(4, 0x47, 900), (4, 0x47, 850), (0, 0x46, 800), (0, 0x46, 800)]
+    #: Its gear slips for 600mm, and it still pulls when it is first told to let go.
+    SLIPS = [(4, 0x47, 900 - 20 * n, 5 + n // 8) for n in range(32)] + [(0, 0x47, 260, 34)]
 
     def _unit(self, monkeypatch: pytest.MonkeyPatch, lanes: List[tuple],
               version: str = "11.00.00.04", takes: bool = True,
@@ -26398,6 +26431,22 @@ class TestAfcBambuAMSPullHome:
     def test_one_that_never_answers_did_not_get_there(self, monkeypatch):
         unit, lane, _ = self._unit(monkeypatch, [])
         assert unit._pull_home(lane) is False
+
+    @pytest.mark.parametrize("park,lanes,asks", [
+        (0.0, SLIPS, 2), (600.0, SLIPS[:30] + [(0, 0x47, 300, 8)], 1)],
+        ids=["still pulling", "its length just over"])
+    def test_one_whose_gear_slips_is_ended(self, monkeypatch, park, lanes, asks):
+        unit, lane, _ = self._unit(monkeypatch, lanes)
+        assert unit._pull_home(lane, park) is False
+        sent = [f.get("hex", f["cmd"]) for f in unit._bridge.sent]
+        assert sent[sent.index("stop"):] == ["stop"] + [lane_status_frame(0, reset=0)] * asks
+        assert unit.logger.messages[1:] == [
+            ("warning", f"{unit.name}: the BMCU's gear slips on lane1's filament, so its pull back "
+             "was stopped. A little pull by hand can free the filament. Clean the gear, and "
+             "look for drag in the tube."),
+            ("debug", f"{unit.name}: lane1 pulled back 600mm without being staged; mm:percent "
+             "900:5 820:5 740:6 660:6 580:7 500:7 420:8 340:8")]
+        assert unit._bmcu_parked == {}
 
     @pytest.mark.parametrize("lanes, version, unsure", [
         (HOMES, "11.00.00.04", set()), (PULLED_OUT, "11.00.00.04", {0}),
@@ -26647,7 +26696,7 @@ class TestAfcBambuAMSPullHome:
         assert sent == [3000] and unit.pull_ends == [2]
         assert unit._staged_out(0) == (0.0 if done else 920.0)
         assert unit._bmcu_parked == ({} if done else {0: 1400.0})
-        assert ("eject stopped on a timeout" in str(unit.logger.messages)) is not done
+        assert ("eject ended without" in str(unit.logger.messages)) is not done
 
     @pytest.mark.parametrize("lanes,done", [(HOMES, True), (PULLED_OUT, False)])
     def test_a_failed_load_goes_all_the_way(self, monkeypatch, lanes, done):
@@ -27151,8 +27200,8 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
             self.KICKED, self.SETTLED,
             ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
                       "(23s) -- no signal arrived"),
-            ("warning", "Bambu_AMS_1: lane1 eject stopped on a "
-                        "timeout, not on the AMS's own completion report -- "
+            ("warning", "Bambu_AMS_1: lane1 eject ended "
+                        "without the AMS's own completion report -- "
                         "the filament may not be fully back in the bay. Check "
                         "the bay before loading it again.")]
 
@@ -27934,8 +27983,8 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
             self.KICKED, self.FAULT_SAID, self.NO_RETRY, self.SETTLED,
             ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
                       "(23s) -- no signal arrived"),
-            ("warning", "Bambu_AMS_1: lane1 eject stopped on a "
-                        "timeout, not on the AMS's own completion report -- "
+            ("warning", "Bambu_AMS_1: lane1 eject ended "
+                        "without the AMS's own completion report -- "
                         "the filament may not be fully back in the bay. Check "
                         "the bay before loading it again.")]
 
@@ -28171,8 +28220,8 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
             self.KICKED, self.SETTLED,
             ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
                       "(60s) -- no signal arrived"),
-            ("warning", "Bambu_AMS_1: lane1 eject stopped on a "
-                        "timeout, not on the AMS's own completion report -- "
+            ("warning", "Bambu_AMS_1: lane1 eject ended "
+                        "without the AMS's own completion report -- "
                         "the filament may not be fully back in the bay. Check "
                         "the bay before loading it again.")]
 
@@ -32080,8 +32129,8 @@ class TestAfcBambuAMSEjectLane:
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
                       "(35s) -- no signal arrived"),
-            ("warning", "Bambu_AMS_1: lane20 eject stopped on a "
-                        "timeout, not on the AMS's own completion report -- "
+            ("warning", "Bambu_AMS_1: lane20 eject ended "
+                        "without the AMS's own completion report -- "
                         "the filament may not be fully back in the bay. Check "
                         "the bay before loading it again.")]
 
@@ -32150,8 +32199,8 @@ class TestAfcBambuAMSEjectLane:
         assert unit.logger.messages == [
             ("debug", "Bambu_AMS_1: move ended on the DEADLINE "
                       "(35s) -- no signal arrived"),
-            ("warning", "Bambu_AMS_1: lane20 eject stopped on a "
-                        "timeout, not on the AMS's own completion report -- "
+            ("warning", "Bambu_AMS_1: lane20 eject ended "
+                        "without the AMS's own completion report -- "
                         "the filament may not be fully back in the bay. Check "
                         "the bay before loading it again.")]
 
@@ -34687,7 +34736,7 @@ class TestAfcBambuAMSPullBackInSteps:
         assert unit.eject_lane(lane, FakeGcmd()) is False
         assert unit._bmcu_out == {0: 500.0}
         assert unit.logger.messages[-1] == (
-            "warning", "Bambu_AMS_1: lane1 eject stopped on a timeout, not on the AMS's own "
+            "warning", "Bambu_AMS_1: lane1 eject ended without the AMS's own "
                        "completion report -- the filament may not be fully back in the bay. Check "
                        "the bay before loading it again.")
 
