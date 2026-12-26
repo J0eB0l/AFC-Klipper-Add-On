@@ -1,6 +1,6 @@
 # AFC firmware for a BMCU
 
-Firmware 11.00.00.06 for a BMCU on a BridgeBox. A BMCU also works with AFC on
+Firmware 11.00.00.07 for a BMCU on a BridgeBox. A BMCU also works with AFC on
 its stock firmware. This one adds:
 
 - **Staging to a hub.** An insert feeds the filament to the lane's `dist_hub`,
@@ -9,7 +9,8 @@ its stock firmware. This one adds:
   `SAVE_HUB_DIST LANE=<lane>`. It is measured from the BMCU's own lane switch.
 - **A gentle stop at the extruder.** The feed slows as the buffer fills, and
   stops once it is full, so it does not grind the filament at the gears.
-- **Unloads that end at a switch**, not after a fixed length.
+- **Unloads that end at a switch**, not after a fixed length. A switch that only
+  blinks on the way does not end one.
 - **Its own address.** The BMCU takes its number from the BridgeBox, so there
   are no A, B, C and D builds.
 
@@ -17,8 +18,8 @@ its stock firmware. This one adds:
 
 | file | what it is |
 |---|---|
-| `bmcu_afc_auto_p1s_dm_rgb_11.00.00.06.bin` | the firmware |
-| `BMCU-C-afc-11.00.00.06-dm-rgb-source.zip` | its complete source |
+| `bmcu_afc_auto_p1s_dm_rgb_11.00.00.07.bin` | the firmware |
+| `BMCU-C-afc-11.00.00.07-dm-rgb-source.zip` | its complete source |
 | `LICENSE` | its license, GPL version 2 |
 
 The image is for a BMCU with **two microswitches in each lane** and RGB lane
@@ -27,7 +28,7 @@ image of their own: see `platformio.ini` in the source.
 
 SHA-256 of the image:
 
-    7e322ac8c8c9b4cf1428d84aa0187196287f9ba218faa206e87a92405665f403
+    c2a886e8adc7b45d7a2425aea1f344d506d71ab1c1583a74cc3236e6a40364e1
 
 ## Flashing
 
@@ -39,7 +40,7 @@ SHA-256 of the image:
    [BMCU Flasher](https://github.com/jarczakpawel/BMCU-Flasher): choose local
    flashing and the `.bin` above. From a command line it is
 
-       python3 bmcu_flasher.py bmcu_afc_auto_p1s_dm_rgb_11.00.00.06.bin --mode usb
+       python3 bmcu_flasher.py bmcu_afc_auto_p1s_dm_rgb_11.00.00.07.bin --mode usb
 
 5. Unplug the USB, connect the BMCU to the BridgeBox again, and turn it on.
 6. Calibrate it. Flashing clears the calibration, so this is needed each time.
