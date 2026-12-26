@@ -4700,6 +4700,74 @@ class TestLoadSequenceToolheadRetry:
         lane.set_tool_loaded.assert_not_called()
 
 
+# load_sequence: afc:tool_load_check
+
+class TestLoadSequenceToolLoadCheck:
+    """load_sequence sends `afc:tool_load_check` for a lane that got to its extruder."""
+
+    @staticmethod
+    def _load(answers, reached_after=0, sensor=True):
+        """
+        Load a lane as far as the extruder gears, with a module that answers each of answers.
+
+        :param answers: What the modules that listen answer, in turn
+        :param reached_after: Forward moves before the sensor triggers, None for never
+        :param sensor: Whether the extruder has a sensor of its own
+        :return tuple: (result, afc, lane, gcmd, the calls the modules got)
+        """
+        gcmd = MagicMock()
+        afc, lane, extruder, _ = TestLoadSequenceToolheadRetry()._make(reached_after)
+        extruder.has_toolhead_sensor = sensor
+        calls = []
+
+        def answer_with(answer):
+            def handler(*args):
+                calls.append((args, lane.sync_to_extruder.call_count))
+                return answer
+            return handler
+
+        for answer in answers:
+            afc.printer.register_event_handler("afc:tool_load_check", answer_with(answer))
+        result = afc.load_sequence(lane, MagicMock(), extruder, load_to_gears=True, gcmd=gcmd)
+        return result, afc, lane, gcmd, calls
+
+    @pytest.mark.parametrize("sensor", [True, False], ids=["toolhead sensor", "virtual sensor"])
+    def test_handler_gets_the_lane_and_gcmd_before_the_lane_is_synced(self, sensor):
+        result, _, lane, gcmd, calls = self._load([True], sensor=sensor)
+
+        assert result is True
+        assert calls == [((lane, gcmd), 0)]
+        lane.sync_to_extruder.assert_called_once_with(gcmd=gcmd)
+
+    @pytest.mark.parametrize("answers", [[False], [True, False]],
+                             ids=["alone", "among several answers"])
+    def test_false_answer_fails_the_load(self, answers):
+        result, afc, lane, _, _ = self._load(answers)
+
+        assert result is False
+        assert lane.status != AFCLaneState.TOOL_LOADED
+        lane.sync_to_extruder.assert_not_called()
+        lane.set_tool_loaded.assert_not_called()
+        # The module that answers False has said why.
+        afc.error.handle_lane_failure.assert_not_called()
+        afc.error.AFC_error.assert_not_called()
+
+    @pytest.mark.parametrize("answers", [[True], [None], []],
+                             ids=["true", "none", "nothing listening"])
+    def test_load_goes_on_without_a_false_answer(self, answers):
+        result, _, lane, gcmd, _ = self._load(answers)
+
+        assert result is True
+        assert lane.status == AFCLaneState.TOOL_LOADED
+        lane.set_tool_loaded.assert_called_once_with(normal_toolchange=True, gcmd=gcmd)
+
+    def test_a_lane_that_stopped_short_is_not_checked(self):
+        result, _, _, _, calls = self._load([True], reached_after=None)
+
+        assert result is False
+        assert calls == []
+
+
 # Cmd_HUB_LOAD: move limit
 
 class TestCmdHubLoadMoveLimit:

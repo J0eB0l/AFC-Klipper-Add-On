@@ -46,7 +46,8 @@ cannot be found by loading: it is named on one inlet.
 
 An inlet's units start on the extruder of the outlet with the same letter, and an empty inlet rests
 on that outlet. A lane goes to the other extruder with `AFC_BRIDGEBOX_SWITCH_ASSIGN`, and every
-load points the lane's inlet at its extruder's outlet before filament moves.
+load points the lane's inlet at its extruder's outlet before filament moves. A lane AFC feeds with
+its own moves has to show at its inlet when its toolhead has no sensor, or its load fails.
 
 A lane that is assigned while a print runs, as a print file does for the toolhead each of its
 filaments was sliced for, is on that extruder for the print: once the print is over and the lane
@@ -114,6 +115,9 @@ _ROUTE_POLLS = 50
 
 #: Status polls, 0.1 s apart, an inlet's sensor is given to read empty after an unload.
 _CLEAR_POLLS = 30
+
+#: Times the switch is asked, for up to a second each, whether a fed lane missed its inlet.
+_ASKS = 15
 
 #: Seconds a route is held so the switch sees it before the next one is sent.
 _ROUTE_HOLD = 0.5
@@ -302,6 +306,7 @@ class afcBridgeBoxSwitch:
                                             self.handle_tool_change_unload)
         self.printer.register_event_handler("afc:tool_load_prepare",
                                             self.handle_tool_load_prepare)
+        self.printer.register_event_handler("afc:tool_load_check", self.handle_tool_load_check)
         self.printer.register_event_handler("afc:tool_loaded", self.handle_tool_loaded)
         self.printer.register_event_handler("afc:lane_reaches_extruder",
                                             self.handle_lane_reaches_extruder)
@@ -1556,6 +1561,79 @@ class afcBridgeBoxSwitch:
                 return
             self.reactor.pause(self.reactor.monotonic() + 0.1)
 
+    def _reads_empty(self, inlet: str) -> bool:
+        """
+        Whether an inlet holds no filament. The last status can be an old one, so when it shows
+        none the switch is asked. An answer repeats the switch's last reading while the switch
+        itself is quiet, so it takes a second one with another reading.
+
+        :param inlet: `A` or `B`
+        :return bool: False when it holds filament, and when no such answers come in
+        """
+        st = self.chain.switch_state()
+        if (st is None
+            or st["inlets"][_SENSOR[inlet]]):
+            return False
+        values: Optional[List[int]] = None
+        for _ask in range(_ASKS):
+            st = self.chain.switch_read()
+            if st is None:
+                continue
+            if (not st["on"]
+                or st["inlets"][_SENSOR[inlet]]):
+                return False
+            # The raw values move a little with each reading.
+            if values not in (None, st["values"]):
+                return True
+            values = st["values"]
+        return False
+
+    def _plumbing_hint(self, lane: AFCLane, inlet: str) -> str:
+        """
+        What to look at when a lane that was fed does not show at its inlet.
+
+        :param lane: the lane
+        :param inlet: the lane's inlet, which reads empty
+        :return str: a sentence for the user
+        """
+        there = other(inlet)
+        st = self.chain.switch_state()
+        if (st is not None
+            and st["inlets"][_SENSOR[there]]
+            and self._loaded(there) is None):
+            return f"Inlet {there} reads filament, so {lane.unit} looks plumbed into it."
+        return (f"Check that {lane.unit} is plumbed into inlet {inlet} and that nothing blocks "
+                "the way to it.")
+
+    def handle_tool_load_check(self, lane: AFCLane, gcmd: AFCGcmd) -> bool:
+        """
+        Fail the load of a lane that AFC fed as far as its extruder when it did not show at its
+        inlet. Filament that is stuck short of the switch fills the buffer too, which is all a
+        toolhead with no sensor of its own goes by.
+
+        :param lane: the lane AFC fed
+        :param gcmd: command context the load runs through
+        :return bool: False fails the load
+        """
+        inlet = self.inlet_of(lane.unit)
+        if (inlet is None
+            or not self.present
+            or self._sensor(lane.extruder_obj)
+            or not self._reads_empty(inlet)):
+            return True
+        printing = self.afc.function.in_print()
+        reset = ("" if lane.is_direct_hub()
+                 else f"Run AFC_RESET and select {lane.name} to bring it back to its hub. ")
+        message = (f"is not loaded: inlet {inlet} of filament switch {self.name} reads empty. "
+                   f"{self._plumbing_hint(lane, inlet)}"
+                   f"\n{reset}Then load it again with {lane.current_map}."
+                   "\nIf its filament is at the extruder, the inlet's sensor is at fault: run "
+                   f"SET_LANE_LOADED LANE={lane.name}, then extrude until the color has changed.")
+        if printing:
+            message += "\nOnce it is loaded, click resume to continue printing."
+        self.afc.error.handle_lane_failure(lane, message, pause=printing, gcmd=gcmd)
+        return False
+
     def handle_tool_loaded(self, lane: AFCLane) -> None:
         """
         Check a lane that reached its toolhead also shows at its inlet.
@@ -1574,13 +1652,8 @@ class afcBridgeBoxSwitch:
         if inlets[inlet]["filament"]:
             self._confirm(lane.unit)
             return
-        there = other(inlet)
-        hint = f"Check that {lane.unit} is plumbed into inlet {inlet}."
-        if (inlets[there]["filament"]
-            and self._loaded(there) is None):
-            hint = f"Inlet {there} reads filament, so {lane.unit} looks plumbed into it."
         self.logger.warning(f"{self.name}: {lane.name} is loaded and inlet {inlet} reads "
-                            f"empty. {hint}")
+                            f"empty. {self._plumbing_hint(lane, inlet)}")
 
     def _confirm(self, unit: str) -> None:
         """
