@@ -1817,6 +1817,10 @@ class FakeBridge:
         #: The chain's WiFi link; None on a USB port.
         self.wifi: Optional[Any] = None
         self.silent: Optional[float] = None
+        #: The reactor of the unit it is on (attach_bridge).
+        self.reactor: Any = None
+        #: How long it was heard at a time (heard_s). By default always, by a clock of its own.
+        self.heard: Callable[[float], float] = lambda now: now - 60.0
         self.mcaddr_acks: Dict[int, int] = {}
         self.diag: tuple = (htmask, "", (-1, 0, 0))
         self.dialect: Tuple[int, List[int]] = (0, [])
@@ -1987,6 +1991,10 @@ class FakeBridge:
     def silent_for(self) -> Optional[float]:
         """:return Optional[float]: seconds since the last frame, or None"""
         return self.silent
+
+    def heard_s(self) -> float:
+        """:return float: ``heard`` at the unit's time"""
+        return self.heard(self.reactor.monotonic())
 
     def set_active_unit(self, unit: int) -> None:
         """:param unit: kept in ``active_unit``"""
@@ -2412,6 +2420,7 @@ def attach_bridge(unit: afcBambuAMS, bridge: Any) -> Any:
     reconnect listener.
     """
     unit._bridge = bridge
+    bridge.reactor = unit.afc.reactor
     bridge.add_listener(unit._on_status)
     bridge.add_reconnect_listener(unit._on_bridge_reconnect)
     return bridge

@@ -183,8 +183,8 @@ class LaneStatus(NamedTuple):
     One lane as a BMCU reports it: whether it is moving filament, whether its switches both hold
     filament, whether staging it failed, its odometer in mm, how far its buffer is pressed in
     percent (50 is at rest, 100 pushed full), whether it holds a jam: its buffer ran low while
-    it fed the extruder, and until that is cleared it pulls back only 100mm at a time, and whether
-    it is staging the filament.
+    it fed the extruder, and until that is cleared it pulls back only 100mm at a time, whether
+    it is staging the filament, and whether it is feeding it to the extruder.
     """
 
     busy: bool
@@ -194,6 +194,7 @@ class LaneStatus(NamedTuple):
     buffer: int = 50
     jammed: bool = False
     staging: bool = False
+    feeding: bool = False
 
 
 def _short_frame(op: int, *body: int) -> str:
@@ -316,7 +317,7 @@ def lane_status_answer(rx_hex: str, unit_id: int) -> Optional[List[LaneStatus]]:
                                 staged=bool(flags & 0x01), failed=bool(flags & 0x10),
                                 mm=int.from_bytes(f[at + 4:at + 8], "little", signed=True),
                                 buffer=pct, jammed=bool(flags & 0x08),
-                                staging=bool(flags & 0x20)))
+                                staging=bool(flags & 0x20), feeding=(state == 1)))
     return lanes
 
 

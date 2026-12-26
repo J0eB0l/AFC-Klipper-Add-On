@@ -3489,6 +3489,35 @@ class TestBambuBridgeLatestStatus:
             ("debug", 'BridgeBox: request_info -> sent {"cmd":"info"}')]
 
 
+class TestBambuBridgeHeardS:
+    STATUS = '{"evt":"status","units":[{"n":0,"odom":5}]}'
+    MOTION = '{"evt":"mot","u":0,"odom":11}'
+
+    @pytest.mark.parametrize("report", [STATUS, MOTION], ids=["status frames", "motion reports"])
+    def test_it_stands_still_while_the_bridge_is_silent(self, monkeypatch, report):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.handle_line(self.STATUS)
+        began = bridge.heard_s()
+        heard = []
+        for after, comes in ((0.5, True), (0.6, False), (0.1, False), (3.0, False), (0.0, True),
+                             (0.2, False)):
+            bridge.reactor.advance(after)
+            if comes:
+                bridge.handle_line(report)
+            heard.append(bridge.heard_s() - began)
+        # 0.7s of the 3.7s without a report count.
+        assert heard == pytest.approx([0.5, 1.1, 1.2, 1.2, 1.2, 1.4])
+
+    def test_what_says_nothing_of_the_units_does_not_count(self, monkeypatch):
+        bridge = make_bambu_bridge(monkeypatch)
+        bridge.handle_line(self.STATUS)
+        bridge.reactor.advance(3.0)
+        silent = bridge.heard_s()
+        bridge.handle_line('{"evt":"raw","rx":"00"}')
+        bridge.reactor.advance(0.3)
+        assert bridge.heard_s() == silent
+
+
 class TestBambuBridgeWriteRaw:
     class _TimedPort(FakeSerial):
         """Records the write timeout that each write ran with."""

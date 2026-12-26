@@ -49,7 +49,7 @@ from extras.AFC_BambuAMS import (
     SCAN_MEASURE,
     unit_env,
 )
-from extras.AFC_BambuAMS_firmware import AmsFirmware, crc8, crc16, lane_status_frame
+from extras.AFC_BambuAMS_firmware import AmsFirmware, crc8, crc16, lane_status_frame, LaneStatus
 from extras.AFC_BambuAMS_rfid import BambuSpoolman
 from extras import AFC_BambuAMS_rfid as rfid_mod
 from extras.AFC import State
@@ -25263,6 +25263,18 @@ class TestAfcBambuAMSFeedUntilSensor:
         assert unit.reactor.now == pytest.approx(102.9, abs=0.06)
         assert unit._lite_stall_mm == 600.0
 
+    @pytest.mark.parametrize("silent,end", [(True, 900.0), (False, 300.0)],
+                             ids=["a silent link", "a stop"])
+    def test_a_silent_link_is_no_stop(self, monkeypatch, silent, end):
+        # WiFi can hold the bridge's reports up for seconds, while the unit feeds on.
+        unit, lane, bridge = self._sensorless(monkeypatch, odom=0, seltray=0)
+        self._at(unit, bridge, 100.5, odom=-300, seltray=0)
+        self._at(unit, bridge, 102.1, odom=-900, seltray=0)
+        if silent:
+            bridge.heard = lambda now: min(now, 101.2) if now < 102.1 else now - 0.9
+        assert unit._feed_until_sensor(lane, 60.0) is True
+        assert unit._lite_stall_mm == end
+
     def test_a_feed_that_never_moves_waits_out_its_start(self, monkeypatch):
         # The select takes a second.
         unit, lane, _ = self._sensorless(monkeypatch, odom=0, seltray=0)
@@ -26775,7 +26787,7 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
                                                                staged, sure, end):
         # A splitter's drag presses it from 200mm in.
         path = {} if expect is None else {"path": expect}
-        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=2000.0, **path)
+        unit, lane, feeding = self._bmcu_on_buffer(monkeypatch, to=2000.0, **path)
         if expect is None:
             unit.afc_bowden_length = bambu_mod.DEFAULT_BOWDEN_MM
         unit.fw_version = "11.00.00.04"
@@ -26793,7 +26805,8 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
                 return
             fed = unit._load_fed_mm(lane) or 0.0
             drew = 40 if any(m[2] == "tool stn" for m in unit.afc.e_moves) else 0
-            br._last_raw_reply = bmcu_lanes_reply(1, 0x47, drew, 82 if fed > 200.0 else 50)
+            br._last_raw_reply = bmcu_lanes_reply(1 if feeding[0] else 2, 0x47, drew,
+                                                  82 if fed > 200.0 else 50)
         unit._bridge.on_send = on_send
         assert unit._unit_load_lane(lane, gcmd="callback") is True
         fed_mm = unit._load_odom_at_sensor - unit._load_odom_start
@@ -26815,6 +26828,7 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
     def test_a_bmcu_path_is_the_whole_way_from_its_home(self, monkeypatch, staged, out, parked,
                                                         sure, known, path):
         unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1100.0)
+        monkeypatch.setattr(unit, "_odom_grip_check", lambda *_a: None)
         if not known:
             unit.afc_bowden_length = bambu_mod.DEFAULT_BOWDEN_MM
         unit.fw_version = "11.00.00.04"
@@ -26837,6 +26851,14 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: 681.0)
         assert unit._odom_grip_check(lane, lane.extruder_obj, 600.0) == (
             "The BMCU fed lane1 on after it stopped, so the filament was not at the extruder.")
+
+    @pytest.mark.parametrize("before", [None, 600.0], ids=["before the pull", "after it"])
+    def test_a_bmcu_that_does_not_answer_is_not_loaded(self, monkeypatch, before):
+        # It may have stopped anywhere.
+        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=1400.0)
+        monkeypatch.setattr(unit, "_feed_odom_mm", lambda _lane: None)
+        assert unit._odom_grip_check(lane, lane.extruder_obj, before) == (
+            "The BMCU did not say whether the extruder took lane1.")
 
     @pytest.mark.parametrize("version, model, unsure", [
         ("10.50.00.00", "AMS08", {0}), ("11.00.00.04", "AMS08", set()),
@@ -26919,7 +26941,7 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
     @pytest.mark.parametrize("backs", [0, 1], ids=["taken at once", "on the second try"])
     def test_a_bmcu_leaves_its_feed_before_the_extruder_turns(self, monkeypatch, backs):
         # Left in it, it grinds the filament at the gears, and its odometer counts that as fed.
-        unit, lane, _ = self._bmcu_on_buffer(monkeypatch, to=9000.0)
+        unit, lane, feeding = self._bmcu_on_buffer(monkeypatch, to=9000.0)
         unit.fw_version = "11.00.00.04"
         monkeypatch.setattr(unit, "_set_pull_back", lambda mm: mm)
         rig_send = unit._bridge.on_send
@@ -26940,7 +26962,8 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
                 level = 91 if fed > 1400.0 else 55
                 # The extruder draws most of it from the pressed buffer.
                 took = draws() > backs
-                br._last_raw_reply = bmcu_lanes_reply(1, 0x47, 2407 if took else 2400,
+                br._last_raw_reply = bmcu_lanes_reply(1 if feeding[0] else 2, 0x47,
+                                                      2407 if took else 2400,
                                                       54 if took else level)
                 return
             if (raw[6], raw[8]) == (0x07, 0x7F):
@@ -26959,7 +26982,7 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         unit.fw_version = "11.00.00.04"
         told = [(2400, 50 if mm == 2404 else 91), (mm, level)]
         monkeypatch.setattr(unit, "_bmcu_lane",
-                            lambda _lane: SimpleNamespace(mm=told[0][0], buffer=told[0][1]))
+                            lambda _lane: LaneStatus(True, True, False, *told[0]))
         before = unit._grip_odom_mm(lane)
         del told[0]
         assert (unit._odom_grip_check(lane, lane.extruder_obj, before) is None) is taken
@@ -36877,6 +36900,32 @@ class TestAfcBambuAMSLiteGripCheck:
                       "reporting")]
 
 
+class TestAfcBambuAMSGripOdomMm:
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, told: Sequence[Optional[LaneStatus]]
+              ) -> Tuple[afcBambuAMS, Any]:
+        """:return tuple: a BMCU that answers ``told`` in turn, None for a lost one, and lane1"""
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.fw_version, unit.fw_model = "11.00.00.06", "AMS08"
+        answers = iter(told)
+        monkeypatch.setattr(unit, "_bmcu_lane", lambda _lane: next(answers))
+        return unit, unit.lanes["lane1"]
+
+    #: Holding its filament still, with its buffer at 56 percent.
+    HOLDS = LaneStatus(True, True, False, 444, 56)
+
+    def test_an_answer_from_before_its_feed_was_stopped_does_not_count(self, monkeypatch):
+        # A WiFi link that held it up delivers it after the stop.
+        feeds = LaneStatus(True, True, False, 410, 57, feeding=True)
+        unit, lane = self._unit(monkeypatch, [feeds, None, feeds, self.HOLDS])
+        assert unit._grip_odom_mm(lane) == 388.0
+
+    @pytest.mark.parametrize("lost,odom", [(9, 388.0), (10, None)])
+    def test_it_is_asked_ten_times(self, monkeypatch, lost, odom):
+        unit, lane = self._unit(monkeypatch, [None] * lost + [self.HOLDS])
+        assert unit._grip_odom_mm(lane) == odom
+
+
 class TestAfcBambuAMSGripMark:
     def test_the_buffer_and_its_refill_count(self, monkeypatch):
         unit = make_bambu_unit()
@@ -37387,6 +37436,16 @@ class TestAfcBambuAMSOdomNowMm:
         assert make_bambu_unit(offline=True)._odom_now_mm() is None
 
 
+class TestAfcBambuAMSHeardS:
+    def test_it_is_how_long_the_bridge_was_heard(self):
+        unit = make_bambu_unit()
+        unit._bridge.heard = lambda _now: 41.5
+        assert unit._heard_s() == 41.5
+
+    def test_no_bridge_is_not_heard(self):
+        assert make_bambu_unit(offline=True)._heard_s() == 0.0
+
+
 class TestAfcBambuAMSWaitPullBackStep:
     @staticmethod
     def _unit(monkeypatch: pytest.MonkeyPatch, positions: Sequence[Optional[float]]
@@ -37423,6 +37482,11 @@ class TestAfcBambuAMSWaitPullBackStep:
         assert unit._wait_pull_back_step(lane) == (0.0, -10.0, -10.0)
         # Moved at the first pause, then still for a second (0.1 s steps drift by one).
         assert unit.afc.reactor.now == pytest.approx(101.15, abs=0.06)
+
+    def test_a_silent_link_is_no_end(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch, [0.0] + [-10.0] * 15 + [-80.0] * 20)
+        unit._bridge.heard = lambda now: min(now, 100.7) if now < 101.6 else now - 0.9
+        assert unit._wait_pull_back_step(lane) == (0.0, -80.0, -80.0)
 
     def test_one_that_never_starts_ends_after_the_start_time(self, monkeypatch):
         unit, lane = self._unit(monkeypatch, [0.0] + [-1.0] * 40)

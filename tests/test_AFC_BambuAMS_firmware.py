@@ -2210,6 +2210,12 @@ class TestLaneStatus:
         lanes = lane_status_answer(lane_status_reply(0, (0, flags, 0)), 0)
         assert lanes[0].staging is staging
 
+    @pytest.mark.parametrize("state,feeding", [(1, True), (2, False), (5, False)])
+    def test_it_tells_when_it_feeds_the_extruder(self, state, feeding):
+        lanes = lane_status_answer(lane_status_reply(0, (state, 0x47, 5)), 0)
+        assert lanes is not None
+        assert lanes[0].feeding is feeding
+
     def test_it_can_clear_a_lane_first(self):
         raw = bytes.fromhex(lane_status_frame(1, reset=2))
         assert raw[4:9] == bytes((0x7D, 1, 1, 2, 0))

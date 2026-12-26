@@ -34,6 +34,10 @@ CONNECT_GRACE_S = 2.0
 
 SILENCE_LOG_S = 2.5
 
+#: How long after one of its reports the bridge still counts as heard, in seconds. It sends one
+#: every 0.1s while a unit moves, and at least one a second.
+HEARD_GAP_S = 0.7
+
 
 def _queued_cmd_name(data: bytes) -> str:
     """
@@ -1133,6 +1137,9 @@ class BambuBridge:
         self._open_error = ""
         self._backoff = 0.5
         self._latest: Optional[dict] = None
+        # When that came in, and how long the bridge had been heard by then.
+        self._latest_t: float = 0.0
+        self._heard_s: float = 0.0
         self._lock = threading.Lock()
         self._last_dbg: Optional[str] = None
         self._last_human: Optional[str] = None
@@ -2013,6 +2020,36 @@ class BambuBridge:
         with self._lock:
             return dict(self._latest) if self._latest is not None else None
 
+    def heard_s(self) -> float:
+        """
+        How long the bridge has been heard so far. That stands still while a WiFi link holds its
+        reports up, so a wheel that turns meanwhile does not seem to have stopped.
+
+        :return float: seconds
+        """
+        with self._lock:
+            return self._heard_until(time.monotonic())
+
+    def _heard_until(self, now: float) -> float:
+        """
+        How long the bridge has been heard. The caller holds the lock.
+
+        :param now: the time to count to
+        :return float: seconds
+        """
+        return self._heard_s + min(now - self._latest_t, HEARD_GAP_S)
+
+    def _keep_latest(self, status: Dict[str, Any]) -> None:
+        """
+        Keep the latest status and the time it came in. The caller holds the lock.
+
+        :param status: a status frame, or the last one with a motion report folded in
+        """
+        now = time.monotonic()
+        self._heard_s = self._heard_until(now)
+        self._latest_t = now
+        self._latest = status
+
     def write_raw(self, data: bytes) -> bool:
         """
         Write a piece of a firmware image straight to the port once queued writes drain. It may
@@ -2172,7 +2209,7 @@ class BambuBridge:
                 if key in obj:
                     merged[key] = obj[key]
             merged["units"] = [self._motion_entry(u, obj) for u in merged["units"]]
-            self._latest = merged
+            self._keep_latest(merged)
             self._mot_unit = obj["u"]
 
     def handle_line(self, line: str) -> None:
@@ -2204,7 +2241,7 @@ class BambuBridge:
             # In the frame, so that a unit hears of them with the spool itself.
             obj["insskip"], self._insert_skips = self._insert_skips, []
         with self._lock:
-            self._latest = obj
+            self._keep_latest(obj)
             self._mot_unit = None
         self._note_scan_state(obj)
         if (not self._info_asked
