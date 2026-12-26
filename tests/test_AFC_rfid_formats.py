@@ -1,6 +1,6 @@
 """
-The QIDI, TigerTag, OpenSpool, OpenTag3D and SpoolEase decoders in
-extras/AFC_rfid_readers.py, run on tags recorded by OpenRFID.
+The Elegoo, QIDI, TigerTag, OpenSpool, FilaMan, OpenTag3D and SpoolEase decoders
+in extras/AFC_rfid_readers.py, run on tags recorded by OpenRFID.
 
 Expected values are OpenRFID's for the same dumps (its test/tags/*.yml), so
 a tag reads the same through AFC as on a Snapmaker U1. Where AFC differs on
@@ -116,7 +116,7 @@ class TestReadTag:
         fil = res["filament"]
         assert fil == {
             "manufacturer": "Generic", "type": "PLA", "detailed": "",
-            "color_argb": 0xFFF330F9, "diameter_mm": 1.75,
+            "color_argb": 0xFFF330F9, "sku": "", "diameter_mm": 1.75,
             "hotend_min_c": 180, "hotend_max_c": 210,
             # Not on this tag. OpenRFID fills weight 1000 g, bed 60 C and drying
             # 50 C / 8 h from its defaults; AFC leaves them unset, as the U1's own
@@ -129,6 +129,34 @@ class TestReadTag:
         assert (fil["manufacturer"], fil["type"], fil["color_argb"]) == (
             "Elegoo", "PLA", 0xFFA5A5A5)
         assert (fil["hotend_min_c"], fil["hotend_max_c"]) == (200, 230)
+
+    def test_openspool_silk_gradient(self):
+        res = read_tag(RfidSimLink(_ntag(_dump("openspool_generic_pla_silk_gradient.bin"))))
+        info = map_tag_to_slot_info(res)
+        assert (info["brand"], info["material"], info["sub_type"]) == ("Generic", "PLA", "Silk")
+        assert info["multi_color"] == ["ff0000", "0000ff"]
+        assert info["multi_color_direction"] == "longitudinal"
+
+    def test_openspool_on_a_chip_with_every_user_byte_given_to_ndef(self):
+        res = read_tag(RfidSimLink(_ntag(_dump("openspool_geeetech_pla.bin"))))
+        assert (res["chip"], res["user_bytes"]) == ("NTAG215", 504)
+        assert (res["filament"]["manufacturer"], res["filament"]["color_argb"]) == (
+            "Geeetech", 0xFFFFC5AB)
+
+    def test_filaman_elegoo_grey(self):
+        fil = read_tag(RfidSimLink(_ntag(_dump("filaman_elegoo_pla_grey.bin"))))["filament"]
+        assert fil == {
+            "manufacturer": "Elegoo", "type": "PLA", "detailed": "",
+            "color_argb": 0xFFA5A5A5, "sku": "", "diameter_mm": 1.75, "weight_g": 1000,
+            "hotend_min_c": 200, "hotend_max_c": 230, "bed_temp_c": None}
+
+    def test_elegoo_grey(self):
+        # Its NDEF message is only the address of Elegoo's website.
+        fil = read_tag(RfidSimLink(_ntag(_dump("elegoo_pla_grey.bin"))))["filament"]
+        assert fil == {
+            "manufacturer": "Elegoo", "type": "PLA", "detailed": "",
+            "color_argb": 0xFF747C7E, "diameter_mm": 1.75, "weight_g": 1000,
+            "hotend_min_c": 190, "hotend_max_c": 230}
 
     def test_tigertag_elegoo_grey(self):
         fil = read_tag(RfidSimLink(_ntag(_dump("tigertag_elegoo_pla_grey.bin"))))["filament"]
@@ -231,7 +259,7 @@ class TestDecodeNdef:
             weight=750, diameter="2.85"))
         assert fil == {
             "manufacturer": "Elegoo", "type": "PETG", "detailed": "Rapid",
-            "color_argb": 0x80AFAFAF, "diameter_mm": 2.85, "weight_g": 750,
+            "color_argb": 0x80AFAFAF, "sku": "", "diameter_mm": 2.85, "weight_g": 750,
             "hotend_min_c": 230, "hotend_max_c": 260, "bed_temp_c": 80,
             "color_count": 3, "colors_argb": [0x80AFAFAF, 0xFFEEFFEE, 0xFFFF00FF],
         }
@@ -274,8 +302,34 @@ class TestDecodeOpenspool:
     def test_the_defaults_for_a_bare_record(self):
         assert decode_openspool(self._records()) == {
             "manufacturer": "Generic", "type": "PLA", "detailed": "",
-            "color_argb": 0xFFFFFFFF, "diameter_mm": 1.75, "weight_g": None,
+            "color_argb": 0xFFFFFFFF, "sku": "", "diameter_mm": 1.75, "weight_g": None,
             "hotend_min_c": None, "hotend_max_c": None, "bed_temp_c": None}
+
+    def test_filaman_has_the_same_fields(self):
+        fields = dict(type="petg", color_hex="112233", weight=750, sku="AB12")
+        fil = decode_openspool(self._records(protocol="filaman", **fields))
+        assert (fil["type"], fil["color_argb"], fil["weight_g"], fil["sku"]) == (
+            "PETG", 0xFF112233, 750, "AB12")
+        assert fil == decode_openspool(self._records(**fields))
+
+    @pytest.mark.parametrize("color_type, direction", [
+        (0, "longitudinal"), (1, "coaxial"), ("1", "coaxial"), (2, None), (None, None)])
+    def test_the_color_type_says_how_the_colors_run(self, color_type, direction):
+        fil = decode_openspool(self._records(additional_color_hexes=["112233"],
+                                             color_type=color_type))
+        assert fil["color_count"] == 2
+        assert fil.get("multi_color_direction") == direction
+
+    def test_one_color_has_no_color_list(self):
+        fil = decode_openspool(self._records(color_hex="112233", color_type=1))
+        assert "color_count" not in fil
+        assert "multi_color_direction" not in fil
+
+    @pytest.mark.parametrize("more", [7, "112233", {"112233": 1}, None])
+    def test_extra_colors_that_are_no_list_are_ignored(self, more):
+        fil = decode_openspool(self._records(color_hex="445566", additional_color_hexes=more))
+        assert fil["color_argb"] == 0xFF445566
+        assert "color_count" not in fil
 
     def test_alpha_as_a_number_is_clamped(self):
         assert decode_openspool(self._records(alpha=300))["color_argb"] == 0xFFFFFFFF
@@ -285,6 +339,7 @@ class TestDecodeOpenspool:
     def test_bad_alpha_is_opaque(self):
         assert decode_openspool(self._records(alpha="zz"))["color_argb"] == 0xFFFFFFFF
         assert decode_openspool(self._records(alpha=None))["color_argb"] == 0xFFFFFFFF
+        assert decode_openspool(self._records(alpha=float("inf")))["color_argb"] == 0xFFFFFFFF
 
     def test_at_most_four_extra_colors(self):
         fil = decode_openspool(self._records(
@@ -297,6 +352,7 @@ class TestDecodeOpenspool:
     def test_a_bad_or_zero_diameter_is_the_default(self):
         assert decode_openspool(self._records(diameter="wide"))["diameter_mm"] == 1.75
         assert decode_openspool(self._records(diameter=0))["diameter_mm"] == 1.75
+        assert decode_openspool(self._records(diameter="nan"))["diameter_mm"] == 1.75
 
     def test_the_bed_minimum_wins_over_its_maximum(self):
         fil = decode_openspool(self._records(bed_min_temp=55, bed_max_temp=70))
@@ -321,7 +377,7 @@ class TestDecodeSpoolease:
     def test_spoolease_url_with_rgba_colors(self):
         url = b"tag.spoolease.io/S1?M=PLA-S&MS=Matte&B=Acme&CC=FF000080;00FF00&NN=190&NX=220&WL=500"
         fil = decode_spoolease(ndef_records(_ndef_image(_record(0x01, b"U", b"\x04" + url))))
-        assert fil["type"] == "PLA"                        # PLA-S is PLA
+        assert (fil["type"], fil["detailed"]) == ("PLA", "Matte")   # PLA-S is PLA
         assert fil["colors_argb"] == [0x80FF0000, 0xFF00FF00]
         assert (fil["hotend_min_c"], fil["hotend_max_c"], fil["weight_g"]) == (190, 220, 500)
 
@@ -353,6 +409,19 @@ class TestDecodeSpoolease:
         fil = decode_spoolease(self._records(b"M=ABS-S", prefix=0x7F,
                                              host=b"https://TAG.spoolease.io/S1?"))
         assert fil["type"] == "ABS"
+
+    @pytest.mark.parametrize("material, ftype, sub_type", [
+        (b"ABS-S", "ABS", "Support"), (b"PA-S", "PA", "Support"), (b"PLA-S", "PLA", "Support"),
+        (b"TPU-AMS", "TPU", "AMS"), (b"PLA-CF", "PLA-CF", "")])
+    def test_an_ams_only_material_is_its_base_material(self, material, ftype, sub_type):
+        fil = decode_spoolease(self._records(b"M=" + material))
+        assert (fil["type"], fil["detailed"]) == (ftype, sub_type)
+
+    def test_a_url_that_does_not_parse_is_skipped(self):
+        records = ndef_records(_ndef_image(
+            _record(0x01, b"U", b"\x04[tag.spoolease.io/S1?M=ABS", last=False),
+            _record(0x01, b"U", b"\x04tag.spoolease.io/S1?M=PETG")))
+        assert decode_spoolease(records)["type"] == "PETG"
 
     def test_another_path_is_skipped(self):
         assert decode_spoolease(self._records(b"M=PLA", host=b"tag.spoolease.io/S2?")) is None
@@ -506,21 +575,56 @@ class TestDecodeTigertag:
         u = self._user()
         struct.pack_into(">H", u, 8, 425)                  # ABS-CF, name same as type
         u[30] = 80
-        fil = decode_tigertag(bytes(16) + bytes(u[:36]))
+        fil = decode_tigertag(bytes(16) + bytes(u[:46]))
         assert fil == {
             "manufacturer": "Unknown(0)", "type": "ABS-CF", "detailed": "",
             "color_argb": 0, "weight_g": None, "diameter_mm": 1.75, "density": 1.04,
             "hotend_min_c": None, "hotend_max_c": None, "drying_temp_c": None,
             "drying_time_h": None, "bed_temp_c": 80, "production": "", "td": None}
 
-    def test_an_unknown_unit_counts_grams(self):
+    def test_a_unit_that_is_no_weight_gives_no_weight(self):
         u = self._user()
         u[20:24] = bytes([0, 1, 0, 77])
-        assert decode_tigertag(bytes(16) + bytes(u))["weight_g"] == 256
+        assert decode_tigertag(bytes(16) + bytes(u))["weight_g"] is None
+
+    @pytest.mark.parametrize("aspects, colors, direction", [
+        ((104, 252), 2, "coaxial"),                        # Basic, Bicolor
+        ((104, 24), 3, "coaxial"),                         # Basic, Tricolor
+        ((104, 145), 3, "longitudinal"),                   # Basic, Rainbow
+        ((252, 104), 2, "coaxial"),
+        ((24, 252), 2, "coaxial"),                         # both say: the second one
+    ])
+    def test_every_color_and_how_they_run(self, aspects, colors, direction):
+        u = self._user()
+        u[10], u[11] = aspects
+        u[16:20] = b"\x11\x22\x33\x80"
+        u[36:39] = b"\x44\x55\x66"
+        u[40:43] = b"\x77\x88\x99"
+        fil = decode_tigertag(bytes(16) + bytes(u))
+        assert fil["colors_argb"] == [0x80112233, 0x80445566, 0x80778899][:colors]
+        assert (fil["color_count"], fil["multi_color_direction"]) == (colors, direction)
+
+    def test_one_color_leaves_the_other_two_out(self):
+        u = self._user(x10=104, x11=92)                    # Basic, Silk
+        u[36:39] = b"\x44\x55\x66"
+        fil = decode_tigertag(bytes(16) + bytes(u))
+        assert "colors_argb" not in fil
+        assert "multi_color_direction" not in fil
+
+    def test_an_aspect_the_name_already_says_is_not_repeated(self):
+        u = self._user(x10=92, x11=252)                    # Silk, Bicolor
+        struct.pack_into(">H", u, 8, 10602)                # PLA / PLA Silk
+        fil = decode_tigertag(bytes(16) + bytes(u))
+        assert (fil["type"], fil["detailed"]) == ("PLA", "PLA Silk Bicolor")
+
+    def test_no_material_has_no_name(self):
+        u = self._user(x8=0xFF, x9=0xFF)
+        fil = decode_tigertag(bytes(16) + bytes(u))
+        assert (fil["type"], fil["detailed"], fil["density"]) == ("", "", None)
 
     def test_too_short_is_none(self):
         u = self._user()
-        assert decode_tigertag(bytes(16) + bytes(u[:35])) is None
+        assert decode_tigertag(bytes(16) + bytes(u[:45])) is None
 
     def test_a_date_the_clock_cannot_hold_is_blank(self, monkeypatch):
         class _Clock:
@@ -583,6 +687,10 @@ class TestNdefRecords:
         image = _ndef_image(_record(0x01, b"U", b"a", last=False), b"\x02\x01\x00\x00")
         assert ndef_records(image) == [(0x01, "U", b"a")]
 
+    def test_a_missing_id_length_ends_the_list(self):
+        image = _ndef_image(_record(0x01, b"U", b"a", last=False), b"\x59\x01\x00")
+        assert ndef_records(image) == [(0x01, "U", b"a")]
+
     def test_a_truncated_payload_ends_the_list(self):
         assert ndef_records(_ndef_image(b"\xd1\x01\x09U\x04ab")) == []
 
@@ -591,6 +699,22 @@ class TestNdefRecords:
 
     def test_no_message_is_empty(self):
         assert ndef_records(bytes(32)) == []
+
+
+class TestFloatOr:
+    def test_numbers_and_numeric_strings(self):
+        assert readers_mod._float_or("2.85") == 2.85
+        assert readers_mod._float_or(7) == 7.0
+
+    def test_anything_else_is_the_default(self):
+        assert readers_mod._float_or(None) is None
+        assert readers_mod._float_or("wide", 1.75) == 1.75
+        assert readers_mod._float_or([1], 1.75) == 1.75
+
+    @pytest.mark.parametrize("value", ["inf", "-inf", "nan", 10 ** 400])
+    def test_a_number_that_is_not_finite_is_the_default(self, value):
+        assert readers_mod._float_or(value) is None
+        assert readers_mod._float_or(value, 1.75) == 1.75
 
 
 class TestIntOr:
@@ -603,6 +727,7 @@ class TestIntOr:
         assert readers_mod._int_or(None) is None
         assert readers_mod._int_or("hot", 0) == 0
         assert readers_mod._int_or([1], 5) == 5
+        assert readers_mod._int_or("inf", 0) == 0
 
 
 class TestHexRgb:

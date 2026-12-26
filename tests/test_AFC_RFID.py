@@ -2184,11 +2184,13 @@ class TestMapTagToSlotInfo:
     def test_map_optional_rich_fields_copied(self):
         fil = {"serial": "S123", "tray_uid": "aa" * 16, "density": 1.24,
                "drying_temp_c": 70, "drying_time_h": 8, "color_count": 2,
-               "nozzle_diameter": 0.4, "spool_width_mm": 66.2, "length_m": 330}
+               "nozzle_diameter": 0.4, "spool_width_mm": 66.2, "length_m": 330,
+               "multi_color_direction": "coaxial"}
         assert map_tag_to_slot_info({"filament": fil}) == {
             **self._DEFAULTS, "serial": "S123", "tray_uid": "aa" * 16, "density": 1.24,
             "drying_temp": 70, "drying_time_h": 8, "color_count": 2,
-            "nozzle_diameter": 0.4, "spool_width_mm": 66.2, "length_m": 330}
+            "nozzle_diameter": 0.4, "spool_width_mm": 66.2, "length_m": 330,
+            "multi_color_direction": "coaxial"}
 
     def test_map_optional_rich_fields_skip_unset_values(self):
         fil = {"serial": "", "density": None, "drying_temp_c": 0, "length_m": 0}
@@ -3423,6 +3425,24 @@ class TestSyncRfidToSpoolman:
         body = afc.moonraker.sent("POST", "/v1/filament")[0]
         assert (body["multi_color_hexes"], body["multi_color_direction"]) == (
             "ff0000,00ff00", "longitudinal")
+
+    def test_a_tag_that_says_how_its_colors_run_is_not_looked_up(self):
+        # SpoolmanDB would say longitudinal.
+        slot = {"uid": "AABB", "brand": "Elegoo", "material": "PLA", "sub_type": "Basic",
+                "color_hex": "ff0000", "multi_color": ["ff0000", "00ff00"],
+                "multi_color_direction": "coaxial"}
+        search = "/v1/external/filament/search?query=Elegoo%20PLA&limit=100"
+        routes = self._routes([], **{
+            "GET /v1/info": {"version": "0.26.0"},
+            "GET /v1/vendor?name=Elegoo": [{"id": 7, "name": "Elegoo"}],
+            f"GET {search}": [
+                {"color_hexes": ["FF0000", "00FF00"], "multi_color_direction": "longitudinal"}]},
+                              **self._no_filament("Elegoo PLA Basic"))
+        afc, lane, logger = self._run(slot, routes, allow_create=True)
+        body = afc.moonraker.sent("POST", "/v1/filament")[0]
+        assert (body["multi_color_hexes"], body["multi_color_direction"]) == (
+            "ff0000,00ff00", "coaxial")
+        assert search not in [call[1] for call in afc.moonraker.calls]
 
     def test_created_filament_no_id_warns(self):
         routes = self._create_routes({"name": "X"})

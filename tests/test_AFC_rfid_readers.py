@@ -11,8 +11,9 @@ import pytest
 
 from extras import AFC_rfid_readers as readers_mod
 from extras.AFC_rfid_readers import (
-    _aes_cbc_decrypt,
+    _add_colors,
     _aes_decrypt_block,
+    _aes_ecb_decrypt,
     _aes_encrypt_block,
     _bambu_apply_multicolor,
     _classic_btt,
@@ -96,6 +97,13 @@ RFID_BAMBU_MASTER = bytes.fromhex("9A759CF2C4F7CAFF222CB9769B41BC96")
 RFID_FF_KEYS = [b"\xff" * 6] * 16
 
 
+#: Made-up Creality keys, and the sector key openssl's AES-128-ECB gives RFID_CREALITY_UID.
+RFID_CREALITY_UID = bytes.fromhex("60ea1221")
+RFID_CREALITY_KEY = bytes(range(16))
+RFID_CREALITY_ENCRYPTION_KEY = bytes(range(16, 32))
+RFID_CREALITY_SECTOR_KEY = bytes.fromhex("d107a1b2d6b4")
+
+
 def rfid_crc_a(data: bytes) -> bytes:
     """
     ISO14443-A CRC computed one bit at a time, as the two bytes sent on air.
@@ -140,21 +148,15 @@ def rfid_snapmaker_keys(uid: bytes) -> List[bytes]:
             for s in range(16)]
 
 
-def rfid_cbc_encrypt(data: bytes, key: bytes, iv: bytes = b"\x00" * 16) -> bytes:
+def rfid_ecb_encrypt(data: bytes, key: bytes) -> bytes:
     """
-    AES-128-CBC encrypt whole blocks with the module's block cipher.
+    AES-128-ECB encrypt whole blocks with the module's block cipher.
 
     :param data: plaintext, a multiple of 16 bytes
     :param key: 16-byte key
-    :param iv: initialization vector
     :return bytes: the ciphertext
     """
-    out, prev = bytearray(), iv
-    for i in range(0, len(data), 16):
-        block = _aes_encrypt_block(bytes(x ^ y for x, y in zip(data[i:i + 16], prev)), key)
-        out += block
-        prev = block
-    return bytes(out)
+    return b"".join(_aes_encrypt_block(data[i:i + 16], key) for i in range(0, len(data), 16))
 
 
 def rfid_bambu_image(nozzle: float = 0.4, spool_width: int = 6620,
@@ -248,22 +250,33 @@ def rfid_anycubic_fields(**changes: object) -> dict:
     return fields
 
 
-def rfid_snapmaker_image(main_type: int = 1) -> bytes:
+def rfid_snapmaker_image(main_type: int = 1, sub_type: int = 2, colors: Iterable[int] = (0x123456,),
+                         count: Optional[int] = None, mode: int = 0) -> bytes:
     """
     A Snapmaker U1 MIFARE Classic 1K image, no field at its decoder default.
 
     :param main_type: MAIN_TYPE code at byte 66
+    :param sub_type: SUB_TYPE code at byte 68
+    :param colors: colors from byte 80 on, RRGGBB
+    :param count: color count at byte 72, None for the number of colors
+    :param mode: color mode at byte 74
     :return bytes: the 1024-byte image
     """
     d = bytearray(1024)
+    rgb = b"".join(color.to_bytes(3, "big") for color in colors)
     d[16:24] = b"SnapTest"
     d[66] = main_type
-    d[68] = 2                                           # SUB_TYPE Matte
+    d[68] = sub_type
+    d[72] = len(rgb) // 3 if count is None else count
     d[73] = 0x40                                        # alpha 0xFF - 0x40
-    d[80:83] = bytes([0x12, 0x34, 0x56])                # R, G, B
+    d[74] = mode
+    d[80:80 + len(rgb)] = rgb
     d[96:100] = bytes([0x0D, 0x0C, 0x0B, 0x0A])         # SKU 0x0A0B0C0D, LE
     d[128:130] = (285).to_bytes(2, "little")
     d[130:132] = (750).to_bytes(2, "little")
+    d[132:134] = (251).to_bytes(2, "little")
+    d[144:146] = (55).to_bytes(2, "little")
+    d[146:148] = (6).to_bytes(2, "little")
     d[148:150] = (220).to_bytes(2, "little")
     d[150:152] = (190).to_bytes(2, "little")
     d[154:156] = (60).to_bytes(2, "little")
@@ -273,9 +286,35 @@ def rfid_snapmaker_image(main_type: int = 1) -> bytes:
 
 RFID_SNAPMAKER_FIELDS = {
     "manufacturer": "SnapTest", "type": "PLA", "detailed": "Matte",
-    "color_argb": 0xBF123456, "weight_g": 750, "diameter_mm": 2.85,
+    "color_argb": 0xBF123456, "weight_g": 750, "length_m": 251, "diameter_mm": 2.85,
+    "drying_temp_c": 55, "drying_time_h": 6,
     "hotend_max_c": 220, "hotend_min_c": 190, "bed_temp_c": 60,
     "sku": "168496141", "production": "20250101",
+}
+
+
+def rfid_elegoo_image(code: int = 0x0105) -> bytes:
+    """
+    An Elegoo NTAG213 image, no field at its decoder default.
+
+    :param code: material code, big-endian at byte 76
+    :return bytes: the 180-byte image
+    """
+    d = bytearray(180)
+    d[64:69] = b"\x36\xee\xee\xee\xee"
+    d[76:78] = code.to_bytes(2, "big")
+    d[80:84] = bytes([0x12, 0x34, 0x56, 0x80])          # R, G, B, A
+    d[84:86] = (240).to_bytes(2, "big")
+    d[86:88] = (270).to_bytes(2, "big")
+    d[92:94] = (285).to_bytes(2, "big")
+    d[94:96] = (750).to_bytes(2, "big")
+    return bytes(d)
+
+
+RFID_ELEGOO_FIELDS = {
+    "manufacturer": "Elegoo", "type": "PETG", "detailed": "Rapid",
+    "color_argb": 0x80123456, "diameter_mm": 2.85, "weight_g": 750,
+    "hotend_min_c": 240, "hotend_max_c": 270,
 }
 
 
@@ -342,20 +381,18 @@ def rfid_btt_fields(**changes: object) -> dict:
     return fields
 
 
-def rfid_creality_payload(vendor: bytes = b"0276", film: bytes = b"101001",
-                          color: bytes = b"0FF5F0B", length: bytes = b"0165",
-                          serial: bytes = b"736314") -> bytes:
+def rfid_creality_payload(vendor: bytes = b"0276", material: bytes = b"06002",
+                          color: bytes = b"FF5F0B", length: bytes = b"0165") -> bytes:
     """
     A decrypted 48-byte Creality CFS payload.
 
     :param vendor: 4-char vendor code
-    :param film: 6-char film id
-    :param color: 7-char color, "0RRGGBB"
-    :param length: 4 hex chars of length in metres
-    :param serial: 6-char serial
+    :param material: 5-char material code
+    :param color: 6 hex digits, RRGGBB
+    :param length: 4 digits, meters
     :return bytes: the payload
     """
-    return b"ABC21" + vendor + b"01" + film + color + length + serial + b"\x00" * 14
+    return b"ABC21" + vendor + b"A21" + material + b"0" + color + length + b"000123" + b"0" * 14
 
 
 def rfid_creality_fields(**changes: object) -> dict:
@@ -366,9 +403,9 @@ def rfid_creality_fields(**changes: object) -> dict:
     :return dict: the expected decode
     """
     fields = {
-        "manufacturer": "Creality", "type": "PLA", "detailed": "",
-        "color_argb": 0xFFFF5F0B, "sku": "101001", "diameter_mm": 1.75,
-        "weight_g": 500, "length_m": 357, "serial": "736314", "production": "ABC21",
+        "manufacturer": "Creality", "type": "PETG", "detailed": "Hyper",
+        "color_argb": 0xFFFF5F0B, "sku": "06002", "diameter_mm": 1.75,
+        "weight_g": 500, "length_m": 165, "serial": "000123", "production": "ABC21",
     }
     fields.update(changes)
     return fields
@@ -1029,6 +1066,10 @@ class TestNtagChip:
         assert ntag_chip(self._cc(0x3E)) == ("NTAG215", 496)
         assert ntag_chip(self._cc(0x12)) == ("NTAG213", 144)
         assert ntag_chip(self._cc(0x6D)) == ("NTAG216", 872)
+
+    def test_a_chip_with_every_user_byte_given_to_ndef_has_its_name_too(self):
+        assert ntag_chip(self._cc(0x3F)) == ("NTAG215", 504)
+        assert ntag_chip(self._cc(0x6F)) == ("NTAG216", 888)
 
     def test_an_unknown_size_has_no_name(self):
         assert ntag_chip(self._cc(0x20)) == (None, 256)
@@ -2129,6 +2170,21 @@ class TestF32:
         assert readers_mod._f32(b"\x00\x00\x00\xe0\x3f", 1) == 1.75
 
 
+class TestAddColors:
+    def test_every_color_and_how_they_run(self):
+        fil = {"type": "PLA"}
+        assert _add_colors(fil, [0xFF112233, 0xFF445566], "coaxial") is fil
+        assert fil == {"type": "PLA", "color_count": 2, "colors_argb": [0xFF112233, 0xFF445566],
+                       "multi_color_direction": "coaxial"}
+
+    def test_a_tag_that_does_not_say_how_they_run(self):
+        assert _add_colors({}, [1, 2, 3]) == {"color_count": 3, "colors_argb": [1, 2, 3]}
+
+    def test_one_color_adds_nothing(self):
+        assert _add_colors({"type": "PLA"}, [0xFF112233], "coaxial") == {"type": "PLA"}
+        assert _add_colors({"type": "PLA"}, []) == {"type": "PLA"}
+
+
 class TestHkdfSha256:
     def test_hkdf_rfc5869_vector(self):
         got = hkdf_sha256(bytes.fromhex("000102030405060708090a0b0c"),
@@ -2446,19 +2502,39 @@ class TestDecodeSnapmaker:
     def test_decode_snapmaker_fields(self):
         assert decode_snapmaker(rfid_snapmaker_image()) == RFID_SNAPMAKER_FIELDS
 
-    @pytest.mark.parametrize("main_type", [0, 6])
+    @pytest.mark.parametrize("main_type", [0, 7])
     def test_decode_snapmaker_rejects_non_snapmaker(self, main_type):
         assert decode_snapmaker(rfid_snapmaker_image(main_type)) is None
 
     def test_blank_optional_fields_take_defaults(self):
         image = bytearray(1024)
         image[66] = 2
-        image[68] = 9
+        image[68] = 20
         assert decode_snapmaker(bytes(image)) == {
             "manufacturer": "Snapmaker", "type": "PETG", "detailed": "",
-            "color_argb": 0xFF000000, "weight_g": 1000, "diameter_mm": 1.75,
+            "color_argb": 0xFF000000, "weight_g": 1000, "length_m": None, "diameter_mm": 1.75,
+            "drying_temp_c": None, "drying_time_h": None,
             "hotend_max_c": None, "hotend_min_c": None, "bed_temp_c": None,
             "sku": "", "production": ""}
+
+    @pytest.mark.parametrize("main_type, sub_type, name", [
+        (6, 1, ("ASA", "Basic")), (17, 8, ("PETG-CF", "95A HF")), (20, 19, ("PLA-CF", "Gradient")),
+        (27, 9, ("ASA-CF", "90A"))])
+    def test_the_newer_materials(self, main_type, sub_type, name):
+        fil = decode_snapmaker(rfid_snapmaker_image(main_type, sub_type))
+        assert (fil["type"], fil["detailed"]) == name
+
+    @pytest.mark.parametrize("mode, direction", [(0, "coaxial"), (1, "longitudinal")])
+    def test_every_color_and_how_they_run(self, mode, direction):
+        image = rfid_snapmaker_image(colors=(0x123456, 0xC4C7D9), mode=mode)
+        assert decode_snapmaker(image) == {
+            **RFID_SNAPMAKER_FIELDS, "color_count": 2, "colors_argb": [0xBF123456, 0xBFC4C7D9],
+            "multi_color_direction": direction}
+
+    def test_at_most_five_colors(self):
+        image = rfid_snapmaker_image(colors=(1, 2, 3, 4, 5, 6), count=9)
+        assert decode_snapmaker(image)["colors_argb"] == [
+            0xBF000001, 0xBF000002, 0xBF000003, 0xBF000004, 0xBF000005]
 
 
 #: FIPS-197 appendix A.1 / C.1 values.
@@ -2516,34 +2592,20 @@ class TestAesEncryptBlock:
         assert _aes_decrypt_block(ct, key) == pt
 
 
-class TestAesCbcDecrypt:
-    def test_aes_cbc_decrypt_roundtrip(self):
-        key = bytes.fromhex("484043466b526e7a404b4174424a7032")
-        data = bytes(range(48))
-        assert _aes_cbc_decrypt(rfid_cbc_encrypt(data, key), key) == data
-
-    def test_nist_sp800_38a_cbc_vector(self):
+class TestAesEcbDecrypt:
+    def test_nist_sp800_38a_ecb_vector(self):
         key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
-        iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
-        ct = bytes.fromhex("7649abac8119b246cee98e9b12e9197d"
-                           "5086cb9b507219ee95db113a917678b2")
+        ct = bytes.fromhex("3ad77bb40d7a3660a89ecaf32466ef97"
+                           "f5d3d58503b9699de785895a96fdbaaf")
         pt = bytes.fromhex("6bc1bee22e409f96e93d7e117393172a"
                            "ae2d8a571e03ac9c9eb76fac45af8e51")
-        assert _aes_cbc_decrypt(ct, key, iv) == pt
-
-    def test_a_trailing_partial_block_is_dropped(self):
-        key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
-        iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
-        ct = bytes.fromhex("7649abac8119b246cee98e9b12e9197d") + b"\x01\x02\x03"
-        assert _aes_cbc_decrypt(ct, key, iv) == bytes.fromhex(
-            "6bc1bee22e409f96e93d7e117393172a")
+        assert _aes_ecb_decrypt(ct, key) == pt
 
 
 class TestCrealityMifareKey:
     def test_creality_key_derivation_matches_reference(self):
-        u_key = bytes.fromhex("713362755e74316e71665a2870662431")
-        key_a = creality_mifare_key(bytes.fromhex("60EA1221"), u_key)
-        assert key_a.hex() == "1f1e83a97182"
+        key_a = creality_mifare_key(RFID_CREALITY_UID, RFID_CREALITY_KEY)
+        assert key_a == RFID_CREALITY_SECTOR_KEY
 
 
 class TestDecodeCreality:
@@ -2551,82 +2613,71 @@ class TestDecodeCreality:
         assert decode_creality(rfid_creality_payload()[:33]) is None
         assert decode_creality(rfid_creality_payload()[:34]) == rfid_creality_fields()
 
-    def test_bad_hex_color_and_length_default(self):
-        payload = rfid_creality_payload(color=b"ZZZZZZZ", length=b"YYYY", serial=b"SERIAL")
-        assert decode_creality(payload) == rfid_creality_fields(
-            color_argb=None, length_m=None, weight_g=None, serial="SERIAL")
-
-    def test_length_kept(self):
-        f = decode_creality(rfid_creality_payload(length=b"0165"))
-        assert (f["length_m"], f["weight_g"]) == (357, 500)
-
-    def test_length_zero_is_none(self):
-        f = decode_creality(rfid_creality_payload(length=b"0000"))
-        assert (f["length_m"], f["weight_g"]) == (None, None)
-
     def test_decode_creality_fields(self):
         assert decode_creality(rfid_creality_payload()) == rfid_creality_fields()
 
-    def test_decode_creality_rejects_garbage(self):
-        assert decode_creality(b"\x00" * 48) is None
+    def test_a_bad_color_and_length_are_none(self):
+        payload = rfid_creality_payload(color=b"ZZZZZZ", length=b"01A5")
+        assert decode_creality(payload) == rfid_creality_fields(
+            color_argb=None, length_m=None, weight_g=None)
+
+    @pytest.mark.parametrize("length, meters, grams", [
+        (b"0330", 330, 1000), (b"0247", 247, 750), (b"0082", 82, 250), (b"0200", 200, None),
+        (b"0000", None, None)])
+    def test_the_length_gives_the_weight(self, length, meters, grams):
+        assert decode_creality(rfid_creality_payload(length=length)) == rfid_creality_fields(
+            length_m=meters, weight_g=grams)
+
+    def test_another_brand_in_crealitys_list_keeps_its_name(self):
+        assert decode_creality(rfid_creality_payload(material=b"E1001")) == rfid_creality_fields(
+            manufacturer="eSUN", type="PLA", detailed="PLA+", sku="E1001")
 
     def test_the_vendor_code_alone_identifies_the_payload(self):
-        payload = rfid_creality_payload(film=b"999999")
-        assert decode_creality(payload) == rfid_creality_fields(type="", sku="999999")
+        assert decode_creality(rfid_creality_payload(material=b"99999")) == rfid_creality_fields(
+            type="Unknown(99999)", detailed="", sku="99999")
 
-    def test_a_padded_film_id_is_stripped_for_the_sku(self):
-        payload = rfid_creality_payload(film=b" 12AB ")
-        assert decode_creality(payload) == rfid_creality_fields(type="", sku="12AB")
+    def test_a_padded_code_is_stripped(self):
+        payload = rfid_creality_payload(material=b"12A \x00")
+        assert decode_creality(payload) == rfid_creality_fields(
+            type="Unknown(12A)", detailed="", sku="12A")
 
-    def test_a_blank_film_id_gives_an_empty_sku(self):
-        payload = rfid_creality_payload(film=b"\x00" * 6)
-        assert decode_creality(payload) == rfid_creality_fields(type="", sku="")
-
-    def test_a_known_film_alone_identifies_the_payload(self):
+    def test_a_known_material_alone_identifies_the_payload(self):
         assert decode_creality(rfid_creality_payload(vendor=b"1234")) == rfid_creality_fields()
 
-    def test_decode_creality_end_to_end_encrypted(self):
-        d_key = bytes.fromhex("484043466b526e7a404b4174424a7032")
-        payload = rfid_creality_payload(film=b"101002", color=b"000FF00", length=b"0330",
-                                        serial=b"000123")
-        f = decode_creality(_aes_cbc_decrypt(rfid_cbc_encrypt(payload, d_key), d_key))
-        assert f == rfid_creality_fields(type="PETG", sku="101002", color_argb=0xFF00FF00,
-                                         weight_g=1000, length_m=816, serial="000123")
+    def test_decode_creality_rejects_garbage(self):
+        assert decode_creality(b"\x00" * 48) is None
+        payload = rfid_creality_payload(vendor=b"1234", material=b"99999")
+        assert decode_creality(payload) is None
 
 
 class TestDecodeElegoo:
-    @staticmethod
-    def image(header: int = 0x36, mfr: bytes = b"\xee\xee\xee\xee") -> bytearray:
-        """
-        An Elegoo NTAG image, pages 0-15.
-
-        :param header: header byte at 16
-        :param mfr: manufacturer bytes at 17-20
-        :return bytearray: the image
-        """
-        d = bytearray(64)
-        d[16] = header
-        d[17:21] = mfr
-        d[21:23] = b"\x00\x01"
-        d[23:27] = b"PLA "
-        d[27:31] = b"CF20"
-        d[31:34] = bytes([0xFF, 0x37, 0x10])
-        d[34:36] = (285).to_bytes(2, "big")
-        d[36:38] = (1000).to_bytes(2, "big")
-        d[38:40] = (502).to_bytes(2, "big")
-        return d
-
     def test_decode_elegoo_fields(self):
-        assert decode_elegoo(bytes(self.image())) == {
-            "manufacturer": "Elegoo", "type": "PLA", "detailed": "CF20",
-            "color_argb": 0xFFFF3710, "diameter_mm": 2.85, "weight_g": 1000,
-            "production": "0502"}
+        assert decode_elegoo(rfid_elegoo_image()) == RFID_ELEGOO_FIELDS
+
+    def test_a_newer_variant_reads_as_its_familys_plain_material(self):
+        assert decode_elegoo(rfid_elegoo_image(0x01FE)) == {**RFID_ELEGOO_FIELDS, "detailed": ""}
+
+    def test_an_unknown_family_reads_as_its_code(self):
+        assert decode_elegoo(rfid_elegoo_image(0x7F0A)) == {
+            **RFID_ELEGOO_FIELDS, "type": "Unknown(7F0A)", "detailed": ""}
+
+    def test_blank_optional_fields_take_defaults(self):
+        image = bytearray(180)
+        image[64:69] = b"\x36\xee\xee\xee\xee"
+        assert decode_elegoo(bytes(image)) == {
+            "manufacturer": "Elegoo", "type": "PLA", "detailed": "", "color_argb": 0,
+            "diameter_mm": 1.75, "weight_g": None, "hotend_min_c": None, "hotend_max_c": None}
 
     def test_decode_elegoo_rejects_non_elegoo(self):
-        assert decode_elegoo(bytes(64)) is None
-        assert decode_elegoo(bytes(self.image(header=0x37))) is None
-        assert decode_elegoo(bytes(self.image(mfr=b"\xee\xee\xee\xef"))) is None
-        assert decode_elegoo(bytes(self.image())[:39]) is None
+        assert decode_elegoo(bytes(180)) is None
+        for at in range(64, 69):
+            image = bytearray(rfid_elegoo_image())
+            image[at] ^= 0x01
+            assert decode_elegoo(bytes(image)) is None
+
+    def test_short_returns_none(self):
+        assert decode_elegoo(rfid_elegoo_image()[:95]) is None
+        assert decode_elegoo(rfid_elegoo_image()[:96]) == RFID_ELEGOO_FIELDS
 
 
 class TestBambuApplyMulticolor:
@@ -2744,21 +2795,36 @@ class TestClassicSnapmaker:
 
 
 class TestClassicCreality:
-    U_KEY = bytes.fromhex("713362755e74316e71665a2870662431")
-    D_KEY = bytes(range(16))
+    @staticmethod
+    def read(payload: bytes) -> Tuple[Optional[dict], List[tuple]]:
+        """
+        Read a tag with this in sector 1.
+
+        :param payload: blocks 4 to 6, 48 bytes
+        :return Tuple[Optional[dict], List[tuple]]: the decode, and the reads made
+        """
+        mc = RfidFakeClassic(bytes(64) + payload + bytes(912))
+        fil = readers_mod._classic_creality(mc, RFID_CREALITY_UID, RFID_CREALITY_KEY,
+                                            RFID_CREALITY_ENCRYPTION_KEY)
+        return fil, mc.calls
 
     def test_decrypts_sector_one(self):
-        image = bytearray(1024)
-        image[64:112] = rfid_cbc_encrypt(rfid_creality_payload(), self.D_KEY)
-        mc = RfidFakeClassic(bytes(image))
-        uid = bytes.fromhex("60EA1221")
-        assert readers_mod._classic_creality(mc, uid, self.U_KEY, self.D_KEY) == (
-            rfid_creality_fields())
-        assert mc.calls == [("blocks", uid, [bytes.fromhex("1f1e83a97182")] * 16, (4, 5, 6))]
+        payload = rfid_ecb_encrypt(rfid_creality_payload(), RFID_CREALITY_ENCRYPTION_KEY)
+        assert self.read(payload) == (rfid_creality_fields(), [
+            ("blocks", RFID_CREALITY_UID, [RFID_CREALITY_SECTOR_KEY] * 16, (4, 5, 6))])
+
+    def test_a_payload_in_the_clear_is_read_too(self):
+        fil, calls = self.read(rfid_creality_payload())
+        assert fil == rfid_creality_fields()
+        assert len(calls) == 1
+
+    def test_anything_else_in_sector_one_is_none(self):
+        assert self.read(bytes(48))[0] is None
 
     def test_a_failed_read_is_none(self):
         mc = RfidFakeClassic(None)
-        assert readers_mod._classic_creality(mc, RFID_UID4, self.U_KEY, self.D_KEY) is None
+        assert readers_mod._classic_creality(mc, RFID_CREALITY_UID, RFID_CREALITY_KEY,
+                                             RFID_CREALITY_ENCRYPTION_KEY) is None
 
 
 class TestBttKeys:
@@ -2945,14 +3011,8 @@ class TestReadTag:
             "filament": rfid_anycubic_fields(), "chip": "NTAG213", "user_bytes": 144}
 
     def test_an_elegoo_ntag_is_decoded_when_anycubic_is_not(self):
-        image = bytearray(128)
-        image[16:21] = b"\x36\xee\xee\xee\xee"
-        image[23:26] = b"PLA"
-        res = read_tag(RfidSimLink(self.ntag(bytes(image))))
-        assert res["filament"] == {
-            "manufacturer": "Elegoo", "type": "PLA", "detailed": "",
-            "color_argb": 0xFF000000, "diameter_mm": 0.0, "weight_g": 0,
-            "production": "0000"}
+        res = read_tag(RfidSimLink(self.ntag(rfid_elegoo_image())))
+        assert res["filament"] == RFID_ELEGOO_FIELDS
 
     def test_the_afc_block_overlays_the_brand_decode(self):
         image = rfid_anycubic_image() + rfid_afc_block(weight=823, spool=136)
@@ -2983,25 +3043,23 @@ class TestReadTag:
         assert [event for event in link.trace if event.startswith("AUTH")] == [
             "AUTH 0", "AUTH 0", "AUTH 4"]
 
+    @staticmethod
+    def creality_tag() -> RfidSimTag:
+        """:return RfidSimTag: a Creality Classic tag for the made-up keys"""
+        image = bytes(64) + rfid_ecb_encrypt(rfid_creality_payload(), RFID_CREALITY_ENCRYPTION_KEY)
+        return RfidSimTag(RFID_CREALITY_UID, image, keys_a=[RFID_CREALITY_SECTOR_KEY] * 16)
+
     def test_a_creality_tag_is_read_with_both_keys(self):
-        uid = bytes.fromhex("60EA1221")
-        u_key = bytes.fromhex("713362755e74316e71665a2870662431")
-        d_key = bytes.fromhex("484043466b526e7a404b4174424a7032")
-        image = bytes(64) + rfid_cbc_encrypt(rfid_creality_payload(), d_key)
-        tag = RfidSimTag(uid, image, keys_a=[bytes.fromhex("1f1e83a97182")] * 16)
-        res = read_tag(RfidSimLink(tag), creality_key=u_key, creality_encryption_key=d_key)
+        res = read_tag(RfidSimLink(self.creality_tag()), creality_key=RFID_CREALITY_KEY,
+                       creality_encryption_key=RFID_CREALITY_ENCRYPTION_KEY)
         assert res == {"uid": "60ea1221", "sak": 0x08, "tag_type": "MifareClassic1k",
                        "filament": rfid_creality_fields()}
 
     @pytest.mark.parametrize("keys", ["creality_key", "creality_encryption_key"])
     def test_creality_needs_both_keys(self, keys):
-        uid = bytes.fromhex("60EA1221")
-        given = {"creality_key": bytes.fromhex("713362755e74316e71665a2870662431"),
-                 "creality_encryption_key": bytes.fromhex("484043466b526e7a404b4174424a7032")}
-        image = bytes(64) + rfid_cbc_encrypt(rfid_creality_payload(),
-                                             given["creality_encryption_key"])
-        tag = RfidSimTag(uid, image, keys_a=[bytes.fromhex("1f1e83a97182")] * 16)
-        link = RfidSimLink(tag)
+        given = {"creality_key": RFID_CREALITY_KEY,
+                 "creality_encryption_key": RFID_CREALITY_ENCRYPTION_KEY}
+        link = RfidSimLink(self.creality_tag())
         assert read_tag(link, **{keys: given[keys]})["filament"] is None
         # Snapmaker and BTT both try sector 0 and QIDI sector 1. Creality runs
         # between Snapmaker and BTT, so it would show as an AUTH 4 there.

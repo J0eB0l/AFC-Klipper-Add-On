@@ -1537,8 +1537,9 @@ def multi_color_direction(slot_info: Optional[dict]) -> str:
     """
     Spoolman's multi_color_direction for a multi-color tag.
 
-    A Bambu tag's variant id gives it, from Bambu's own list or its color code's letter. A tag
-    with neither is taken as silk running its colors side by side, anything else as a gradient.
+    A Bambu tag's variant id gives it, from Bambu's own list or its color code's letter. Another
+    brand's tag may say it itself. Without either, silk is taken as running its colors side by side,
+    anything else as a gradient.
 
     :param slot_info: The AFC slot_info dict
     :return str: `coaxial` or `longitudinal`
@@ -1640,7 +1641,8 @@ def map_tag_to_slot_info(tag: dict) -> dict:
                      ("drying_temp_c", "drying_temp"), ("drying_time_h", "drying_time_h"),
                      ("color_count", "color_count"), ("nozzle_diameter", "nozzle_diameter"),
                      ("spool_width_mm", "spool_width_mm"), ("length_m", "length_m"), ("td", "td"),
-                     ("variant_id", "variant_id"), ("material_id", "material_id")):
+                     ("variant_id", "variant_id"), ("material_id", "material_id"),
+                     ("multi_color_direction", "multi_color_direction")):
         v = f.get(src)
         if v not in (None, "", 0):
             info[dst] = v
@@ -2330,8 +2332,9 @@ def _spoolman_resolve(afc: Any, prep: dict, slot_info: dict, logger: Any, prefix
                     f"lane (no Spoolman match this scan)")
         return
 
-    # Another brand's multi-color spool: how its colors run, from SpoolmanDB.
-    if is_multi:
+    # Another brand's multi-color spool: how its colors run, from SpoolmanDB if its tag doesn't say.
+    if (is_multi
+        and not slot_info.get("multi_color_direction")):
         direction = spoolmandb_multi_color_direction(moonraker, slot_info)
         if direction:
             slot_info = dict(slot_info, multi_color_direction=direction)
