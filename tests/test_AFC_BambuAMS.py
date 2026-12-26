@@ -26221,18 +26221,57 @@ class TestAfcBambuAMSPullHome:
         assert unit._bmcu_parked[0] == end == out[0]
         assert len(unit.afc.error.messages) == (0 if done else 1)
 
-    @pytest.mark.parametrize("parked,pulled", [(None, 0), (1400.0, 1)],
-                             ids=["back in its bay", "a pull that fails"])
-    def test_it_does_not_pull_on_at_no_use(self, monkeypatch, parked, pulled):
+    @pytest.mark.parametrize("parked,where,pulled", [
+        (None, "", 0), (None, "the hub", 1), (1400.0, "the hub", 1)],
+        ids=["back in its bay", "a pull home that fails", "a pull that fails"])
+    def test_it_does_not_pull_on_at_no_use(self, monkeypatch, parked, where, pulled):
         unit, lane, _ = self._unit(monkeypatch, self.PARKED)
         if parked:
             unit._bmcu_parked[0] = parked
         pull = Recorder(result=False)
         monkeypatch.setattr(unit, "_pull_home", pull)
-        monkeypatch.setattr(unit, "_splitter_sees", lambda _lane: "the hub")
-        assert unit._clear_splitter(lane, lambda: None, "callback") is False
+        monkeypatch.setattr(unit, "_splitter_sees", lambda _lane: where)
+        assert unit._clear_splitter(lane, lambda: None, "callback") is not bool(where)
         assert len(pull.calls) == pulled
         assert unit._bmcu_parked == ({0: parked} if parked else {})
+
+    @pytest.mark.parametrize("early,done", [(1, True), (3, True), (9, False)],
+                             ids=["once", "again and again", "every time"])
+    def test_a_lane_called_home_too_early_is_pulled_home_again(self, monkeypatch, early, done):
+        # Its inner switch lets go for a moment on the way, and the BMCU stages it from there.
+        unit, lane, _ = self._unit(monkeypatch, [(0, 0x47, 900)])
+        lane.dist_hub = 1040.0
+        unit.afc_bowden_length = unit.afc_unload_bowden_length = 2320.0
+        monkeypatch.setattr(unit, "_splitter_sees",
+                            lambda _lane: "the hub" if len(unit.pull_ends) <= early else "")
+        answer, said, at = unit._bridge.on_send, [], 900
+
+        def on_send(br: FakeBridge, frame: dict) -> None:
+            nonlocal at
+            answer(br, frame)
+            if frame["cmd"] == "retract":
+                stage = 1040 if unit.pull_ends[-1] == 1 else 120
+                said[:] = [(4, 0x47, at), (4, 0x47, at - 1300), (0, 0x46, at - 1310),
+                           (0, 0x67, at - 1300)] + [(0, 0x47, at - 1310 + stage)] * 2
+                at = said[-1][2]
+            elif frame["cmd"] == "raw" and bytes.fromhex(frame["hex"])[4] == 0x7D and said:
+                br._last_raw_reply = bmcu_lanes_reply(
+                    *(said.pop(0) if len(said) > 1 else said[0]))
+        unit._bridge.on_send = on_send
+        assert unit.unit_unload_lane(lane, lane.extruder_obj, "callback") is done
+        # From then on all the way home, and staged there: a longer push could undo the pull.
+        tries = min(early, bambu_mod.HUB_CLEAR_TRIES)
+        assert unit.pull_ends == [1] + [2] * tries
+        sent = [f["cmd"] for f in unit._bridge.sent]
+        before = [sent[i - 1] for i, cmd in enumerate(sent) if cmd == "retract"]
+        assert before[1:] == ["select"] * tries
+        assert unit._bmcu_parked == {} and unit._staged_out(0) == 0.0
+        back = (-100.0, 25.0, "STN unload (concurrent with AMS reel)", False)
+        assert unit.afc.e_moves.count(back) == 1 + tries
+        assert unit.logger.messages.count((
+            "debug", f"{unit.name}: the BMCU calls lane1 home, but the hub still sees it; pulling "
+                     f"it back again")) == tries
+        assert len(unit.afc.error.messages) == (0 if done else 1)
 
     def test_the_hub_says_how_far_past_it(self, monkeypatch):
         unit, lane, _ = self._unit(monkeypatch, self.PARKED)
