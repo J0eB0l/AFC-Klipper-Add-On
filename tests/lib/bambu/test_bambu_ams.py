@@ -4301,11 +4301,11 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
         bridge = FakeBridge(
             chmb={0: {"temp": 52.0, "target": 55.0, "state": 2,
                       "seen": 50.0}},
-            status={"units": [{"n": 0, "online": True, "dryrem": 27313}]})
+            status={"units": [{"n": 0, "online": True}]})
         unit = make_bambu_unit("Bambu_AMS_HT", printer=make_printer(now=10.0),
                                model="ht", bridge=bridge, drying=True)
         unit.gcode.run("AFC_BAMBU_HEATER_STOP", UNIT="Bambu_AMS_HT")
-        assert (unit._dry_adopt_after, unit._dryrem_at_stop) == (35.0, 27313)
+        assert unit._dry_adopt_after == 35.0
         unit._dry_seen_live = True
         unit.reactor.now = 200.0
         gcmd = self._start(unit, ROTATE=0, AMSID=0, ADDR=0x1800)
@@ -4315,7 +4315,6 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
         assert unit._drying is True
         assert unit._dry_adopt_after == 200.0
         assert unit._dry_seen_live is False
-        assert unit._dryrem_at_stop is None      # a new cycle retires the stamp
         assert unit._dry_started_at == 200.0
         assert unit._dry_minutes == 480
         assert unit.logger.messages == []
@@ -4352,7 +4351,7 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
         for params, shown in (({"AMSID": 2}, "2/0x0700"),
                               ({"ADDR": 0x1800}, "1/0x1800")):
             unit = self._unit()
-            unit._dryrem_at_stop = 27313
+            unit._dry_adopt_after = 225.0
             gcmd = FakeGcmd(dict(UNIT="Bambu_AMS_2", TEMP=55, TIME=480,
                                  **params))
             with pytest.raises(BambuPrinter.command_error) as exc:
@@ -4365,10 +4364,10 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
             assert gcmd.messages == []
             assert unit._bridge.sent == []
             assert unit.logger.messages == []
-            # Refused before anything changed: not drying, stop stamp kept.
+            # Refused before anything changed: not drying, the stop's grace kept.
             assert unit._drying is False
             assert unit.get_status(0)["drying"] is False
-            assert unit._dryrem_at_stop == 27313
+            assert unit._dry_adopt_after == 225.0
         unit = self._unit()
         gcmd = self._start(unit, AMSID=2, FORCE=1)
         assert gcmd.messages == [(
@@ -4383,7 +4382,7 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
         bridge = FakeBridge(online=[True, False])
         unit = make_bambu_unit("Bambu_AMS_2", printer=make_printer(),
                                ams_index=1, bridge=bridge)
-        unit._dryrem_at_stop = 27313
+        unit._dry_adopt_after = 225.0
         gcmd = FakeGcmd({"UNIT": "Bambu_AMS_2", "TEMP": 55, "TIME": 480})
         with pytest.raises(BambuPrinter.command_error) as exc:
             unit.cmd_AFC_BAMBU_HEATER_START(gcmd)
@@ -4394,10 +4393,10 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStart:
         assert gcmd.messages == []
         assert bridge.sent == []
         assert unit.logger.messages == []
-        # Refused before anything changed: not drying, stop stamp kept.
+        # Refused before anything changed: not drying, the stop's grace kept.
         assert unit._drying is False
         assert unit.get_status(0)["drying"] is False
-        assert unit._dryrem_at_stop == 27313
+        assert unit._dry_adopt_after == 225.0
 
     def test_no_bridge_is_refused(self):
         unit = make_bambu_unit("Bambu_AMS_2", ams_index=1, offline=True)
@@ -4510,23 +4509,25 @@ class TestAfcBambuAMSCmdAFCBambuHeaterStop:
         assert (unit._dry_started_at, unit._dry_minutes) == (None, 0)
         assert bridge.sent == [{"cmd": "dry", "unit": 0, "on": 0,
                                 "addr": 0x1800, "amsid": 0}]
-        assert unit._dryrem_at_stop is None     # nothing reported a countdown
         assert gcmd.messages == [self.STOPPED]
         assert unit.logger.messages == []
 
-    def test_stop_stamps_the_countdown_it_is_stopping(self):
-        bridge = FakeBridge(status={"units": [
-            {"n": 0, "online": True, "dryrem": 27313},
-            {"n": 4, "online": True, "dryrem": 28000}]})
-        unit = self._ht(bridge=bridge)
+    def test_a_unit_that_dries_on_after_the_stop_is_drying_again(self):
+        unit = self._ht(bridge=FakeBridge())
         gcmd = unit.gcode.run("AFC_BAMBU_HEATER_STOP", UNIT="Bambu_AMS_HT")
-        assert unit._dryrem_at_stop == 27313      # ours, not the other HT's
-        assert bridge.sent == [{"cmd": "dry", "unit": 0, "on": 0,
-                                "addr": 0x1800, "amsid": 0}]
-        assert unit._drying is False
         assert unit._dry_adopt_after == 225.0
+        drying = []
+        for now in range(200, 227):
+            unit.reactor.now = float(now)
+            unit._on_status({"units": [{"n": 0, "online": True, "preslen": 60,
+                                        "dryrem": 27513 - now}]})
+            drying.append(unit._drying)
+        assert drying == [False] * 25 + [True] * 2      # once the stop's grace is over
         assert gcmd.messages == [self.STOPPED]
-        assert unit.logger.messages == []
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_HT: adopting the unit's own dry cycle -- its countdown moved "
+                     "27313s -> 27288s, so a cycle this host did not start is running "
+                     "(27288s left)")]
 
     def test_a_heaterless_unit_has_nothing_to_stop(self):
         unit = make_bambu_unit(model="ams1")
@@ -7883,8 +7884,8 @@ class TestAfcBambuAMSRelease:
         unit = make_bambu_unit(model="ht", ams_index=4)
         fresh = {name: getattr(unit, name) for name in vars(unit) if name.startswith("_dry")}
         unit.cmd_AFC_BAMBU_HEATER_START(FakeGcmd({"TEMP": 65, "TIME": 600, "ROTATE": 1}))
-        unit._dry_seen_live, unit._dryrem_seen, unit._dryrem_ticked_at = True, (900, 5.0), 5.0
-        unit._dryrem_at_stop, unit._dry_host_refusal = 900, "refused"
+        unit._dryrem_last, unit._dryrem_run, unit._dryrem_ticked_at = 900, (910, 915.0), 15.0
+        unit._dry_seen_live, unit._dry_host_refusal = True, "refused"
         unit._dry_refusal_logged = True
         assert [name for name, value in fresh.items() if getattr(unit, name) == value] == []
         unit.release()
@@ -10509,6 +10510,26 @@ class TestAfcBambuAMSOnStatus:
 
     FRAME = {"slots": [{"unit": 0, "i": 0, "present": True,
                         "material": "PLA"}]}
+
+    @pytest.mark.parametrize("uid", [None, "AAAA00"])
+    def test_the_units_own_countdown_is_followed(self, monkeypatch, uid):
+        # Also before the bridge has polled its bays.
+        unit = self._plain(monkeypatch, uid=uid)
+        for unit.reactor.now, left in ((200.0, 5000), (210.0, 4990)):
+            unit._on_status({"units": [{"n": 0, "online": False, "preslen": 0, "dryrem": left}]})
+        assert unit._drying is True
+        assert unit.logger.messages == [
+            ("debug", "AMS: the BridgeBox has not polled this unit's bays yet; keeping the lanes "
+                      "as they are"),
+            ("info", "AMS: adopting the unit's own dry cycle -- its countdown moved 5000s -> "
+                     "4990s, so a cycle this host did not start is running (4990s left)")]
+
+    def test_an_unresolved_uid_follows_no_countdown(self, monkeypatch):
+        unit = self._plain(monkeypatch, uid="AAAA00", resolved=False)
+        for unit.reactor.now, left in ((200.0, 5000), (210.0, 4990)):
+            unit._on_status({"units": [{"n": 0, "online": True, "preslen": 60, "dryrem": left}]})
+        assert unit._drying is False
+        assert unit.logger.messages == []
 
     def test_unresolved_uid_applies_nothing(self, monkeypatch):
         # Until the chain map resolves the UID, every unit on the bus would match unit 0's bays.
@@ -20041,6 +20062,15 @@ class TestAfcBambuAMSChamberRecord:
         assert spare._chamber_record() is None
         assert spare.logger.messages == []
 
+    def test_a_unit_reads_nothing_until_its_uid_is_found(self, monkeypatch):
+        bridge = FakeBridge(chmb={0: _p4_chamber(42.0, 50.0)})
+        unit = _p4_unit(monkeypatch, bridge=bridge, values={"unit_uid": "AAAA00"},
+                        id_resolved=False)
+        assert unit._chamber_record() is None
+        unit._id_resolved = True
+        assert unit._chamber_record() == _p4_chamber(42.0, 50.0)
+        assert unit.logger.messages == []
+
     def test_no_status_frame_does_not_hide_a_claimed_unit(self, monkeypatch):
         # Gated on the claim, not the online flag, which a reconnect gap would clear.
         bridge = FakeBridge(chmb={0: _p4_chamber(42.0, 50.0)})
@@ -20240,13 +20270,12 @@ class TestAfcBambuAMSDropSilentDry:
         assert unit._dry_host_refusal == self.REFUSAL
 
     def test_a_running_ht_countdown_holds_the_cycle(self, monkeypatch):
-        # Printer 3, 2026-11-10.
         unit = self._unit(monkeypatch)
         unit._dry_started_at = 100.0
-        for now, dr in ((101.0, 43199), (102.0, 43198), (200.0, 43100),
-                        (201.0, 43099)):
+        for now, left in ((101.0, 43199), (102.0, 43198), (200.0, 43100),
+                          (201.0, 43099)):
             unit.reactor.now = now
-            assert unit._dryrem_says_drying(dr) is True
+            unit._track_dry_countdown({"units": [{"n": 0, "dryrem": left}]})
             unit._drop_silent_dry(None, 100.0)
             assert unit._drying is True
         assert unit._dry_host_refusal == ""
@@ -20257,9 +20286,9 @@ class TestAfcBambuAMSDropSilentDry:
         unit = self._unit(monkeypatch, drying=False)
         unit._dry_host_refusal = self.REFUSAL
         unit._dry_adopt_after = 0.0
-        unit._dryrem_says_drying(26881)
-        unit.reactor.now = 201.0
-        assert unit._dryrem_says_drying(26880) is True
+        for now, left in ((200.0, 26881), (210.0, 26871)):
+            unit.reactor.now = now
+            unit._track_dry_countdown({"units": [{"n": 0, "dryrem": left}]})
         assert unit._dry_host_refusal == ""
         unit._drop_silent_dry(None, 100.0)
         assert unit._drying is True
@@ -20275,25 +20304,18 @@ class TestAfcBambuAMSFinishTimedDry:
                         "cycle ran out)")
 
     @staticmethod
-    def _unit(monkeypatch: pytest.MonkeyPatch, *, drying: bool = True,
-              status: Optional[dict] = None) -> afcBambuAMS:
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, drying: bool = True) -> afcBambuAMS:
         """
         :param monkeypatch: pytest's monkeypatch fixture
         :param drying: the host's drying flag
-        :param status: the bridge's status frame; a frozen dryrem of 1500 s
-            when None
         :return afcBambuAMS: an AMS 2 Pro as HEATER_START left it, clock 4000.0
         """
-        if status is None:
-            status = {"units": [{"n": 0, "dryrem": 1500}]}
-        unit = _p4_unit(monkeypatch, model="ams2", drying=drying,
-                        bridge=FakeBridge(status=status))
+        unit = _p4_unit(monkeypatch, model="ams2", drying=drying)
         unit._dry_started_at = 100.0
         unit._dry_minutes = 60
         unit._dry_rotate = 1
         unit._dry_adopt_after = 100.0
         unit._dry_seen_live = True
-        unit._dryrem_at_stop = None
         unit.reactor.now = 4000.0
         return unit
 
@@ -20309,13 +20331,11 @@ class TestAfcBambuAMSFinishTimedDry:
         assert unit._dry_rotate == 1
         assert unit._dry_adopt_after == 100.0
         assert unit._dry_seen_live is True
-        assert unit._dryrem_at_stop is None
         assert unit.logger.messages == []
 
-    def _finished(self, unit: afcBambuAMS, stamp: Optional[int]) -> None:
+    def _finished(self, unit: afcBambuAMS) -> None:
         """
         :param unit: the unit after the call
-        :param stamp: the dryrem it should have stamped
         """
         assert unit._drying is False
         assert unit._dry_started_at is None
@@ -20323,13 +20343,12 @@ class TestAfcBambuAMSFinishTimedDry:
         assert unit._dry_rotate == 0
         assert unit._dry_adopt_after == 4025.0          # now + DRY_STOP_GRACE
         assert unit._dry_seen_live is False
-        assert unit._dryrem_at_stop == stamp
         assert unit.logger.messages == [self.FINISHED]
 
     def test_a_cycle_past_its_time_is_finished(self, monkeypatch):
         unit = self._unit(monkeypatch)
         unit._finish_timed_dry(100.0, 60, False)
-        self._finished(unit, 1500)
+        self._finished(unit)
 
     def test_the_grace_itself_is_still_drying(self, monkeypatch):
         # 60 min plus 120 s from 100.0 is 3820.0.
@@ -20364,17 +20383,6 @@ class TestAfcBambuAMSFinishTimedDry:
         unit._finish_timed_dry(100.0, 60, False)
         self._untouched(unit, drying=False)
 
-    def test_no_countdown_in_the_frame_stamps_nothing(self, monkeypatch):
-        unit = self._unit(monkeypatch, status={"units": [{"n": 0}]})
-        unit._finish_timed_dry(100.0, 60, False)
-        self._finished(unit, None)
-
-    def test_no_entry_for_this_unit_stamps_nothing(self, monkeypatch):
-        unit = self._unit(monkeypatch, status={"units": [{"n": 1,
-                                                          "dryrem": 900}]})
-        unit._finish_timed_dry(100.0, 60, False)
-        self._finished(unit, None)
-
 
 class TestAfcBambuAMSFollowArmAcked:
     """This unit's bit of the bridge's follower-arm receipt mask."""
@@ -20404,190 +20412,217 @@ class TestAfcBambuAMSFollowArmAcked:
         assert self._acked(monkeypatch, 0, {}) is None
 
 
-class TestAfcBambuAMSDryremSaysDrying:
+class TestAfcBambuAMSTrackDryCountdown:
     """
-    A positive firmware countdown calls the unit drying only once it ticks, and never when frozen at
-    the figure a stop stamped.
+    The unit's own countdown: one that keeps to the clock for ten seconds is a dry, the stray
+    numbers a damaged reply leaves are none, and a dry known only by its countdown ends with it.
     """
+
+    FINISHED = ("info", "AMS2: drying finished (its countdown ran out)")
 
     @staticmethod
     def _unit(monkeypatch: pytest.MonkeyPatch, *, drying: bool = False,
-              stamped: Optional[int] = None, now: float = 200.0,
-              adopt_after: float = 0.0) -> afcBambuAMS:
+              chmb: Optional[Dict[int, Dict[str, Any]]] = None) -> afcBambuAMS:
         """
         :param monkeypatch: pytest's monkeypatch fixture
         :param drying: the host's drying flag
-        :param stamped: the countdown a stop stamped, if any
-        :param now: the reactor clock
-        :param adopt_after: the end of the stop's grace
-        :return afcBambuAMS: the unit
+        :param chmb: chain index -> chamber record on the bridge
+        :return afcBambuAMS: the unit, on chain index 0
         """
-        unit = _p4_unit(monkeypatch, name="AMS2", drying=drying)
-        if stamped is not None:
-            unit._dryrem_at_stop = stamped
-        unit._dry_adopt_after = adopt_after
-        unit.reactor.now = now
-        return unit
+        return _p4_unit(monkeypatch, name="AMS2", drying=drying, bridge=FakeBridge(chmb=chmb))
 
     @staticmethod
-    def _adopted(was: int, now: int, name: str = "AMS2") -> LogLine:
+    def _hear(unit: afcBambuAMS, *readings: Tuple[float, int]) -> List[bool]:
         """
-        :param was: the countdown before
-        :param now: the countdown that adopted
-        :param name: the unit
+        :param unit: the unit
+        :param readings: (reactor time, the countdown in that status frame)
+        :return list: whether it was drying after each
+        """
+        drying = []
+        for now, left in readings:
+            unit.reactor.now = now
+            unit._track_dry_countdown({"units": [{"n": 1, "dryrem": 7}, {"n": 0, "dryrem": left}]})
+            drying.append(unit._drying)
+        return drying
+
+    @staticmethod
+    def _adopted(was: int, left: int) -> LogLine:
+        """
+        :param was: the countdown its run began with
+        :param left: the countdown that adopted
         :return tuple: the adoption line
         """
-        return ("info", f"{name}: adopting the unit's own dry cycle "
-                        f"-- its countdown moved {was}s -> {now}s, so a cycle "
-                        f"this host did not start is running ({now}s left)")
+        return ("info", f"AMS2: adopting the unit's own dry cycle -- its countdown moved {was}s -> "
+                        f"{left}s, so a cycle this host did not start is running ({left}s left)")
 
-    def test_inside_the_stop_grace_the_countdown_has_no_vote(self,
-                                                             monkeypatch):
-        # A stop seconds into a cycle lands before its countdown decoded.
-        unit = self._unit(monkeypatch, now=210.0, adopt_after=225.0)
-        assert unit._dryrem_says_drying(28794) is False
-        assert unit._dryrem_says_drying(28793) is False
-        assert unit._drying is False
-        assert unit._dryrem_seen == (28793, 210.0)
-        assert unit.logger.messages == []
-
-    def test_past_the_grace_an_unstamped_countdown_adopts_again(
-            self, monkeypatch):
-        # Only on a countdown that moves: one frame cannot tell a ghost.
-        unit = self._unit(monkeypatch, now=230.0, adopt_after=225.0)
-        assert unit._dryrem_says_drying(28794) is False
-        assert unit._dryrem_says_drying(28793) is True
-        assert unit.logger.messages == [self._adopted(28794, 28793)]
-
-    def test_a_countdown_that_JUMPS_is_not_a_tick(self, monkeypatch):
-        # 12469 s of countdown in 2 s is a discontinuity, not a cycle.
-        unit = self._unit(monkeypatch, now=230.0, adopt_after=225.0)
-        assert unit._dryrem_says_drying(12595) is False
-        unit.reactor.now = 232.0
-        assert unit._dryrem_says_drying(126) is False
-        assert unit._drying is False
-        assert unit.logger.messages == []
-
-    def test_a_real_tick_still_adopts(self, monkeypatch):
-        unit = self._unit(monkeypatch, now=230.0, adopt_after=225.0)
-        assert unit._dryrem_says_drying(12595) is False
-        unit.reactor.now = 233.0
-        assert unit._dryrem_says_drying(12592) is True    # 3 s in 3 s
-        assert unit._drying is True
-        assert unit.logger.messages == [self._adopted(12595, 12592)]
-
-    def test_a_frozen_register_catching_up_still_adopts(self, monkeypatch):
-        # The allowance is elapsed PLUS the 120 s slack.
-        unit = self._unit(monkeypatch, now=230.0, adopt_after=225.0)
-        assert unit._dryrem_says_drying(12595) is False
-        unit.reactor.now = 231.0
-        assert unit._dryrem_says_drying(12505) is True    # 90 s in 1 s
-        assert unit.logger.messages == [self._adopted(12595, 12505)]
-
-    def test_the_slack_ends_at_elapsed_plus_120_s(self, monkeypatch):
-        unit = self._unit(monkeypatch, now=230.0)
-        assert unit._dryrem_says_drying(1000) is False
-        unit.reactor.now = 231.0
-        assert unit._dryrem_says_drying(878) is False     # fell 122 in 1 s
-        assert unit._drying is False
-        assert unit.logger.messages == []
-        unit.reactor.now = 232.0
-        assert unit._dryrem_says_drying(757) is True      # fell 121 in 1 s
-        assert unit._drying is True
-        assert unit.logger.messages == [self._adopted(878, 757)]
-
-    def test_a_countdown_that_climbs_is_not_adopted_here(self, monkeypatch):
-        # Going UP is a new cycle being armed.
-        unit = self._unit(monkeypatch, now=230.0, adopt_after=225.0)
-        assert unit._dryrem_says_drying(600) is False
-        unit.reactor.now = 232.0
-        assert unit._dryrem_says_drying(3600) is False
-        assert unit._drying is False
-        assert unit.logger.messages == []
-
-    def test_the_frozen_countdown_is_ignored_after_a_stop(self, monkeypatch):
-        unit = self._unit(monkeypatch, stamped=27313)
-        assert unit._dryrem_says_drying(27313) is False
-        assert unit._dryrem_says_drying(27313) is False
-        assert unit._drying is False
-        assert unit._dryrem_at_stop == 27313
-        assert unit.logger.messages == []
-
-    def test_a_ticking_countdown_re_arms_the_cycle(self, monkeypatch):
-        # Still counting down after the stop: the stop did not take.
-        unit = self._unit(monkeypatch, stamped=27313)
-        assert unit._dryrem_says_drying(27101) is False
-        unit.reactor.now = 201.0
-        assert unit._dryrem_says_drying(27100) is True
-        assert unit._drying is True
-        assert unit._dryrem_at_stop is None
-        assert unit.logger.messages == [self._adopted(27101, 27100)]
-
-    def test_a_new_number_after_a_stop_is_not_a_dry(self, monkeypatch):
-        # Printer 3, 2026-12-02: an idle HT's register jumped, and its firmware update rebooted it
-        # to 588.
-        for stamped, numbers in ((65274, (63742, 63742)), (53762, (588, 588, 588))):
-            unit = self._unit(monkeypatch, stamped=stamped)
-            for i, dr in enumerate(numbers):
-                unit.reactor.now = 200.0 + i
-                assert unit._dryrem_says_drying(dr) is False
-            assert unit._drying is False
-            assert unit._dryrem_at_stop == stamped
-            assert unit.logger.messages == []
-
-    def test_a_restart_still_adopts_a_running_cycle(self, monkeypatch):
-        # No stamp: a running cycle ticks on the very next frame.
+    @pytest.mark.parametrize("first,later,apart", [
+        (65274, 63742, 7200.0), (53762, 588, 60000.0), (1028, 938, 3600.0), (1552, 21, 5400.0),
+        (538, 3, 4000.0), (538, 514, 10000.0), (49347, 49346, 1.0), (15917, 15910, 3.0)])
+    def test_two_stray_numbers_are_no_dry(self, monkeypatch, first, later, apart):
         unit = self._unit(monkeypatch)
-        assert unit._dryrem_says_drying(12345) is False
-        assert unit._drying is False
-        assert unit._dryrem_says_drying(12344) is True
-        assert unit._drying is True
-        assert unit.logger.messages == [self._adopted(12345, 12344)]
+        assert self._hear(unit, (200.0, first), (200.0 + apart, later),
+                          (260.0 + apart, later)) == [False] * 3
+        assert unit.logger.messages == []
 
-    def test_a_cycle_this_host_is_running_keeps_its_countdown(self,
-                                                              monkeypatch):
+    def test_a_unit_at_rest_breaks_a_chance_match(self, monkeypatch):
+        # Without the 0 in between, 538 and 514 would be 24 s on the clock.
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, (200.0, 538), (201.0, 0), (224.0, 514), (225.0, 0)) == [False] * 4
+        assert unit.logger.messages == []
+
+    def test_ten_seconds_on_the_clock_are_a_dry(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, *((200.0 + i, 43199 - i) for i in range(12))) == (
+            [False] * 10 + [True] * 2)
+        assert unit.logger.messages == [self._adopted(43199, 43189)]
+
+    def test_a_unit_polled_every_30_s_is_a_dry_at_the_second_reading(self, monkeypatch):
+        # The status frames repeat a reading until the next.
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, *((200.0 + i, 5000 - i // 30 * 30) for i in range(32))) == (
+            [False] * 30 + [True] * 2)
+        assert unit.logger.messages == [self._adopted(5000, 4970)]
+
+    def test_a_reading_from_before_a_restart_only_takes_one_more(self, monkeypatch):
+        # Klipper came up 25 s after the bridge took it.
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, (200.0, 5000), (205.0, 4970), (235.0, 4940)) == [
+            False, False, True]
+        assert unit.logger.messages == [self._adopted(4970, 4940)]
+
+    def test_a_late_frame_is_still_on_the_clock(self, monkeypatch):
+        for now, dries in ((215.0, True), (215.25, False), (205.0, True), (204.75, False)):
+            unit = self._unit(monkeypatch)
+            assert self._hear(unit, (200.0, 1000), (now, 990)) == [False, dries]
+
+    def test_a_countdown_unheard_for_minutes_is_still_on_the_clock(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, (200.0, 1000), (380.0, 820)) == [False, True]
+        assert unit.logger.messages == [self._adopted(1000, 820)]
+
+    def test_a_countdown_set_anew_runs_ten_seconds_of_its_own(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, (200.0, 600), (209.0, 3600), (210.0, 3599), (219.0, 3590)) == [
+            False, False, False, True]
+        assert unit.logger.messages == [self._adopted(3600, 3590)]
+
+    def test_a_stray_number_in_a_dry_starts_the_ten_seconds_again(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, (200.0, 43199), (205.0, 43194), (206.0, 538), (207.0, 43192),
+                          (212.0, 43187), (217.0, 43182)) == [False] * 5 + [True]
+        assert unit.logger.messages == [self._adopted(43192, 43182)]
+
+    def test_a_0_on_the_clock_is_no_dry(self, monkeypatch):
+        # The 0 of a unit at rest fits a stray number at the time that one runs out.
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, (200.0, 538), (738.0, 0)) == [False, False]
+        assert unit._dryrem_ticked_at == 0.0
+        assert unit.logger.messages == []
+
+    def test_a_frozen_countdown_is_no_dry(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        assert self._hear(unit, *((200.0 + i * 60, 28766) for i in range(10))) == [False] * 10
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("frame", [
+        {}, {"units": [{"n": 1, "dryrem": 900}]}, {"units": [{"n": 0}]},
+        {"units": [{"n": 0, "dryrem": -1}]}],
+        ids=["no units", "another unit's", "no countdown", "not heard yet"])
+    def test_a_frame_without_a_reading_changes_nothing(self, monkeypatch, frame):
         unit = self._unit(monkeypatch, drying=True)
-        assert unit._dryrem_says_drying(27313) is True
-        assert unit._dryrem_seen == (27313, 200.0)
-        assert unit.logger.messages == []
-
-    def test_a_frozen_countdown_never_arms_drying_from_cold(self,
-                                                            monkeypatch):
-        # A restart wiped the stop stamp.
-        unit = self._unit(monkeypatch, now=1000.0)
-        for _ in range(10):
-            assert unit._dryrem_says_drying(28766) is False
-        assert unit._drying is False
-        assert unit.logger.messages == []
-
-    def test_a_ticking_countdown_is_adopted_and_says_so(self, monkeypatch):
-        unit = self._unit(monkeypatch, now=1000.0)
-        assert unit._dryrem_says_drying(28766) is False
-        assert unit._dryrem_says_drying(28765) is True
+        unit.reactor.now = 5000.0
+        unit._track_dry_countdown(frame)
+        assert (unit._dryrem_last, unit._dryrem_run) == (None, (0, 0.0))
         assert unit._drying is True
-        assert unit.logger.messages == [self._adopted(28766, 28765)]
-
-    def test_a_cycle_we_started_still_reports_drying(self, monkeypatch):
-        unit = self._unit(monkeypatch, drying=True, now=1000.0)
-        assert unit._dryrem_says_drying(28766) is True
-        assert unit._dryrem_says_drying(28766) is True    # ours, frozen or not
-        assert unit._dryrem_seen == (28766, 1000.0)
         assert unit.logger.messages == []
 
-    def test_the_stop_stamp_still_wins_over_a_frozen_echo(self, monkeypatch):
-        unit = self._unit(monkeypatch, stamped=500, now=1000.0)
-        assert unit._dryrem_says_drying(500) is False
-        assert unit._dryrem_says_drying(500) is False
-        assert unit._drying is False
-        assert unit._dryrem_at_stop == 500
+    def test_only_a_step_on_the_clock_is_a_tick(self, monkeypatch):
+        # An HT's tick answers the start command, so it does not wait for ten seconds.
+        unit = self._unit(monkeypatch, drying=True)
+        ticked = []
+        for reading in ((200.0, 43199), (201.0, 43199), (202.0, 43197), (203.0, 538), (204.0, 0),
+                        (205.0, 43194), (206.0, 43195), (207.0, 43192)):
+            self._hear(unit, reading)
+            ticked.append(unit._dryrem_ticked_at)
+        assert ticked == [0.0, 0.0] + [202.0] * 5 + [207.0]
         assert unit.logger.messages == []
 
-    def test_the_adopt_grace_still_holds_off_a_fresh_start(self,
-                                                           monkeypatch):
-        unit = self._unit(monkeypatch, now=1000.0, adopt_after=2000.0)
-        assert unit._dryrem_says_drying(28766) is False
-        assert unit._dryrem_says_drying(28765) is False   # even a tick waits
-        assert unit._drying is False
+    def test_a_dry_ends_two_minutes_after_its_countdown(self, monkeypatch):
+        unit = self._unit(monkeypatch, drying=True)
+        assert self._hear(unit, (200.0, 2), (201.0, 1), (202.0, 0), (322.0, 0),
+                          (322.25, 0)) == [True] * 4 + [False]
+        assert unit._dry_adopt_after == 347.25          # now + DRY_STOP_GRACE
+        assert unit.logger.messages == [self.FINISHED]
+
+    def test_a_countdown_that_froze_ends_when_it_would_have(self, monkeypatch):
+        unit = self._unit(monkeypatch, drying=True)
+        assert self._hear(unit, (200.0, 500), (820.0, 500), (820.25, 500), (900.0, 500),
+                          (5000.0, 500)) == [True] * 2 + [False] * 3
+        assert unit.logger.messages == [self.FINISHED]
+
+    def test_a_false_0_does_not_end_a_dry(self, monkeypatch):
+        unit = self._unit(monkeypatch, drying=True)
+        assert self._hear(unit, (200.0, 5000), (201.0, 0), (321.0, 0), (322.0, 4878),
+                          (500.0, 4878)) == [True] * 5
+        assert unit.logger.messages == []
+
+    def test_live_chamber_lines_hold_a_dry(self, monkeypatch):
+        unit = self._unit(monkeypatch, drying=True, chmb={0: _p4_chamber(seen=1000.0)})
+        assert self._hear(unit, (200.0, 0), (1119.75, 0), (1120.0, 0)) == [True, True, False]
+        assert unit.logger.messages == [self.FINISHED]
+
+    def test_a_commanded_dry_goes_by_its_own_length(self, monkeypatch):
+        # Two AMS 2 heating off the bus trip the supply, so an early "finished" is the worse error.
+        unit = self._unit(monkeypatch, drying=True)
+        unit._dry_started_at = 200.0
+        assert self._hear(unit, (200.0, 0), (5000.0, 0)) == [True, True]
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSAdoptCountedDry:
+    """
+    A countdown that has run long enough becomes the unit's dry, unless one is running already or a
+    stop's grace is not over.
+    """
+
+    LINE = ("info", "AMS2: adopting the unit's own dry cycle -- its countdown moved 28766s -> "
+                    "28756s, so a cycle this host did not start is running (28756s left)")
+
+    @staticmethod
+    def _unit(monkeypatch: pytest.MonkeyPatch, *, drying: bool = False) -> afcBambuAMS:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param drying: the host's drying flag
+        :return afcBambuAMS: a unit with a refusal on record, a stop's grace until 225.0
+        """
+        unit = _p4_unit(monkeypatch, name="AMS2", drying=drying)
+        unit._dry_host_refusal = "refused"
+        unit._dry_adopt_after = 225.0
+        return unit
+
+    def test_ten_seconds_are_enough(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit.reactor.now = 225.0
+        unit._adopt_counted_dry(28766, 28757)
+        assert (unit._drying, unit._dry_host_refusal) == (False, "refused")
+        assert unit.logger.messages == []
+        unit._adopt_counted_dry(28766, 28756)
+        assert (unit._drying, unit._dry_host_refusal) == (True, "")
+        assert unit._dry_started_at is None
+        assert unit.logger.messages == [self.LINE]
+
+    def test_a_stops_grace_holds_it_off(self, monkeypatch):
+        unit = self._unit(monkeypatch)
+        unit.reactor.now = 224.75
+        unit._adopt_counted_dry(28766, 28756)
+        assert (unit._drying, unit._dry_host_refusal) == (False, "refused")
+        assert unit.logger.messages == []
+
+    def test_a_dry_already_running_stays_as_it_is(self, monkeypatch):
+        unit = self._unit(monkeypatch, drying=True)
+        unit.reactor.now = 300.0
+        unit._adopt_counted_dry(28766, 28756)
+        assert (unit._drying, unit._dry_host_refusal) == (True, "refused")
         assert unit.logger.messages == []
 
 
@@ -20974,7 +21009,7 @@ class TestAfcBambuAMSGetStatus:
         An AMS 2 Pro whose 60 minute dry was commanded at 100.0 and never reported chamber
         telemetry, its countdown frozen.
         """
-        bridge = FakeBridge(status={"units": [{"n": 0, "online": True,
+        bridge = FakeBridge(status={"units": [{"n": 0, "online": True, "preslen": 60,
                                                "dryrem": dryrem}]})
         printer = make_printer(monkeypatch=monkeypatch, now=now)
         unit = make_bambu_unit(printer=printer, model="ams2", bridge=bridge,
@@ -20983,7 +21018,6 @@ class TestAfcBambuAMSGetStatus:
         unit._dry_adopt_after = 100.0
         unit._dry_started_at = 100.0
         unit._dry_minutes = 60
-        unit._dryrem_seen = (dryrem, 100.0)
         return unit
 
     def test_a_deaf_cycle_inside_its_time_keeps_drying(self, monkeypatch):
@@ -21000,7 +21034,6 @@ class TestAfcBambuAMSGetStatus:
         unit = self._deaf_ams2(monkeypatch, now=3900.0, dryrem=3500)
         status = unit.get_status()
         assert unit._drying is False
-        assert unit._dryrem_at_stop == 3500
         assert status["drying"] is False
         assert status["dry_remaining"] is None
         assert status["dry_minutes"] is None
@@ -21012,13 +21045,38 @@ class TestAfcBambuAMSGetStatus:
     def test_the_frozen_countdown_does_not_re_arm_it(self, monkeypatch):
         unit = self._deaf_ams2(monkeypatch, now=3900.0, dryrem=3500)
         unit.get_status()
-        unit.reactor.now = 4000.0
-        status = unit.get_status()
-        assert unit._drying is False
-        assert status["drying"] is False
+        for unit.reactor.now in (4000.0, 4001.0, 7600.0):
+            unit._on_status(unit._bridge.status)
+            status = unit.get_status()
+            assert unit._drying is False
+            assert (status["drying"], status["dry_remaining"]) == (False, None)
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1: drying finished (the 60 min "
                      "cycle ran out)")]
+
+    @pytest.mark.parametrize("drying,left,shown", [
+        (True, 27313, 27313), (True, 0, None), (True, -1, None), (False, 538, None)])
+    def test_a_dry_started_at_the_unit_shows_its_countdown(self, monkeypatch, drying, left, shown):
+        # A stray number of a unit at rest is not shown, and reading the status starts no dry.
+        bridge = FakeBridge(status={"units": [{"n": 0, "online": True, "dryrem": left}]})
+        printer = make_printer(monkeypatch=monkeypatch)
+        unit = make_bambu_unit(printer=printer, bridge=bridge, drying=drying)
+        status = unit.get_status()
+        assert (status["drying"], status["dry_remaining"]) == (drying, shown)
+        assert unit._drying is drying
+        assert unit.logger.messages == []
+
+    def test_an_unresolved_unit_does_not_dry_with_the_first_of_the_chain(self, monkeypatch):
+        # Until its UID is found it sits at index 0.
+        printer = make_printer(monkeypatch=monkeypatch, now=200.0)
+        bridge = FakeBridge(uids=["AAAA00"], chmb={0: _p4_chamber(seen=195.0)},
+                            status={"units": [{"n": 0, "online": True, "dryrem": 5000}]})
+        first, late = (make_bambu_unit(name, printer=printer, bridge=bridge, id_resolved=resolved,
+                                       values={"unit_uid": uid})
+                       for name, uid, resolved in (("First", "AAAA00", True),
+                                                   ("Late", "BBBB00", False)))
+        assert (first.get_status()["drying"], late.get_status()["drying"]) == (True, False)
+        assert late.logger.messages == []
 
     # What a pool spare and a claimed unit publish from the same frame.
 
