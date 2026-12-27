@@ -11,7 +11,7 @@ import inspect
 from typing import TYPE_CHECKING, Optional, Callable, Any
 
 if TYPE_CHECKING:
-    from afc_lib.utils.logger import AFC_logger
+    from afc_lib.logger import AFC_logger
     from klippy import Printer
     from reactor import SelectReactor as Reactor
     from gcode import GCodeCommand, GCodeDispatch

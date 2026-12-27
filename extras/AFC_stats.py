@@ -17,7 +17,7 @@ except: raise error(
 
 if TYPE_CHECKING:
     from afc_lib.moonraker import AFC_moonraker
-    from afc_lib.utils import AFC_logger
+    from afc_lib.logger import AFC_logger
     from extras.AFC import afc
 
 class AFCStats_var:

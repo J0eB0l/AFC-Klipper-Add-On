@@ -46,7 +46,10 @@ try: from extras.AFC_lane import (
 )
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
 
-try: from afc_lib.utils import AFC_logger, AFC_PrintFileMetaData, get_led_color
+try: from afc_lib.logger import AFC_logger
+except: raise error(ERROR_STR.format(import_lib="AFC_logger", trace=traceback.format_exc()))
+
+try: from afc_lib.utils import AFC_PrintFileMetaData, get_led_color
 except: raise error(
     ERROR_STR.format(import_lib="afc_lib.utils", trace=traceback.format_exc()))
 

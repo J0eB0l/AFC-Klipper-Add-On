@@ -22,7 +22,8 @@ from afc_lib.openams.protocol import OAMSOpCode, OAMSStatus, _oams_enum_name
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from gcode import GCodeCommand
-    from afc_lib.utils import AFCGcmd, AFC_logger
+    from afc_lib.utils import AFCGcmd
+    from afc_lib.logger import AFC_logger
     from klippy import Printer
     from reactor import SelectReactor as Reactor
 
