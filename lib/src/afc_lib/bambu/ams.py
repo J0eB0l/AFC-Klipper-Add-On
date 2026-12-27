@@ -609,8 +609,8 @@ DRY_REFUSE_GRACE = 20.0
 #: How long an HT dry may stay silent before it counts as never started, in seconds.
 DRY_SILENT_GRACE = 45.0
 
-#: How long past its commanded length a dry cycle may run before the host calls it finished, in
-#: seconds.
+#: How long past its commanded length, or past the end of its own countdown, a dry cycle may run
+#: before the host calls it finished, in seconds.
 DRY_FINISH_GRACE = 120.0
 
 #: Volts above which an AMS 2 Pro runs on its own 24 V adapter rather than the bus wire.
@@ -938,9 +938,13 @@ LOAD_SENSOR_MAX_S = 180.0
 #: before a feed that ends on it, in seconds.
 GATE_CLEAR_MAX_S = 3.0
 
-#: How far the dry countdown may fall between readings and still count as a tick, since the register
-#: catches up in one step after a deaf spell.
-DRYREM_TICK_SLACK_S = 120.0
+#: How far the end that a dry countdown announces may move within one run, in seconds. The unit's
+#: own moves by one in ten minutes; the rest is for a status frame that comes late.
+DRYREM_END_SLACK_S = 5.0
+
+#: How far a countdown must run down with the clock before it is taken for a dry, in seconds. A
+#: damaged reply leaves a stray number, and two of those can be a second apart by chance.
+DRYREM_RUN_S = 10
 
 #: mm/s used only to size a watchdog deadline.
 DEADLINE_MMPS = 60.0
@@ -3325,7 +3329,6 @@ class afcBambuAMS(FaultGuard, afcUnit):
         # Telemetry from before now belongs to the old cycle.
         self._dry_adopt_after = self.reactor.monotonic()
         self._dry_seen_live = False
-        self._dryrem_at_stop = None
         if (self._following_lane is not None
             and self._tool_loaded_lane() is None):
             self.set_feed_assist(self._following_lane, False)
@@ -3390,11 +3393,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._dry_adopt_after: float = 0.0
         # A freshly started dry has not reported yet and must not be released as finished.
         self._dry_seen_live: bool = False
-        # Last (dryrem, when) seen from the unit, when it last ticked, and what it stood at when a
-        # cycle ended.
-        self._dryrem_seen: Optional[Tuple[int, float]] = None
+        # The unit's own countdown: its last reading, the reading its present run began with and the
+        # end that one announced, and when it last ran down with the clock.
+        self._dryrem_last: Optional[int] = None
+        self._dryrem_run: Tuple[int, float] = (0, 0.0)
         self._dryrem_ticked_at: float = 0.0
-        self._dryrem_at_stop: Optional[int] = None
         # Why the host refused the last start, and whether the unit's own refusal was logged.
         self._dry_host_refusal: str = ""
         self._dry_refusal_logged: bool = False
@@ -3409,12 +3412,6 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._dry_rotate = 0
         self._dry_adopt_after = self.reactor.monotonic() + DRY_STOP_GRACE
         self._dry_seen_live = False
-        # dryrem freezes when replies stop decoding, so get_status re-arms on it only once it ticks.
-        self._dryrem_at_stop = None
-        entry = self._unit_entry(self._bridge.latest_status())
-        if (entry is not None
-            and entry.get("dryrem") is not None):
-            self._dryrem_at_stop = int(entry["dryrem"])
 
     cmd_AFC_BAMBU_SNIFF_help = ("Put this unit's BridgeBox into passive listen-only mode, or back. "
                                 "AFC_BAMBU_SNIFF UNIT=<unit> ON=<0 or 1>")
@@ -5149,6 +5146,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
                                             f"{self.ams_index} to {live}; re-adopting")
                         self._adopt_index(live)
                         return
+            self._track_dry_countdown(obj)
             # A just-booted Pico reports every bay empty until its first presence poll.
             if not self._presence_known(obj):
                 self._booted_under_us = True
@@ -7657,9 +7655,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
         :return dict: {"temp", "target", "state", "seen"} for this unit, or None when it has not
         narrated chamber telemetry
         """
-        # An unclaimed spare at index 0 would adopt the first real unit's.
+        # An unclaimed spare or an unresolved UID sits at an index that is another unit's.
         if (self.pool
-            or self._bridge is None):
+            or self._bridge is None
+            or (self.unit_uid
+                and not self._id_resolved)):
             return None
         return self._bridge._chmb_by_unit.get(self.ams_index)
 
@@ -7728,46 +7728,52 @@ class afcBambuAMS(FaultGuard, afcUnit):
             return None
         return bool(latest["armack"] & (1 << self.ams_index))
 
-    def _dryrem_says_drying(self, dr: int) -> bool:
+    def _track_dry_countdown(self, obj: dict) -> None:
         """
-        Whether a positive firmware countdown may call this unit drying.
+        Follow the unit's own dry countdown. One that runs down is a dry, also when this host did
+        not start it, and a dry known only by its countdown ends with it.
 
-        :param dr: the firmware's dry-remaining seconds, already > 0
-        :return bool: True when the countdown counts as a running dry
+        :param obj: A decoded bridge status event
         """
-        prev = self._dryrem_seen
+        left = (self._unit_entry(obj) or {}).get("dryrem", -1)
+        if left < 0:  # firmware's unknown sentinel
+            return
         now = self.reactor.monotonic()
-        self._dryrem_seen = (int(dr), now)
-        # Falling by at most elapsed plus DRYREM_TICK_SLACK_S.
-        ticked = False
-        if prev is not None:
-            fell = int(prev[0]) - int(dr)
-            elapsed = max(0.0, now - float(prev[1]))
-            ticked = 0 < fell <= elapsed + DRYREM_TICK_SLACK_S
-        if ticked:
-            self._dryrem_ticked_at = now
-        if self._drying:
-            return True
-        if self.reactor.monotonic() < self._dry_adopt_after:
-            return False
-        stamped = self._dryrem_at_stop
-        if (stamped is not None
-            and int(dr) == int(stamped)):
-            return False
-        # Only a countdown that ticks: an HT's idle register jumps, and a flash reboots it to a new
-        # number.
-        if not ticked:
-            return False
-        was = int(prev[0])
+        if left != self._dryrem_last:
+            self._dryrem_last = left
+            began, end = self._dryrem_run
+            # A unit at rest says 0, but a damaged reply leaves a stray number until the next one.
+            if abs(now + left - end) > DRYREM_END_SLACK_S:
+                self._dryrem_run = (left, now + left)
+            elif 0 < left < began:
+                self._dryrem_ticked_at = now
+                self._adopt_counted_dry(began, left)
+        elif (self._drying
+              and self._dry_started_at is None
+              and now > self._dryrem_run[1] + DRY_FINISH_GRACE
+              and not self._chamber_live()[0]):
+            self._forget_dry()
+            self.logger.info(f"{self.name}: drying finished (its countdown ran out)")
+
+    def _adopt_counted_dry(self, was: int, left: int) -> None:
+        """
+        Take a countdown that has run long enough for a dry this host did not start, such as one
+        from before a Klipper restart.
+
+        :param was: the seconds it began with
+        :param left: the seconds it has left
+        """
+        if (self._drying
+            or was - left < DRYREM_RUN_S
+            or self.reactor.monotonic() < self._dry_adopt_after):
+            return
         self._drying = True
-        self._dryrem_at_stop = None
         # The unit is drying after all, so an earlier "never answered" no longer holds.
         self._dry_host_refusal = ""
         # So a load refused for drying can be traced.
         routine_info(self.logger, f"{self.name}: adopting the unit's own dry cycle -- "
-                                  f"its countdown moved {was}s -> {int(dr)}s, so a cycle this "
-                                  f"host did not start is running ({int(dr)}s left)")
-        return True
+                                  f"its countdown moved {was}s -> {left}s, so a cycle this "
+                                  f"host did not start is running ({left}s left)")
 
     def _bridge_identity(self) -> dict:
         """
@@ -7966,16 +7972,12 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 and started is not None):
                 ran = self.reactor.monotonic() - started
                 status["dry_remaining"] = max(0, int(cfg["dur"] * 60 - ran))
-        # The 0x3C "dryrem" countdown survives restarts but freezes when 0x3C stops decoding.
-        u = self._unit_entry(latest)
-        dr = u.get("dryrem") if u is not None else None
-        if (dr is not None
-            and int(dr) > 0
-            and self._dryrem_says_drying(int(dr))):
-            status["dry_remaining"] = int(dr)
-            status["drying"] = True
-        # A first-gen AMS never answers 0x3C, so its humidity comes from the 0x04 reply.
         u = self._unit_entry(latest) or {}
+        # The unit's own countdown also covers a cycle this host did not start.
+        if (self._drying
+            and u.get("dryrem", 0) > 0):
+            status["dry_remaining"] = u["dryrem"]
+        # A first-gen AMS never answers 0x3C, so its humidity comes from the 0x04 reply.
         et, eh = u.get("envt"), u.get("envh")
         if (et is not None
             and int(et) > 0):
