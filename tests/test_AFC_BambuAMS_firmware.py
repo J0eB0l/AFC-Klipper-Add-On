@@ -2173,17 +2173,31 @@ class TestStageFrame:
         assert stage_answer(rx, 0, 2) is None
 
 
-def lane_status_reply(unit_id: int, *lanes: Tuple[int, int, int]) -> str:
+def lane_status_reply(unit_id: int, *lanes: Tuple[int, int, int], motion: int = 0) -> str:
     """
     :param unit_id: the unit answering
     :param lanes: state, flags and odometer (mm) of each lane, the rest idle and empty
+    :param motion: what each lane was last told to do, 0 for nothing
     :return str: a BMCU's answer to the lane status frame, in hex
     """
     head = bytes((0x3D, 0xC0, 50))
     body = head + bytes((ref_crc8(head), 0x7D, unit_id, 0, 1, 1, 0xFF, 0xFF, 0x0F, 0x0F, 0, 0, 0))
     for state, flags, mm in list(lanes) + [(0, 0, 0)] * (4 - len(lanes)):
-        body += bytes((state, 50, flags, 0)) + mm.to_bytes(4, "little", signed=True)
+        body += bytes((state, 50, flags, motion)) + mm.to_bytes(4, "little", signed=True)
     return (body + ref_crc16(body).to_bytes(2, "little")).hex()
+
+
+class TestLaneStatusHeld:
+    @pytest.mark.parametrize("busy,jammed,staging,in_use,held", [
+        (False, False, False, False, False), (True, False, False, True, True),
+        (False, False, False, True, True), (True, False, False, False, True),
+        (True, False, True, False, False), (False, True, False, False, True),
+        (True, True, True, False, True)],
+        ids=["idle", "in use", "in use without its filament", "moves", "staging", "jammed",
+             "jammed and staging"])
+    def test_a_lane_in_use_or_jammed_is_held(self, busy, jammed, staging, in_use, held):
+        at = LaneStatus(busy, False, False, 0, jammed=jammed, staging=staging, in_use=in_use)
+        assert at.held is held
 
 
 class TestLaneStatus:
@@ -2215,6 +2229,12 @@ class TestLaneStatus:
         lanes = lane_status_answer(lane_status_reply(0, (state, 0x47, 5)), 0)
         assert lanes is not None
         assert lanes[0].feeding is feeding
+
+    @pytest.mark.parametrize("motion,in_use", [(0, False), (2, True), (6, True)])
+    def test_a_lane_without_its_filament_can_be_in_use(self, motion, in_use):
+        lanes = lane_status_answer(lane_status_reply(0, (0, 0xC4, 5), motion=motion), 0)
+        assert lanes == [LaneStatus(False, False, False, 5, in_use=in_use)] + [
+            LaneStatus(False, False, False, 0, in_use=in_use)] * 3
 
     def test_it_can_clear_a_lane_first(self):
         raw = bytes.fromhex(lane_status_frame(1, reset=2))

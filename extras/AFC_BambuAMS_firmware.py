@@ -184,7 +184,8 @@ class LaneStatus(NamedTuple):
     filament, whether staging it failed, its odometer in mm, how far its buffer is pressed in
     percent (50 is at rest, 100 pushed full), whether it holds a jam: its buffer ran low while
     it fed the extruder, and until that is cleared it pulls back only 100mm at a time, whether
-    it is staging the filament, and whether it is feeding it to the extruder.
+    it is staging the filament, whether it is feeding it to the extruder, and whether it has the
+    lane in use. It goes on having it in use when the filament is gone, although it moves nothing.
     """
 
     busy: bool
@@ -195,6 +196,19 @@ class LaneStatus(NamedTuple):
     jammed: bool = False
     staging: bool = False
     feeding: bool = False
+    in_use: bool = False
+
+    @property
+    def held(self) -> bool:
+        """
+        Whether the BMCU holds the lane, in use or for its jam.
+
+        :return bool: False for one that is idle or is being staged
+        """
+        return (self.jammed
+                or self.in_use
+                or (self.busy
+                    and not self.staging))
 
 
 def _short_frame(op: int, *body: int) -> str:
@@ -311,13 +325,14 @@ def lane_status_answer(rx_hex: str, unit_id: int) -> Optional[List[LaneStatus]]:
         return None
     lanes = []
     for at in range(16, 48, 8):
-        state, pct, flags, _motion = f[at:at + 4]
+        state, pct, flags, motion = f[at:at + 4]
         lanes.append(LaneStatus(busy=(state != 0
                                       or bool(flags & 0x20)),
                                 staged=bool(flags & 0x01), failed=bool(flags & 0x10),
                                 mm=int.from_bytes(f[at + 4:at + 8], "little", signed=True),
                                 buffer=pct, jammed=bool(flags & 0x08),
-                                staging=bool(flags & 0x20), feeding=(state == 1)))
+                                staging=bool(flags & 0x20), feeding=(state == 1),
+                                in_use=(motion != 0)))
     return lanes
 
 

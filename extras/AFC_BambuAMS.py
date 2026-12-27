@@ -1519,6 +1519,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         # in meanwhile. It stages no spool in a slot that it holds.
         self._bmcu_held: Set[int] = set()
         self._bmcu_unstaged: Set[int] = set()
+        # Slots without a spool that a BMCU was found not to hold, or let go of.
+        self._bmcu_free: Set[int] = set()
         # How far past its home this load of a BMCU began, None when that is not known.
         self._bmcu_load_out: Optional[float] = 0.0
         # How far this load had fed, and how far its buffer was pressed, each time the extruder
@@ -3576,6 +3578,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._presence_wait_said = False
         # A BMCU has its power from the bridge.
         self._bmcu_stage = {}
+        self._bmcu_free = set()
 
     def _reset_lookup_state(self) -> None:
         """
@@ -6723,6 +6726,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # A bay that fills again was not a runout.
             if self._inlet_ran_out_at(slot) is None:
                 self._runout_pending.pop(slot, None)
+            self._bmcu_free.discard(slot)
             if slot in self._bmcu_held:
                 self._bmcu_held.discard(slot)
                 self._bmcu_unstaged.add(slot)
@@ -8322,7 +8326,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
     def _check_staging(self, eventtime: float) -> None:
         """
         Have a BMCU told how far to stage its lanes, when it does not know: it came online, or a
-        lane's `dist_hub` changed.
+        lane's `dist_hub` changed. Also have it let go of a slot whose spool is gone.
 
         :param eventtime: reactor time
         """
@@ -8333,23 +8337,29 @@ class afcBambuAMS(FaultGuard, afcUnit):
         if (not bridge.is_connected()
             or not self._unit_online(bridge.latest_status())):
             self._bmcu_stage = {}
+            self._bmcu_free.clear()
             # One that is back is asked for its pull back length again.
             self._pull_back_misses = 0
             return
-        if (self._bmcu_telling
-            or eventtime < self._bmcu_tell_at
-            or self._load_in_progress
+        if (self._load_in_progress
             or self._unload_in_progress):
+            # What the BMCU holds can change with it.
+            self._bmcu_free.clear()
             return
-        if all(self._bmcu_stage.get(slot, (0, 0))[0] == want
-               for slot, want in self._stage_lengths().items()):
+        if (self._bmcu_telling
+            or eventtime < self._bmcu_tell_at):
+            return
+        if (not self._maybe_held()
+            and all(self._bmcu_stage.get(slot, (0, 0))[0] == want
+                    for slot, want in self._stage_lengths().items())):
             return
         self._bmcu_telling = True
         self.afc.reactor.register_callback(lambda _et: self._tell_staging())
 
     def _tell_staging(self) -> None:
         """
-        Tell a BMCU how far to stage each lane it was not told of yet.
+        Tell a BMCU how far to stage each lane it was not told of yet, then have it let go of the
+        slots whose spool is gone.
         """
         unit_id = mc_id_for_index(self.ams_index)
         try:
@@ -8378,8 +8388,57 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     self._bmcu_out.setdefault(slot, max(0.0, float(was - STAGE_MM[0])))
                 self._bmcu_stage[slot] = (want, now)
                 self.logger.debug(f"{self.name}: the BMCU stages slot {slot + 1} to {now}mm")
+            if not self._free_slots():
+                self._bmcu_tell_at = self.afc.reactor.monotonic() + BMCU_TELL_AGAIN_S
         finally:
             self._bmcu_telling = False
+
+    def _maybe_held(self) -> List[int]:
+        """
+        The slots a BMCU may still hold in use although their spool is gone and no toolhead has
+        their lane.
+
+        :return list: the slots, 0-based, without those it is known not to hold
+        """
+        if (not self._presence_ok
+            or self._load_in_progress
+            or self._unload_in_progress):
+            return []
+        return [slot for lane in self.lanes.values()
+                if (slot := self._slot_of(lane)) is not None
+                and slot not in self._bmcu_free
+                and not lane.tool_loaded
+                and not self._slots[slot].get("present")]
+
+    def _free_slots(self) -> bool:
+        """
+        Have a BMCU let go of the slots it holds for a spool that is gone. It holds one after its
+        spool ran out, or was pulled out by hand, and pulls no new spool in while it does.
+
+        :return bool: False when it did not answer
+        """
+        if not self._maybe_held():
+            return True
+        unit_id = mc_id_for_index(self.ams_index)
+        lanes = self._ask_bmcu(lane_status_frame(unit_id),
+                               lambda rx: lane_status_answer(rx, unit_id))
+        if lanes is None:
+            return False
+        for slot in self._maybe_held():
+            if lanes[slot].held:
+                self.logger.debug(f"{self.name}: slot {slot + 1} is empty and the BMCU still "
+                                  f"holds it in use; having it let go")
+                lane = self._lane_for_slot(slot)
+                # An assist that is on would have it hold the slot again.
+                if lane is self._runout_drain:
+                    self._end_runout_drain("it has left the BMCU")
+                elif lane is self._following_lane:
+                    self.set_feed_assist(lane, False)
+                if not self._let_go(slot):
+                    return False
+            self._bmcu_free.add(slot)
+            self._bmcu_held.discard(slot)
+        return True
 
     def _wait_staged(self, lane: Any) -> None:
         """
@@ -8429,11 +8488,12 @@ class afcBambuAMS(FaultGuard, afcUnit):
             self._bmcu_unsure.add(slot)
         self._bmcu_unstaged.discard(slot)
 
-    def _end_pull_back(self, slot: int) -> None:
+    def _let_go(self, slot: int) -> bool:
         """
-        Have a BMCU end the pull back of a lane, which a stop does not do.
+        Have a BMCU let go of a lane. That also ends its pull back, which a stop does not do.
 
         :param slot: the lane, 0-based
+        :return bool: True once it says that it no longer holds the lane
         """
         unit_id = mc_id_for_index(self.ams_index)
         frame = lane_status_frame(unit_id, reset=slot)
@@ -8441,8 +8501,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
         for _send in range(PULL_BACK_SENDS):
             lanes = self._ask_bmcu(frame, lambda rx: lane_status_answer(rx, unit_id))
             if (lanes is not None
-                and not lanes[slot].busy):
-                break
+                and not lanes[slot].held):
+                return True
+        return False
 
     @staticmethod
     def _pull_slips(told: List[LaneStatus]) -> bool:
@@ -8492,9 +8553,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         reactor = self.afc.reactor
         for other, at in enumerate(self._bmcu_lanes or []):
             if (other != slot
-                and (at.jammed
-                     or (at.busy
-                         and not at.staging))):
+                and at.held):
                 # The BMCU pulls back the lane it holds, whichever one is asked for.
                 self.logger.debug(f"{self.name}: having the BMCU let go of slot {other + 1}")
                 self._ask_bmcu(lane_status_frame(unit_id, reset=other),
@@ -8563,7 +8622,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
             self.logger.warning(f"{self.name}: the BMCU's gear slips on {lane.name}'s filament, so "
                                 f"its pull back was stopped. A little pull by hand can free the "
                                 f"filament. Clean the gear, and look for drag in the tube.")
-            self._end_pull_back(slot)
+            self._let_go(slot)
         # One moved back a length can end right at its switch, where the BMCU leaves it.
         home = (started
                 and not slips
@@ -11382,7 +11441,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 cause = (f"{cause}{where}\nCheck that the filament reaches "
                          f"the extruder gears and that they turn. {_RETRY_HINT}.")
         if cause is not None:
-            self._stop_feed(cur_lane)
+            # A BMCU has its lane home by now. What ends its feed would have it hold the lane in
+            # use again, and then it pulls no new spool in.
+            self.stop()
             return self._load_failed(cur_lane, cause, gcmd)
         if self._is_bmcu():
             # The extruder has it now, so the BMCU leaves its feed for the follow.
