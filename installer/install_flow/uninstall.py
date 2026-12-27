@@ -39,8 +39,8 @@ def uninstall_afc(
 
     The AFC directory is moved to `AFC.backup.<date>`, never deleted. On a Snapmaker the
     original Klipper files come back and the fluidd macros are uncommented. With
-    `ctx.configs_only` Klipper's modules folder stays as it is. Klipper is restarted if
-    the printer is idle.
+    `ctx.configs_only` Klipper's modules folder and `afc_lib` stay as they are. Klipper is
+    restarted if the printer is idle.
 
     `uninstall_afc_lib` runs last, even if `restart_klipper` fails, so a failing pip
     removal never blocks the earlier restoration steps and a restart failure never skips
@@ -65,12 +65,14 @@ def uninstall_afc(
     try:
         restart_klipper(ctx, console, runner, status_query, euid)
     except InstallerExit:
-        try:
-            uninstall_afc_lib(ctx, console, runner, euid)
-        except InstallerExit as cleanup_exc:
-            console.print_msg(
-                "ERROR",
-                f"Also failed to remove afc_lib (exit code {cleanup_exc.code}).")
+        if not ctx.configs_only:
+            try:
+                uninstall_afc_lib(ctx, console, runner, euid)
+            except InstallerExit as cleanup_exc:
+                console.print_msg(
+                    "ERROR",
+                    f"Also failed to remove afc_lib (exit code {cleanup_exc.code}).")
         raise
-    uninstall_afc_lib(ctx, console, runner, euid)
+    if not ctx.configs_only:
+        uninstall_afc_lib(ctx, console, runner, euid)
     return _UNINSTALLED
