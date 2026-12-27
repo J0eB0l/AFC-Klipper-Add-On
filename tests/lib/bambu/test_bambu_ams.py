@@ -26219,11 +26219,12 @@ class TestAfcBambuAMSUnitLoadLane:
         assert "gcmd" in inspect.signature(afcBambuAMS.unit_load_lane).parameters
 
 
-class TestAfcBambuAMSEndPullBack:
-    @pytest.mark.parametrize("busy,asks", [
-        ([False], 1), ([None, True, False], 3), ([None] * 9, 5), ([True] * 9, 5)],
+class TestAfcBambuAMSLetGo:
+    @pytest.mark.parametrize("busy,asks,done", [
+        ([False], 1, True), ([None, True, False], 3, True), ([None] * 9, 5, False),
+        ([True] * 9, 5, False)],
         ids=["ends at once", "one answer lost, one from before", "no answer", "pulls on"])
-    def test_it_is_told_until_the_lane_is_idle(self, monkeypatch, busy, asks):
+    def test_it_is_told_until_the_lane_is_idle(self, monkeypatch, busy, asks, done):
         unit, _lane = TestAfcBambuAMSUnitUnloadLane()._bmcu(monkeypatch, version="11.00.00.04")
         sent: List[str] = []
 
@@ -26233,8 +26234,15 @@ class TestAfcBambuAMSEndPullBack:
             return None if now is None else [LaneStatus(at, True, False, 900)
                                              for at in (True, now)]
         monkeypatch.setattr(unit, "_ask_bmcu", ask)
-        unit._end_pull_back(1)
+        assert unit._let_go(1) is done
         assert sent == [lane_status_frame(0, reset=1)] * asks
+
+    def test_a_spool_it_stages_by_then_is_left_alone(self, monkeypatch):
+        unit, _lane = TestAfcBambuAMSUnitUnloadLane()._bmcu(monkeypatch, version="11.00.00.04")
+        ask = Recorder(result=[LaneStatus(True, True, False, 900, staging=True)])
+        monkeypatch.setattr(unit, "_ask_bmcu", ask)
+        assert unit._let_go(0) is True
+        assert ask.call_count == 1
 
 
 class TestAfcBambuAMSPullSlips:
@@ -26753,6 +26761,126 @@ class TestAfcBambuAMSPullHome:
         assert unit._clear_splitter(lane, lambda: None, "callback") is True
         assert pull.call_count == 1
         assert unit._bmcu_parked == {}
+
+
+class TestAfcBambuAMSFreeSlots:
+    """A BMCU pulls no new spool into a slot it still holds in use, so it is let go of."""
+
+    IDLE = LaneStatus(False, False, False, 900)
+    #: The filament is gone, so it moves nothing.
+    HELD = LaneStatus(False, False, False, 900, in_use=True)
+    ASK, RESET = lane_status_frame(0), lane_status_frame(0, reset=0)
+
+    def _unit(self, monkeypatch: pytest.MonkeyPatch, at: LaneStatus = HELD,
+              lost: Tuple[int, ...] = ()) -> Tuple[afcBambuAMS, Any, List[str]]:
+        """
+        :param at: what the BMCU says of the first slot, whose spool is gone
+        :param lost: the asks it does not answer, counted from 0
+        :return tuple: (unit, lane1, [what the BMCU was asked and the unit sent])
+        """
+        unit, lane = TestAfcBambuAMSUnitUnloadLane()._bmcu(monkeypatch, version="11.00.00.04")
+        lanes, asked = [at] + [self.IDLE] * 3, []
+
+        def ask(frame: str, _answer: Callable[[str], Any]) -> Optional[List[LaneStatus]]:
+            asked.append(frame)
+            if len(asked) - 1 in lost:
+                return None
+            if frame == self.RESET:
+                lanes[0] = self.IDLE
+            return list(lanes)
+        monkeypatch.setattr(unit, "_ask_bmcu", ask)
+        monkeypatch.setattr(unit._bridge, "is_connected", lambda: True, raising=False)
+        unit._bridge.on_send = lambda _bridge, frame: asked.append(frame)
+        monkeypatch.setattr(unit, "_unit_online", lambda _latest: True)
+        monkeypatch.setattr(unit.afc.reactor, "register_callback", lambda call, *_a: call(0.0))
+        unit._presence_ok, lane.tool_loaded = True, False
+        unit._slots = [slot_info(slot, present=False) for slot in range(4)]
+        unit._bmcu_stage = {slot: (mm, mm) for slot, mm in unit._stage_lengths().items()}
+        unit.logger.messages.clear()
+        return unit, lane, asked
+
+    @pytest.mark.parametrize("at,resets", [
+        (HELD, 1), (IDLE._replace(jammed=True), 1), (IDLE, 0),
+        (IDLE._replace(busy=True, staging=True), 0)],
+        ids=["in use", "jammed", "idle", "staging"])
+    def test_it_lets_go_of_a_slot_it_holds(self, monkeypatch, at, resets):
+        unit, _, asked = self._unit(monkeypatch, at)
+        unit._bmcu_held.add(0)
+        for now in (1.0, 2.0):
+            unit._check_staging(now)
+            assert asked == [self.ASK] + [self.RESET] * resets
+        assert unit._bmcu_held == set()
+        assert unit.logger.messages == [
+            ("debug", f"{unit.name}: slot 1 is empty and the BMCU still holds it in use; having "
+                      f"it let go")] * resets
+        # It stages the next spool by itself.
+        unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+        assert unit._bmcu_unstaged == set()
+
+    @pytest.mark.parametrize("why", ["a spool in it", "at the toolhead", "bays not known",
+                                     "a load", "an unload"])
+    def test_it_is_not_asked_then(self, monkeypatch, why):
+        unit, lane, asked = self._unit(monkeypatch)
+        unit._slots[0] = slot_info(0, present=why == "a spool in it")
+        lane.tool_loaded = why == "at the toolhead"
+        unit._presence_ok = why != "bays not known"
+        unit._load_in_progress, unit._unload_in_progress = why == "a load", why == "an unload"
+        unit._check_staging(1.0)
+        unit._tell_staging()
+        assert asked == []
+
+    @pytest.mark.parametrize("what", ["nothing", "a spool", "a load", "an unload", "the link",
+                                      "the unit", "a new connection"])
+    def test_it_is_asked_once_until_something_may_have_changed(self, monkeypatch, what):
+        unit, _, asked = self._unit(monkeypatch, self.IDLE)
+        unit._check_staging(1.0)
+        staged = dict(unit._bmcu_stage)
+        with monkeypatch.context() as patch:
+            if what == "a spool":
+                unit._maybe_auto_scan(0, True, slot_info(0), "callback")
+            elif what == "the link":
+                patch.setattr(unit._bridge, "is_connected", lambda: False)
+            elif what == "the unit":
+                patch.setattr(unit, "_unit_online", lambda _latest: False)
+            elif what == "a new connection":
+                unit._reset_connection_state()
+            unit._load_in_progress, unit._unload_in_progress = what == "a load", what == "an unload"
+            if what not in ("nothing", "a new connection"):
+                unit._check_staging(2.0)
+        unit._load_in_progress = unit._unload_in_progress = False
+        unit._presence_ok, unit._bmcu_stage = True, staged
+        unit._check_staging(3.0)
+        assert asked == [self.ASK] * (1 if what == "nothing" else 2)
+
+    @pytest.mark.parametrize("lost,first", [((0,), [ASK]), ((1, 2, 3, 4, 5), [ASK] + [RESET] * 5)],
+                             ids=["the ask", "the reset"])
+    def test_it_is_told_again_later_when_it_does_not_answer(self, monkeypatch, lost, first):
+        unit, _, asked = self._unit(monkeypatch, lost=lost)
+        now = unit.afc.reactor.monotonic()
+        for _ in range(2):
+            unit._check_staging(now)
+            assert asked == first
+        unit._check_staging(now + bambu_mod.BMCU_TELL_AGAIN_S)
+        assert asked[len(first):] == [self.ASK, self.RESET]
+        assert unit._bmcu_free == {0}
+
+    @pytest.mark.parametrize("on", ["leftover", "assist", "another lane"])
+    def test_an_assist_that_is_on_is_turned_off_first(self, monkeypatch, on):
+        unit, lane, asked = self._unit(monkeypatch)
+        unit.set_feed_assist(lane, True)
+        if on == "leftover":
+            unit._start_runout_drain(lane)
+        elif on == "another lane":
+            unit._following_lane = SimpleNamespace(name="lane2")
+        asked.clear()
+        unit._check_staging(1.0)
+        off = {"cmd": "assist", "unit": 0, "slot": 0, "on": False}
+        assert asked == [self.ASK] + [off] * (on != "another lane") + [self.RESET]
+        assert unit._runout_drain is None
+        assert (unit._following_lane is None) is (on != "another lane")
+        assert unit.logger.messages[1:] == [
+            ("info", f"{unit.name}: stopped pushing lane1's leftover: it has left the BMCU")
+        ] * (on == "leftover")
 
 
 class TestAfcBambuAMSStaging:
@@ -27890,12 +28018,21 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         assert unit.unit_load_lane(lane, gcmd="callback") is False
         assert [f["mm"] for f in unit._bridge.sent if f["cmd"] == "retract"] == [20.0]
 
-    def test_a_bmcu_the_extruder_does_not_take_is_stopped(self, monkeypatch):
+    @pytest.mark.parametrize("home", [True, False])
+    def test_a_bmcu_the_extruder_does_not_take_is_stopped_then_pulled_home(self, monkeypatch, home):
         unit, lane, feeding = self._bmcu_on_buffer(monkeypatch, to=1400.0, gripped=False)
         monkeypatch.setattr(unit, "_grip_refeed", lambda *_a: (False, None))
-        monkeypatch.setattr(unit, "_grip_reel_back", lambda *_a: False)
+        fed: List[bool] = []
+
+        def pull_home(*_args: Any, **_kwargs: Any) -> bool:
+            fed.extend(feeding)
+            unit._bridge.sent.clear()
+            return home
+        monkeypatch.setattr(unit, "_pull_home", pull_home)
         assert unit._unit_load_lane(lane, gcmd="callback") is False
-        assert feeding == [False]
+        assert fed == [False]
+        # The frames that end a feed would have the BMCU hold a lane that is home in use again.
+        assert [frame["cmd"] for frame in unit._bridge.sent] == ["stop"]
         assert "The extruder did not take lane1: it pulled 40mm, but the BMCU's odometer" in str(
             unit.logger.messages)
 
