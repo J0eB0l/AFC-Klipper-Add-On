@@ -505,8 +505,9 @@ class afcError:
                                     get_gcode_absolute_extrude(self.afc.gcode_move))
             # Need to pause as soon as possible to stop more gcode from executing, this needs to be done before movement in Z
             self.pause_resume.send_pause_command()
-            # Printer is now actually paused, so the saved snapshot is this pause's to own.
-            self.afc.position_saved_for_pause = True
+            # Only tag it as this pause's if save_pos() actually saved it, e.g. not when
+            # unhomed, so an unrelated later snapshot is never mistaken for this pause's.
+            self.afc.position_saved_for_pause = self.afc.position_saved
             # Verify that printer is in absolute mode
             self.afc.function.check_absolute_mode("AFC_PAUSE")
             move_z_pos = self.afc.last_gcode_position[2] + self.afc.z_hop
