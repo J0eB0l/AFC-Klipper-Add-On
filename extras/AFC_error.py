@@ -270,9 +270,10 @@ class afcError:
         """
         self.logger.debug("Resetting failures")
         self.set_error_state(False)
-        self.pause              = False
-        self.afc.position_saved = False
-        self.afc.in_toolchange  = False
+        self.pause                        = False
+        self.afc.position_saved           = False
+        self.afc.position_saved_for_pause = False
+        self.afc.in_toolchange            = False
 
     cmd_AFC_RESUME_help = "Clear error state and restores position before resuming the print"
     def cmd_AFC_RESUME(self, gcmd: GCodeCommand) -> None:
@@ -504,6 +505,8 @@ class afcError:
                                     get_gcode_absolute_extrude(self.afc.gcode_move))
             # Need to pause as soon as possible to stop more gcode from executing, this needs to be done before movement in Z
             self.pause_resume.send_pause_command()
+            # Printer is now actually paused, so the saved snapshot is this pause's to own.
+            self.afc.position_saved_for_pause = True
             # Verify that printer is in absolute mode
             self.afc.function.check_absolute_mode("AFC_PAUSE")
             move_z_pos = self.afc.last_gcode_position[2] + self.afc.z_hop
