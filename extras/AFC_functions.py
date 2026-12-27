@@ -323,7 +323,44 @@ class afcFunction:
             fp.write(self.auto_save_top_comment)
             config.write(fp)
 
-    def ConfigRewrite(self, rawsection: str, rawkey: str, rawvalue: Any, msg: str="") -> None:
+    def _uncomment_option(self, section: str, key: str, value: Any) -> bool:
+        """
+        Replaces the first commented out line of an option in its config section with an active
+        one. Only supports values on a single line.
+
+        :param section: Config section the option is in
+        :param key: Option to set
+        :param value: New value
+        :return bool: True when a commented out option was found and replaced
+        """
+        section_pattern = re.compile(rf"\[\s*{re.escape(section)}\s*\]")
+        # A commented out header also ends the section, the options below it belong to that one
+        header_pattern = re.compile(r"(#\s*)?\[")
+        key_pattern = re.compile(rf"#\s*{re.escape(key)}\s*[:=][^#\n]*(#.*)?")
+        for filename in os.listdir(self.afc.cfgloc):
+            file_path = os.path.join(self.afc.cfgloc, filename)
+            if (not os.path.isfile(file_path)
+                or not filename.endswith(".cfg")):
+                continue
+            with open(file_path, 'r') as f:
+                lines = f.readlines()
+            in_section = False
+            for index, line in enumerate(lines):
+                if header_pattern.match(line):
+                    in_section = section_pattern.match(line) is not None
+                    continue
+                match = key_pattern.match(line) if in_section else None
+                if match is None:
+                    continue
+                comment = f" {match.group(1)}" if match.group(1) else ""
+                lines[index] = f"{key}: {value}{comment}\n"
+                with open(file_path, 'w') as f:
+                    f.writelines(lines)
+                return True
+        return False
+
+    def ConfigRewrite(self, rawsection: str, rawkey: str, rawvalue: Any, msg: str="",
+                      uncomment: bool=False) -> None:
         """
         Replaces the value of an option in the config files, with all its lines when the old
         value spans several. An option that is not found is written to `AFC_auto_vars.cfg`.
@@ -332,6 +369,8 @@ class afcFunction:
         :param rawkey: Option to set
         :param rawvalue: New value
         :param msg: Text logged in front of the result
+        :param uncomment: True to activate a commented out option before falling back to
+            `AFC_auto_vars.cfg`
         """
         taskdone = False
         sectionfound = False
@@ -386,6 +425,12 @@ class afcFunction:
                     msg +='\n<span class=info--text>Saved {}:{} in {} section to configuration file</span>'.format(rawkey, rawvalue, rawsection)
                     self.logger.info(msg)
                     return
+        if (uncomment
+            and self._uncomment_option(rawsection, rawkey, rawvalue)):
+            msg += (f"\n<span class=info--text>Saved {rawkey}:{rawvalue} in {rawsection} section "
+                    "to configuration file</span>")
+            self.logger.info(msg)
+            return
         # Variables not found, write section and key to a separate file
         self.write_auto_variables( rawsection, rawkey, rawvalue )
         msg +='\n<span class=info--text>Key {} not found in section {} added to AFC_auto_vars.cfg file</span>'.format(rawkey, rawsection)
@@ -1645,7 +1690,7 @@ class afcFunction:
         Open a prompt to start AFC calibration by selecting a unit to calibrate.
 
         Creates buttons for each unit and allows calibrating all lanes across all units. The dock
-        path calibration is only offered with a toolchanger unit that changes tools itself, set
+        calibrations are only offered with a toolchanger unit that changes tools itself, set
         with `backend: atc` or `backend: native`. The tool Z calibration needs its `z_probe` set.
 
         Usage
@@ -1691,6 +1736,9 @@ class afcFunction:
                        "primary" if visible_count % 2 == 0 else "secondary"))
         visible_count += 1
         if any(unit.native_swap for unit in self.afc.units.values()):
+            buttons.append(("Dock Position Calibration", "AFC_CALIBRATE_DOCK",
+                           "primary" if visible_count % 2 == 0 else "secondary"))
+            visible_count += 1
             buttons.append(("Dock Path Calibration", "AFC_CALIBRATE_DOCK_PATH",
                            "primary" if visible_count % 2 == 0 else "secondary"))
             visible_count += 1

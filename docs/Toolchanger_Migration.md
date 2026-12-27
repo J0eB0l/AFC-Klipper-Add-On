@@ -209,12 +209,62 @@ param is missing stops the change with an error naming the param.
 To use your own moves, set `pickup_gcode` and `dropoff_gcode`. They replace the built-in ones.
 `AFC_LOG MSG=<text> LEVEL=<info|debug>` writes a message to `AFC.log` from any gcode.
 
-## Calibrating the pickup and dropoff paths
+## Calibrating the docks
+
+Calibrate each tool in two steps, in this order:
+
+1. `AFC_CALIBRATE_DOCK` finds the dock position, `params_park_x/y/z`.
+2. `AFC_CALIBRATE_DOCK_PATH` records the pickup and dropoff paths, which are relative to it.
+
+### Finding the dock positions
+
+`AFC_CALIBRATE_DOCK` finds `params_park_x/y/z` with `backend: native` and `backend: atc`. It is also
+in the `AFC_CALIBRATION` menu as `Dock Position Calibration`. It is refused while a dock path
+calibration is running.
+
+1. Mount the tool on the carriage by hand and home the printer, with no print running.
+2. Run `AFC_CALIBRATE_DOCK` and select the tool, or run `AFC_CALIBRATE_DOCK EXTRUDER=extruder1`.
+3. Line up X and Z while the toolhead is clear of the dock, then jog in on Y until the tool is in
+   its dock, with the toolhead still attached. If the tool slides to lock, stop before the slide.
+   This is the `0` point of the paths. The buttons at the top set the step. Jogs run at 10 mm/s and
+   log the new position in the console, press `Refresh` to update the dialog. The controls of the
+   web interface work too. Keep the motors on, a toolhead moved by hand is not tracked.
+4. Press `Save`. The dialog confirms it at the top. The position is used from the next tool change
+   on and is written to the `[AFC_extruder]` section of the tool. Options that are
+   commented out there are uncommented. Options that are missing are added to `AFC_auto_vars.cfg`.
+5. Jog the toolhead clear of the dock, back the way it came in, before you go on to the paths. Tool
+   changes and the path calibration start with a small Z lift and a move to `params_safe_y`, which
+   can damage the dock while the tool is still in it. The path calibration refuses to start while
+   the toolhead is still at the saved position. This only catches the exact position, it does not
+   notice a toolhead that was jogged just a little.
+
+The slide that locks the tool goes in the paths. For a dock where the tool moves in on Y, slides
+4 mm in X to lock and the toolhead then backs out in Y, the recorded paths look like this:
+
+```
+params_dropoff_path: [{'x': 0, 'y': 15}, {'x': 0, 'y': 0}, {'x': 4, 'y': 0, 'f': 0.5},
+    {'x': 4, 'y': 15, 'verify': 1}, {'x': 4, 'y': 45}]
+params_pickup_path: [{'x': 4, 'y': 15}, {'x': 4, 'y': 0}, {'x': 0, 'y': 0, 'f': 0.5},
+    {'x': 0, 'y': 15, 'verify': 1}]
+```
+
+The paths and the dock position belong together. If your paths have their `0` point somewhere else,
+for example after the slide, save that point instead.
+
+`AFC_CALIBRATE_DOCK REPORT=1` logs the dock position of every tool. The paths, `params_safe_y` and
+the speeds depend on the toolhead and are not measured. Custom `pickup_gcode` and `dropoff_gcode`
+only follow the saved position if they read `params_park_x/y/z`.
+
+If Z is homed by touching the bed with the nozzle, the dock Z depends on the tool that was mounted
+while homing. Home with the same tool when calibrating and printing.
+
+### Recording the pickup and dropoff paths
 
 `AFC_CALIBRATE_DOCK_PATH` records `params_dropoff_path` and `params_pickup_path` while you jog the
-toolhead through the dock, with a dialog in Mainsail and Fluidd. First set `params_park_x/y/z`,
-`params_safe_y`, `params_fast_speed` and `params_path_speed`, and home the printer. Start with the
-dropoff, since it needs the tool mounted and leaves it in the dock for the pickup.
+toolhead through the dock, with a dialog in Mainsail and Fluidd. First find `params_park_x/y/z` with
+`AFC_CALIBRATE_DOCK`, set `params_safe_y`, `params_fast_speed` and `params_path_speed`, and home the
+printer. Start with the dropoff, since it needs the tool mounted and leaves it in the dock for the
+pickup.
 
 It works with `backend: atc` and `backend: native`. With your own `pickup_gcode` or `dropoff_gcode`
 the gcode has to use `params_pickup_path` or `params_dropoff_path`, otherwise the calibration
@@ -242,13 +292,15 @@ before you start.
 | `Record slow` | Records the point with `f` 0.5. Tool changes move to it at half of `params_path_speed`, use it where the tool latches or releases. Not offered for the first point, which is reached at `params_fast_speed` |
 | `Record + verify` | Records the point with `verify`. Tool changes check there that the tool is mounted for a pickup or released for a dropoff, and stop with an error if not. The pin must already read as expected when you record it |
 | `Undo jog` | Moves back the way the toolhead came, up to the last recorded point |
+| `Refresh` | Updates the position in the dialog. It is the actual position, the points are relative to the park position |
 | `Remove last point` | Drops the last point without moving, `Undo jog` can then go back further |
 | `Save for all tools` | Writes the path to `[AFC_Toolchanger]`. Not offered if the tool has its own path |
 | `Save for <tool>` | Writes the path to the `[AFC_extruder]` of this tool |
 | `Cancel` | Drops the points and leaves the toolhead where it is. With detection the active tool follows the pins |
 
 Jogs run at 10 mm/s and log the new position in the console. The dialog does not refresh on a jog,
-only when the detection pin changes, and when you change the step or the points. Tool changes and
+only when you press `Refresh`, when the detection pin changes, and when you change the step or the
+points. Tool changes and
 loading or unloading a lane are refused while a calibration is running, also with
 `custom_tool_swap` or `custom_unselect`. If a print is started, only `Cancel` and
 `Remove last point` work until it is done. If the dialog was closed, run
@@ -321,6 +373,10 @@ on. The first `[extruder]` has the motor pins. The others need a heater and a se
 `step_pin`, `dir_pin` or `rotation_distance`, so Klipper gives them no stepper.
 
 The installer has an ATC unit type that writes this config for the number of tools you choose.
+It sets `pin_tool_start: virtual` and `standalone_auto_load_unload: False` on every tool, so no
+toolhead sensor is needed and filament is loaded and unloaded by hand. A tool that is fed by AFC
+lanes can't use `virtual`, set `pin_tool_start` to a sensor pin or `buffer` there.
+With a Hydra board it also sets `led_name` and `status_led_idx` of each tool to the LED of its port.
 
 ### Measuring the tool Z offsets
 

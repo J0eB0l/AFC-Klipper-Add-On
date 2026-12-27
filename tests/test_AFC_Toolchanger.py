@@ -3626,6 +3626,13 @@ class TestModuleImportGuard:
             "Error trying to import afc_lib.toolchanger.dock_path, please rerun install-afc.sh"
         )
 
+    def test_afc_dock_position_import_failure_raises_configparser_error(self):
+        with pytest.raises(configparser.Error) as exc_info:
+            _exec_afc_toolchanger_with_blocked_dependency("afc_lib.toolchanger.dock_position")
+        assert str(exc_info.value).startswith(
+            "Error trying to import afc_lib.toolchanger.dock_position, please rerun install-afc.sh"
+        )
+
     def test_afc_respond_import_failure_raises_configparser_error(self):
         # dock_path is already imported, so this reaches the guard of this module
         with pytest.raises(configparser.Error) as exc_info:

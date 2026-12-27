@@ -19,8 +19,8 @@ import pytest
 
 from afc_lib.toolchanger import (ATC_DEFAULT_TEMPLATES, ATC_DROPOFF_GCODE, ATC_PICKUP_GCODE,
                                  DETECT_ABSENT, DETECT_PRESENT, dock_path)
-from afc_lib.toolchanger.dock_path import (AFCDockPathCalibration, AFCDockPathSession, _on_line,
-                                           _same_position, _tidy)
+from afc_lib.toolchanger.dock_path import (AFCDockPathCalibration, AFCDockPathSession, _capitalize,
+                                           _on_line, _same_position, _tidy)
 from tests.conftest import CommandError
 from tests.lib.toolchanger.test_atc import PIN, _make_atc, _with_stepper
 from tests.lib.toolchanger.test_atc_gcode import _render, _tool
@@ -42,6 +42,10 @@ SLOW_HELP = ("Record slow: tool changes move to this point at 0.5 times params_p
              "where the tool latches or releases.")
 VERIFY_HELP = ("Record + verify: tool changes check here that the tool is {state}, and stop with "
                "an error if it is not.")
+POSITION = "Position: {position}. Refresh to see new position"
+START_POSITION = POSITION.format(position="X: 100.0 Y: 120.0 Z: 300.0")
+DOCK_POSITION = "Dock position: X: 100.0 Y: 10.0 Z: 300.0"
+START_DELTA = "Delta from dock: X: 0.0 Y: 110.0 Z: 0.0"
 
 
 class FakeToolhead:
@@ -304,6 +308,18 @@ class TestAFCDockPathSessionReplayWarning:
         trail = [[100.0, 20.0, 300.0], [101.0, 19.0, 300.0], [102.0, 18.0, 300.0]]
         assert self._session(trail, [1]).replay_warning() is None
 
+    def test_a_native_backend_tool_is_not_warned_about_the_first_point(self):
+        tool = SimpleNamespace(tc_unit_obj=SimpleNamespace(backend_name="native"))
+        session = AFCDockPathSession(tool, "pickup", START)
+        session.trail = [START, [105.0, 115.0, 300.0]]
+        assert session.replay_warning() is None
+
+    def test_an_atc_backend_tool_still_warns_about_the_first_point(self):
+        tool = SimpleNamespace(tc_unit_obj=SimpleNamespace(backend_name="atc"))
+        session = AFCDockPathSession(tool, "pickup", START)
+        session.trail = [START, [105.0, 115.0, 300.0]]
+        assert session.replay_warning() == WARN_FIRST
+
 
 class TestAFCDockPathCalibrationInit:
     def test_commands_are_registered_without_macro_buttons(self):
@@ -396,6 +412,27 @@ class TestRequirePosition:
         _raises(cal._require_position, _build_gcmd(), PRINT_STARTED)
 
 
+class TestOccupiedDock:
+    def test_the_saved_position_of_a_tool_is_found(self):
+        unit, exts, cal = _make(start=False)
+        exts[0].params["params_park_x"] = 200.0
+        unit.transform.next_transform.position = [100.0, 10.0, 300.0, 0.0]
+        assert cal._occupied_dock() is exts[1]
+
+    @pytest.mark.parametrize("position", [[100.1, 10.0, 300.0, 0.0], [100.0, 10.1, 300.0, 0.0],
+                                          [100.0, 10.0, 300.1, 0.0]])
+    def test_a_toolhead_that_left_the_dock_on_any_axis_is_clear(self, position):
+        unit, _, cal = _make(start=False)
+        unit.transform.next_transform.position = position
+        assert cal._occupied_dock() is None
+
+    def test_a_tool_without_a_full_position_is_skipped(self):
+        unit, exts, cal = _make(start=False, tools=1)
+        del exts[0].params["params_park_z"]
+        unit.transform.next_transform.position = [100.0, 10.0, 300.0, 0.0]
+        assert cal._occupied_dock() is None
+
+
 class TestCheckTool:
     def _check(self, cal, tool, kind, message):
         _raises(lambda gcmd: cal._check_tool(tool, kind, gcmd), _build_gcmd(), message)
@@ -428,11 +465,35 @@ class TestCheckTool:
         self._check(cal, exts[0], "pickup",
                     "extruder uses custom_tool_swap, it has no dock path")
 
+    def test_a_unit_with_only_custom_swaps_is_refused(self):
+        unit, exts, cal = _make(start=False)
+        for ext in exts:
+            ext.uses_native_swap.return_value = False
+        # Only installed when a tool of the unit is changed by AFC itself
+        unit.transform.next_transform = None
+        self._check(cal, exts[0], "pickup",
+                    "extruder uses custom_tool_swap, it has no dock path")
+
     def test_missing_params_are_named(self):
         _, exts, cal = _make(start=False)
         del exts[0].params["params_park_x"], exts[0].params["params_safe_y"]
         self._check(cal, exts[0], "pickup",
-                    "Set params_park_x, params_safe_y for extruder before calibrating its path")
+                    "Set params_park_x, params_safe_y for extruder before calibrating its path. "
+                    "AFC_CALIBRATE_DOCK finds the dock position")
+
+    def test_the_dock_calibration_is_not_mentioned_when_the_position_is_set(self):
+        _, exts, cal = _make(start=False)
+        del exts[0].params["params_safe_y"]
+        self._check(cal, exts[0], "pickup",
+                    "Set params_safe_y for extruder before calibrating its path")
+
+    def test_a_toolhead_that_is_still_in_a_dock_is_refused(self):
+        unit, exts, cal = _make("dropoff", start=False)
+        exts[1].params["params_park_x"] = 200.0
+        unit.transform.next_transform.position = [200.0, 10.0, 300.0, 0.0]
+        self._check(cal, exts[0], "dropoff",
+                    "The toolhead is still in the dock of extruder1. Jog it clear before "
+                    "calibrating a path, which starts with a move to params_safe_y")
 
     @pytest.mark.parametrize("kind", ["pickup", "dropoff"])
     def test_gcode_that_does_not_use_the_path_is_refused(self, kind):
@@ -587,13 +648,40 @@ class TestNoteDetectChange:
         assert unit.logger.messages == []
 
 
+class TestCapitalize:
+    @pytest.mark.parametrize("name, expected", [("extruder1", "Extruder1"), ("T0", "T0"),
+                                                ("leftTool", "LeftTool"), ("", "")])
+    def test_only_the_first_letter_changes(self, name, expected):
+        assert _capitalize(name) == expected
+
+
+class TestFormatPosition:
+    def test_rounds_every_axis(self):
+        _, _, cal = _make()
+        assert cal._format_position([142.20049, -6.0, 308.1996]) == "X: 142.2 Y: -6.0 Z: 308.2"
+
+
+class TestPositionText:
+    def test_rounds_the_actual_position(self):
+        unit, _, cal = _make()
+        unit.transform.next_transform.position = [142.20049, -6.0, 308.1996, 0.0]
+        assert cal._position_text() == "X: 142.2 Y: -6.0 Z: 308.2"
+
+
+class TestDockPosition:
+    def test_reads_every_park_param_of_the_tool(self):
+        _, exts, cal = _make()
+        exts[0].params["params_park_x"] = "101.5"
+        assert cal._dock_position(exts[0]) == [101.5, 10.0, 300.0]
+
+
 class TestLogPosition:
-    def test_logs_the_last_jogged_position_from_park(self):
+    def test_logs_the_actual_position(self):
         unit, _, cal = _make("dropoff")
-        cal.session.trail.append([101.5, 12.0, 288.0])
+        unit.transform.next_transform.position = [101.5, 12.0, 288.0, 7.0]
         cal._log_position(cal.session)
         assert unit.logger.messages == [
-            ("info", "extruder dropoff path position from park: X1.5 Y2 Z-12")]
+            ("info", "Extruder dropoff path position: X: 101.5 Y: 12.0 Z: 288.0")]
 
 
 class TestShowSession:
@@ -604,8 +692,9 @@ class TestShowSession:
         unit, _, cal = _make()
         cal._show_session(cal.session)
         title, text, buttons = _dialog(unit)
-        assert title == "extruder pickup path"
-        assert text == ["Jog step: 1 mm", "Detection pin sees no tool", self.HINT,
+        assert title == "Extruder pickup path"
+        assert text == ["Jog step: 1 mm", "Detection pin sees no tool", START_POSITION,
+                        DOCK_POSITION, START_DELTA, self.HINT,
                         VERIFY_HELP.format(state="mounted")]
         jog, record = "AFC_DOCK_PATH_JOG", "AFC_DOCK_PATH_RECORD"
         assert list(buttons.items()) == [
@@ -618,6 +707,7 @@ class TestShowSession:
             ("Z-", (f"{jog} Z=-1", "info")),
             ("Record", (record, "primary")),
             ("Record + verify", (f"{record} VERIFY=1", "primary")),
+            ("Refresh", (jog, "info")),
             ("Remove last point", ("AFC_DOCK_PATH_REMOVE", "warning")),
             ("Cancel", ("AFC_DOCK_PATH_CANCEL", "error"))]
 
@@ -630,7 +720,7 @@ class TestShowSession:
         unit, _, cal = _make(pin=None)
         cal._show_session(cal.session)
         _, text, buttons = _dialog(unit)
-        assert text == ["Jog step: 1 mm", self.HINT]
+        assert text == ["Jog step: 1 mm", START_POSITION, DOCK_POSITION, START_DELTA, self.HINT]
         assert [label for label in buttons if "verify" in label] == []
 
     def test_points_a_notice_and_the_ways_to_finish(self):
@@ -639,13 +729,26 @@ class TestShowSession:
         cal._show_session(cal.session, "careful")
         _, text, buttons = _dialog(unit)
         assert text == ["WARNING: careful", "Jog step: 1 mm",
-                        "Detection pin sees no tool", SLOW_HELP,
-                        VERIFY_HELP.format(state="mounted"), "1: {'y': 2, 'z': -12}"]
+                        "Detection pin sees no tool", START_POSITION, DOCK_POSITION, START_DELTA,
+                        SLOW_HELP, VERIFY_HELP.format(state="mounted"), "1: {'y': 2, 'z': -12}"]
         assert list(buttons.items())[-4:] == [
             ("Save for all tools", ("AFC_DOCK_PATH_APPLY SAVE=all", "primary")),
             ("Save for extruder", ("AFC_DOCK_PATH_APPLY SAVE=tool", "primary")),
             ("Try unsaved", ("AFC_DOCK_PATH_APPLY SAVE=none", "secondary")),
             ("Cancel", ("AFC_DOCK_PATH_CANCEL", "error"))]
+
+    def test_the_save_buttons_are_a_row_above_the_footer(self):
+        unit, _, cal = _make()
+        cal.session.points = [{"x": 0, "y": 2, "z": -12}]
+        cal._show_session(cal.session)
+        assert [msg for _, msg in unit.logger.messages][-7:] == [
+            "// action:prompt_button_group_start",
+            "// action:prompt_button Save for all tools|AFC_DOCK_PATH_APPLY SAVE=all|primary",
+            "// action:prompt_button Save for extruder|AFC_DOCK_PATH_APPLY SAVE=tool|primary",
+            "// action:prompt_button_group_end",
+            "// action:prompt_footer_button Try unsaved|AFC_DOCK_PATH_APPLY SAVE=none|secondary",
+            "// action:prompt_footer_button Cancel|AFC_DOCK_PATH_CANCEL|error",
+            "// action:prompt_show"]
 
     def test_a_tool_with_its_own_path_can_only_save_for_itself(self):
         unit, exts, cal = _make()
@@ -657,19 +760,66 @@ class TestShowSession:
 
 class TestSessionText:
     def test_step_pin_and_points(self):
-        _, _, cal = _make("dropoff")
+        unit, _, cal = _make("dropoff")
         cal.session.step = 0.5
         cal.session.tool_seen = True
         cal.session.points = [{"x": 0, "y": 2, "z": 3.5}, {"x": 0, "y": 0, "z": -12, "f": 0.5}]
+        unit.transform.next_transform.position = [100.0, 10.0, 288.0, 7.0]
         assert cal._session_text(cal.session) == [
-            "Jog step: 0.5 mm", "Detection pin sees a tool", SLOW_HELP,
+            "Jog step: 0.5 mm", "Detection pin sees a tool",
+            POSITION.format(position="X: 100.0 Y: 10.0 Z: 288.0"), DOCK_POSITION,
+            "Delta from dock: X: 0.0 Y: 0.0 Z: -12.0", SLOW_HELP,
             VERIFY_HELP.format(state="released"),
             "1: {'y': 2, 'z': 3.5}", "2: {'y': 0, 'z': -12, 'f': 0.5}"]
 
     def test_without_points_or_a_pin_it_explains_the_first_point(self):
         _, _, cal = _make(pin=None)
-        assert cal._session_text(cal.session) == ["Jog step: 1 mm",
-                                                  TestShowSession.HINT]
+        assert cal._session_text(cal.session) == ["Jog step: 1 mm", START_POSITION, DOCK_POSITION,
+                                                  START_DELTA, TestShowSession.HINT]
+
+
+class TestFindUnitTool:
+    def test_a_tool_of_the_unit_is_returned(self):
+        _, exts, cal = _make(start=False)
+        assert cal._find_unit_tool("extruder1", _build_gcmd()) is exts[1]
+
+    def test_an_unknown_name_is_refused(self):
+        _, _, cal = _make(start=False)
+        _raises(lambda gcmd: cal._find_unit_tool("bogus", gcmd), _build_gcmd(),
+                "Key:bogus invalid for EXTRUDER")
+
+    def test_a_tool_of_another_unit_is_refused(self):
+        _, exts, cal = _make(start=False)
+        exts[1].tc_unit_obj = MagicMock()
+        _raises(lambda gcmd: cal._find_unit_tool("extruder1", gcmd), _build_gcmd(),
+                "Key:extruder1 invalid for EXTRUDER")
+
+
+class TestHasDockPosition:
+    def test_zero_counts_as_set(self):
+        _, exts, cal = _make(start=False)
+        exts[0].params = {"params_park_x": 0, "params_park_y": 0, "params_park_z": 0}
+        assert cal._has_dock_position(exts[0]) is True
+
+    @pytest.mark.parametrize("missing", ["params_park_x", "params_park_y", "params_park_z"])
+    def test_every_axis_is_needed(self, missing):
+        _, exts, cal = _make(start=False)
+        del exts[0].params[missing]
+        assert cal._has_dock_position(exts[0]) is False
+
+
+class TestCrossButtons:
+    def test_every_button_uses_the_command_and_the_step(self):
+        _, _, cal = _make(start=False)
+        center = ("Middle", "M", "error")
+        assert cal._cross_buttons("JOG A=1", 0.5, center) == [
+            [("0.1", "JOG A=1 STEP=0.1", "secondary"), ("0.5", "JOG A=1 STEP=0.5", "primary"),
+             ("1", "JOG A=1 STEP=1", "secondary"), ("5", "JOG A=1 STEP=5", "secondary"),
+             ("25", "JOG A=1 STEP=25", "secondary")],
+            [("Y+", "JOG A=1 Y=0.5", "info")],
+            [("X-", "JOG A=1 X=-0.5", "info"), center, ("X+", "JOG A=1 X=0.5", "info")],
+            [("Y-", "JOG A=1 Y=-0.5", "info")],
+            [("Z+", "JOG A=1 Z=0.5", "info"), ("Z-", "JOG A=1 Z=-0.5", "info")]]
 
 
 class TestJogButtons:
@@ -702,17 +852,25 @@ class TestJogButtons:
             (label, f"AFC_DOCK_PATH_RECORD{params}", "primary") for label, params in buttons]
 
 
-class TestFinishButtons:
-    @pytest.mark.parametrize("points, own, labels", [
-        ([], False, ["Cancel"]),
-        ([{"x": 0, "y": 2, "z": 0}], False,
-         ["Save for all tools", "Save for extruder", "Try unsaved", "Cancel"]),
-        ([{"x": 0, "y": 2, "z": 0}], True, ["Save for extruder", "Try unsaved", "Cancel"])])
-    def test_what_can_be_done_with_the_points(self, points, own, labels):
+class TestSaveButtons:
+    @pytest.mark.parametrize("own, buttons", [
+        (set(), [("Save for all tools", "AFC_DOCK_PATH_APPLY SAVE=all", "primary"),
+                 ("Save for extruder", "AFC_DOCK_PATH_APPLY SAVE=tool", "primary")]),
+        ({"params_pickup_path"}, [("Save for extruder", "AFC_DOCK_PATH_APPLY SAVE=tool",
+                                   "primary")])])
+    def test_a_tool_with_its_own_path_can_not_save_for_all(self, own, buttons):
         _, exts, cal = _make()
+        exts[0].own_params.update(own)
+        assert cal._save_buttons(cal.session) == buttons
+
+
+class TestFinishButtons:
+    @pytest.mark.parametrize("points, labels", [
+        ([], ["Cancel"]),
+        ([{"x": 0, "y": 2, "z": 0}], ["Try unsaved", "Cancel"])])
+    def test_the_path_can_only_be_tried_with_points(self, points, labels):
+        _, _, cal = _make()
         cal.session.points = points
-        if own:
-            exts[0].own_params.add("params_pickup_path")
         assert [label for label, _, _ in cal._finish_buttons(cal.session)] == labels
 
 
@@ -723,8 +881,8 @@ class TestCmdAFCCalibrateDockPath:
         assert (cal.session.tool, cal.session.kind) == (exts[0], "pickup")
         assert cal.session.trail == [START]
         assert _logs(unit) == [
-            ("info", "extruder pickup path calibration started, current path: None")]
-        assert _dialog(unit)[0] == "extruder pickup path"
+            ("info", "Extruder pickup path calibration started, current path: None")]
+        assert _dialog(unit)[0] == "Extruder pickup path"
 
     @pytest.mark.parametrize("params", [{}, {"EXTRUDER": "extruder"}, {"PATH": "pickup"}])
     def test_asks_for_a_missing_tool_or_path(self, params):
@@ -739,7 +897,7 @@ class TestCmdAFCCalibrateDockPath:
         session = cal.session
         cal.cmd_AFC_CALIBRATE_DOCK_PATH(_build_gcmd({"EXTRUDER": "extruder1", "PATH": "pickup"}))
         assert cal.session is session
-        assert _dialog(unit)[0] == "extruder pickup path"
+        assert _dialog(unit)[0] == "Extruder pickup path"
         assert unit.transform.next_transform.moves == []
 
     def test_an_unknown_path_raises(self):
@@ -793,7 +951,7 @@ class TestCmdAFCDockPathJog:
         assert cal.session.step == 1.0
         # No dialog is shown, a new one would flicker on every jog
         assert unit.logger.messages == [
-            ("info", "extruder pickup path position from park: X0 Y105 Z2")]
+            ("info", "Extruder pickup path position: X: 100.0 Y: 115.0 Z: 302.0")]
 
     def test_a_step_alone_does_not_move(self):
         unit, _, cal = _make()
@@ -804,10 +962,25 @@ class TestCmdAFCDockPathJog:
         assert _dialog(unit)[2]["X-"] == ("AFC_DOCK_PATH_JOG X=-0.5", "info")
         assert _logs(unit) == []
 
-    def test_the_step_it_already_has_shows_no_dialog(self):
+    def test_a_jog_with_a_new_step_logs_and_shows_the_dialog(self):
         unit, _, cal = _make()
-        _jog(cal, STEP=1.0)
-        assert unit.logger.messages == []
+        _jog(cal, Y=-5, STEP=0.5)
+        assert cal.session.step == 0.5
+        assert _logs(unit) == [
+            ("info", "Extruder pickup path position: X: 100.0 Y: 115.0 Z: 300.0")]
+        assert _dialog(unit)[1][2] == POSITION.format(position="X: 100.0 Y: 115.0 Z: 300.0")
+
+    def test_without_a_distance_the_dialog_shows_the_new_position(self):
+        unit, _, cal = _make()
+        _jog(cal, Y=-5)
+        unit.transform.next_transform.moves.clear()
+        unit.logger.messages.clear()
+        _jog(cal)
+        assert unit.transform.next_transform.moves == []
+        assert cal.session.trail == [START, [100.0, 115.0, 300.0]]
+        assert cal.session.step == 1.0
+        assert _dialog(unit)[1][2] == POSITION.format(position="X: 100.0 Y: 115.0 Z: 300.0")
+        assert _logs(unit) == []
 
     @pytest.mark.parametrize("params", [{"X": 50.1}, {"Y": -50.1}, {"STEP": 0}, {"STEP": 51}])
     def test_values_out_of_range_change_nothing(self, params):
@@ -853,8 +1026,8 @@ class TestCmdAFCDockPathBack:
                                                        ([100.0, 120.0, 300.0, 7.0], 10.0)]
         assert cal.session.trail == [START]
         assert unit.logger.messages == [
-            ("info", "extruder pickup path position from park: X0 Y105 Z0"),
-            ("info", "extruder pickup path position from park: X0 Y110 Z0")]
+            ("info", "Extruder pickup path position: X: 100.0 Y: 115.0 Z: 300.0"),
+            ("info", "Extruder pickup path position: X: 100.0 Y: 120.0 Z: 300.0")]
 
     def test_nothing_to_undo_raises(self):
         _, _, cal = _make()
@@ -881,7 +1054,7 @@ class TestCmdAFCDockPathRecord:
         _record(cal)
         assert cal.session.points == [{"x": 0, "y": 60, "z": 0}]
         assert cal.session.marks == [1]
-        assert _logs(unit) == [("info", "extruder pickup path point 1: {'x': 0, 'y': 60, "
+        assert _logs(unit) == [("info", "Extruder pickup path point 1: {'x': 0, 'y': 60, "
                                         "'z': 0}")]
 
     def test_a_slow_verified_point(self):
@@ -922,7 +1095,7 @@ class TestCmdAFCDockPathRecord:
         unit.logger.messages.clear()
         _record(cal)
         assert cal.session.marks == [0, 2]
-        assert _logs(unit) == [("info", "extruder pickup path point 2: {'x': 0, 'y': 105, "
+        assert _logs(unit) == [("info", "Extruder pickup path point 2: {'x': 0, 'y': 105, "
                                         "'z': 2}"), ("warning", WARN_NOT_STRAIGHT)]
         assert _dialog(unit)[1][0] == f"WARNING: {WARN_NOT_STRAIGHT}"
 
@@ -1124,7 +1297,7 @@ class TestLeaveDock:
 
 
 class TestCmdAFCDockPathCancel:
-    MESSAGE = "extruder {} path calibration cancelled, the toolhead was left where it is"
+    MESSAGE = "Extruder {} path calibration cancelled, the toolhead was left where it is"
 
     @pytest.mark.parametrize("kind", ["pickup", "dropoff"])
     @pytest.mark.parametrize("mounted", [True, False])

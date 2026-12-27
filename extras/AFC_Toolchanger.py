@@ -55,6 +55,12 @@ except:
                                trace=traceback.format_exc())
     raise error(err_str)
 
+try: from afc_lib.toolchanger.dock_position import AFCDockPositionCalibration
+except:
+    err_str = ERROR_STR.format(import_lib="afc_lib.toolchanger.dock_position",
+                               trace=traceback.format_exc())
+    raise error(err_str)
+
 try: from extras.AFC_respond import AFCprompt
 except:
     err_str = ERROR_STR.format(import_lib="AFC_respond", trace=traceback.format_exc())
@@ -202,6 +208,7 @@ class AfcToolchanger(afcUnit):
                                          self.cmd_AFC_SET_ACTIVE_TOOL_help,
                                          self.cmd_AFC_SET_ACTIVE_TOOL_options)
         self.dock_path = AFCDockPathCalibration(self)
+        self.dock_position = AFCDockPositionCalibration(self)
 
         self.functions.register_commands(self.afc.show_macros, "AFC_DOCKING_MODE",
                                          self.cmd_AFC_DOCKING_MODE,
