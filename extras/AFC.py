@@ -1961,15 +1961,10 @@ class afc:
                         self.function.reset_snapmaker_retract(cur_lane)
 
                     cur_lane.enable_fault_detection()
-                    # A Snapmaker U1 counts extruder moves in printing_e_pos only while
-                    # printing, so a load during a pause leaves the unload's retract in
-                    # it and the U1's RESUME pulls the new filament back that far.
-                    # G92 E0 zeroes it; the resume restores the print's E position.
-                    # That RESUME also goes back to the head active at the pause, so it
-                    # is told the head this load went into.
+                    # A Snapmaker U1's RESUME goes back to the head active at the pause,
+                    # so it is told the head this load went into.
                     if (self.snapmaker_printer
                         and self.function.is_paused()):
-                        self.run_script("G92 E0", gcmd)
                         self.error.point_snapmaker_resume_at(cur_lane, gcmd)
                     # Update lane and extruder state for tracking.
                     cur_extruder.lane_loaded = cur_lane.name
