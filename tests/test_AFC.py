@@ -7038,9 +7038,10 @@ class TestNoteInterruptedToolchange:
         assert obj.logger.messages == [
             ("debug", "Not keeping the tool change to lane2 for resume: no print_stats")]
 
-class TestToolLoadZeroesEOnSnapmakerPause:
-    """A U1 keeps the unload's retract in printing_e_pos when the load runs
-    during a pause, so TOOL_LOAD zeroes E there and nowhere else."""
+class TestToolLoadPointsSnapmakerResumeOnPause:
+    """A U1's RESUME goes back to the head active at the pause, so a load during a
+    pause points it at the loaded head. The retract is cleared by
+    reset_snapmaker_retract, never by G92 E0."""
 
     def _make(self, snapmaker, paused):
         afc, lane, _ = TestToolLoadDisplayStatusLifecycle()._make()
@@ -7053,22 +7054,22 @@ class TestToolLoadZeroesEOnSnapmakerPause:
         return [c for c in afc.gcode.run_script_from_command.call_args_list
                 if c.args and c.args[0] == "G92 E0"]
 
-    def test_snapmaker_paused_zeroes_e_and_points_the_resume_at_the_head(self):
+    def test_snapmaker_paused_points_the_resume_at_the_head_without_g92(self):
         afc, lane = self._make(snapmaker=True, paused=True)
         gcmd = _build_gcmd()
         assert afc.TOOL_LOAD(lane, gcmd=gcmd)
-        assert len(self._g92_calls(afc)) == 1
+        assert self._g92_calls(afc) == []
         afc.error.point_snapmaker_resume_at.assert_called_once_with(lane, gcmd)
         assert afc.logger.messages == [("info", "Loading lane1")]
 
-    def test_snapmaker_printing_leaves_e(self):
+    def test_snapmaker_printing_does_not_point_the_resume(self):
         afc, lane = self._make(snapmaker=True, paused=False)
         assert afc.TOOL_LOAD(lane, gcmd=MagicMock())
         assert self._g92_calls(afc) == []
         afc.error.point_snapmaker_resume_at.assert_not_called()
         assert afc.logger.messages == [("info", "Loading lane1")]
 
-    def test_other_printer_paused_leaves_e(self):
+    def test_other_printer_paused_does_not_point_the_resume(self):
         afc, lane = self._make(snapmaker=False, paused=True)
         assert afc.TOOL_LOAD(lane, gcmd=MagicMock())
         assert self._g92_calls(afc) == []
