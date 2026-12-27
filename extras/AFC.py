@@ -2980,7 +2980,6 @@ class afc:
         """
         try:
             self.afcDeltaTime.set_start_time()
-            paused = self.function.is_paused()
             # Check if the bypass filament sensor detects filament; if so, abort the tool change.
             if self._check_bypass(unload=False, gcmd=gcmd):
                 return
