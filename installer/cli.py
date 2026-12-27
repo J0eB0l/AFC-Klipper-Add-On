@@ -167,9 +167,11 @@ _HELP_LINES = (
     "                              removes any checks for python and does not attempt to clone "
     "or update the repository. There",
     "                              is NO support provided when this is used.",
-    "  -u                          Snapmaker U1 only: upgrade pip before installing afc_lib. "
-    "Use this when the system",
-    "                              pip is too old to build afc_lib on its own.",
+    "  -u                          Snapmaker U1 only: install/update afc_lib, upgrading pip "
+    "first. Without this,",
+    "                              afc_lib is skipped on the U1 since its shipped pip is too "
+    "old to build it",
+    "                              reliably on every install.",
     "  -h                          Display this help message",
     "",
     "Install a unit without the menu (install-afc.sh only):",
@@ -213,9 +215,9 @@ def _getopts(argv: List[str]) -> Iterator[Tuple[str, str]]:
     """
     Walk the flags as `getopts` would, yielding `(flag, value)` pairs.
 
-    `value` is empty for `t`, `u`, `h` and a long flag without a value. An unknown flag yields
-    `("?", flag)` and a flag missing its value yields `(":", flag)`; the walk stops after
-    either.
+    `value` is empty for `t`, `u`, `h` and a long flag without a value. An unknown flag
+    yields `("?", flag)` and a flag missing its value yields `(":", flag)`; the walk stops
+    after either.
 
     :param argv: arguments without the program name
     :return Iterator[Tuple[str, str]]: the flags in order
