@@ -77,6 +77,28 @@ class TestFindPrinterExtruders:
 
         assert find_printer_extruders(ctx) == ["extruder", "extruder1"]
 
+    @pytest.mark.parametrize("pattern", ["toolhead.cfg", "*.cfg"], ids=["file", "glob"])
+    def test_follows_an_include_with_an_absolute_path(
+        self, tmp_path: Path, pattern: str
+    ) -> None:
+        ctx = _ctx(tmp_path)
+        elsewhere = tmp_path / "firmware"
+        elsewhere.mkdir()
+        (ctx.printer_config_dir / "printer.cfg").write_text(
+            f"[include {elsewhere}/{pattern}]\n[extruder]\n"
+        )
+        (elsewhere / "toolhead.cfg").write_text("[extruder1]\n")
+
+        assert find_printer_extruders(ctx) == ["extruder1", "extruder"]
+
+    def test_an_absolute_include_that_matches_nothing_is_skipped(self, tmp_path: Path) -> None:
+        ctx = _ctx(tmp_path)
+        (ctx.printer_config_dir / "printer.cfg").write_text(
+            f"[include {tmp_path}/missing/*.cfg]\n[extruder]\n"
+        )
+
+        assert find_printer_extruders(ctx) == ["extruder"]
+
     def test_a_circular_include_does_not_hang(self, tmp_path: Path) -> None:
         ctx = _ctx(tmp_path)
         (ctx.printer_config_dir / "printer.cfg").write_text(
@@ -260,6 +282,25 @@ class TestFindAfcExtruderSections:
             "[include my_toolhead.cfg]\n[extruder]\nnozzle_diameter: 0.4\n"
         )
         (ctx.printer_config_dir / "my_toolhead.cfg").write_text(
+            "[AFC_extruder MyExtruder]\nextruder_name: extruder1\n"
+        )
+
+        assert find_afc_extruder_sections(ctx) == {
+            "extruder": "extruder", "MyExtruder": "extruder1",
+        }
+
+    @pytest.mark.parametrize("pattern", ["my_toolhead.cfg", "*.cfg"], ids=["file", "glob"])
+    def test_a_section_behind_an_absolute_include_is_also_found(
+        self, tmp_path: Path, pattern: str
+    ) -> None:
+        ctx = _ctx(tmp_path)
+        _write_hardware(ctx, "[AFC_extruder extruder]\n")
+        elsewhere = tmp_path / "firmware"
+        elsewhere.mkdir()
+        (ctx.printer_config_dir / "printer.cfg").write_text(
+            f"[include {elsewhere}/{pattern}]\n[extruder]\n"
+        )
+        (elsewhere / "my_toolhead.cfg").write_text(
             "[AFC_extruder MyExtruder]\nextruder_name: extruder1\n"
         )
 
