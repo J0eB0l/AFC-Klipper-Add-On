@@ -35,14 +35,12 @@ if TYPE_CHECKING:
     from extras.filament_switch_sensor import SwitchSensor
 
 try: from afc_lib.utils import ERROR_STR
-except: raise error(
-    "Error when trying to import afc_lib.utils.ERROR_STR\n{trace}".format(
-        trace=traceback.format_exc()))
+except: raise error("Error when trying to import afc_lib.utils.ERROR_STR\n{trace}".format(
+                    trace=traceback.format_exc()))
 
 try: from afc_lib.sensors import (add_filament_switch, VirtualFilamentSensor,
                                           PollingEndstopWrapper)
-except: raise error(
-    ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
+except: raise error(ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
 
 try: from extras.AFC_lane import AFCLane, AFCU1Lane
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
@@ -50,8 +48,8 @@ except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.form
 try: from extras.AFC import AFCLaneState, State
 except: raise error(ERROR_STR.format(import_lib="AFC", trace=traceback.format_exc()))
 
-try: from extras.AFC_stats import AFCStats_var
-except: raise error(ERROR_STR.format(import_lib="AFC_stats", trace=traceback.format_exc()))
+try: from afc_lib.stats import AFCStats_var
+except: raise error(ERROR_STR.format(import_lib="afc_lib.stats", trace=traceback.format_exc()))
 
 try: from extras.AFC_stepper import TrapqAppendWrapper, _alloc_x_stepper_kinematics
 except: raise error(ERROR_STR.format(import_lib="AFC_stepper", trace=traceback.format_exc()))

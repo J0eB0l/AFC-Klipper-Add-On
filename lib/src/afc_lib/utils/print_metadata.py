@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 if TYPE_CHECKING:
-    from afc_lib.logger import AFC_logger
+    from afc_lib.utils.logger import AFC_logger
     from afc_lib.moonraker import AFC_moonraker
 
 class AFC_PrintFileMetaData:

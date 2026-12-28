@@ -33726,8 +33726,8 @@ class TestModuleImport:
         ("afc_lib.utils",
          "Error when trying to import from afc_lib.utils\nTraceback (most recent "
          "call last):\n"),
-        ("extras.AFC_unit",
-         "Error trying to import AFC_unit, please rerun "
+        ("afc_lib.unit",
+         "Error trying to import afc_lib.unit, please rerun "
          "install-afc.sh script in your AFC-Klipper-Add-On directory then "
          "restart klipper\n\nTraceback (most recent call last):\n"),
         ("extras.AFC_lane",

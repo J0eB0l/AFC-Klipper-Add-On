@@ -11,13 +11,12 @@ from configparser import Error as error
 from typing import TYPE_CHECKING, Any, Optional
 
 try: from afc_lib.utils import check_and_return
-except: raise error(
-    "Error when trying to import afc_lib.utils.check_and_return\n{trace}".format(
-        trace=traceback.format_exc()))
+except: raise error("Error when trying to import afc_lib.utils.check_and_return\n{trace}".format(
+                    trace=traceback.format_exc()))
 
 if TYPE_CHECKING:
     from afc_lib.moonraker import AFC_moonraker
-    from afc_lib.logger import AFC_logger
+    from afc_lib.utils import AFC_logger
     from extras.AFC import afc
 
 class AFCStats_var:

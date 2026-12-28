@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from extras.AFC_spool import AFCSpool
     from extras.AFC_error import afcError
     from extras.AFC_stepper import AFCExtruderStepper
-    from extras.AFC_unit import afcUnit
+    from afc_lib.unit import afcUnit
     from afc_lib.utils import AFCGcmd
 
 #: Speed of the move that evens out a print file's toolchange retraction, in mm/s.
@@ -46,12 +46,8 @@ try: from extras.AFC_lane import (
 )
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))
 
-try: from afc_lib.logger import AFC_logger
-except: raise error(ERROR_STR.format(import_lib="AFC_logger", trace=traceback.format_exc()))
-
-try: from afc_lib.utils import AFC_PrintFileMetaData, get_led_color
-except: raise error(
-    ERROR_STR.format(import_lib="afc_lib.utils", trace=traceback.format_exc()))
+try: from afc_lib.utils import AFC_logger, AFC_PrintFileMetaData, get_led_color
+except: raise error(ERROR_STR.format(import_lib="afc_lib.utils", trace=traceback.format_exc()))
 
 try:
     from extras.AFC_functions import (
@@ -62,20 +58,18 @@ try:
 except: raise error(ERROR_STR.format(import_lib="AFC_functions", trace=traceback.format_exc()))
 
 try: from afc_lib.sensors import add_filament_switch
-except: raise error(
-    ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
-
-try: from afc_lib.moonraker import AFC_moonraker
-except: raise error(
-    ERROR_STR.format(import_lib="afc_lib.moonraker", trace=traceback.format_exc()))
+except: raise error(ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
 
 try: from afc_lib.rfid.scan import register as register_rfid_scan
 except:
     error_str = ERROR_STR.format(import_lib="afc_lib.rfid.scan", trace=traceback.format_exc())
     raise error(error_str)
 
-try: from extras.AFC_stats import AFCStats
-except: raise error(ERROR_STR.format(import_lib="AFC_stats", trace=traceback.format_exc()))
+try: from afc_lib.moonraker import AFC_moonraker
+except: raise error(ERROR_STR.format(import_lib="afc_lib.moonraker", trace=traceback.format_exc()))
+
+try: from afc_lib.stats import AFCStats
+except: raise error(ERROR_STR.format(import_lib="afc_lib.stats", trace=traceback.format_exc()))
 
 AFC_VERSION="1.3.8"
 
