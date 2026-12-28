@@ -88,7 +88,7 @@ SENSORS = {"slot_sensors": [{"buf_rst": True, "buf_back": False},
 class TestModuleImport:
     def test_a_missing_afc_buffer_is_a_config_error(self, monkeypatch):
         # Load a second copy of the module with AFC_buffer unimportable.
-        monkeypatch.setitem(sys.modules, "extras.AFC_buffer", None)
+        monkeypatch.setitem(sys.modules, "afc_lib.buffer.switched", None)
         spec = importlib.util.spec_from_file_location("ace2_buffer_copy",
                                                       ace2_buffer_mod.__file__)
         module = importlib.util.module_from_spec(spec)
@@ -96,7 +96,7 @@ class TestModuleImport:
             spec.loader.exec_module(module)
         assert type(raised.value).__name__ == "Error"
         assert str(raised.value).startswith(
-            "Error when trying to import AFC_buffer.AFCBuffer\nTraceback")
+            "Error when trying to import afc_lib.buffer.switched\nTraceback")
 
 
 class TestSignedDecoder:

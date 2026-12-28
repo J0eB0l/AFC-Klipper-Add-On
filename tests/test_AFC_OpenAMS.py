@@ -40,7 +40,7 @@ import configparser
 from unittest.mock import MagicMock, call, patch
 import pytest
 
-# AFC_OpenAMS.py -> AFC_unit.py chain does not import `mcu`, but AFC_OAMS.py
+# AFC_OpenAMS.py -> afc_lib.unit chain does not import `mcu`, but AFC_OAMS.py
 # (imported indirectly by nothing here, kept for parity/safety) does; stub it
 # defensively the same way the other OAMS test modules do.
 _mcu_stub = types.ModuleType("mcu")
@@ -68,7 +68,7 @@ from afc_lib.openams.monitor import FPSLoadState, OAMSMonitor
 from afc_lib.openams.protocol import OAMSStatus
 from extras.AFC_lane import AFCLaneState  # noqa: E402
 from afc_lib.openams.protocol import OAMSOpCode  # noqa: E402
-from extras.AFC_unit import afcUnit  # noqa: E402
+from afc_lib.unit import afcUnit  # noqa: E402
 from tests.conftest import MockAFC, MockPrinter, MockReactor, MockConfig
 
 
@@ -130,9 +130,9 @@ class TestModuleImportGuards:
 
     def test_afc_unit_import_failure_raises_configparser_error(self):
         with pytest.raises(configparser.Error) as exc_info:
-            _exec_afc_openams_with_blocked_dependency("extras.AFC_unit")
+            _exec_afc_openams_with_blocked_dependency("afc_lib.unit")
         assert str(exc_info.value).startswith(
-            "Error trying to import AFC_unit, please rerun install-afc.sh "
+            "Error trying to import afc_lib.unit, please rerun install-afc.sh "
             "script in your AFC-Klipper-Add-On directory then restart klipper")
 
 

@@ -18,7 +18,7 @@ import zipfile
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import afc_lib.bambu.protocol as _bridge_mod
-from extras.AFC_respond import AFCprompt
+from afc_lib.prompt import AFCprompt
 
 #: The AMS updater's shell command, and the files beside the updater.
 SHELL_SECTION = "gcode_shell_command ams_flash"

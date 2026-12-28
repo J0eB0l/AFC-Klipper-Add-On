@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
 
-try: from extras.AFC_buffer import AFCFPSBuffer
+try: from afc_lib.buffer import AFCFPSBuffer
 except:
-    error_str = f"Error when trying to import AFC_buffer.AFCFPSBuffer\n{traceback.format_exc()}"
+    error_str = f"Error when trying to import afc_lib.buffer\n{traceback.format_exc()}"
     raise error(error_str)
 try: from extras.AFC_lane import AFCLaneState
 except:

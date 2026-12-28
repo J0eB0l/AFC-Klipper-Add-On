@@ -31,7 +31,7 @@ from urllib.error import (
 from typing import TYPE_CHECKING, Optional, Callable, Any, Union
 
 if TYPE_CHECKING:
-    from afc_lib.logger import AFC_logger
+    from afc_lib.utils.logger import AFC_logger
     from reactor import SelectReactor as Reactor
 
 class AFC_moonraker:

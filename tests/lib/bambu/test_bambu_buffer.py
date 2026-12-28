@@ -10,7 +10,7 @@ import pytest
 
 import afc_lib.bambu.buffer as bambu_buffer_mod
 from afc_lib.bambu.buffer import AFCBambuBuffer
-from extras.AFC_buffer import AFCFPSBuffer
+from afc_lib.buffer import AFCFPSBuffer
 from extras.AFC_lane import AFCLaneState
 from tests.conftest import MockAFC, MockConfig, MockPrinter
 
@@ -205,10 +205,10 @@ class TestModuleImport:
         return raised.value
 
     def test_a_missing_afc_buffer_is_a_config_error(self, monkeypatch):
-        error = self._load_without(monkeypatch, "extras.AFC_buffer")
+        error = self._load_without(monkeypatch, "afc_lib.buffer")
         assert type(error).__name__ == "Error"
         assert str(error).startswith(
-            "Error when trying to import AFC_buffer.AFCFPSBuffer\nTraceback")
+            "Error when trying to import afc_lib.buffer\nTraceback")
 
     def test_a_missing_afc_lane_is_a_config_error(self, monkeypatch):
         error = self._load_without(monkeypatch, "extras.AFC_lane")

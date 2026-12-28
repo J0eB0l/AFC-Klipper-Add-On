@@ -81,7 +81,7 @@ class TestModuleImportGuards:
         ("afc_lib.utils", "Error when trying to import afc_lib.utils.ERROR_STR"),
         ("afc_lib.toolchanger.dock_path",
          "Error trying to import afc_lib.toolchanger.dock_path, please rerun install-afc.sh"),
-        ("extras.AFC_respond", "Error trying to import AFC_respond, please rerun install-afc.sh"),
+        ("afc_lib.prompt", "Error trying to import afc_lib.prompt, please rerun install-afc.sh"),
     ])
     def test_a_missing_module_raises_the_install_error(self, module, message):
         spec = importlib.util.spec_from_file_location("afc_lib.toolchanger.dock_position_probe",

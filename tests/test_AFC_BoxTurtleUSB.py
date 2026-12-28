@@ -31,7 +31,7 @@ from afc_lib.boxturtle_usb.protocol import (LINE_MAX, PROTO, encode_line, led_he
                                            split_fields)
 from extras.AFC_lane import (AFCLane, AFCLaneState, AFCMoveWarning, AssistActive, MoveDirection,
                               SpeedMode)
-from extras.AFC_unit import afcUnit
+from afc_lib.unit import afcUnit
 from tests.conftest import MockConfig, MockGCodeCommand, MockLogger, MockPrinter
 
 # Command context the tests pass through and check errors for

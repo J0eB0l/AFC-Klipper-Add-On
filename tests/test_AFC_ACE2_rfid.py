@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Un
 
 import pytest
 
-from extras.AFC_ACE import ACETimeoutError
+from afc_lib.unit.ace.v1 import ACETimeoutError
 from extras.AFC_ACE2 import afcACE2
 from afc_lib.rfid.ace2 import AFC_ACE2_RFID, attach
 import afc_lib.rfid.ace2 as ace2_rfid_module

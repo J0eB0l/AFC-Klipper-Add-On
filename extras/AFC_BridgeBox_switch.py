@@ -91,8 +91,8 @@ from configfile import error
 from extras.AFC import State
 from extras.AFC_BridgeBox import afcBridgeBox, place_chain
 from extras.AFC_lane import AFCLane, AFCMoveWarning, AssistActive, SpeedMode
-from extras.AFC_respond import AFCprompt
-from extras.AFC_unit import afcUnit
+from afc_lib.prompt import AFCprompt
+from afc_lib.unit import afcUnit
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper

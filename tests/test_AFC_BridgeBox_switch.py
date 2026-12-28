@@ -23,8 +23,8 @@ from extras.AFC_BridgeBox_switch import (
     route_with,
 )
 from extras.AFC_lane import AFCLane, AFCMoveWarning, AssistActive, SpeedMode
-from extras.AFC_respond import AFCprompt
-from extras.AFC_unit import afcUnit
+from afc_lib.prompt import AFCprompt
+from afc_lib.unit import afcUnit
 from tests.conftest import CommandError, MockAFC, MockConfig, MockGCodeCommand, MockPrinter
 
 SECTION = "AFC_BridgeBox_switch Switch_1"

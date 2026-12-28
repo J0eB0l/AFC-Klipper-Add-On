@@ -18,10 +18,10 @@ if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from extras.AFC_lane import AFCLane
 
-try: from extras.AFC_buffer import (AFCBuffer, ADVANCING_STATE_NAME, NEUTRAL_STATE_NAME,
-                                   TRAILING_STATE_NAME)
+try: from afc_lib.buffer.switched import (AFCBuffer, ADVANCING_STATE_NAME, NEUTRAL_STATE_NAME,
+                                         TRAILING_STATE_NAME)
 except:
-    error_str = f"Error when trying to import AFC_buffer.AFCBuffer\n{traceback.format_exc()}"
+    error_str = f"Error when trying to import afc_lib.buffer.switched\n{traceback.format_exc()}"
     raise error(error_str)
 
 

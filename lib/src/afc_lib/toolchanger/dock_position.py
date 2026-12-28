@@ -31,9 +31,9 @@ except:
                                trace=traceback.format_exc())
     raise error(err_str)
 
-try: from extras.AFC_respond import AFCprompt
+try: from afc_lib.prompt import AFCprompt
 except:
-    err_str = ERROR_STR.format(import_lib="AFC_respond", trace=traceback.format_exc())
+    err_str = ERROR_STR.format(import_lib="afc_lib.prompt", trace=traceback.format_exc())
     raise error(err_str)
 
 
