@@ -28,9 +28,9 @@ from __future__ import annotations
 import logging
 import traceback
 
+from configparser import Error as error
 from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
-from afc_lib.unit.ace.v2 import ACE2_ENCODER_SCALE, ACE2Connection
 from extras.AFC_ACE import afcACE, FEED_SPEED_CEILING
 
 if TYPE_CHECKING:
@@ -39,6 +39,17 @@ if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
     from gcode import GCodeCommand
     from reactor import SelectReactor as Reactor
+
+try: from afc_lib.utils import ERROR_STR
+except:
+    error_str = (f"Error when trying to import afc_lib.utils.ERROR_STR\n"
+                 f"{traceback.format_exc()}")
+    raise error(error_str)
+
+try: from afc_lib.unit.ace.v2 import ACE2_ENCODER_SCALE, ACE2Connection
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.unit.ace.v2", trace=traceback.format_exc())
+    raise error(error_str)
 
 # An unload takes up about this much before its long unwind (rollback assist
 # and the buffer's collapse), so the unwind that puts the tip back where a
