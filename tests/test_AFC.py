@@ -1632,6 +1632,19 @@ class TestChangeTool_SameLane:
         obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
         obj.TOOL_LOAD.assert_not_called()
 
+    def test_a_stale_loaded_record_is_dropped_and_the_lane_loaded(self):
+        """A lane whose refresh finds its toolhead empty is loaded, not taken as loaded."""
+        gcmd = MagicMock()
+        obj, cur_lane = self._make()
+
+        def drop_record(gcmd):
+            obj.function.get_current_lane.return_value = None
+
+        cur_lane.refresh_before_load = MagicMock(side_effect=drop_record)
+        obj.CHANGE_TOOL(cur_lane, gcmd=gcmd)
+        cur_lane.refresh_before_load.assert_called_once_with(gcmd=gcmd)
+        obj.TOOL_LOAD.assert_called_once()
+
     def test_logs_already_loaded(self):
         """An 'already loaded' message is appended to logger.messages at info level."""
         gcmd = MagicMock()
@@ -2813,6 +2826,23 @@ class TestCmdToolLoad_LaneLoadedGuard:
 
         obj.error.AFC_error.assert_called_once()
         obj.TOOL_LOAD.assert_not_called()
+
+    def test_loads_when_the_refresh_drops_a_stale_record(self):
+        """A lane marked loaded in a toolhead found empty is loaded."""
+        obj, lane, extruder = self._make_cmd_afc()
+        extruder.lane_loaded = "lane1"
+
+        def drop_record(gcmd):
+            extruder.lane_loaded = None
+
+        lane.refresh_before_load = MagicMock(side_effect=drop_record)
+        gcmd = _build_gcmd({"LANE": "lane1", "PURGE_LENGTH": None})
+
+        obj.cmd_TOOL_LOAD(gcmd)
+
+        lane.refresh_before_load.assert_called_once_with(gcmd=gcmd)
+        obj.error.AFC_error.assert_not_called()
+        obj.TOOL_LOAD.assert_called_once_with(lane, None, gcmd=gcmd)
 
     def test_passes_through_when_different_lane_loaded(self):
         """If a different lane is already loaded, cmd_TOOL_LOAD should call TOOL_LOAD (not error)."""

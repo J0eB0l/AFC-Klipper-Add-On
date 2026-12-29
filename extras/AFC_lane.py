@@ -2198,6 +2198,14 @@ class AFCLane:
             return bool(fila_tool_start.runout_buttun_state)
         return self.extruder_obj.tool_start_state
 
+    def refresh_before_load(self, *, gcmd: AFCGcmd) -> None:
+        """
+        Bring the lane's state up to date before a tool change or load decides on it. Nothing to
+        do for a lane whose own sensors keep it current.
+
+        :param gcmd: command context the led macros are run through, if any
+        """
+
     def uses_standard_load(self) -> bool:
         """
         Whether this lane loads through `load_sequence`'s standard path, rather than a
@@ -3081,6 +3089,25 @@ class AFCU1Lane(AFCLane):
         prep_state/_load_state.
         """
         self._apply_staged(self._feed_channel_present())
+
+    def refresh_before_load(self, *, gcmd: AFCGcmd) -> None:
+        """
+        With an empty toolhead, drop a leftover loaded record and take the lane's presence from
+        the feeder again, so that filament staged there is loaded instead of taken as loaded. The
+        toolhead sensor also writes the presence, so it can read empty with filament in the feeder.
+
+        :param gcmd: command context the led macros are run through, if any
+        """
+        if (self._feed_obj is None
+            or not self.extruder_obj.is_standalone()
+            or self.get_toolhead_pre_sensor_state()):
+            return
+
+        if self.extruder_obj.lane_loaded == self.name:
+            self.logger.info(f"{self.name} was marked as loaded, but its toolhead is empty")
+            self.set_tool_unloaded(gcmd=gcmd)
+        self._feed_staged_last = None
+        self._feed_reevaluate()
 
     def _apply_staged(self, staged: bool):
         """
