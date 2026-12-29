@@ -298,12 +298,15 @@ class afcPrep:
             current_lane.sync_to_extruder(gcmd=gcmd)
 
         # Units mark only the current lane Tooled, so a lane left in a docked tool keeps the
-        # Tooled it had before the restart here.
+        # Tooled it had before the restart here. A standalone lane has no unit to mark it at all,
+        # and a lane that is not Tooled has its toolhead runouts ignored.
         for extruder in self.afc.tools.values():
             lane = self.afc.lanes.get(extruder.lane_loaded)
             if (lane is not None
                 and lane.tool_loaded
-                and lane.status == AFCLaneState.LOADED):
+                and (lane.status == AFCLaneState.LOADED
+                     or (lane.status == AFCLaneState.NONE
+                         and extruder.is_standalone()))):
                 lane.status = AFCLaneState.TOOLED
 
         # Restore previous bypass state if virtual bypass is active
