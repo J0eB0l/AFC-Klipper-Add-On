@@ -1816,6 +1816,7 @@ class afc:
             return
 
         cur_lane = self.lanes[lane]
+        cur_lane.refresh_before_load(gcmd=gcmd)
         if cur_lane.extruder_obj.lane_loaded == cur_lane.name:
             self.error.AFC_error("Not loading {}, already loaded".format(lane),
                                  pause=self.function.in_print(), gcmd=gcmd)
@@ -3028,6 +3029,7 @@ class afc:
             if self._check_bypass(unload=False, gcmd=gcmd):
                 return
 
+            cur_lane.refresh_before_load(gcmd=gcmd)
             self.next_lane_load = cur_lane.name
             next_extruder = cur_lane.extruder_obj.th_extruder_name
             infinite_runout: bool = cur_lane.status == AFCLaneState.INFINITE_RUNOUT

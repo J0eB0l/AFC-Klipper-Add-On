@@ -5635,6 +5635,60 @@ class TestAFCU1LaneApplyStaged:
         lane.afc.save_vars.assert_called_once()
 
 
+# ── refresh_before_load ───────────────────────────────────────────────────────
+
+class TestAFCU1LaneRefreshBeforeLoad:
+    @staticmethod
+    def _make(staged=True, in_toolhead=False, standalone=True, lane_loaded="lane1"):
+        """A lane whose toolhead ran empty: the toolhead sensor cleared its presence."""
+        lane = _make_afcu1_lane(feed_channel="extruder1")
+        lane.unit_obj = MagicMock()
+        lane._feed_obj = MagicMock()
+        lane._feed_obj.get_status.return_value = {"extruder1": {"filament_detected": staged}}
+        lane.extruder_obj = MagicMock(lane_loaded=lane_loaded, tool_start=None)
+        lane.extruder_obj.fila_tool_start.runout_buttun_state = in_toolhead
+        lane.extruder_obj.is_standalone.return_value = standalone
+        lane.tool_loaded = lane_loaded == "lane1"
+        lane._feed_staged_last = True
+        lane.prep_state = lane._load_state = False
+        lane.logger.messages.clear()
+        return lane
+
+    @pytest.mark.parametrize("staged", [True, False], ids=["staged", "feeder-empty"])
+    def test_an_empty_toolhead_drops_the_loaded_record(self, staged):
+        lane = self._make(staged=staged)
+        lane.refresh_before_load(gcmd="callback")
+        assert lane.extruder_obj.lane_loaded is None
+        assert lane.tool_loaded is False
+        assert lane.prep_state is staged
+        assert lane._load_state is staged
+        assert lane.logger.messages == [
+            ("info", "lane1 was marked as loaded, but its toolhead is empty")]
+
+    def test_a_lane_not_marked_loaded_only_reads_the_feeder(self):
+        lane = self._make(lane_loaded=None)
+        lane.refresh_before_load(gcmd="callback")
+        assert lane.prep_state is True
+        assert lane._load_state is True
+        assert lane.logger.messages == []
+
+    @pytest.mark.parametrize("case", [{"in_toolhead": True}, {"standalone": False}],
+                             ids=["filament-in-toolhead", "not-standalone"])
+    def test_left_alone(self, case):
+        lane = self._make(**case)
+        lane.refresh_before_load(gcmd="callback")
+        assert lane.extruder_obj.lane_loaded == "lane1"
+        assert lane._load_state is False
+        assert lane.logger.messages == []
+
+    def test_left_alone_without_a_feeder(self):
+        lane = self._make()
+        lane._feed_obj = None
+        lane.refresh_before_load(gcmd="callback")
+        assert lane.extruder_obj.lane_loaded == "lane1"
+        assert lane.logger.messages == []
+
+
 # ── _feed_channel_present ─────────────────────────────────────────────────────
 
 class TestAFCU1LaneFeedChannelPresent:

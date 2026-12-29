@@ -361,15 +361,21 @@ class TestPREP:
 class TestPrepLaneInADockedTool:
     """A lane its extruder holds keeps Tooled; units mark only the current lane."""
 
-    @pytest.mark.parametrize("tool_loaded, status, expected", [
-        (True, AFCLaneState.LOADED, AFCLaneState.TOOLED),
-        (False, AFCLaneState.LOADED, AFCLaneState.LOADED),
-        (True, AFCLaneState.NONE, AFCLaneState.NONE),
-    ], ids=["in-its-tool", "not-in-its-tool", "not-loaded"])
-    def test_status(self, tmp_path, tool_loaded, status, expected):
+    @pytest.mark.parametrize("standalone, tool_loaded, status, expected", [
+        (False, True, AFCLaneState.LOADED, AFCLaneState.TOOLED),
+        (False, False, AFCLaneState.LOADED, AFCLaneState.LOADED),
+        (False, True, AFCLaneState.NONE, AFCLaneState.NONE),
+        (True, True, AFCLaneState.NONE, AFCLaneState.TOOLED),
+        (True, False, AFCLaneState.NONE, AFCLaneState.NONE),
+        (True, True, AFCLaneState.ERROR, AFCLaneState.ERROR),
+    ], ids=["in-its-tool", "not-in-its-tool", "not-loaded", "standalone",
+            "standalone-not-in-its-tool", "standalone-error"])
+    def test_status(self, tmp_path, standalone, tool_loaded, status, expected):
         prep, lane = TestPREP._prep(tmp_path, {"tool_loaded": tool_loaded})
         lane.status = status
-        prep.afc.tools = {"extruder1": MagicMock(lane_loaded="lane1")}
+        extruder = MagicMock(lane_loaded="lane1")
+        extruder.is_standalone.return_value = standalone
+        prep.afc.tools = {"extruder1": extruder}
         prep.PREP(MagicMock())
         assert lane.status == expected
 
