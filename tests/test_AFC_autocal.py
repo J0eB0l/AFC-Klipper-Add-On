@@ -219,9 +219,13 @@ class AutocalAFC:
         so a script run with its gcmd goes through run_script_from_command.
 
         :param script: the gcode script
-        :param gcmd: the command it runs within, or "callback"
+        :param gcmd: the command it runs within, "callback", or "force_acquire", which takes the
+            mutex
         """
-        if gcmd != "callback":
+        if gcmd == "force_acquire":
+            with self.gcode.get_mutex():
+                self.gcode.run_script(script)
+        elif gcmd != "callback":
             self.gcode.run_script_from_command(script)
         else:
             self.gcode.run_script(script)
@@ -1444,6 +1448,21 @@ class TestAFCautocalCheckStagedKAsync:
             ("debug", "AFC autocal: lane1 spool 5 K unknown (Spoolman read failed), "
                      "not auto-loading")]
 
+    def test_the_load_holds_the_mutex(self, autocal_threads, autocal_spoolman):
+        cal = self._staged()
+        gcode = cal.printer.gcode
+        held: List[bool] = []
+        gcode.on_script = lambda script: held.append(gcode.mutex.locked)
+        cal._check_staged_k_async("lane1", 5)
+        autocal_threads.run_all()
+        cal.printer.reactor.run_pending()
+        assert gcode.scripts == ["CHANGE_TOOL LANE=lane1"]
+        assert held == [True]
+        assert gcode.mutex.taken == 1
+        assert gcode.mutex.locked is False
+        assert cal.logger.messages == [
+            ("info", "lane1: no flow K for this spool, loading it to measure one")]
+
     def test_without_spoolman_nothing_is_read_or_loaded(self, autocal_threads, autocal_spoolman):
         cal = self._staged(spoolman=False)
         cal._check_staged_k_async("lane1", 5)
@@ -1466,28 +1485,28 @@ class TestAFCautocalStagedKReady:
 
     def test_lane_gone(self):
         cal = self._staged()
-        cal._staged_k_ready("lane1", 5, 0.04, True, "callback")
+        cal._staged_k_ready("lane1", 5, 0.04, True, "force_acquire")
         assert cal._lane_flow_k == {}
         assert cal.printer.gcode.scripts == []
         assert cal.logger.messages == []
 
     def test_spool_changed(self):
         cal = self._staged(spool_id=6)
-        cal._staged_k_ready("lane1", 5, 0.04, True, "callback")
+        cal._staged_k_ready("lane1", 5, 0.04, True, "force_acquire")
         assert cal._lane_flow_k == {}
         assert cal.printer.gcode.scripts == []
         assert cal.logger.messages == []
 
     def test_loaded_meanwhile(self):
         cal = self._staged(spool_id=5, tool_loaded=True)
-        cal._staged_k_ready("lane1", 5, 0.04, True, "callback")
+        cal._staged_k_ready("lane1", 5, 0.04, True, "force_acquire")
         assert cal._lane_flow_k == {}
         assert cal.printer.gcode.scripts == []
         assert cal.logger.messages == []
 
     def test_existing_k_cached_no_load(self):
         cal = self._staged(spool_id=5)
-        cal._staged_k_ready("lane1", 5, 0.0412, True, "callback")
+        cal._staged_k_ready("lane1", 5, 0.0412, True, "force_acquire")
         assert cal._lane_flow_k == {"lane1": (5, 0.0412)}
         assert cal.printer.gcode.scripts == []
         assert cal.logger.messages == [
@@ -1495,7 +1514,7 @@ class TestAFCautocalStagedKReady:
 
     def test_unreadable_k_no_load(self):
         cal = self._staged(spool_id=5)
-        cal._staged_k_ready("lane1", 5, None, False, "callback")
+        cal._staged_k_ready("lane1", 5, None, False, "force_acquire")
         assert cal.printer.gcode.scripts == []
         assert cal.logger.messages == [
             ("debug", "AFC autocal: lane1 spool 5 K unknown (Spoolman read failed), "
@@ -1504,13 +1523,13 @@ class TestAFCautocalStagedKReady:
     def test_unsafe_no_load(self):
         cal = self._staged(spool_id=5)
         cal.afc.current_state = State.LOADING
-        cal._staged_k_ready("lane1", 5, None, True, "callback")
+        cal._staged_k_ready("lane1", 5, None, True, "force_acquire")
         assert cal.printer.gcode.scripts == []
         assert cal.logger.messages == []
 
     def test_no_k_auto_loads(self):
         cal = self._staged(spool_id=5)
-        cal._staged_k_ready("lane1", 5, None, True, "callback")
+        cal._staged_k_ready("lane1", 5, None, True, "force_acquire")
         assert cal.printer.gcode.scripts == ["CHANGE_TOOL LANE=lane1"]
         assert cal.logger.messages == [
             ("info", "lane1: no flow K for this spool, loading it to measure one")]
@@ -1522,7 +1541,7 @@ class TestAFCautocalStagedKReady:
             raise RuntimeError("boom")
 
         cal.printer.gcode.on_script = refuse
-        cal._staged_k_ready("lane1", 5, None, True, "callback")
+        cal._staged_k_ready("lane1", 5, None, True, "force_acquire")
         assert cal.logger.messages == [
             ("info", "lane1: no flow K for this spool, loading it to measure one"),
             *autocal_fault("staged load", "boom")]
