@@ -545,12 +545,14 @@ class AFC_autocal:
         :param sid: The normalized spool id being checked
         """
         client = self._spoolman()
+        # The load homes and moves, so it has to hold the gcode mutex: a command sent meanwhile would
+        # otherwise home alongside it, which shuts Klipper down.
         if client is None:
-            self._staged_k_ready(lane_name, sid, None, False, "callback")
+            self._staged_k_ready(lane_name, sid, None, False, "force_acquire")
             return
         self._read_k_async(client, sid, "afc_autocal_stg",
                            lambda k, read_ok: self._staged_k_ready(lane_name, sid, k, read_ok,
-                                                                   "callback"))
+                                                                   "force_acquire"))
 
     def _staged_k_ready(self, lane_name: str, sid: int, k: Optional[float], read_ok: bool,
                         gcmd: AFCGcmd) -> None:
