@@ -2796,6 +2796,19 @@ class afcBambuAMS(FaultGuard, afcUnit):
             return None
         return _lane_in_toolhead(self)
 
+    def rfid_scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of one of this unit's bays: AFC_BAMBU_SCAN, which feeds the filament
+        past the bay's reader, so not while a lane of the unit is in a toolhead.
+
+        :param lane: an AFC lane of the unit
+        :return Optional[tuple]: the command and whether it can run now, None on a BMCU
+        """
+        if self._is_bmcu():
+            return None
+        return (f"AFC_BAMBU_SCAN UNIT={self.name} LANE={lane.name}",
+                self._scan_blocked_by(lane) is None)
+
     def _refuse_scan(self, cmd: str, gcmd: Any) -> None:
         """
         Refuse a scan or a spool measurement on a BMCU.

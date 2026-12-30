@@ -12,7 +12,7 @@ import json
 import os
 import re
 import time
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 if TYPE_CHECKING:
     from extras.AFC_utils import AFCGcmd
@@ -25,6 +25,7 @@ from extras.AFC_RFID import (
     get_auto_spoolman_create, log_fault, put_tag_on_lane,
     sync_rfid_to_spoolman, make_tag_record,
 )
+from extras.AFC_rfid_scan import register as register_rfid_scan
 from extras.AFC_rfid_write import register_reader
 
 POLL_INTERVAL = 2.0
@@ -148,6 +149,8 @@ class AFC_U1_RFID:
         if self.afc is None:
             self.logger.warning("AFC_U1_rfid: AFC not loaded; reader disabled")
             return
+        # Added here, after every unit's own RFID section, which reads its lanes first.
+        register_rfid_scan(self.printer).add_reader(self)
         for lane_name, channel in self._cfg_channels.items():
             lane, extruder = self._resolve_lane(lane_name)
             if (lane is None
@@ -1267,6 +1270,19 @@ class AFC_U1_RFID:
                 return info
             self.reactor.pause(self.reactor.monotonic() + _FORCE_READ_POLL_STEP)
         return None
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[Callable[[AFCGcmd], None], bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane on one of the U1's channels: force_read, which reads in
+        place and applies the tag even when it is the one read before, so the lane in the
+        toolhead scans too.
+
+        :param lane: an AFC lane, of any unit
+        :return Optional[tuple]: the read and whether it can run now, None off the channels
+        """
+        if lane.name not in self._lane_channel_map:
+            return None
+        return (lambda gcmd, _name=lane.name: self.force_read(_name, gcmd)), True
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """

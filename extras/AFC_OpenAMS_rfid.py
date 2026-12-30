@@ -11,7 +11,7 @@
 from __future__ import annotations
 import traceback
 from configparser import Error as error
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 try: from extras.AFC_utils import ERROR_STR
 except:
@@ -19,6 +19,7 @@ except:
     raise error(error_str)
 
 from extras.AFC_rfid_readers import read_tag, Mfrc522, MifareClassic
+from extras.AFC_rfid_scan import register as register_rfid_scan
 from extras.AFC_rfid_write import StageError, register_reader
 from extras.AFC_rfid_keys import decode_key, lane_slots, slot_list
 try: from extras.AFC_RFID import AFCUnitRFID, resolve_rfid_keys
@@ -159,6 +160,7 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
 
         self.gcode.register_command("OAMS_RFID_READ", self.cmd_OAMS_RFID_READ,
                                     desc=self.cmd_OAMS_RFID_READ_help)
+        register_rfid_scan(self.printer).add_reader(self)
         self.printer.register_event_handler("klippy:connect", self._on_connect)
 
     def _on_connect(self) -> None:
@@ -268,6 +270,19 @@ class AFC_OpenAMS_rfid(AFCUnitRFID):
         :return int: The mapped physical slot, or None if unmapped.
         """
         return self._lane_slot.get(lane_name)
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: AFC_OAMS_RFID_SCAN feeds the spool past the reader and
+        unwinds it, so not on the lane in the toolhead.
+
+        :param lane: an AFC lane, of any unit
+        :return Optional[tuple]: the command and whether it can run now, None without a slot
+        """
+        if self._get_slot(lane.name) is None:
+            return None
+        return (f"AFC_OAMS_RFID_SCAN UNIT={lane.unit_obj.name} LANE={lane.name}",
+                not getattr(lane, "tool_loaded", False))
 
     def read_slot(self, slot: int) -> Optional[dict]:
         """

@@ -28,6 +28,7 @@ except:
     raise error(error_str)
 
 from extras.AFC_rfid_readers import MAX_FIELD_TAGS, read_tag, Mfrc522, MifareClassic
+from extras.AFC_rfid_scan import register as register_rfid_scan
 from extras.AFC_rfid_write import StageError, register_reader
 from extras.AFC_rfid_keys import decode_key, lane_slots
 try: from extras.AFC_RFID import (sync_rfid_to_spoolman, apply_filament_defaults,
@@ -286,6 +287,7 @@ class AFC_ACE2_RFID(AFCUnitRFID):
                                     desc=self.cmd_ACE_RFID_SCAN_help)
         self.gcode.register_command("ACE_RFID_BLOCKS", self.cmd_ACE_RFID_BLOCKS,
                                     desc=self.cmd_ACE_RFID_BLOCKS_help)
+        register_rfid_scan(self.printer).add_reader(self)
 
     def _register_writers(self) -> None:
         """
@@ -854,6 +856,22 @@ class AFC_ACE2_RFID(AFCUnitRFID):
         self.logger.info(
             f"ACE2 RFID auto-read {name}: no tag after {self.read_on_insert_attempts} attempts")
         self._apply_untagged_defaults(name)
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: AFC_ACE_RFID_RESCAN turns the spool past the reader, so
+        not on the lane in the toolhead.
+
+        :param lane: an AFC lane, of any unit
+        :return Optional[tuple]: the command and whether it can run now, None when the lane has
+            no slot or its reads are off
+        """
+        if (self.disable_rfid
+            or self._physical_slot(lane.name) is None
+            or not self._rfid_enabled(lane.name)):
+            return None
+        return (f"AFC_ACE_RFID_RESCAN UNIT={lane.unit_obj.name} LANE={lane.name}",
+                not getattr(lane, "tool_loaded", False))
 
     def _physical_slot(self, name: str) -> Optional[int]:
         """

@@ -64,6 +64,9 @@ except: raise error(ERROR_STR.format(import_lib="AFC_utils", trace=traceback.for
 try: from extras.AFC_stats import AFCStats
 except: raise error(ERROR_STR.format(import_lib="AFC_stats", trace=traceback.format_exc()))
 
+try: from extras.AFC_rfid_scan import register as register_rfid_scan
+except: raise error(ERROR_STR.format(import_lib="AFC_rfid_scan", trace=traceback.format_exc()))
+
 AFC_VERSION="1.3.8"
 
 # Class for holding different states so its clear what all valid states are
@@ -112,6 +115,8 @@ class afc:
         self.error: afcError = self.printer.load_object(config, 'AFC_error')
         # Runs the installer for a panel; optional, since an older install has no link to it.
         self.printer.load_object(config, 'AFC_installer', None)
+        # AFC_RFID_SCAN: one tag scan for any lane with a reader, by that reader's own read.
+        register_rfid_scan(self.printer)
 
         self.function.afc = self
         self.function.logger = self.logger

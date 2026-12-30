@@ -47,6 +47,7 @@ except:
     raise error(error_str)
 
 from extras.AFC_rfid_readers import read_tag, Mfrc522, MifareClassic
+from extras.AFC_rfid_scan import register as register_rfid_scan
 from extras.AFC_rfid_write import StageError, register_reader
 from extras.AFC_RFID import AFCUnitRFID, log_fault, resolve_rfid_keys
 from extras.AFC_rfid_keys import decode_key, option_name
@@ -323,6 +324,7 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                                     desc=self.cmd_AFC_BT_RFID_STATUS_help)
         self.gcode.register_command("AFC_BT_RFID_STAGE", self.cmd_AFC_BT_RFID_STAGE,
                                     desc=self.cmd_AFC_BT_RFID_STAGE_help)
+        register_rfid_scan(self.printer).add_reader(self)
 
     def _register_writers(self) -> None:
         """
@@ -547,6 +549,18 @@ class AFC_BoxTurtle_rfid(AFCUnitRFID):
                 self._reader_by_lane[ln] = rdr
         self._register_writers()
         self.reactor.register_timer(self._connect_timer, self.reactor.monotonic() + 1.0)
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: AFC_BT_RFID_STAGE feeds the spool past the reader, so
+        not on the lane in the toolhead.
+
+        :param lane: an AFC lane, of any unit
+        :return Optional[tuple]: the command and whether it can run now, None without a reader
+        """
+        if lane.name not in self._reader_by_lane:
+            return None
+        return f"AFC_BT_RFID_STAGE LANE={lane.name}", not getattr(lane, "tool_loaded", False)
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
         """

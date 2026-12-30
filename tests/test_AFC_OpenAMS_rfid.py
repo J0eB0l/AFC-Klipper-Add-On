@@ -22,6 +22,7 @@ import extras
 from extras import AFC_OpenAMS_rfid as oams_rfid
 from extras import AFC_RFID as afc_rfid_mod
 from extras.AFC_rfid_keys import AFC_rfid_keys
+from extras.AFC_rfid_scan import register
 from extras.AFC_rfid_write import StageError
 from tests.bambu_helpers import BambuLogger
 from tests.conftest import CommandError, MockConfig, MockGCodeCommand, MockPrinter
@@ -416,7 +417,9 @@ class TestAFCOpenAMSRfidInit:
         assert coord._lane_slot == {}
         assert coord._slot_reader == {}
         assert coord._no_reader_warned == set()
-        assert printer._gcode._commands == {"OAMS_RFID_READ": coord.cmd_OAMS_RFID_READ}
+        assert printer._gcode._commands == {
+            "OAMS_RFID_READ": coord.cmd_OAMS_RFID_READ,
+            "AFC_RFID_SCAN": register(printer).cmd_AFC_RFID_SCAN}
         assert printer._event_handlers == {"klippy:connect": [coord._on_connect]}
         assert printer._afc.logger.messages == []
 

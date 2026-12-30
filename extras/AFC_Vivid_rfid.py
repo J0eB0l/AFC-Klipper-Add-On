@@ -10,7 +10,7 @@
 from __future__ import annotations
 import traceback
 from configparser import Error as error
-from typing import Any, Callable, Dict, List, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 try: from extras.AFC_utils import ERROR_STR
 except:
@@ -19,6 +19,7 @@ except:
 
 
 from extras.AFC_rfid_readers import read_tag, Mfrc522, MifareClassic
+from extras.AFC_rfid_scan import register as register_rfid_scan
 from extras.AFC_rfid_write import register_reader
 from extras.AFC_rfid_keys import decode_key, lane_slots, slot_list
 try: from extras.AFC_RFID import format_tag_summary, log_fault, resolve_rfid_keys, AFCUnitRFID
@@ -173,6 +174,7 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         self.printer.register_event_handler("afc_vivid:stage_read_end", self._stage_read_end)
         self.gcode.register_command("VIVID_RFID_READ", self.cmd_VIVID_RFID_READ,
                                     desc=self.cmd_VIVID_RFID_READ_help)
+        register_rfid_scan(self.printer).add_reader(self)
 
     def _on_ready(self) -> None:
         """
@@ -216,6 +218,18 @@ class AFC_Vivid_rfid(AFCUnitRFID):
         :return Optional[int]: The mapped slot, or None if the lane is unmapped.
         """
         return self._lane_slot.get(lane_name)
+
+    def scan_command(self, lane: Any) -> Optional[Tuple[str, bool]]:
+        """
+        AFC_RFID_SCAN's read of a lane: VIVID_RFID_READ reads in place, so the lane in the
+        toolhead scans too.
+
+        :param lane: an AFC lane, of any unit
+        :return Optional[tuple]: the command and whether it can run now, None without a slot
+        """
+        if self._get_slot(lane.name) is None:
+            return None
+        return f"VIVID_RFID_READ LANE={lane.name}", True
 
     def _sibling_slot(self, slot: int) -> Optional[int]:
         """

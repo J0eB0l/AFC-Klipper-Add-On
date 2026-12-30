@@ -1876,8 +1876,8 @@ class TestVirtualFilamentSensor:
     def _make_printer_with_add_object(self):
         from tests.conftest import MockPrinter
         printer = MockPrinter()
-        # MockPrinter has no add_object; give it a real dict-backed one so we
-        # can exercise the success path (including the GUI-hide rename).
+        # A dict-backed add_object, so we can exercise the success path
+        # (including the GUI-hide rename).
         def add_object(name, obj):
             printer.objects[name] = obj
         printer.add_object = add_object
@@ -1903,11 +1903,11 @@ class TestVirtualFilamentSensor:
         assert printer.objects["_filament_switch_sensor FPS1_expanded"] is sensor
 
     def test_init_falls_back_to_dict_registration_when_add_object_missing(self):
-        """MockPrinter has no add_object attribute by default -- this exercises
-        the except-Exception fallback path (direct dict registration)."""
+        """A printer whose add_object can't be called exercises the
+        except-Exception fallback path (direct dict registration)."""
         from tests.conftest import MockPrinter
         printer = MockPrinter()
-        assert not hasattr(printer, "add_object")
+        printer.add_object = None
         sensor = VirtualFilamentSensor(printer, "FPS1_expanded", logger=MagicMock())
         assert printer.objects.get("filament_switch_sensor FPS1_expanded") is sensor
 

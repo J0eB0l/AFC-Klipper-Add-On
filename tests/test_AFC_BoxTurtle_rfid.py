@@ -26,6 +26,7 @@ from extras.AFC_BoxTurtle_rfid import (
 )
 from extras.AFC_lane import AssistActive, SpeedMode
 from extras.AFC_rfid_keys import AFC_rfid_keys
+from extras.AFC_rfid_scan import register
 from extras.AFC_rfid_write import StageError
 from tests.bambu_helpers import (
     BambuConfig,
@@ -1059,7 +1060,8 @@ class TestAFCBoxTurtlerfidInit:
         handlers = printer.gcode.ready_gcode_handlers
         assert handlers == {"AFC_BT_RFID_READ": unit.cmd_AFC_BT_RFID_READ,
                             "AFC_BT_RFID_STATUS": unit.cmd_AFC_BT_RFID_STATUS,
-                            "AFC_BT_RFID_STAGE": unit.cmd_AFC_BT_RFID_STAGE}
+                            "AFC_BT_RFID_STAGE": unit.cmd_AFC_BT_RFID_STAGE,
+                            "AFC_RFID_SCAN": register(printer).cmd_AFC_RFID_SCAN}
         assert printer._event_handlers["klippy:ready"] == [unit._handle_ready]
         assert printer._event_handlers["afc:lane_prep_loaded"] == [
             unit._on_lane_prep_loaded]

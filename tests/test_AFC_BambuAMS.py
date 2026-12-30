@@ -35704,6 +35704,24 @@ class TestAfcBambuAMSScanBlockedBy:
         assert unit._scan_blocked_by(unit.lanes["lane1"]) is None
 
 
+class TestAfcBambuAMSRfidScanCommand:
+    def test_a_free_lane_can_be_scanned_now(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        assert unit.rfid_scan_command(unit.lanes["lane2"]) == (
+            "AFC_BAMBU_SCAN UNIT=Bambu_AMS_1 LANE=lane2", True)
+
+    def test_a_blocked_lane_cannot_be_scanned_now(self):
+        unit = make_bambu_unit(lanes=["lane1", "lane2"])
+        unit.lanes["lane1"].tool_loaded = True
+        assert unit.rfid_scan_command(unit.lanes["lane2"]) == (
+            "AFC_BAMBU_SCAN UNIT=Bambu_AMS_1 LANE=lane2", False)
+
+    def test_a_bmcu_offers_no_scan(self):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit.fw_version, unit.fw_model = "11.00.00.06", "AMS08"
+        assert unit.rfid_scan_command(unit.lanes["lane1"]) is None
+
+
 class TestAfcBambuAMSCmdAFCBambuReid:
     def test_the_reidentify_is_sent_to_the_bay(self):
         unit = make_bambu_unit(lanes=["lane1", "lane2"])

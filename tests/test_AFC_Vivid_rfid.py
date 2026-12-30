@@ -24,6 +24,7 @@ from extras.AFC_Vivid_rfid import (
 from extras.AFC_lane import AssistActive, SpeedMode
 from extras.AFC_vivid import AFC_vivid
 from extras.AFC_rfid_keys import AFC_rfid_keys
+from extras.AFC_rfid_scan import register
 from extras.AFC_rfid_readers import Mfrc522
 from tests.bambu_helpers import (BambuConfig, BambuLogger, BambuPrinter, fault_lines, FakeGcmd,
                                  LogLine, Recorder)
@@ -744,7 +745,8 @@ class TestAFCVividrfidInit:
     def test_read_command_registered(self, monkeypatch):
         rig = build_vivid(monkeypatch, ready=False)
         assert rig.printer.gcode.ready_gcode_handlers == {
-            "VIVID_RFID_READ": rig.unit.cmd_VIVID_RFID_READ}
+            "VIVID_RFID_READ": rig.unit.cmd_VIVID_RFID_READ,
+            "AFC_RFID_SCAN": register(rig.printer).cmd_AFC_RFID_SCAN}
         assert rig.logger.messages == []
 
     def test_stage_read_handlers_registered(self, monkeypatch):
