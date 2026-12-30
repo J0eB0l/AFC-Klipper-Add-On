@@ -816,14 +816,26 @@ class _BambuBufferChip:
         if unit not in self._units:
             self._units.append(unit)
 
+    def drop_unit(self, unit: Any) -> None:
+        """
+        Take a unit out from behind this chip's buffer, so its reading no longer feeds it.
+
+        :param unit: the AFC_BambuAMS unit
+        """
+        if unit in self._units:
+            self._units.remove(unit)
+
     def _reading(self) -> Optional[float]:
         """
         The buffer value to publish. Every unit behind the buffer reports it, and the one a motion
-        report names has the newest reading.
+        report names has the newest reading. A unit that is only assumed to be behind this buffer
+        may report another one, so it is read when no other unit has a reading.
 
         :return Optional[float]: 0.0..1.0, or None while no unit on this chip has a reading
         """
-        for unit in sorted(self._units, key=lambda u: not u.buffer_reading_live()):
+        units = sorted(self._units,
+                       key=lambda u: (u.buffer_assumed, not u.buffer_reading_live()))
+        for unit in units:
             v = unit.fps_buffer_value()
             if v is not None:
                 return v
@@ -921,6 +933,10 @@ DEADLINE_REPORT_CHARS = 70
 
 #: Ceiling on the load-to-sensor window.
 LOAD_SENSOR_MAX_S = 180.0
+
+#: How long a buffer that stands in for a toolhead sensor gets to read empty once it was reset,
+#: before a feed that ends on it, in seconds.
+GATE_CLEAR_MAX_S = 3.0
 
 #: How far the end that a dry countdown announces may move within one run, in seconds. The unit's
 #: own moves by one in ten minutes; the rest is for a status frame that comes late.
@@ -1657,6 +1673,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._afc_owned: set = set()
         # The bridge polls before PREP restores the var file, so filament data waits for PREP.
         self._prep_seen: bool = False
+        # From a live claim until the unit has printed the PREP block it missed at boot.
+        self.arriving: bool = False
         # Set once the boot presence baseline is taken, so spools in at boot don't scan.
         self._scan_primed: bool = False
         # Presence answered on this connection, and priming waiting for it.
@@ -1711,6 +1729,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler("klippy:disconnect", self._handle_disconnect)
         self.buffer_chip_name = config.get("buffer_chip_name", _BUFFER_CHIP_NAME)
+        # True while it is not known which buffer the unit is plumbed behind (see use_buffer).
+        self.buffer_assumed: bool = False
         _register_bambu_buffer_chip(self)
         self.gcode = self.printer.lookup_object('gcode')
         # What runs each command that also takes LANE= alone (_register_lane_command).
@@ -3619,6 +3639,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
             self._prep_claimed_lanes(gcmd)
             self._prep_seen = True
             self._print_claimed_prep()
+            self.arriving = False
         self._reconcile_empty_bays()
         self._restore_untagged_defaults(claimed_live=claimed_live, gcmd=gcmd)
         # Once only: a reconnect must not bring back a lane the user has cleared.
@@ -4481,6 +4502,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._prime_waiting = False
         self._seed_present_seen = False
         self.pool = False
+        self.arriving = not self._prep_seen
         # As PREP does at boot.
         self._afc_owned = set()
         try:
@@ -4540,6 +4562,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         for slot in range(self.SLOTS_PER_UNIT):
             self._measure.forget_spool(slot)
         self.pool = True
+        self.arriving = False
 
     def _resolve_uid_index(self, tries: int) -> None:
         """
@@ -8087,6 +8110,40 @@ class afcBambuAMS(FaultGuard, afcUnit):
             return None
         v = b / 100.0  # compressed (100) -> 1.0, empty (0) -> 0.0
         return 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
+
+    def use_buffer(self, buffer: str, chip: str, assumed: bool = False) -> None:
+        """
+        Put this unit behind another buffer of its bridge: that buffer's chip takes the unit's
+        reading, and the unit's lanes take the buffer.
+
+        :param buffer: name of the [AFC_buffer] the unit is plumbed behind
+        :param chip: name of the pin chip that reads that buffer
+        :param assumed: True when it is not known that the unit is plumbed behind this buffer.
+        Its reading then counts only while no other unit behind the buffer has one
+        """
+        if (buffer == self.buffer_name
+            and chip == self.buffer_chip_name):
+            self.buffer_assumed = assumed
+            return
+        chips = self.printer._bambu_buffer_chips
+        # Both are looked up first, so a name that is not there leaves the unit where it was.
+        taking = chips[chip]
+        buffer_obj = self.printer.lookup_object(f"AFC_buffer {buffer}")
+        self.buffer_assumed = assumed
+        for held in chips.values():
+            held.drop_unit(self)
+        taking.add_unit(self)
+        was = self.buffer_obj
+        self.buffer_chip_name = chip
+        self.buffer_name = buffer
+        self.buffer_obj = buffer_obj
+        for _name, lane in self.printer.lookup_objects("AFC_lane"):
+            if lane.unit_obj is self:
+                lane.set_buffer(self.buffer_obj)
+        # Each buffer looks again for the units whose odometer gates it.
+        for changed in (was, self.buffer_obj):
+            if hasattr(changed, "rebind"):
+                changed.rebind()
 
     def _in_idle_toolhead(self, lane: Any) -> bool:
         """
@@ -12556,6 +12613,21 @@ class afcBambuAMS(FaultGuard, afcUnit):
             return mm, "tube_len"
         return None, ""
 
+    def keep_path(self, load: float, unload: float) -> None:
+        """
+        Take a path length for loading and one for unloading, and save both as the learned
+        ones.
+
+        :param load: afc_bowden_length in mm
+        :param unload: afc_unload_bowden_length in mm
+        """
+        self.afc_bowden_length = load
+        self.afc_unload_bowden_length = unload
+        master = self._master
+        if master is not None:
+            master.persist_learned(self.name, "afc_bowden_length", round(load, 1))
+            master.persist_learned(self.name, "afc_unload_bowden_length", round(unload, 1))
+
     def measured_path_mm(self) -> Optional[float]:
         """
         This unit's PTFE path length as the AMS itself measured it, in mm.
@@ -12840,6 +12912,254 @@ class afcBambuAMS(FaultGuard, afcUnit):
         else:
             self._bmcu_out[slot] = self._staged_out(slot) + mm
 
+    def _ready_bmcu(self, lane: Any, gcmd: AFCGcmd) -> None:
+        """
+        Have a BMCU bring a lane to where a load of it begins, before a feed that is no load.
+
+        :param lane: the lane to feed
+        :param gcmd: command context the lane select runs through
+        """
+        self._load_in_progress = True
+        try:
+            self._stage_again(lane, gcmd)
+            self._wait_staged(lane)
+        finally:
+            self._load_in_progress = False
+
+    def _bmcu_feed_back(self, lane: Any, slot: int, sure: bool, gcmd: AFCGcmd) -> None:
+        """
+        Pull a BMCU's lane back as far as a feed took it, and keep where that leaves it. Warns
+        when its filament may still be out in the tube.
+
+        :param lane: the lane that was fed, its feed stopped
+        :param slot: the lane's slot, 0-based
+        :param sure: whether it was known where the feed began
+        :param gcmd: command context the lane select runs through
+        """
+        self._unload_in_progress = True
+        try:
+            back = self._reel_back_bmcu(lane, gcmd)
+        finally:
+            self._unload_in_progress = False
+        # One that pulls a lane home has staged it there again.
+        homes = pulls_home(self.fw_version, self.fw_model)
+        left = None if homes else self._load_fed_mm(lane)
+        if (not back
+            or (left is None
+                and not homes)):
+            self.logger.warning(f"{self.name}: the BMCU may not have pulled {lane.name} all the "
+                                f"way back, so its filament can still be out in the tube. Run "
+                                f"LANE_UNLOAD LANE={lane.name}, then check that the tube is "
+                                f"empty.")
+        elif (sure
+              and left is not None):
+            self._bmcu_moved(slot, left)
+            self._bmcu_unsure.discard(slot)
+
+    def feed_to(self, lane: Any, seen: Callable[[], bool], gcmd: AFCGcmd,
+                timeout: Optional[float] = None) -> bool:
+        """
+        Feed a lane out of its bay until a check sees its filament, then reel it back to the bay,
+        or a BMCU's to where it began.
+
+        :param lane: a lane with filament in its bay
+        :param seen: called while the lane feeds, True once its filament was seen
+        :param gcmd: command context the lane select and the reel-back run through
+        :param timeout: seconds to feed for at the most, None for the time the bowden length
+        takes plus `load_retry_timeout`
+        :return bool: True when the check saw the filament
+        """
+        if self._bridge is None:
+            self.logger.warning(f"{self.name}: BridgeBox not connected, cannot feed "
+                                f"{lane.name}")
+            return False
+        self._wait_scan(self._slot_of(lane))
+        bmcu = self._is_bmcu()
+        if bmcu:
+            self._ready_bmcu(lane, gcmd)
+        ok, slot = self.select_lane(lane, gcmd=gcmd)
+        if not ok:
+            self.logger.warning(f"{self.name}: lane {lane.name} is not mapped to an AMS slot")
+            return False
+        if timeout is None:
+            timeout = min(self.afc_bowden_length / DEADLINE_MMPS + self.load_retry_timeout,
+                          LOAD_SENSOR_MAX_S)
+        reactor = self.afc.reactor
+        found = False
+        sure = slot not in self._bmcu_unsure
+        if bmcu:
+            # Until it is back.
+            self._bmcu_unsure.add(slot)
+            self._hold_odom_start(lane)
+            # Or the next load measures its path from here to where an older load arrived.
+            self._load_odom_at_sensor = None
+        self._load_in_progress = True
+        self._load_odom_lo = self._load_odom_hi = None
+        try:
+            # As a load does: a busy unit skips its preload, and a BMCU has none.
+            if not (self._is_ht()
+                    or self._is_lite()
+                    or bmcu
+                    or self._heating_now()):
+                self._bridge.send({"cmd": "prime", "unit": self.ams_index, "slot": slot})
+            deadline = reactor.monotonic() + timeout
+            kicked: Optional[float] = None
+            while reactor.monotonic() < deadline:
+                now = reactor.monotonic()
+                if self._feed_must_end(lane):
+                    break
+                # A feed is one frame the bridge repeats, so it is asked for again as a load does.
+                if (kicked is None
+                    or now - kicked >= self.load_retry_interval):
+                    self.feed(lane, self.load_retry_pulse)
+                    kicked = now
+                reactor.pause(now + 0.1)
+                self._take_odom_start(lane)
+                if seen():
+                    found = True
+                    break
+                fed_out = self._fed_out_mm()
+                if fed_out is not None:
+                    self.logger.warning(f"{self.name}: {lane.name} was fed {fed_out:.0f}mm and "
+                                        f"nothing saw it, so its feed was stopped. Check that "
+                                        f"its tube is connected and clear.")
+                    break
+        finally:
+            try:
+                # Also when the feed was cut short, or the bridge goes on repeating it.
+                self._stop_feed(lane)
+            finally:
+                self._load_in_progress = False
+        if bmcu:
+            self._bmcu_feed_back(lane, slot, sure, gcmd)
+            return found
+        self._reel_back_fed(lane, gcmd)
+        return found
+
+    def _bmcu_misplaced(self, lane: Any, gcmd: AFCGcmd) -> bool:
+        """
+        Whether it is not known where along its tube a BMCU's lane begins a feed, so that the feed
+        does not measure the tube. A BMCU that can takes the lane home first.
+
+        :param lane: the lane to measure with
+        :param gcmd: command context the lane select runs through
+        :return bool: True when it is not known, False also for a lane that cannot be fed
+        """
+        slot = self._slot_of(lane)
+        if (slot is None
+            or self._bridge is None):
+            return False
+        homes = pulls_home(self.fw_version, self.fw_model)
+        self._load_in_progress = True
+        try:
+            self._stage_again(lane, gcmd)
+            if (homes
+                and (slot in self._bmcu_parked
+                     or slot in self._bmcu_unsure)):
+                self.select_lane(lane, gcmd=gcmd)
+                self._pull_home(lane)
+        finally:
+            self._load_in_progress = False
+        return (slot in self._bmcu_parked
+                or slot in self._bmcu_unsure
+                or (homes
+                    and slot not in self._bmcu_stage))
+
+    def measure_to(self, lane: Any, seen: Callable[[], bool], gcmd: AFCGcmd) -> Optional[float]:
+        """
+        Feed a lane out of its bay until a check sees its filament, or until its buffer finds
+        it at the extruder gears where the buffer stands in for the toolhead sensor, reel it
+        back to the bay, and say how far the unit's odometer counted it going.
+
+        :param lane: a lane with filament in its bay
+        :param seen: called while the lane feeds, True once its filament was seen
+        :param gcmd: command context the lane select and the reel-back run through
+        :return Optional[float]: mm from the bay to where the lane was seen, None when it was
+        not seen or the odometer gave no path
+        """
+        if self._is_lite():
+            self.logger.warning(f"{self.name}: an AMS Lite cannot reel {lane.name} back to its "
+                                f"spool, so it measures no path by feeding")
+            return None
+        ramming = afcBambuAMS._buffer_is_toolhead_sensor(lane)
+        bmcu = self._is_bmcu()
+        if (bmcu
+            and ramming):
+            self.logger.warning(f"{self.name}: the buffer of a BMCU cannot tell when {lane.name} "
+                                f"is at the extruder gears, so it measures no path. Set the "
+                                f"tube length by hand.")
+            return None
+        if (bmcu
+            and self._bmcu_misplaced(lane, gcmd)):
+            self.logger.warning(f"{self.name}: it is not known how far along its tube "
+                                f"{lane.name} begins, so it measures no path. Take its filament "
+                                f"out of the BMCU, put it in again, then measure again.")
+            return None
+        if (ramming
+            and not self._gate_clear(lane)):
+            self.logger.warning(f"{self.name}: the buffer of {lane.name} reads filament at the "
+                                f"extruder gears before the lane was fed, so it measures no "
+                                f"path. Check that the toolhead is unloaded.")
+            return None
+        at: List[Optional[float]] = []
+        out = self._staged_out(self._slot_of(lane))
+
+        def arrived() -> bool:
+            """
+            Note the odometer where the lane was seen, or where its buffer found it.
+
+            :return bool: True once the lane is there
+            """
+            if not (seen()
+                    or (ramming
+                        and self._toolhead_sensor_triggered(lane))):
+                return False
+            pos = self._feed_odom_mm(lane)
+            if (bmcu
+                and pos is not None):
+                # Its odometer counts from power on, and the lane can begin past its home.
+                fed = self._load_fed_mm(lane)
+                pos = None if (fed is None
+                               or pos >= BMCU_ODOM_TRUST_MM) else fed + out
+            at.append(pos)
+            return True
+
+        found = self.feed_to(lane, arrived, gcmd)
+        if ramming:
+            # As an unload does: the load its buffer latched would end the next feed at once.
+            lane.disable_buffer()
+        if not found:
+            return None
+        mm = at[0]
+        if (mm is None
+            or mm < self.ODOM_PATH_MIN_MM
+            or mm > self.ODOM_PATH_MAX_MM):
+            self.logger.warning(f"{self.name}: the odometer gave no path for {lane.name}, it "
+                                f"read {mm} where the lane was seen")
+            return None
+        self.logger.info(f"{self.name}: {lane.name} went {mm:.0f} mm by the unit's odometer")
+        return mm
+
+    def _gate_clear(self, lane: Any) -> bool:
+        """
+        Reset the buffer that stands in for a lane's toolhead sensor, as an unload does, and
+        wait for it to read no filament at the extruder gears, for `GATE_CLEAR_MAX_S` at the
+        most.
+
+        :param lane: a lane on an extruder with `pin_tool_start: buffer`
+        :return bool: True once the buffer reads none
+        """
+        lane.disable_buffer()
+        reactor = self.afc.reactor
+        began = reactor.monotonic()
+        now = began
+        while self._toolhead_sensor_triggered(lane):
+            if now - began >= GATE_CLEAR_MAX_S:
+                return False
+            reactor.pause(now + 0.1)
+            now = reactor.monotonic()
+        return True
+
     def _tag_read(self, slot: int) -> bool:
         """
         Whether the unit read the tag of a bay since its scan was opened.
@@ -12852,6 +13172,38 @@ class afcBambuAMS(FaultGuard, afcUnit):
         return (seq is not None
                 and seq != self._scan_seq0.get(slot)
                 and info.get("scan_res") == 1)
+
+    def _tag_answered(self, slot: int) -> bool:
+        """
+        Whether the unit has answered the tag scan open on a bay, with a read or with no tag. The
+        measurement that may follow is not waited for.
+
+        :param slot: 0-based AMS slot index on this unit
+        :return bool: True once the tag answer is in
+        """
+        return self._scan_notag[slot] or self._tag_read(slot)
+
+    def _wait_scan(self, slot: Optional[int]) -> float:
+        """
+        Wait while the unit reads the tag of the spool in a bay, for `SCAN_VERDICT_CAP` at the
+        most: a unit does not feed a spool it is reading.
+
+        :param slot: 0-based AMS slot index on this unit, None for a lane that has none
+        :return float: seconds waited
+        """
+        reactor = self.afc.reactor
+        began = reactor.monotonic()
+        now = began
+        while (slot is not None
+               and self._scan_t0[slot] is not None
+               and not self._tag_answered(slot)
+               and now - began < self.SCAN_VERDICT_CAP):
+            reactor.pause(now + 0.5)
+            now = reactor.monotonic()
+        if now > began:
+            self.logger.debug(f"{self.name}: waited {now - began:.1f}s for the scan of the "
+                              f"spool in slot {slot} before feeding it")
+        return now - began
 
     def _report_seqs(self) -> Tuple[Optional[tuple], int]:
         """

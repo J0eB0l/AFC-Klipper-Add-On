@@ -88,6 +88,7 @@ LEGACY_LABEL_KEYS = {
     "Units on this chain": "P",
     "Connection": "W",
     "USB serial port": "S",
+    "Filament switch": "F",
 }
 
 

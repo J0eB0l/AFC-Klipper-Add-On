@@ -63,6 +63,7 @@ from tests.bambu_helpers import (
     FabricatedSection,
     FakeAfcSpool,
     FakeBridge,
+    FakeBuffer,
     FakeGcmd,
     FakeSpoolmanClient,
     FakeTimer,
@@ -1545,6 +1546,49 @@ class TestBambuBufferChipAddUnit:
         assert (chip._unit, chip._units) == (first, [first, second])
 
 
+class TestBambuBufferChipDropUnit:
+    def test_a_unit_behind_the_chip_no_longer_feeds_its_reading(self):
+        first, second, _bridge = _two_units_one_chip(_two_buffer_frame())
+        chip = _bambu_chip_of(first)
+        assert chip._units == [first, second]
+        assert chip._reading() == 0.2                  # the first unit's
+        chip.drop_unit(first)
+        assert chip._units == [second]
+        assert chip._reading() == 0.8                  # only the second's is left
+        assert first.logger.messages == []
+
+    def test_the_last_unit_out_leaves_the_chip_with_no_reading(self):
+        unit = make_bambu_unit(bridge=FakeBridge(status={"buff": 70, "buffn": 3}))
+        chip = _bambu_chip_of(unit)
+        assert chip._reading() == 0.7
+        chip.drop_unit(unit)
+        assert chip._units == []
+        assert chip._reading() is None
+        assert unit.logger.messages == []
+
+    def test_a_unit_that_is_not_behind_the_chip_changes_nothing(self):
+        printer = make_printer()
+        first = make_bambu_unit("Bambu_AMS_1", printer=printer,
+                                bridge=FakeBridge(status=_two_buffer_frame()))
+        elsewhere = make_bambu_unit("Bambu_AMS_2", printer=printer, ams_index=1,
+                                    values={"buffer_chip_name": "other"})
+        chip = _bambu_chip_of(first)
+        assert chip._units == [first]
+        chip.drop_unit(elsewhere)
+        assert (chip._unit, chip._units) == (first, [first])
+        assert chip._reading() == 0.2
+        assert _bambu_chip_of(elsewhere)._units == [elsewhere]
+        assert first.logger.messages == []
+
+    def test_a_unit_already_taken_out_is_not_taken_out_again(self):
+        first, second, _bridge = _two_units_one_chip(None)
+        chip = _bambu_chip_of(first)
+        chip.drop_unit(second)
+        chip.drop_unit(second)
+        assert (chip._unit, chip._units) == (first, [first])
+        assert first.logger.messages == []
+
+
 class TestBambuBufferChipReading:
     def test_a_chip_with_no_unit_has_no_reading(self):
         printer = make_printer()
@@ -1580,6 +1624,31 @@ class TestBambuBufferChipReading:
         first, _second, bridge = _two_units_one_chip(frame)
         bridge.mot_unit = 1
         assert _bambu_chip_of(first)._reading() == 0.2
+
+    def test_a_unit_only_assumed_to_be_behind_the_buffer_is_read_last(self):
+        first, second, bridge = _two_units_one_chip(_two_buffer_frame())
+        first.buffer_assumed = True
+        # The first unit's own reading is 0.2, and it is not read first for being first.
+        assert _bambu_chip_of(first)._reading() == 0.8
+        # Nor for being the one reported moving.
+        bridge.mot_unit = 0
+        assert _bambu_chip_of(first)._reading() == 0.8
+        assert second.buffer_assumed is False
+
+    def test_a_unit_only_assumed_is_read_when_no_other_unit_has_a_reading(self):
+        frame = _two_buffer_frame()
+        del frame["units"][1]["buff"]
+        first, _second, _bridge = _two_units_one_chip(frame)
+        first.buffer_assumed = True
+        assert _bambu_chip_of(first)._reading() == 0.2
+
+    def test_of_units_that_are_all_only_assumed_the_one_reported_moving_is_read_first(self):
+        first, second, bridge = _two_units_one_chip(_two_buffer_frame())
+        first.buffer_assumed = True
+        second.buffer_assumed = True
+        assert _bambu_chip_of(first)._reading() == 0.2
+        bridge.mot_unit = 1
+        assert _bambu_chip_of(first)._reading() == 0.8
 
 
 class TestBambuBufferChipUpdate:
@@ -5550,10 +5619,10 @@ class TestAfcBambuAMSPrimeScanBaseline:
         lane15, lane16 = unit.lanes["lane15"], unit.lanes["lane16"]
         assert (lane15.spool_id, lane15.material) == (159, "PLA")
         assert (lane16.spool_id, lane16.material) == (None, None)
-        assert unit._prep_seen is False
+        assert (unit.arriving, unit._prep_seen) == (True, False)
         unit._prime_scan_baseline(gcmd="callback")
         # Its PREP block is printed.
-        assert unit._prep_seen is True
+        assert (unit.arriving, unit._prep_seen) == (False, True)
         assert unit._restored_bays == {0}
         assert unit._defaulted_bays == {1}
         assert (lane15.spool_id, lane15.sub_type) == (159, "Matte")
@@ -7501,6 +7570,20 @@ class TestAfcBambuAMSClaim:
             ("debug", f"AMS: claimed UID {self.UID} as {model} and "
                      f"brought online live (ams_index=0).")]
 
+    def test_a_first_claim_is_arriving_until_its_prep_block(self, monkeypatch):
+        unit = self._pool(monkeypatch)
+        assert (unit.arriving, unit._prep_seen) == (False, False)
+        assert unit.claim(self.UID, "ams1", "callback") is True
+        assert (unit.pool, unit.arriving) == (False, True)
+        assert unit.logger.messages == self._claimed_lines()
+
+    def test_a_claim_after_its_prep_block_was_printed_is_not_arriving(self, monkeypatch):
+        unit = self._pool(monkeypatch)
+        unit._prep_seen = True
+        assert unit.claim(self.UID, "ams1", "callback") is True
+        assert (unit.pool, unit.arriving) == (False, False)
+        assert unit.logger.messages == self._claimed_lines()
+
     def test_a_claim_and_a_reconnect_start_a_new_look(self, monkeypatch):
         # A reclaim keeps _scan_primed set and a reconnect never clears it, so a measurement stamp's
         # first look is keyed on these resets.
@@ -7756,6 +7839,14 @@ class TestAfcBambuAMSClaim:
 
 class TestAfcBambuAMSRelease:
     """A claimed unit dropped back to the idle pool."""
+
+    def test_a_unit_released_before_its_prep_block_is_no_longer_arriving(self):
+        unit = _held_claim(None)
+        assert (unit.pool, unit.arriving) == (False, True)
+        unit.logger.messages.clear()
+        unit.release()
+        assert (unit.pool, unit.arriving) == (True, False)
+        assert unit.logger.messages == []
 
     def test_release_clears_the_delegates_memos(self, monkeypatch):
         # A released unit may be reclaimed by a different AMS whose bays share the slot numbers.
@@ -21621,6 +21712,252 @@ class TestAfcBambuAMSFpsBufferValue:
         assert unit.logger.messages == []
 
 
+class TestAfcBambuAMSUseBuffer:
+    """
+    A unit goes behind another buffer of its bridge: the chip that publishes its reading, the
+    buffer it and its lanes name, and each buffer told to look again for its units.
+    """
+
+    BUFFER = "Bambu_AMS_Buffer"
+    SECOND = "Bambu_AMS_Buffer_B"
+    CHIP = "bambu_buffer"
+    SECOND_CHIP = "bambu_buffer_inlet_b"
+
+    class _GateBuffer(FakeBuffer):
+        """A buffer that counts being told to look again for its units."""
+
+        def __init__(self, name: str) -> None:
+            """
+            :param name: the buffer's name
+            """
+            super().__init__(name)
+            self.rebinds = 0
+
+        def rebind(self) -> None:
+            """Count the call."""
+            self.rebinds += 1
+
+    def _rig(self, monkeypatch: pytest.MonkeyPatch, *,
+             gated: Sequence[bool] = (True, True),
+             buffered: bool = True) -> Tuple[afcBambuAMS, afcBambuAMS, Any, Any]:
+        """
+        Bambu_AMS_1 (lane12, lane13, buffer reading 0.2) and Bambu_AMS_2 (lane20, reading 0.8) on
+        one bridge, both behind the first buffer's chip, and a second buffer whose chip has no
+        unit yet.
+
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param gated: whether the first and the second buffer can be told to `rebind`
+        :param buffered: False for a Bambu_AMS_1 that names no buffer
+        :return tuple: (Bambu_AMS_1, Bambu_AMS_2, the first buffer, the second buffer)
+        """
+        printer = make_printer(monkeypatch=monkeypatch)
+        buffers = []
+        for name, gate in zip((self.BUFFER, self.SECOND), gated):
+            buffer = self._GateBuffer(name) if gate else FakeBuffer(name)
+            printer.add_object(buffer.section, buffer)
+            buffers.append(buffer)
+        bridge = FakeBridge(status=_two_buffer_frame())
+        unit = make_bambu_unit(printer=printer, bridge=bridge, lanes=["lane12", "lane13"],
+                               values={"buffer": self.BUFFER} if buffered else {})
+        other = make_bambu_unit("Bambu_AMS_2", printer=printer, bridge=bridge, ams_index=1,
+                                lanes=[LaneSpec("lane20", 0)], values={"buffer": self.BUFFER})
+        _register_bambu_buffer_chip(
+            TestRegisterBambuBufferChip._ScoutStub(printer, self.SECOND_CHIP))
+        return unit, other, buffers[0], buffers[1]
+
+    @staticmethod
+    def _behind(unit: afcBambuAMS) -> Dict[str, List[Any]]:
+        """
+        :param unit: a unit of the printer
+        :return dict: chip name -> the units behind that chip, in its order
+        """
+        chips = unit.printer._bambu_buffer_chips
+        return {name: list(chip._units) for name, chip in chips.items()}
+
+    @staticmethod
+    def _readings(unit: afcBambuAMS) -> Dict[str, Optional[float]]:
+        """
+        :param unit: a unit of the printer
+        :return dict: chip name -> the reading that chip publishes
+        """
+        chips = unit.printer._bambu_buffer_chips
+        return {name: chip._reading() for name, chip in chips.items()}
+
+    def test_the_same_buffer_and_chip_changes_nothing(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch)
+        unit.use_buffer(self.BUFFER, self.CHIP)
+        # Not taken out and put back, which would leave it the last unit behind its chip.
+        assert self._behind(unit) == {self.CHIP: [unit, other], self.SECOND_CHIP: []}
+        assert (unit.buffer_name, unit.buffer_chip_name) == (self.BUFFER, self.CHIP)
+        assert unit.buffer_obj is first
+        assert list(first.lanes) == ["lane12", "lane13", "lane20"]
+        assert (first.rebinds, second.rebinds) == (0, 0)
+        assert unit.logger.messages == []
+
+    def test_the_same_buffer_read_by_another_chip_moves_the_unit(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch)
+        unit.use_buffer(self.BUFFER, self.SECOND_CHIP)
+        assert self._behind(unit) == {self.CHIP: [other], self.SECOND_CHIP: [unit]}
+        assert (unit.buffer_name, unit.buffer_chip_name) == (self.BUFFER, self.SECOND_CHIP)
+        assert unit.buffer_obj is first
+        assert list(first.lanes) == ["lane12", "lane13", "lane20"]
+        # Told as the buffer the unit was behind and again as the one it is behind now.
+        assert (first.rebinds, second.rebinds) == (2, 0)
+        assert unit.logger.messages == []
+
+    def test_another_buffer_read_by_the_same_chip_moves_the_unit(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch)
+        unit.use_buffer(self.SECOND, self.CHIP)
+        # Taken out and put back, so it is now the last unit behind its chip.
+        assert self._behind(unit) == {self.CHIP: [other, unit], self.SECOND_CHIP: []}
+        assert (unit.buffer_name, unit.buffer_chip_name) == (self.SECOND, self.CHIP)
+        assert unit.buffer_obj is second
+        assert list(first.lanes) == ["lane20"]
+        assert list(second.lanes) == ["lane12", "lane13"]
+        assert (first.rebinds, second.rebinds) == (1, 1)
+        assert unit.logger.messages == []
+
+    def test_the_named_chip_takes_the_units_reading(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch)
+        assert (unit.buffer_name, unit.buffer_chip_name) == (self.BUFFER, self.CHIP)
+        assert unit.buffer_obj is first
+        assert self._behind(unit) == {self.CHIP: [unit, other], self.SECOND_CHIP: []}
+        assert self._readings(unit) == {self.CHIP: 0.2, self.SECOND_CHIP: None}
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP)
+        assert self._behind(unit) == {self.CHIP: [other], self.SECOND_CHIP: [unit]}
+        assert self._readings(unit) == {self.CHIP: 0.8, self.SECOND_CHIP: 0.2}
+        assert (unit.buffer_name, unit.buffer_chip_name) == (self.SECOND, self.SECOND_CHIP)
+        assert unit.buffer_obj is second
+        assert (first.rebinds, second.rebinds) == (1, 1)
+        assert unit.logger.messages == []
+
+    def test_the_unit_leaves_every_chip_it_was_behind(self, monkeypatch):
+        unit, other, _first, _second = self._rig(monkeypatch)
+        third = "bambu_buffer_inlet_a"
+        _register_bambu_buffer_chip(TestRegisterBambuBufferChip._ScoutStub(unit.printer, third))
+        unit.printer._bambu_buffer_chips[third].add_unit(unit)
+        assert self._behind(unit) == {self.CHIP: [unit, other], self.SECOND_CHIP: [], third: [unit]}
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP)
+        assert self._behind(unit) == {self.CHIP: [other], self.SECOND_CHIP: [unit], third: []}
+        assert unit.buffer_chip_name == self.SECOND_CHIP
+        assert unit.logger.messages == []
+
+    def test_the_units_lanes_take_the_buffer_and_another_units_do_not(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch)
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP)
+        for name in ("lane12", "lane13"):
+            assert unit.lanes[name].buffer_obj is second
+            assert unit.lanes[name].buffer_name == self.SECOND
+            assert second.lanes[name] is unit.lanes[name]
+        assert list(second.lanes) == ["lane12", "lane13"]
+        assert other.lanes["lane20"].buffer_obj is first
+        assert other.lanes["lane20"].buffer_name == self.BUFFER
+        assert list(first.lanes) == ["lane20"]
+        assert unit.logger.messages == []
+
+    def test_an_old_buffer_that_cannot_look_again_is_left_alone(self, monkeypatch):
+        unit, _other, first, second = self._rig(monkeypatch, gated=(False, True))
+        assert not hasattr(first, "rebind")
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP)
+        assert unit.buffer_obj is second
+        assert second.rebinds == 1
+        assert unit.logger.messages == []
+
+    def test_a_new_buffer_that_cannot_look_again_is_left_alone(self, monkeypatch):
+        unit, _other, first, second = self._rig(monkeypatch, gated=(True, False))
+        assert not hasattr(second, "rebind")
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP)
+        assert unit.buffer_obj is second
+        assert first.rebinds == 1
+        assert unit.logger.messages == []
+
+    def test_a_unit_that_was_behind_no_buffer_takes_one(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch, buffered=False)
+        assert (unit.buffer_name, unit.buffer_obj) == (None, None)
+        assert unit.lanes["lane12"].buffer_obj is None
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP)
+        assert self._behind(unit) == {self.CHIP: [other], self.SECOND_CHIP: [unit]}
+        assert (unit.buffer_name, unit.buffer_chip_name) == (self.SECOND, self.SECOND_CHIP)
+        assert unit.buffer_obj is second
+        assert unit.lanes["lane12"].buffer_obj is second
+        assert list(second.lanes) == ["lane12", "lane13"]
+        # Only the buffer it took is told: there was none before.
+        assert (first.rebinds, second.rebinds) == (0, 1)
+        assert unit.logger.messages == []
+
+    def _unmoved(self, unit: afcBambuAMS, other: afcBambuAMS, first: Any, second: Any) -> None:
+        """
+        Assert that Bambu_AMS_1 is behind the first buffer and its chip as the rig made it.
+
+        :param unit: Bambu_AMS_1
+        :param other: Bambu_AMS_2
+        :param first: the first buffer
+        :param second: the second buffer
+        """
+        assert self._behind(unit) == {self.CHIP: [unit, other], self.SECOND_CHIP: []}
+        assert (unit.buffer_name, unit.buffer_chip_name) == (self.BUFFER, self.CHIP)
+        assert unit.buffer_obj is first
+        assert unit.buffer_assumed is False
+        assert list(first.lanes) == ["lane12", "lane13", "lane20"]
+        assert list(second.lanes) == []
+        assert (first.rebinds, second.rebinds) == (0, 0)
+        assert unit.logger.messages == []
+
+    def test_a_chip_that_is_not_there_leaves_the_unit_where_it_was(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch)
+        with pytest.raises(KeyError) as caught:
+            unit.use_buffer(self.SECOND, "no_such_chip", assumed=True)
+        assert caught.value.args == ("no_such_chip",)
+        self._unmoved(unit, other, first, second)
+
+    def test_a_buffer_that_is_not_there_leaves_the_unit_where_it_was(self, monkeypatch):
+        unit, other, first, second = self._rig(monkeypatch)
+        missing = configparser.Error("Unknown config object 'AFC_buffer No_Such_Buffer'")
+        real = unit.printer.lookup_object
+
+        def lookup(name: str, *default: Any) -> Any:
+            # klippy raises for an object that is not there and has no default.
+            if name == "AFC_buffer No_Such_Buffer":
+                raise missing
+            return real(name, *default)
+        monkeypatch.setattr(unit.printer, "lookup_object", lookup)
+        with pytest.raises(configparser.Error) as caught:
+            unit.use_buffer("No_Such_Buffer", self.SECOND_CHIP, assumed=True)
+        assert caught.value is missing
+        self._unmoved(unit, other, first, second)
+
+    def test_a_unit_starts_behind_a_buffer_that_is_known(self, monkeypatch):
+        unit, other, _first, _second = self._rig(monkeypatch)
+        assert (unit.buffer_assumed, other.buffer_assumed) == (False, False)
+
+    def test_a_buffer_that_is_only_assumed_is_marked(self, monkeypatch):
+        unit, other, _first, second = self._rig(monkeypatch)
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP, assumed=True)
+        assert unit.buffer_obj is second
+        assert (unit.buffer_assumed, other.buffer_assumed) == (True, False)
+        assert unit.logger.messages == []
+
+    def test_a_buffer_that_is_known_takes_the_mark_off(self, monkeypatch):
+        unit, _other, _first, second = self._rig(monkeypatch)
+        unit.buffer_assumed = True
+        unit.use_buffer(self.SECOND, self.SECOND_CHIP)
+        assert unit.buffer_obj is second
+        assert unit.buffer_assumed is False
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("was, assumed", [(False, True), (True, False)])
+    def test_the_same_buffer_and_chip_still_takes_the_mark(self, monkeypatch, was, assumed):
+        unit, other, first, second = self._rig(monkeypatch)
+        unit.buffer_assumed = was
+        unit.use_buffer(self.BUFFER, self.CHIP, assumed=assumed)
+        assert unit.buffer_assumed is assumed
+        # Nothing else changes.
+        assert self._behind(unit) == {self.CHIP: [unit, other], self.SECOND_CHIP: []}
+        assert unit.buffer_obj is first
+        assert (first.rebinds, second.rebinds) == (0, 0)
+        assert unit.logger.messages == []
+
+
 class TestAfcBambuAMSInIdleToolhead:
     @staticmethod
     def _unit(monkeypatch: pytest.MonkeyPatch,
@@ -31183,6 +31520,35 @@ class TestAfcBambuAMSMeasurePathFromOdom:
         assert unit.logger.messages == []
 
 
+class TestAfcBambuAMSKeepPath:
+    class _Master:
+        """Records what a unit asks its master to save."""
+
+        def __init__(self) -> None:
+            self.saved: List[Tuple[str, str, Any]] = []
+
+        def persist_learned(self, unit: str, key: str, value: Any) -> bool:
+            self.saved.append((unit, key, value))
+            return True
+
+    def test_both_lengths_are_taken_and_saved_through_the_master(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, lanes=())
+        master = self._Master()
+        unit.set_master(master)
+        unit.keep_path(2104.26, 2080.04)
+        assert (unit.afc_bowden_length, unit.afc_unload_bowden_length) == (2104.26, 2080.04)
+        assert master.saved == [(unit.name, "afc_bowden_length", 2104.3),
+                                (unit.name, "afc_unload_bowden_length", 2080.0)]
+        assert unit.logger.messages == []
+
+    def test_without_a_master_they_are_taken_for_this_session(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, lanes=())
+        assert getattr(unit, "_master", None) is None
+        unit.keep_path(2104.0, 2080.0)
+        assert (unit.afc_bowden_length, unit.afc_unload_bowden_length) == (2104.0, 2080.0)
+        assert unit.logger.messages == []
+
+
 class TestAfcBambuAMSAdoptMeasuredPath:
     """
     The unit's own path measurement replaces the configured bowden, once, in memory, and is
@@ -32146,6 +32512,577 @@ class TestAfcBambuAMSReelBackFed:
         assert did == [("lane1", "callback")]
 
 
+class TestAfcBambuAMSFeedTo:
+    """
+    Feed a lane out of its bay until a check sees its filament: select, prime, feed, ask the
+    check every tenth of a second, then stop and reel the lane back.
+    """
+
+    SELECT = {"cmd": "select", "unit": 0, "slot": 0}
+    PRIME = {"cmd": "prime", "unit": 0, "slot": 0}
+    #: What one ask for the feed sends (load_retry_pulse 100mm at 20mm/s).
+    FEED = {"cmd": "feed", "unit": 0, "slot": 0, "mm": 100.0, "mmps": 20.0}
+    STOP = {"cmd": "stop"}
+
+    class _Check:
+        """The check a feed runs under: scripted answers, and the unit as each one found it."""
+
+        def __init__(self, unit: afcBambuAMS, script: Sequence[bool]) -> None:
+            """
+            :param unit: the unit that feeds
+            :param script: what successive checks answer, the last one from then on
+            """
+            self.unit = unit
+            self.script = list(script)
+            #: An exception every check raises instead of answering.
+            self.raises: Optional[BaseException] = None
+            #: The unit's clock at each check.
+            self.at: List[float] = []
+            #: The unit's _load_in_progress at each check.
+            self.loading: List[bool] = []
+            #: At each wait for the stopped feed: the last frame the bridge had been sent, and
+            #: how many reel-backs had begun.
+            self.settled: List[Tuple[dict, int]] = []
+
+        def __call__(self) -> bool:
+            """:return bool: the next scripted answer"""
+            self.at.append(self.unit.reactor.now)
+            self.loading.append(self.unit._load_in_progress)
+            if self.raises is not None:
+                raise self.raises
+            if len(self.script) > 1:
+                return self.script.pop(0)
+            return self.script[0]
+
+    def _rig(self, monkeypatch: pytest.MonkeyPatch, script: Sequence[bool] = (False,),
+             reeled: bool = True, **kwargs: Any
+             ) -> Tuple[afcBambuAMS, Any, "TestAfcBambuAMSFeedTo._Check", List[tuple]]:
+        """
+        lane1 on bay 0, with eject_lane and the wait for the stopped feed stood in for.
+
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param script: the check's answers
+        :param reeled: what the stand-in eject_lane returns
+        :param kwargs: further _p6_unit arguments
+        :return tuple: (the unit, its lane1, the check, each eject_lane call as the lane, the
+        gcmd and the last frame the bridge had been sent by then)
+        """
+        unit = _p6_unit(monkeypatch, **kwargs)
+        ejected: List[tuple] = []
+
+        def eject(lane: Any, gcmd: Any) -> bool:
+            ejected.append((lane, gcmd, unit._bridge.sent[-1]))
+            return reeled
+        unit.eject_lane = eject
+        check = self._Check(unit, script)
+
+        def settle() -> float:
+            check.settled.append((unit._bridge.sent[-1], len(ejected)))
+            return 0.0
+        unit._wait_feed_stopped = settle
+        return unit, unit.lanes["lane1"], check, ejected
+
+    @staticmethod
+    def _kicks(unit: afcBambuAMS) -> List[float]:
+        """
+        :param unit: the unit that feeds
+        :return list: filled with the unit's clock at each feed the bridge is sent
+        """
+        kicks: List[float] = []
+
+        def on_send(_bridge: FakeBridge, frame: dict) -> None:
+            if frame["cmd"] == "feed":
+                kicks.append(unit.reactor.now)
+        unit._bridge.on_send = on_send
+        return kicks
+
+    def test_no_bridge_warns_and_feeds_nothing(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch, offline=True)
+        assert unit._bridge is None
+        assert unit.feed_to(lane, check, FakeGcmd()) is False
+        assert check.at == []
+        assert unit.reactor.pauses == []
+        assert ejected == []
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: BridgeBox not connected, cannot feed lane1")]
+
+    def test_a_lane_with_no_bay_warns_and_feeds_nothing(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        unit._slot_map = {}
+        assert unit.feed_to(lane, check, FakeGcmd()) is False
+        assert unit._bridge.sent == []
+        assert check.at == []
+        assert unit.reactor.pauses == []
+        assert ejected == []
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: lane lane1 is not mapped to an AMS slot")]
+
+    def test_a_plain_ams_is_primed_then_fed_until_it_is_seen(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch, script=[True])
+        assert (unit._is_ht(), unit._is_lite(), unit._heating_now()) == (False, False, False)
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is True
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        # The stopped feed is waited out once, after the stop and before the reel-back.
+        assert check.settled == [(self.STOP, 0)]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    @pytest.mark.parametrize("kwargs, busy", [
+        ({"model": "ht"}, (True, False, False)),
+        ({"model": "lite"}, (False, True, False)),
+        ({"drying": True}, (False, False, True)),
+    ], ids=["an-ams-ht", "an-ams-lite", "a-unit-that-is-heating"])
+    def test_the_prime_is_skipped_for(self, monkeypatch, kwargs, busy):
+        unit, lane, check, ejected = self._rig(monkeypatch, script=[True], **kwargs)
+        # Each of the three alone keeps the prime back.
+        assert (unit._is_ht(), unit._is_lite(), unit._heating_now()) == busy
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is True
+        assert unit._bridge.sent == [self.SELECT, self.FEED, self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    def test_the_frames_name_the_units_index_the_lanes_bay_and_the_retry_pulse(
+            self, monkeypatch):
+        unit, lane, check, ejected = self._rig(
+            monkeypatch, script=[True], ams_index=2, lanes=[LaneSpec("lane1", 3)],
+            values={"load_retry_pulse": 60.0})
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is True
+        assert unit._bridge.sent == [
+            {"cmd": "select", "unit": 2, "slot": 3},
+            {"cmd": "prime", "unit": 2, "slot": 3},
+            {"cmd": "feed", "unit": 2, "slot": 3, "mm": 60.0, "mmps": 20.0},
+            self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit.logger.messages == []
+
+    # how long it feeds
+
+    def test_with_no_timeout_it_feeds_for_as_long_as_a_load_is_given(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(
+            monkeypatch, values={"afc_bowden_length": 600.0, "load_retry_timeout": 2.0,
+                                 "load_retry_interval": 1000.0})
+        # The bowden at the 60mm/s a deadline is sized with, and load_retry_timeout on top.
+        given = 600.0 / 60.0 + 2.0
+        assert given < 180.0
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is False
+        assert 100.0 + given <= unit.reactor.now < 100.0 + given + 0.2
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    def test_with_no_timeout_it_never_feeds_past_the_load_ceiling(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(
+            monkeypatch, values={"afc_bowden_length": 12000.0, "load_retry_timeout": 40.0,
+                                 "load_retry_interval": 1000.0})
+        # 12m of bowden at 60mm/s, and load_retry_timeout on top, is over the 180s ceiling.
+        given = 12000.0 / 60.0 + 40.0
+        assert given > 180.0
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is False
+        assert 100.0 + 180.0 <= unit.reactor.now < 100.0 + 180.0 + 0.2
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    def test_a_timeout_that_is_given_is_the_one_used(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd, timeout=0.35) is False
+        # The fourth look is the first one past 100.35.
+        assert unit.reactor.pauses == pytest.approx([100.1, 100.2, 100.3, 100.4])
+        assert check.at == pytest.approx([100.1, 100.2, 100.3, 100.4])
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    def test_a_timeout_that_is_given_is_not_held_to_the_load_ceiling(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(
+            monkeypatch, values={"load_retry_interval": 1000.0})
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd, timeout=200.0) is False
+        assert 300.0 <= unit.reactor.now < 300.2
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit.logger.messages == []
+
+    def test_a_timeout_of_zero_is_not_taken_for_none(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd, timeout=0.0) is False
+        # No time to feed in, but the unit is still stopped and the lane reeled back.
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.STOP]
+        assert check.at == []
+        assert unit.reactor.pauses == []
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    # how often the feed is asked for
+
+    def test_the_feed_is_asked_for_before_the_first_look(self, monkeypatch):
+        unit, lane, check, _ejected = self._rig(monkeypatch, script=[True])
+        kicks = self._kicks(unit)
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        assert kicks == [100.0]
+        assert check.at == pytest.approx([100.1])
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert unit.logger.messages == []
+
+    def test_the_feed_is_not_asked_for_again_short_of_the_retry_interval(self, monkeypatch):
+        unit, lane, check, _ejected = self._rig(monkeypatch, script=[False, True])
+        assert unit.load_retry_interval == 4.0
+        kicks = self._kicks(unit)
+        # The first look lasts until 3.9s after the feed was asked for.
+        _p6_at(unit, 100.05, lambda: setattr(unit.reactor, "now", 103.9))
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        assert kicks == [100.0]
+        assert check.at == pytest.approx([103.9, 104.0])
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert unit.logger.messages == []
+
+    def test_the_feed_is_asked_for_again_once_the_retry_interval_is_up(self, monkeypatch):
+        unit, lane, check, _ejected = self._rig(monkeypatch, script=[False, True])
+        assert unit.load_retry_interval == 4.0
+        kicks = self._kicks(unit)
+        # The first look lasts until exactly 4s after the feed was asked for.
+        _p6_at(unit, 100.05, lambda: setattr(unit.reactor, "now", 104.0))
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        assert kicks == [100.0, 104.0]
+        assert check.at == pytest.approx([104.0, 104.1])
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.FEED, self.STOP]
+        assert unit.logger.messages == []
+
+    def test_the_retry_interval_runs_from_the_last_feed_asked_for(self, monkeypatch):
+        # Looks 0.1s apart are 0.55s past the last feed on every sixth one.
+        unit, lane, check, _ejected = self._rig(
+            monkeypatch, script=[False] * 12 + [True], values={"load_retry_interval": 0.55})
+        kicks = self._kicks(unit)
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        assert kicks == pytest.approx([100.0, 100.6, 101.2])
+        assert check.at == pytest.approx([100.0 + 0.1 * look for look in range(1, 14)])
+        assert unit._bridge.sent == [self.SELECT, self.PRIME] + [self.FEED] * 3 + [self.STOP]
+        assert unit.logger.messages == []
+
+    # how it ends
+
+    def test_it_ends_at_the_first_look_that_sees_the_filament(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch, script=[False, False, True, False])
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is True
+        # No look after the one that saw it.
+        assert check.at == pytest.approx([100.1, 100.2, 100.3])
+        assert check.script == [False]
+        assert unit.reactor.pauses == pytest.approx([100.1, 100.2, 100.3])
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    def test_the_answer_is_the_checks_whatever_the_reel_back_says(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch, script=[True], reeled=False)
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is True
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert unit.logger.messages == []
+
+    def test_the_lane_is_reeled_back_into_its_bay(self, monkeypatch):
+        # The real eject_lane: afc_unload_bowden_length 500 + the 250mm hub + eject_buffer 200.
+        unit = _p6_unit(monkeypatch, lanes=[LaneSpec("lane1", 0, loaded_to_hub=True)],
+                        values={"afc_unload_bowden_length": 500.0, "eject_buffer": 200.0})
+        lane = unit.lanes["lane1"]
+
+        retracts: List[float] = []
+
+        def on_send(bridge: FakeBridge, frame: dict) -> None:
+            if (frame["cmd"] == "stop"
+                    and bridge.finish[0] == 0
+                    and frame is bridge.sent[3]):
+                # The stopped feed's own report, which comes in late.
+                _p6_at(unit, unit.reactor.now + 0.72, lambda: setattr(
+                    bridge, "finish", (1, True, "[AMS_DEV] STEP:odom reset tray 0")))
+            elif frame["cmd"] == "retract":
+                retracts.append(unit.reactor.now)
+                _p6_at(unit, unit.reactor.now + 0.05, lambda: setattr(
+                    bridge, "finish", (2, True, "[AMS_SWITCH]pull sucess")))
+        unit._bridge.on_send = on_send
+        assert unit.feed_to(lane, self._Check(unit, [True]), FakeGcmd()) is True
+        assert unit._bridge.sent == [
+            self.SELECT, self.PRIME, self.FEED, self.STOP,
+            self.STOP, self.SELECT,
+            {"cmd": "retract", "unit": 0, "slot": 0, "mm": 950.0, "mmps": 20.0},
+            self.STOP]
+        # The feed was stopped at 100.1, and the retract waits out its report and a quiet second.
+        assert len(retracts) == 1
+        assert 101.84 < retracts[0] < 101.96
+        assert lane.loaded_to_hub is False
+        assert (unit._load_in_progress, unit._unload_in_progress) == (False, False)
+        # The reel-back ends on its own report, not on the stopped feed's.
+        assert unit.logger.messages == [
+            ("debug", f"Bambu_AMS_1: waited {retracts[0] - 100.1:.1f}s for the stopped feed "
+                      "to settle"),
+            ("debug", "Bambu_AMS_1: move ended on NARRATION after 0.1s (ok=True): "
+                      "[AMS_SWITCH]pull sucess")]
+
+    # a lane fed further than any tube is long
+
+    def test_a_lane_fed_out_into_the_open_is_stopped_and_reeled_back(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        for at, mm in ((100.05, 0), (118.45, 4799), (118.55, 4826)):
+            _p6_at(unit, at, lambda mm=mm: unit._bridge.push(_p6_frame(odom=mm)))
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd, timeout=60.0) is False
+        assert unit.reactor.now == pytest.approx(118.6)
+        assert check.settled == [(self.STOP, 0)]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: lane1 was fed 4826mm and nothing saw it, so its feed was "
+                        "stopped. Check that its tube is connected and clear.")]
+
+    def test_what_an_earlier_load_fed_does_not_count(self, monkeypatch):
+        unit, lane, check, _ejected = self._rig(monkeypatch, script=[False, True])
+        unit._load_odom_lo, unit._load_odom_hi = 0.0, 2150.0
+        unit._bridge.status = _p6_frame(odom=34313)
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        assert unit.logger.messages == []
+
+    def test_a_unit_the_feed_latched_is_re_homed_before_the_reel_back(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        rehome = {"cmd": "rehome", "unit": 0}
+        unit._bridge.on_send = lambda br, frame: setattr(
+            br, "status", _p6_frame(ustate=2 if frame == rehome else 7))
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd, timeout=0.35) is False
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP, rehome]
+        assert ejected == [(lane, gcmd, rehome)]
+
+    # the load flag
+
+    def test_the_load_flag_is_up_from_the_prime_to_the_stop(self, monkeypatch):
+        unit, lane, check, _ejected = self._rig(monkeypatch, script=[False, True])
+        during: List[Tuple[str, bool]] = []
+        unit._bridge.on_send = lambda _bridge, frame: during.append(
+            (frame["cmd"], unit._load_in_progress))
+        assert unit._load_in_progress is False
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        assert during == [("select", False), ("prime", True), ("feed", True), ("stop", True)]
+        assert check.loading == [True, True]
+        assert unit._load_in_progress is False
+        assert unit.logger.messages == []
+
+    def test_a_check_that_raises_still_stops_the_feed(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        gone = RuntimeError("switch gone")
+        check.raises = gone
+        with pytest.raises(RuntimeError) as caught:
+            unit.feed_to(lane, check, FakeGcmd())
+        assert caught.value is gone
+        assert check.loading == [True]
+        assert unit._load_in_progress is False
+        # The feed is stopped, or the bridge goes on repeating it. The lane is not reeled back.
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert check.settled == []
+        assert ejected == []
+        assert unit.logger.messages == []
+
+    def test_a_stop_that_raises_still_takes_the_load_flag_down(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch, script=[True])
+        gone = RuntimeError("bridge gone")
+
+        def stop() -> bool:
+            raise gone
+        unit.stop = stop
+        with pytest.raises(RuntimeError) as caught:
+            unit.feed_to(lane, check, FakeGcmd())
+        assert caught.value is gone
+        assert check.loading == [True]
+        assert unit._load_in_progress is False
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED]
+        assert check.settled == []
+        assert ejected == []
+        assert unit.logger.messages == []
+
+    def test_a_scan_of_the_bays_spool_is_waited_for_before_the_lane_is_selected(self,
+                                                                                monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch, script=(True,))
+        waited: List[Tuple[Optional[int], int]] = []
+        unit._wait_scan = lambda slot: waited.append((slot, len(unit._bridge.sent))) or 0.0
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        # Asked for lane1's bay, before a frame was sent.
+        assert waited == [(0, 0)]
+
+    def test_with_no_bridge_no_scan_is_waited_for(self, monkeypatch):
+        unit, lane, check, _ejected = self._rig(monkeypatch, offline=True)
+        waited: List[Optional[int]] = []
+        unit._wait_scan = lambda slot: waited.append(slot) or 0.0
+        assert unit.feed_to(lane, check, FakeGcmd()) is False
+        assert waited == []
+
+    # a feed that can reach nothing
+
+    def test_a_shutdown_ends_the_feed_and_the_lane_still_goes_back(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        monkeypatch.setattr(unit.printer, "is_shutdown", lambda: unit.reactor.now >= 102.0)
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is False
+        assert unit.reactor.now == pytest.approx(102.0, abs=0.11)
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit.logger.messages == [TestAfcBambuAMSFeedUntilSensor.SHUT_DOWN]
+
+    def test_a_link_that_stays_down_ends_the_feed(self, monkeypatch):
+        unit, lane, check, ejected = self._rig(monkeypatch)
+        _p6_at(unit, 101.0, lambda: setattr(unit._bridge, "down_t", 101.0))
+        gcmd = FakeGcmd()
+        assert unit.feed_to(lane, check, gcmd) is False
+        # 12s of grace, and a look every tenth of a second.
+        assert unit.reactor.now == pytest.approx(113.1, abs=0.11)
+        assert ejected == [(lane, gcmd, self.STOP)]
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: the BridgeBox has been out of reach for 12s, so lane1 is "
+                        "not fed any further. Check its power, and its cable or WiFi, before the "
+                        "next try.")]
+
+    # a BMCU
+
+    @staticmethod
+    def _stock(monkeypatch: pytest.MonkeyPatch, sure: bool = True,
+               pull: float = 200.0) -> Tuple[afcBambuAMS, Any, _BmcuDrive]:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param sure: whether it is known where lane1 is
+        :param pull: how far one of its pull backs goes
+        :return tuple: (a BMCU on its makers' firmware, its lane1 at home, what moves it)
+        """
+        unit = _Bmcu._bmcu(monkeypatch, bridge=FakeBridge(status=_p6_frame()))
+        unit.fw_version = "10.50.00.00"
+        unit._slots[0] = slot_info(0)
+        if sure:
+            unit._bmcu_unsure.clear()
+        return unit, unit.lanes["lane1"], _BmcuDrive(unit, pull=pull)
+
+    @staticmethod
+    def _sent(unit: afcBambuAMS, cmd: str) -> int:
+        """:return int: how many frames of a kind the bridge was sent"""
+        return len([frame for frame in unit._bridge.sent if frame["cmd"] == cmd])
+
+    @pytest.mark.parametrize("sure", [True, False], ids=["put-in", "from-before-the-start"])
+    def test_a_bmcu_pulls_back_as_far_as_it_was_fed(self, monkeypatch, sure):
+        unit, lane, drive = self._stock(monkeypatch, sure)
+        lane.loaded_to_hub = True
+        assert unit.feed_to(lane, drive.past(5500.0), FakeGcmd()) is True
+        # 1500mm in, and an eighth 200mm would pull it past its home and out of the BMCU.
+        assert self._sent(unit, "retract") == 7
+        assert drive.odom == pytest.approx(4100.0, abs=10.0)
+        # It has no preload to prime, and it reports nothing to wait for.
+        assert self._sent(unit, "prime") == 0
+        assert [said for _kind, said in unit.logger.messages if "settle" in said] == []
+        # Where that leaves it is kept, or is as little known as before.
+        assert unit._bmcu_out == ({0: pytest.approx(drive.odom - 4000.0, abs=10.0)} if sure
+                                  else {})
+        assert (0 in unit._bmcu_unsure) is not sure
+        assert lane.loaded_to_hub is True
+        assert (unit._load_in_progress, unit._unload_in_progress) == (False, False)
+
+    def test_a_bmcu_lane_an_unload_left_out_goes_back_to_there(self, monkeypatch):
+        unit, lane, drive = self._stock(monkeypatch)
+        unit._bmcu_parked[0] = 900.0
+        assert unit.feed_to(lane, drive.past(4500.0), FakeGcmd()) is True
+        # Two of the 200mm it pulls back at once leave it 100mm nearer to the toolhead.
+        assert self._sent(unit, "retract") == 2
+        assert unit._bmcu_parked == {0: pytest.approx(800.0, abs=10.0)}
+        assert unit._bmcu_out == {}
+        assert unit._bmcu_unsure == set()
+
+    def test_a_bmcu_that_pulls_a_lane_home_stages_it_there(self, monkeypatch):
+        unit, lane, _sent = TestAfcBambuAMSPullHome()._unit(
+            monkeypatch, TestAfcBambuAMSPullHome.HOMES)
+        unit._bmcu_out[0] = 80.0
+        assert unit.feed_to(lane, lambda: True, FakeGcmd()) is True
+        # Staged for its next load, not where it is taken out.
+        assert unit.pull_ends == [1]
+        assert (unit._bmcu_out, unit._bmcu_unsure & {0}) == ({}, set())
+        assert [kind for kind, _said in unit.logger.messages if kind != "debug"] == []
+
+    STILL_OUT = ("warning", "Bambu_AMS_1: the BMCU may not have pulled lane1 all the way back, so "
+                            "its filament can still be out in the tube. Run LANE_UNLOAD "
+                            "LANE=lane1, then check that the tube is empty.")
+
+    @pytest.mark.parametrize("pull, read", [(0.0, True), (200.0, False)],
+                             ids=["it-held-still", "no-odometer-to-read"])
+    def test_a_bmcu_lane_that_may_still_be_out_is_said_so(self, monkeypatch, pull, read):
+        unit, lane, drive = self._stock(monkeypatch, pull=pull)
+        drive.read = read
+        assert unit.feed_to(lane, drive.past(5600.0), FakeGcmd()) is True
+        assert [line for line in unit.logger.messages if line[0] != "debug"] == [self.STILL_OUT]
+        # So the LANE_UNLOAD it names does pull.
+        assert 0 in unit._bmcu_unsure
+
+    def test_a_bmcu_that_does_not_get_a_lane_home_says_so(self, monkeypatch):
+        unit, lane, _sent = TestAfcBambuAMSPullHome()._unit(
+            monkeypatch, TestAfcBambuAMSPullHome.PULLED_OUT)
+        unit._bmcu_unsure.clear()
+        assert unit.feed_to(lane, lambda: True, FakeGcmd()) is True
+        assert [line for line in unit.logger.messages if line[0] != "debug"] == [
+            ("warning", self.STILL_OUT[1].replace("Bambu_AMS_1", unit.name))]
+        assert 0 in unit._bmcu_unsure
+
+    def test_a_bmcu_stages_the_lane_before_it_is_selected(self, monkeypatch):
+        unit, lane, _drive = self._stock(monkeypatch)
+        order: List[Tuple[str, bool]] = []
+
+        def note(what: str) -> Callable[..., Any]:
+            return lambda *_a, **_kw: order.append((what, unit._load_in_progress))
+        unit._stage_again, unit._wait_staged = note("stage"), note("wait")
+        send = unit._bridge.on_send
+
+        def on_send(bridge: FakeBridge, frame: dict) -> None:
+            order.append((frame["cmd"], unit._load_in_progress))
+            send(bridge, frame)
+        unit._bridge.on_send = on_send
+        assert unit.feed_to(lane, lambda: True, FakeGcmd()) is True
+        assert order[:4] == [("stage", True), ("wait", True), ("select", False), ("feed", True)]
+
+    def test_no_other_unit_is_asked_to_stage_a_lane(self, monkeypatch):
+        unit, lane, check, _ejected = self._rig(monkeypatch, script=[True])
+        unit._bmcu_unstaged.add(0)
+        unit._bmcu_held.add(1)
+        assert unit.feed_to(lane, check, FakeGcmd()) is True
+        assert unit._bridge.sent == [self.SELECT, self.PRIME, self.FEED, self.STOP]
+        assert (unit._bmcu_unstaged, unit._bmcu_held) == ({0}, {1})
+
+    def test_a_check_that_raises_leaves_it_open_where_a_bmcu_lane_is(self, monkeypatch):
+        unit, lane, _drive = self._stock(monkeypatch)
+
+        def gone() -> bool:
+            raise RuntimeError("switch gone")
+        with pytest.raises(RuntimeError, match="^switch gone$"):
+            unit.feed_to(lane, gone, FakeGcmd())
+        assert self._sent(unit, "stop") == 1
+        assert self._sent(unit, "retract") == 0
+        assert unit._load_in_progress is False
+        assert 0 in unit._bmcu_unsure
+
+    def test_the_next_load_takes_no_path_from_a_bmcus_feed(self, monkeypatch):
+        unit, lane, drive = self._stock(monkeypatch)
+        # Where a load before it arrived.
+        unit._load_odom_start, unit._load_odom_at_sensor = 1000.0, 3300.0
+        assert unit.feed_to(lane, drive.past(4400.0), FakeGcmd()) is True
+        assert unit._load_odom_at_sensor is None
+        assert unit._measure_path_from_odom() is None
+
+
 class TestAfcBambuAMSFeedMustEnd:
     """A feed ends where the printer has shut down, or the link has been down over 12s."""
 
@@ -32177,6 +33114,350 @@ class TestAfcBambuAMSFeedMustEnd:
         assert unit.logger.messages == []
 
 
+class TestAfcBambuAMSReportSeqs:
+    """The counters a unit's reports of a move count on."""
+
+    def test_the_settle_counters_and_the_tray_releases(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        bridge = unit._bridge
+        bridge.finish = (3, True, "feed finish")
+        bridge.switch = (5, "state_switch finish")
+        bridge.assist = 7
+        bridge.tray_release = {0: (11, 2)}
+        assert unit._report_seqs() == ((3, 5, 7), 11)
+
+    def test_no_bridge_counts_nothing(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, offline=True)
+        assert unit._bridge is None
+        assert unit._report_seqs() == (None, 0)
+
+
+class TestAfcBambuAMSMeasureTo:
+    """
+    Feed a lane until a check sees its filament, or until its buffer finds it at the extruder
+    gears where the buffer stands in for the toolhead sensor, and take the odometer there.
+    """
+
+    class _Feed:
+        """
+        Stands in for feed_to: asks the check as the feed's loop does, with the odometer moved
+        on before each ask.
+        """
+
+        def __init__(self, unit: afcBambuAMS, odoms: Sequence[Optional[float]]) -> None:
+            """
+            :param unit: the unit that feeds
+            :param odoms: the odometer at each ask, None for a unit that reports none
+            """
+            self.unit = unit
+            self.odoms = list(odoms)
+            #: The lane, gcmd and timeout of each feed.
+            self.calls: List[tuple] = []
+            #: How often the check was asked.
+            self.asked = 0
+            #: Run before each ask with its number, counted from 0.
+            self.before: Optional[Callable[[int], None]] = None
+            #: The lanes whose buffer was reset and waited on to read empty.
+            self.gate: List[Any] = []
+
+        def __call__(self, lane: Any, seen: Callable[[], bool], gcmd: Any,
+                     timeout: Optional[float] = None) -> bool:
+            """:return bool: True once the check said yes, False when the odometers ran out"""
+            self.calls.append((lane, gcmd, timeout))
+            for index, odom in enumerate(self.odoms):
+                fields = {} if odom is None else {"odom": odom}
+                self.unit._bridge.status = _p6_frame(**fields)
+                if self.before is not None:
+                    self.before(index)
+                self.asked += 1
+                if seen():
+                    return True
+            return False
+
+    def _rig(self, monkeypatch: pytest.MonkeyPatch, odoms: Sequence[Optional[float]] = (),
+             ramming: bool = False, clear: bool = True, **kwargs: Any
+             ) -> Tuple[afcBambuAMS, Any, "TestAfcBambuAMSMeasureTo._Feed", FakeBuffer]:
+        """
+        lane1 behind a buffer, with feed_to and the wait for the buffer to read empty stood in
+        for.
+
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param odoms: the odometer at each ask of the check
+        :param ramming: whether lane1's extruder has the buffer in place of a toolhead sensor
+        :param clear: what the stand-in _gate_clear returns
+        :param kwargs: further _p6_unit arguments
+        :return tuple: (the unit, its lane1, the stand-in feed, the lane's buffer)
+        """
+        unit = _p6_unit(monkeypatch, bridge=FakeBridge(status=_p6_frame()), **kwargs)
+        lane = unit.lanes["lane1"]
+        buffer = FakeBuffer("TN")
+        lane.buffer_obj = buffer
+        if ramming:
+            lane.extruder_obj.tool_start = "buffer"
+            lane.extruder_obj.fila_tool_start = None
+        feed = self._Feed(unit, odoms)
+        unit.feed_to = feed
+
+        def gate_clear(cur_lane: Any) -> bool:
+            feed.gate.append(cur_lane)
+            return clear
+        unit._gate_clear = gate_clear
+        return unit, lane, feed, buffer
+
+    class _Check:
+        """The check a feed runs under: scripted answers, the last one from then on."""
+
+        def __init__(self, *answers: bool) -> None:
+            """:param answers: what successive asks answer"""
+            self.answers = list(answers)
+            #: How often it was asked.
+            self.asked = 0
+
+        def __call__(self) -> bool:
+            """:return bool: the next scripted answer"""
+            self.asked += 1
+            if len(self.answers) > 1:
+                return self.answers.pop(0)
+            return self.answers[0]
+
+    def test_the_odometer_where_the_lane_was_seen_is_the_path(self, monkeypatch):
+        unit, lane, feed, buffer = self._rig(monkeypatch, [500.0, 1500.0, 2104.4, 2300.0])
+        gcmd = FakeGcmd()
+        check = self._Check(False, False, True)
+        assert unit.measure_to(lane, check, gcmd) == 2104.4
+        # The feed runs on the unit's own window, and stops asking once the lane was seen.
+        assert feed.calls == [(lane, gcmd, None)]
+        assert feed.asked == 3
+        assert check.asked == 3
+        # An extruder with a toolhead sensor leaves the buffer alone.
+        assert feed.gate == []
+        assert buffer.calls == []
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane1 went 2104 mm by the unit's odometer")]
+
+    def test_the_length_it_logs_is_rounded_to_whole_mm(self, monkeypatch):
+        unit, lane, _feed, _buffer = self._rig(monkeypatch, [2250.6])
+        assert unit.measure_to(lane, self._Check(True), FakeGcmd()) == 2250.6
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane1 went 2251 mm by the unit's odometer")]
+
+    def test_a_lane_that_was_never_seen_measures_nothing(self, monkeypatch):
+        unit, lane, feed, buffer = self._rig(monkeypatch, [500.0, 1500.0])
+        assert unit.measure_to(lane, self._Check(False, False), FakeGcmd()) is None
+        assert feed.asked == 2
+        assert buffer.calls == []
+        assert unit.logger.messages == []
+
+    def test_a_toolhead_sensor_of_its_own_does_not_end_the_feed_for_the_check(
+            self, monkeypatch):
+        # Only a buffer that stands in for the toolhead sensor is read by the unit itself.
+        unit, lane, feed, _buffer = self._rig(monkeypatch, [500.0, 1500.0], sensor=[True])
+        assert unit._toolhead_sensor_triggered(lane) is True
+        assert unit.measure_to(lane, self._Check(False, False), FakeGcmd()) is None
+        assert feed.asked == 2
+        assert unit.logger.messages == []
+
+    def test_an_ams_lite_measures_nothing_and_feeds_nothing(self, monkeypatch):
+        unit, lane, feed, buffer = self._rig(monkeypatch, [2104.0], model="lite")
+        check = self._Check(True)
+        assert unit.measure_to(lane, check, FakeGcmd()) is None
+        assert feed.calls == []
+        assert check.asked == 0
+        assert feed.gate == []
+        assert buffer.calls == []
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: an AMS Lite cannot reel lane1 back to its spool, so it "
+                        "measures no path by feeding")]
+
+    def test_with_buffer_ramming_the_buffer_ends_the_feed_at_the_gears(self, monkeypatch):
+        unit, lane, feed, buffer = self._rig(monkeypatch, [800.0, 2240.0, 2251.0, 2251.0],
+                                             ramming=True)
+        feed.before = lambda index: setattr(buffer, "advance_state", index >= 2)
+        gcmd = FakeGcmd()
+        # No toolhead sensor reads the lane, so the check never does.
+        check = self._Check(False)
+        assert unit.measure_to(lane, check, gcmd) == 2251.0
+        assert feed.gate == [lane]
+        assert feed.calls == [(lane, gcmd, None)]
+        assert feed.asked == 3
+        # The load the buffer latched is reset once the lane is back, as an unload does.
+        assert buffer.calls == [("disable_buffer", ())]
+        assert unit.logger.messages == [
+            ("info", "Bambu_AMS_1: lane1 went 2251 mm by the unit's odometer")]
+
+    def test_with_buffer_ramming_a_check_that_sees_the_lane_ends_the_feed_too(
+            self, monkeypatch):
+        unit, lane, feed, buffer = self._rig(monkeypatch, [800.0, 2104.0, 2251.0],
+                                             ramming=True)
+        assert unit.measure_to(lane, self._Check(False, True), FakeGcmd()) == 2104.0
+        assert buffer.advance_state is False
+        assert feed.asked == 2
+        assert buffer.calls == [("disable_buffer", ())]
+
+    def test_with_buffer_ramming_a_lane_the_buffer_never_finds_measures_nothing(
+            self, monkeypatch):
+        unit, lane, feed, buffer = self._rig(monkeypatch, [800.0, 2240.0], ramming=True)
+        assert unit.measure_to(lane, self._Check(False), FakeGcmd()) is None
+        assert feed.asked == 2
+        # The buffer is reset all the same.
+        assert buffer.calls == [("disable_buffer", ())]
+        assert unit.logger.messages == []
+
+    def test_with_buffer_ramming_a_buffer_that_does_not_read_empty_is_not_fed(
+            self, monkeypatch):
+        unit, lane, feed, buffer = self._rig(monkeypatch, [2251.0], ramming=True, clear=False)
+        check = self._Check(True)
+        assert unit.measure_to(lane, check, FakeGcmd()) is None
+        assert feed.gate == [lane]
+        assert feed.calls == []
+        assert check.asked == 0
+        assert buffer.calls == []
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: the buffer of lane1 reads filament at the extruder gears "
+                        "before the lane was fed, so it measures no path. Check that the "
+                        "toolhead is unloaded.")]
+
+    @pytest.mark.parametrize("odom, read", [(None, "None"), (299.9, "299.9"),
+                                            (8000.1, "8000.1")],
+                             ids=["no-odometer", "short-of-a-path", "past-any-path"])
+    def test_an_odometer_that_gives_no_path_where_the_lane_was_seen_measures_nothing(
+            self, monkeypatch, odom, read):
+        unit, lane, _feed, _buffer = self._rig(monkeypatch, [odom])
+        assert unit.measure_to(lane, self._Check(True), FakeGcmd()) is None
+        assert unit.logger.messages == [
+            ("warning", f"Bambu_AMS_1: the odometer gave no path for lane1, it read {read} "
+                        "where the lane was seen")]
+
+    @pytest.mark.parametrize("odom, said", [(300.0, "300"), (8000.0, "8000")],
+                             ids=["the-shortest-path", "the-longest-path"])
+    def test_the_ends_of_what_counts_as_a_path_are_paths(self, monkeypatch, odom, said):
+        unit, lane, _feed, _buffer = self._rig(monkeypatch, [odom])
+        assert unit.measure_to(lane, self._Check(True), FakeGcmd()) == odom
+        assert unit.logger.messages == [
+            ("info", f"Bambu_AMS_1: lane1 went {said} mm by the unit's odometer")]
+
+    # a BMCU
+
+    @pytest.mark.parametrize("out", [0.0, 150.0], ids=["at-home", "past-its-home"])
+    def test_a_bmcu_is_measured_from_where_its_feed_began(self, monkeypatch, out):
+        # Its odometer read 4000 before the feed, from everything it fed since it was powered on.
+        unit, lane, drive = TestAfcBambuAMSFeedTo._stock(monkeypatch)
+        if out:
+            unit._bmcu_out[0] = out
+        mm = unit.measure_to(lane, drive.past(5500.0), FakeGcmd())
+        assert mm == pytest.approx(1500.0 + out, abs=10.0)
+        assert [line for line in unit.logger.messages if line[0] != "debug"] == [
+            ("info", f"Bambu_AMS_1: lane1 went {mm:.0f} mm by the unit's odometer")]
+
+    NOT_AT_HOME = ("warning", "Bambu_AMS_1: it is not known how far along its tube lane1 begins, "
+                              "so it measures no path. Take its filament out of the BMCU, put it "
+                              "in again, then measure again.")
+
+    def test_a_bmcu_lane_that_may_begin_along_its_tube_is_not_fed(self, monkeypatch):
+        unit, lane, drive = TestAfcBambuAMSFeedTo._stock(monkeypatch, sure=False)
+        assert unit.measure_to(lane, drive.past(5500.0), FakeGcmd()) is None
+        assert unit._bridge.sent == []
+        assert unit.logger.messages == [self.NOT_AT_HOME]
+
+    def test_a_bmcu_whose_buffer_is_the_only_sensor_is_not_fed(self, monkeypatch):
+        # Its buffer reads the same through a whole feed.
+        unit, lane, feed, buffer = self._rig(monkeypatch, [2251.0], ramming=True)
+        unit.fw_version, unit.fw_model = _Bmcu.BMCU
+        check = self._Check(True)
+        assert unit.measure_to(lane, check, FakeGcmd()) is None
+        assert (feed.gate, feed.calls, check.asked, buffer.calls) == ([], [], 0, [])
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: the buffer of a BMCU cannot tell when lane1 is at the "
+                        "extruder gears, so it measures no path. Set the tube length by hand.")]
+
+    @pytest.mark.parametrize("start, odom", [(None, 5600.0), (9998000.0, 9999000.0)],
+                             ids=["no-start", "a-reading-that-may-have-stopped"])
+    def test_a_bmcu_odometer_that_gives_no_length_measures_nothing(self, monkeypatch, start,
+                                                                   odom):
+        unit, lane, feed, _buffer = self._rig(monkeypatch, [odom])
+        unit.fw_version, unit.fw_model = _Bmcu.BMCU
+        unit._bmcu_unsure.clear()
+        feed.before = lambda _index: (
+            setattr(unit, "_load_odom_start", start),
+            unit._bridge.status["units"][0].update(seltray=0))
+        assert unit.measure_to(lane, self._Check(True), FakeGcmd()) is None
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: the odometer gave no path for lane1, it read None where the "
+                        "lane was seen")]
+
+    def test_a_bmcu_with_no_bridge_says_that_it_cannot_feed(self, monkeypatch):
+        unit = _p6_unit(monkeypatch, offline=True)
+        unit.fw_version, unit.fw_model = _Bmcu.BMCU
+        assert unit.measure_to(unit.lanes["lane1"], self._Check(True), FakeGcmd()) is None
+        assert unit.logger.messages == [
+            ("warning", "Bambu_AMS_1: BridgeBox not connected, cannot feed lane1")]
+
+
+class TestAfcBambuAMSBmcuMisplaced:
+    """
+    Whether a BMCU's lane begins somewhere unknown along its tube, once a BMCU that can has taken
+    it home.
+    """
+
+    @pytest.mark.parametrize("parked, unsure, misplaced", [
+        ({}, set(), False), ({0: 200.0}, set(), True), ({}, {0}, True), ({1: 200.0}, {1}, False)],
+        ids=["at-home", "parked", "unsure", "another-lane"])
+    def test_stock_firmware_goes_by_what_is_known(self, monkeypatch, parked, unsure, misplaced):
+        unit, lane, _drive = TestAfcBambuAMSFeedTo._stock(monkeypatch)
+        unit._bmcu_parked, unit._bmcu_unsure = parked, unsure
+        assert unit._bmcu_misplaced(lane, "callback") is misplaced
+        assert unit._bridge.sent == []
+
+    @pytest.mark.parametrize("parked, unsure, pulled", [
+        ({}, set(), False), ({0: 200.0}, set(), True), ({}, {0}, True)],
+        ids=["at-home", "parked", "unsure"])
+    def test_one_that_can_takes_the_lane_home_first(self, monkeypatch, parked, unsure, pulled):
+        unit, lane, _sent = TestAfcBambuAMSPullHome()._unit(
+            monkeypatch, TestAfcBambuAMSPullHome.HOMES)
+        unit._bmcu_stage[0] = (120, 120)
+        unit._bmcu_parked, unit._bmcu_unsure = parked, unsure
+        flags: List[bool] = []
+        pull_home = unit._pull_home
+        unit._pull_home = lambda cur_lane: flags.append(
+            unit._load_in_progress) or pull_home(cur_lane)
+        assert unit._bmcu_misplaced(lane, "callback") is False
+        assert unit.pull_ends == ([1] if pulled else [])
+        # It pulls back only a lane it has selected, and nothing else is asked of it meanwhile.
+        assert [f["cmd"] for f in unit._bridge.sent[:1]] == (["select"] if pulled else [])
+        assert flags == ([True] if pulled else [])
+        assert unit._load_in_progress is False
+
+    def test_a_lane_that_does_not_get_home_is_misplaced(self, monkeypatch):
+        unit, lane, _sent = TestAfcBambuAMSPullHome()._unit(
+            monkeypatch, TestAfcBambuAMSPullHome.PULLED_OUT)
+        unit._bmcu_stage[0] = (120, 120)
+        unit._bmcu_unsure = {0}
+        assert unit._bmcu_misplaced(lane, "callback") is True
+
+    def test_a_lane_it_was_not_told_how_far_to_stage_is_misplaced(self, monkeypatch):
+        unit, lane, _sent = TestAfcBambuAMSPullHome()._unit(
+            monkeypatch, TestAfcBambuAMSPullHome.HOMES)
+        unit._bmcu_unsure.clear()
+        assert unit._bmcu_stage == {}
+        assert unit._bmcu_misplaced(lane, "callback") is True
+
+    def test_a_spool_it_did_not_stage_is_staged_first(self, monkeypatch):
+        unit, lane, _sent = TestAfcBambuAMSPullHome()._unit(
+            monkeypatch, TestAfcBambuAMSPullHome.HOMES)
+        unit._bmcu_stage[0] = (120, 120)
+        unit._bmcu_unsure.clear()
+        unit._bmcu_unstaged.add(0)
+        assert unit._bmcu_misplaced(lane, "callback") is False
+        assert (unit.pull_ends, unit._bmcu_unstaged) == ([1], set())
+
+    def test_a_lane_that_cannot_be_fed_is_left_to_the_feed(self, monkeypatch):
+        unit, lane, _drive = TestAfcBambuAMSFeedTo._stock(monkeypatch, sure=False)
+        unit._slot_map = {}
+        assert unit._bmcu_misplaced(lane, "callback") is False
+        unit = _Bmcu._bmcu(monkeypatch, offline=True)
+        assert unit._bmcu_misplaced(unit.lanes["lane1"], "callback") is False
+
+
 class TestAfcBambuAMSBmcuMoved:
     """Where a BMCU's lane is after a move that is neither a load nor an unload."""
 
@@ -32204,6 +33485,147 @@ class TestAfcBambuAMSBmcuMoved:
         unit._bmcu_parked[0] = 900.0
         unit._bmcu_moved(0, mm)
         assert (unit._bmcu_out, unit._bmcu_parked) == ({}, {0: now})
+
+
+class TestAfcBambuAMSGateClear:
+    """
+    Before a feed that ends on the buffer: reset the buffer as an unload does, and wait up to
+    three seconds for it to read no filament at the extruder gears.
+    """
+
+    @staticmethod
+    def _rig(monkeypatch: pytest.MonkeyPatch,
+             reads: bool) -> Tuple[afcBambuAMS, Any, FakeBuffer]:
+        """
+        :param monkeypatch: pytest's monkeypatch fixture
+        :param reads: whether the buffer reads filament at the gears to begin with
+        :return tuple: (the unit, its lane1 on an extruder with the buffer in place of a
+        toolhead sensor, the buffer)
+        """
+        unit = _p6_unit(monkeypatch)
+        lane = unit.lanes["lane1"]
+        lane.extruder_obj.tool_start = "buffer"
+        lane.extruder_obj.fila_tool_start = None
+        buffer = FakeBuffer("TN")
+        buffer.advance_state = reads
+        lane.buffer_obj = buffer
+        return unit, lane, buffer
+
+    def test_a_buffer_that_reads_empty_is_reset_and_not_waited_for(self, monkeypatch):
+        unit, lane, buffer = self._rig(monkeypatch, False)
+        assert unit._gate_clear(lane) is True
+        assert buffer.calls == [("disable_buffer", ())]
+        assert unit.reactor.pauses == []
+        assert unit.logger.messages == []
+
+    def test_the_buffer_is_reset_before_it_is_read(self, monkeypatch):
+        unit, lane, buffer = self._rig(monkeypatch, True)
+        # The reset drops the load the buffer had latched.
+        buffer.disable_buffer = lambda: setattr(buffer, "advance_state", False)
+        assert unit._gate_clear(lane) is True
+        assert unit.reactor.pauses == []
+
+    def test_a_buffer_that_still_reads_filament_is_waited_for_until_it_clears(
+            self, monkeypatch):
+        unit, lane, buffer = self._rig(monkeypatch, True)
+        _p6_at(unit, 100.35, lambda: setattr(buffer, "advance_state", False))
+        assert unit._gate_clear(lane) is True
+        # Looked at every tenth of a second, and no longer than it took.
+        assert unit.reactor.pauses == pytest.approx([100.1, 100.2, 100.3, 100.4])
+        assert buffer.calls == [("disable_buffer", ())]
+        assert unit.logger.messages == []
+
+    def test_a_buffer_that_never_clears_is_given_up_on_after_three_seconds(self, monkeypatch):
+        unit, lane, buffer = self._rig(monkeypatch, True)
+        assert unit._gate_clear(lane) is False
+        assert buffer.advance_state is True
+        # Three seconds of looks a tenth apart, give or take one for the clock's rounding.
+        assert len(unit.reactor.pauses) in (30, 31)
+        assert unit.reactor.pauses[0] == pytest.approx(100.1)
+        assert unit.reactor.pauses[29] == pytest.approx(103.0)
+        assert buffer.calls == [("disable_buffer", ())]
+        assert unit.logger.messages == []
+
+
+class TestAfcBambuAMSWaitScan:
+    """
+    Before a feed: wait while the unit scans the spool in the bay, for ninety seconds at the
+    most.
+    """
+
+    @staticmethod
+    def _said(waited: float) -> LogLine:
+        """
+        :param waited: seconds the wait took
+        :return LogLine: what the wait logs
+        """
+        return ("debug", f"Bambu_AMS_1: waited {waited:.1f}s for the scan of the spool in slot "
+                         "0 before feeding it")
+
+    def test_a_bay_that_is_not_being_scanned_is_not_waited_for(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        assert unit._wait_scan(0) == 0.0
+        assert unit.reactor.pauses == []
+        assert unit.logger.messages == []
+
+    def test_another_bays_scan_is_not_waited_for(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[1] = 100.0
+        assert unit._wait_scan(0) == 0.0
+        assert unit.reactor.pauses == []
+        assert unit.logger.messages == []
+
+    def test_a_lane_that_has_no_bay_is_not_waited_for(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        assert unit._wait_scan(None) == 0.0
+        assert unit.reactor.pauses == []
+        assert unit.logger.messages == []
+
+    def test_a_scan_is_waited_for_until_it_is_over(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        _p6_at(unit, 107.2, lambda: unit._release_scan_hold(0))
+        waited = unit._wait_scan(0)
+        # The bay is looked at every half second, and the look after 7.2s finds the scan over.
+        assert waited == pytest.approx(7.5)
+        assert unit.reactor.now == pytest.approx(107.5)
+        assert unit._scan_t0[0] is None
+        assert unit.logger.messages == [self._said(7.5)]
+
+    def test_a_bay_that_answered_no_tag_is_not_waited_for(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        unit._scan_notag[0] = True
+        # The measurement that may follow is not waited for.
+        assert unit._wait_scan(0) == 0.0
+        assert unit.reactor.pauses == []
+        assert unit.logger.messages == []
+
+    def test_a_bay_whose_tag_was_read_is_not_waited_for(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        unit._scan_seq0 = {0: 4}
+        unit._slots[0] = {"present": True, "scan_seq": 5, "scan_res": 1}
+        assert unit._wait_scan(0) == 0.0
+        assert unit.reactor.pauses == []
+
+    def test_an_old_read_still_waits_for_the_new_answer(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        unit._scan_seq0 = {0: 5}
+        unit._slots[0] = {"present": True, "scan_seq": 5, "scan_res": 1}
+        _p6_at(unit, 103.2, lambda: unit._scan_notag.__setitem__(0, True))
+        assert unit._wait_scan(0) == pytest.approx(3.5)
+
+    def test_a_scan_that_does_not_end_is_waited_for_ninety_seconds(self, monkeypatch):
+        unit = _p6_unit(monkeypatch)
+        unit._scan_t0[0] = 100.0
+        waited = unit._wait_scan(0)
+        assert waited == pytest.approx(90.0)
+        # The scan is left open: the wait only looks.
+        assert unit._scan_t0[0] == 100.0
+        assert unit.logger.messages == [self._said(90.0)]
 
 
 class TestAfcBambuAMSWaitFeedStopped:
@@ -37147,21 +38569,6 @@ class TestAfcBambuAMSFinishFrame:
 
 
 class TestAfcBambuAMSLaneMove:
-    @staticmethod
-    def _stock(monkeypatch: pytest.MonkeyPatch,
-               sure: bool = True) -> Tuple[afcBambuAMS, Any, _BmcuDrive]:
-        """
-        :param monkeypatch: pytest's monkeypatch fixture
-        :param sure: whether it is known where lane1 is
-        :return tuple: (a BMCU on its makers' firmware, its lane1 at home, what moves it)
-        """
-        unit = _Bmcu._bmcu(monkeypatch, bridge=FakeBridge(status=_p6_frame()))
-        unit.fw_version = "10.50.00.00"
-        unit._slots[0] = slot_info(0)
-        if sure:
-            unit._bmcu_unsure.clear()
-        return unit, unit.lanes["lane1"], _BmcuDrive(unit)
-
     def test_a_forward_move_is_stopped_at_its_distance(self, monkeypatch):
         unit = _p6_unit(monkeypatch, bridge=FakeBridge(status=_p6_frame()))
         drive = _BmcuDrive(unit, odom=0.0)
@@ -37177,7 +38584,7 @@ class TestAfcBambuAMSLaneMove:
 
     @pytest.mark.parametrize("distance", [50.0, -50.0], ids=["forward", "back"])
     def test_one_that_just_went_in_is_staged_first(self, monkeypatch, distance):
-        unit, lane, _drive = self._stock(monkeypatch)
+        unit, lane, _drive = TestAfcBambuAMSFeedTo._stock(monkeypatch)
         waits: List[Tuple[Any, int]] = []
         monkeypatch.setattr(unit, "_wait_staged", lambda cur_lane: waits.append(
             (cur_lane, len(unit._bridge.sent))))
@@ -37206,7 +38613,7 @@ class TestAfcBambuAMSLaneMove:
         assert unit.lane_move(unit.lanes["lane1"], distance) is False
 
     def test_a_bmcu_lane_that_was_moved_out_is_brought_back_by_its_unload(self, monkeypatch):
-        unit, lane, drive = self._stock(monkeypatch)
+        unit, lane, drive = TestAfcBambuAMSFeedTo._stock(monkeypatch)
         assert unit.lane_move(lane, 500.0) is True
         assert drive.odom == pytest.approx(4505.0, abs=10.0)
         assert unit._bmcu_out == {0: pytest.approx(500.0, abs=10.0)}
@@ -37218,7 +38625,7 @@ class TestAfcBambuAMSLaneMove:
     @pytest.mark.parametrize("sure, read", [(False, True), (True, False)],
                              ids=["not-known-before", "no-odometer-to-read"])
     def test_a_bmcu_lane_whose_way_is_not_known_is_left_open(self, monkeypatch, sure, read):
-        unit, lane, drive = self._stock(monkeypatch, sure)
+        unit, lane, drive = TestAfcBambuAMSFeedTo._stock(monkeypatch, sure)
         drive.read = read
         drive.move()
         assert unit.lane_move(lane, 100.0) is True
@@ -38476,6 +39883,16 @@ class TestAfcBambuAMSTagRead:
         unit._slots[1] = {"scan_seq": seq, "scan_res": res}
         unit._scan_seq0 = seq0
         assert unit._tag_read(1) is read
+
+
+class TestAfcBambuAMSTagAnswered:
+    @pytest.mark.parametrize("res, notag, answered", [(1, False, True), (3, True, True),
+                                                      (3, False, False)])
+    def test_a_read_or_no_tag_is_an_answer(self, res, notag, answered):
+        unit = make_bambu_unit()
+        unit._slots[1] = {"scan_seq": 4, "scan_res": res}
+        unit._scan_notag[1] = notag
+        assert unit._tag_answered(1) is answered
 
 
 class TestAfcBambuAMSFinishTail:
