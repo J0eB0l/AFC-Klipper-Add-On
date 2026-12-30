@@ -12,7 +12,7 @@ AMS bus, so unplugging it, even mid-print, changes nothing on the printer.
 
 ## The files
 
-Both are version AFC-1.69, in this folder, `firmwares/BridgeBox_Display/`.
+Both are version AFC-1.70, in this folder, `firmwares/BridgeBox_Display/`.
 
 | file | flash at | keeps the saved WiFi and printer | use it for |
 |---|---|---|---|
@@ -100,12 +100,14 @@ Turtle, ACE, OpenAMS, EMU and the rest). Their cards show each lane and its
 T# / Runout button, plus temperature and humidity when the unit reports them,
 and the unit's buffer when it has one (its state, and a gauge when the buffer
 has a position sensor). An ACE or ACE 2 card also has a **Dryer Menu** (see
-Drying), and a lane with an AFC RFID reader has **Scan Tag**, which
-reads the tag and applies it. OpenAMS, Box Turtle and ACE 2 lanes pull the
-spool in past the reader and back (AFC_OAMS_RFID_SCAN, AFC_BT_RFID_STAGE,
-ACE_RFID_RESCAN), so the OpenAMS or Box Turtle lane in the tool shows Tool
-loaded instead, and the ACE 2 lane in the tool reads in place (ACE_RFID_READ).
-ACE and ViViD lanes read in place.
+Drying), and any lane a tag reader covers, a Bambu bay or another unit's
+lane alike, has **Scan Tag**, which sends `AFC_RFID_SCAN LANE=`: AFC runs that
+reader's own scan and applies the tag to the lane. The lanes come from AFC's
+`AFC_RFID_scan` object, which also says whether each read can run now. A read
+that pulls the spool in past the reader (a Bambu bay, OpenAMS, Box Turtle,
+ACE 2) can't run on the lane in the tool, which shows Tool loaded instead; a
+read in place (ViViD, a V1 ACE's firmware, the U1's toolhead readers) runs
+there too.
 A unit with more than four lanes has a **Lanes 1-4 of N** button that shows the
 next four.
 
