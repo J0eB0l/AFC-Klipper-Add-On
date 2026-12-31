@@ -40167,6 +40167,10 @@ class TestAfcBambuAMSFinishTail:
         self._inlet_clears(unit, 100.0)
         self._outlet_clears(unit, 351.0)
         assert lane.tail_end_pos == 1050.0
+        # A purge still takes the most there may be.
+        assert unit._tail_purge_extra(lane) == 300.0
+        self._outlet_clears(unit, 360.0)
+        assert lane.tail_end_pos == 1050.0
 
     def test_a_length_set_by_hand_is_not_counted_again(self, monkeypatch):
         unit, lane = self._unit(monkeypatch)
@@ -40174,6 +40178,69 @@ class TestAfcBambuAMSFinishTail:
         self._inlet_clears(unit, 100.0)
         self._outlet_clears(unit, 270.0)
         assert lane.tail_end_pos == 800.0
+
+    # A new spool goes in while the old one's end is still in the bay, which never reads empty
+
+    @staticmethod
+    def _early_refill(unit: afcBambuAMS, at: float, hub_raw: Optional[int]) -> None:
+        """Bay 2's inlet switch sees a new spool, and its hub sensor reads ``hub_raw``."""
+        unit.lanes["lane6"].extruder_obj.toolhead_extruder.position = at
+        unit._inlet_ran_out_at = lambda slot: None
+        unit._slots[2] = slot_info(2, hubv=hub_raw or 0)
+        unit._sync_lanes("callback")
+
+    def test_a_spool_put_in_early_does_not_spoil_the_count(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit._prev_present[2] = True
+        self._inlet_clears(unit, 100.0)
+        for at, raw in ((150.0, 0xFD), (200.0, 0xFD), (260.0, None)):
+            self._early_refill(unit, at, raw)
+            assert lane.tail_end_pos == 1050.0
+        self._early_refill(unit, 270.0, 0xB0)
+        assert lane.tail_end_pos == 1220.0
+        assert unit._tails == {"lane6": 1220.0}
+        self._early_refill(unit, 280.0, 0xB0)
+        assert lane.tail_end_pos == 1220.0
+
+    @pytest.mark.parametrize("at, raw, end, extra", [(270.0, 0xB0, 1220.0, 50.0),
+                                                     (351.0, 0xFD, 1050.0, 300.0)])
+    def test_a_tail_is_pushed_until_it_left_the_bay(self, monkeypatch, at, raw, end, extra):
+        bridge = FakeBridge()
+        unit, lane = self._unit(monkeypatch, bridge=bridge)
+        unit._prev_present[2] = True
+        self._inlet_clears(unit, 100.0)
+        bridge.sent.clear()
+        self._early_refill(unit, 340.0, 0xFD)
+        assert unit._may_follow(lane) is True
+        assert bridge.sent == []
+        self._early_refill(unit, at, raw)
+        assert unit._may_follow(lane) is False
+        assert bridge.sent == [{"cmd": "assist", "unit": unit.ams_index, "slot": 2, "on": False}]
+        assert lane.tail_end_pos == end
+        assert unit._tail_purge_extra(lane) == extra
+        lane.set_tool_unloaded(gcmd="callback")
+        assert (unit._tail_inlet, unit._tail_refilled) == ({}, set())
+
+    def test_a_spool_put_in_early_is_a_new_one(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit._prev_present[2] = True
+        edges: List[bool] = []
+        taken, put = unit._spool_taken_out, unit._spool_put_in
+        monkeypatch.setattr(unit, "_spool_taken_out",
+                            lambda *a: (edges.append(False), taken(*a)))
+        monkeypatch.setattr(unit, "_spool_put_in", lambda *a: (edges.append(True), put(*a)))
+        self._inlet_clears(unit, 100.0)
+        lane.spool_id = 172
+        self._early_refill(unit, 150.0, 0xFD)
+        self._early_refill(unit, 160.0, 0xFD)
+        assert edges == [False, True]
+        assert lane.spool_id == ""
+        assert lane.tail_pending is True
+        # It is taken out and another one goes in.
+        unit._inlet_ran_out_at = lambda slot: 200.0
+        unit._sync_lanes("callback")
+        self._early_refill(unit, 180.0, 0xFD)
+        assert edges == [False, True, False, True]
 
     def test_an_empty_bay_forgets_an_earlier_inlet(self, monkeypatch):
         unit, lane = self._unit(monkeypatch)
