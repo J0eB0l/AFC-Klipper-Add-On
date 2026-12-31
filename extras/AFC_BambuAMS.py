@@ -905,6 +905,9 @@ DEFAULT_BOWDEN_MM = 3000.0
 # A printed tail ends this many mm early: a runout is seen a little after the spool's end passed,
 # and past the end the print would run dry.
 TAIL_SHORT_MM = 50.0
+# The most filament there is between a bay's inlet switch, which reports the runout first, and its
+# outlet switch, where the path length begins.
+TAIL_INLET_MM = 250.0
 
 # A toolhead sensor that still reads empty after this many mm more ends a tail that its own runout
 # event did not.
@@ -1580,8 +1583,13 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._tail_empty_at: Optional[float] = None
         # Bay to toolhead in mm as the last load measured it, by extruder.
         self._tail_paths: Dict[str, float] = {}
+        # Where the extruder was when a spool's end passed its bay's inlet switch, by lane, until it
+        # passes the outlet switch too.
+        self._tail_inlet: Dict[str, float] = {}
         # Extruders with the last bit of a tail above them, where the next load stops short.
         self._tail_ends: Set[str] = set()
+        # The load came up behind the end of a tail, so that is what sits in the extruder.
+        self._behind_tail = False
         self._load_retried = False
         # The odometer where this load's feed began and at the toolhead sensor, and what a BMCU's
         # read before it.
@@ -6183,8 +6191,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
     def lane_unloading(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
-        Have a tool change purge the whole of a tail that is printed short of its end, then set the
-        lane's LEDs.
+        Have a tool change purge the whole of a tail that is printed short of its end, and a runout
+        its last bit, which would keep the next lane from the extruder. Then set the lane's LEDs.
 
         :param lane: the lane that is unloaded
         :param gcmd: command context the LED macro is run through, if any
@@ -6192,11 +6200,55 @@ class afcBambuAMS(FaultGuard, afcUnit):
         end = self._tails.get(lane.name)
         if (self._tail_from_path
             and lane.tail_pending
-            and end is not None
-            and not lane.tail_sensor_usable()):
-            # A BMCU's path begins where it stages a spool, its tail at the lane's switch.
-            lane.tail_end_pos = end + TAIL_SHORT_MM + (STAGE_MM[0] if self._is_bmcu() else 0)
+            and end is not None):
+            lane.tail_end_pos = end + self._tail_purge_extra(lane)
+            if (self.purge_tail
+                and self.afc.poop):
+                lane.skip_unload = False
         super().lane_unloading(lane, gcmd=gcmd)
+
+    def _tail_purge_extra(self, lane: Any) -> float:
+        """
+        How much longer a tail may be than the length that is printed of it, which a purge of the
+        whole tail adds.
+
+        :param lane: the lane that ran out
+        :return float: the length in mm
+        """
+        extra = TAIL_INLET_MM if lane.name in self._tail_inlet else 0.0
+        if not lane.tail_sensor_usable():
+            # A BMCU's path begins where it stages a spool, its tail at the lane's switch.
+            extra += TAIL_SHORT_MM + (STAGE_MM[0] if self._is_bmcu() else 0)
+        return extra
+
+    def _tail_left_bay(self, slot: int) -> None:
+        """
+        Count a tail again from its bay's outlet switch, where the path length begins, once the
+        spool's end passes it. The runout came from the inlet switch before it.
+
+        :param slot: 0-based AMS slot index on this unit
+        """
+        lane = self._lane_for_slot(slot)
+        if lane is None:
+            return
+        start = self._tail_inlet.pop(lane.name, None)
+        if (start is None
+            or not self._tail_from_path
+            or self._tails.get(lane.name) is None):
+            return
+        at = self.afc.function.get_extruder_pos(extruder=lane.extruder_obj.toolhead_extruder)
+        if (at - start > TAIL_INLET_MM
+            or not self._finishes_tail(lane)):
+            # That far on it is another spool that left the bay.
+            return
+        end = at + self.tail_size
+        self._tails[lane.name] = end
+        if lane.tail_pending:
+            lane.tail_end_pos = end
+            if lane.status == AFCLaneState.TOOL_UNLOADING:
+                lane.tail_end_pos += self._tail_purge_extra(lane)
+        self.logger.debug(f"{self.name}: {lane.name}'s tail left bay {slot + 1} {at - start:.0f}mm "
+                          f"after its runout; {self.tail_size:.0f}mm of it to print from here")
 
     def lane_tool_unloaded(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
@@ -6217,10 +6269,23 @@ class afcBambuAMS(FaultGuard, afcUnit):
         if (not lane.tool_loaded
             and lane.name in self._tails):
             del self._tails[lane.name]
+            self._raise_over_print()
             for unit in self.afc.units.values():
                 if isinstance(unit, afcBambuAMS):
                     unit._tail_ends.add(lane.extruder_obj.name)
         super().lane_tool_unloaded(lane, gcmd=gcmd)
+
+    def _raise_over_print(self) -> None:
+        """
+        Raise the toolhead to where a tool change started from, since the kick after a purge leaves
+        it low and the next move may cross the print.
+        """
+        afc = self.afc
+        if not afc.position_saved:
+            return
+        height = afc.last_gcode_position[2] + afc.z_hop
+        if afc.gcode_move.last_position[2] < height:
+            afc.move_z_pos(height, "over the print", wait_moves=True)
 
     def lane_unloaded(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
@@ -6407,6 +6472,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     lane._start_runout(gcmd)
                     if lane.tail_pending:
                         self._tails[lane.name] = lane.tail_end_pos
+                        self._tail_inlet.pop(lane.name, None)
+                        if self._slots[slot].get("present"):
+                            self._tail_inlet[lane.name] = lane.tail_last_pos
                 else:
                     lane._perform_runout(gcmd)
         except Exception as e:
@@ -6919,6 +6987,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         """
         self.logger.debug(f"{self.name}: spool REMOVED from slot {slot} (AMS bay {slot + 1})")
         # The spool's tail has passed the feeder's sensor.
+        self._tail_left_bay(slot)
         self._arm_presence_runout(slot)
         self._return_staged_spool(slot)
         if slot in self._present_seen:
@@ -10440,6 +10509,33 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 f"{stn:.0f}mm, but the AMS buffer never dropped (it stayed "
                 f"near {peak:.2f}), so the filament is not in the extruder gears.")
 
+    def _stopped_behind_tail(self, lane: Any, extruder: Any) -> bool:
+        """
+        Whether a load that just arrived stopped at the end of a tail, short of the extruder.
+
+        :param lane: the lane being loaded
+        :param extruder: its extruder
+        :return bool: True when a tail was left in the path and the lane was not fed all of it
+        """
+        if extruder.name not in self._tail_ends:
+            return False
+        path = self._tail_path(lane)
+        fed = self._load_fed_mm(lane)
+        return (path is None
+                or fed is None
+                or path - fed > PATH_ADOPT_TOLERANCE_MM)
+
+    def _grip_let_go(self, extruder: Any) -> None:
+        """
+        Turn the extruder back so that it lets go of a lane it only just has. The end of a tail
+        stays where it is, since pulling its melted tip out of the hotend can clog it.
+
+        :param extruder: the lane's extruder
+        """
+        if not self._behind_tail:
+            self.afc.move_e_pos(-GRIP_BACK_MM, extruder.tool_unload_speed, "grip back off",
+                                wait_tool=False)
+
     def _grip_back_off(self, cur_lane: Any, cur_extruder: Any, gcmd: AFCGcmd) -> None:
         """
         Pull a lane the extruder did not take back by GRIP_BACK_MM.
@@ -10460,8 +10556,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._set_pull_back(GRIP_BACK_MM)
         start = self._feed_odom_mm(cur_lane)
         # Queued first so the two overlap.
-        afc.move_e_pos(-GRIP_BACK_MM, cur_extruder.tool_unload_speed, "grip back off",
-                       wait_tool=False)
+        self._grip_let_go(cur_extruder)
         self.select_lane(cur_lane, gcmd=gcmd)
         self.retract(cur_lane, GRIP_BACK_MM)
         deadline = reactor.monotonic() + 2 * GRIP_BACK_MM / NOMINAL_MMPS
@@ -10492,8 +10587,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # A BMCU still in its feed ignores a pull back.
             self._stop_feed(cur_lane)
         self._clear_latched_error(cur_lane, "the reel-back")
-        self.afc.move_e_pos(-GRIP_BACK_MM, cur_extruder.tool_unload_speed, "grip back off",
-                            wait_tool=False)
+        self._grip_let_go(cur_extruder)
         try:
             if self._is_bmcu():
                 return self._reel_back_bmcu(cur_lane, gcmd)
@@ -11439,6 +11533,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
             mark = self._grip_odom_mm(cur_lane)
         elif not lite:
             mark = self._grip_mark()
+
+        self._behind_tail = self._stopped_behind_tail(cur_lane, cur_extruder)
 
         # No re-select at arrival: a mode-09 select pulls the tray back and jams.
         try:
