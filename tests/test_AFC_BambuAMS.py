@@ -19576,6 +19576,30 @@ class TestAfcBambuAMSSurfaceSlotInfo:
         assert self._profile(lane) == ("PLA", "#00AE42", 220.0, 42, 1000)
         assert unit.logger.messages == self._green_lines()
 
+    def _linked(self, monkeypatch: pytest.MonkeyPatch, nozzle: Optional[float],
+                bed: Optional[float]) -> Any:
+        """
+        :param nozzle: the lane's nozzle temperature before the tag is read
+        :param bed: its bed temperature
+        :return Any: lane1, linked to a PLA spool, after a tag with a bed temperature was read
+        """
+        unit = self._unit(monkeypatch, LaneSpec(
+            "lane1", 0, material="PLA", color="#00AE42", spool_id=42), scanned=True)
+        lane = unit.lanes["lane1"]
+        lane.extruder_temp, lane.bed_temp = nozzle, bed
+        record = dict(self._green(), bed_temp=35, bed_temp_source="tag")
+        unit._surface_slot_info(lane, record, gcmd="callback")
+        return lane
+
+    def test_a_linked_spool_keeps_its_temperatures(self, monkeypatch):
+        # Reading the tag again does not look the spool up again.
+        lane = self._linked(monkeypatch, 245, 60)
+        assert (lane.extruder_temp, lane.bed_temp, lane.spool_id) == (245, 60, 42)
+
+    def test_a_linked_spool_without_temperatures_gets_the_tags(self, monkeypatch):
+        lane = self._linked(monkeypatch, None, None)
+        assert (lane.extruder_temp, lane.bed_temp, lane.spool_id) == (220.0, 35.0, 42)
+
     def test_unknown_material_not_applied(self, monkeypatch):
         unit = self._unit(monkeypatch)
         lane = unit.lanes["lane1"]

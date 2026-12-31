@@ -7583,6 +7583,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
             color_hex = f"#{color}" if color else None
             nozzle_temp = tag_nozzle_temp(info)
             material, sub_type = _split_bambu_material(tag_material)
+            # A linked spool's temperatures come from Spoolman, which holds one value, not a range.
+            linked = (lane.spool_id not in (None, "", 0)
+                      and not _materials_differ(lane.material, material))
             changed = (lane.material != material
                        or lane.sub_type != sub_type
                        or (color_hex
@@ -7603,12 +7606,15 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 lane.multi_color = list(entry[1])
                 lane.color_mode = "coaxial" if entry[0] == "coaxial" else "gradient"
                 changed = True
-            if nozzle_temp is not None:
+            if (nozzle_temp is not None
+                and not (linked
+                         and lane.extruder_temp)):
                 lane.extruder_temp = float(nozzle_temp)
             # Most tags leave bed temp blank.
             bed = info.get("bed_temp")
             if (bed is not None
-                and (info.get("bed_temp_source") == "tag"
+                and ((info.get("bed_temp_source") == "tag"
+                      and not linked)
                      or lane.bed_temp is None)):
                 lane.bed_temp = float(bed)
             # A 0 g spool renders as empty, so an unset weight starts at the nominal one: the tag's
