@@ -10519,15 +10519,22 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
         :param lane: the lane being loaded
         :param extruder: its extruder
-        :return bool: True when a tail was left in the path and the lane was not fed all of it
+        :return bool: True when a tail was left in the path and the lane was not fed all of it,
+        False when that cannot be told, as the extruder would hold on to a lane it does have
         """
         if extruder.name not in self._tail_ends:
             return False
         path = self._tail_path(lane)
-        fed = self._load_fed_mm(lane)
-        return (path is None
-                or fed is None
-                or path - fed > PATH_ADOPT_TOLERANCE_MM)
+        if self._is_bmcu():
+            fed = self._load_fed_mm(lane)
+            out = self._bmcu_load_out
+            fed = None if fed is None or out is None else fed + out
+        else:
+            # The start it is measured from is where the last load ended, not this feed's.
+            fed = self._measure_path_from_odom()
+        return (path is not None
+                and fed is not None
+                and path - fed > PATH_ADOPT_TOLERANCE_MM)
 
     def _grip_let_go(self, extruder: Any) -> None:
         """
