@@ -257,6 +257,26 @@ auto_drop: True
 #   AFC_BRIDGEBOX_SWITCH_REMOVE  say the switch was taken out
 #pool_switch: 1
 
+# ---- TPU feed assist module ----
+# Bambu's TPU Feed Assist Module takes its power from the BridgeBox and
+# pushes soft TPU to a toolhead that is loaded by hand. AFC_TPU_ASSIST turns
+# it on: a prompt asks which extruder it feeds, unloads what is in it and
+# leads through the load. Run it again to load, unload or turn it off.
+# While it is on, that toolhead has a T# of its own for the TPU, and the
+# lanes that feed it otherwise do not load. It stays on over a restart.
+#   AFC_TPU_ASSIST  turn it on or off, load and unload
+#
+# These are for the whole printer and only count in the first chain.
+# tpu_load_position is the X, Y and Z a load and unload run at (default:
+# the middle of the bed at Z 50, and Z is only ever raised). The speeds are
+# in mm/s. tpu_load_temp is in C; unset, it is the temperature of the spool
+# set on the lane, or 230.
+#tpu_load_position: 135, 100, 50
+#tpu_load_speed: 1.5
+#tpu_unload_speed: 5
+#tpu_load_temp: 230
+#tpu_travel_speed: 100
+
 
 # Settings for one model. Name the section after the model: ams1 (AMS),
 # ams2 (AMS 2 Pro) or ht (AMS HT). A bay name, as in

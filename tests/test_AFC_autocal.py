@@ -769,6 +769,16 @@ class TestAFCautocalSetLaneK:
         assert cal.logger.messages == []
 
 
+class TestAFCautocalForgetLaneK:
+    @pytest.mark.parametrize("name, left", [("lane1", {}), ("lane2", {"lane1": (None, 0.04)})])
+    def test_only_that_lane(self, name, left):
+        cal = make_autocal()
+        cal._set_lane_k(AutocalLane("lane1", None), 0.04)
+        cal.forget_lane_k(name)
+        assert cal._lane_flow_k == left
+        assert cal.logger.messages == []
+
+
 class TestAFCautocalGetLaneK:
     def test_missing_is_none(self):
         cal = make_autocal()
