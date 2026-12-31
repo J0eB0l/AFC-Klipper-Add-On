@@ -268,6 +268,20 @@ def _split_bambu_material(text: str) -> Tuple[str, str]:
     return parts[0], " ".join(parts[1:])
 
 
+def tag_nozzle_temp(info: dict) -> Optional[int]:
+    """
+    The nozzle temperature to use for a Bambu tag, which holds only a range: the middle of it.
+
+    :param info: normalized bridge slot info
+    :return Optional[int]: the middle of the range, its one end when the other is missing, or None
+    """
+    low, high = info.get("temp_min"), info.get("temp_max")
+    if (low
+        and high):
+        return (int(low) + int(high)) // 2
+    return high or low or None
+
+
 def _materials_differ(lane_material: Any, tag_material: Any) -> bool:
     """
     Whether a lane's material and a tag's base material are plainly two different materials.
@@ -7571,7 +7585,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # The tag overwrites any AFC default.
             color = info.get("color")
             color_hex = f"#{color}" if color else None
-            tmin = info.get("temp_min")
+            nozzle_temp = tag_nozzle_temp(info)
             material, sub_type = _split_bambu_material(tag_material)
             changed = (lane.material != material
                        or lane.sub_type != sub_type
@@ -7593,8 +7607,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 lane.multi_color = list(entry[1])
                 lane.color_mode = "coaxial" if entry[0] == "coaxial" else "gradient"
                 changed = True
-            if tmin is not None:
-                lane.extruder_temp = float(tmin)
+            if nozzle_temp is not None:
+                lane.extruder_temp = float(nozzle_temp)
             # Most tags leave bed temp blank.
             bed = info.get("bed_temp")
             if (bed is not None

@@ -47,6 +47,7 @@ from afc_lib.bambu.ams import (
     SCAN_INSERT,
     SCAN_LATE,
     SCAN_MEASURE,
+    tag_nozzle_temp,
     unit_env,
 )
 from afc_lib.bambu.firmware import AmsFirmware, crc8, crc16, lane_status_frame, LaneStatus
@@ -1122,6 +1123,17 @@ class TestSplitBambuMaterial:
     def test_extra_whitespace_does_not_create_empty_parts(self):
         assert _split_bambu_material("  PLA   Matte  ") == ("PLA", "Matte")
         assert _split_bambu_material("PETG HF  Basic") == ("PETG", "HF Basic")
+
+
+class TestTagNozzleTemp:
+    @pytest.mark.parametrize("low,high,temp", [
+        (220, 250, 235), (190, 230, 210), (190, 231, 210),
+        (220, None, 220), (None, 250, 250), (None, None, None)])
+    def test_the_middle_of_the_range(self, low, high, temp):
+        assert tag_nozzle_temp({"temp_min": low, "temp_max": high}) == temp
+
+    def test_a_record_without_a_range(self):
+        assert tag_nozzle_temp({}) is None
 
 
 class TestMaterialsDiffer:
@@ -19514,7 +19526,7 @@ class TestAfcBambuAMSSurfaceSlotInfo:
         unit = self._unit(monkeypatch)
         lane = unit.lanes["lane1"]
         unit._surface_slot_info(lane, self._green(), gcmd="callback")
-        assert self._profile(lane) == ("PLA", "#00AE42", 210.0, None, 1000)
+        assert self._profile(lane) == ("PLA", "#00AE42", 220.0, None, 1000)
         assert lane.bed_temp == 55.0
         assert unit.afc.save_vars.call_count == 1
         assert unit.logger.messages == self._green_lines()
@@ -19553,7 +19565,7 @@ class TestAfcBambuAMSSurfaceSlotInfo:
         lane = unit.lanes["lane1"]
         lane.extruder_temp = 250.0
         unit._surface_slot_info(lane, self._green(), gcmd="callback")
-        assert self._profile(lane) == ("PLA", "#00AE42", 210.0, None, 1000)
+        assert self._profile(lane) == ("PLA", "#00AE42", 220.0, None, 1000)
         assert unit.logger.messages == self._green_lines()
 
     def test_a_spoolman_link_does_not_block_the_tag(self, monkeypatch):
@@ -19564,7 +19576,7 @@ class TestAfcBambuAMSSurfaceSlotInfo:
         lane = unit.lanes["lane1"]
         lane.extruder_temp = 250.0
         unit._surface_slot_info(lane, self._green(), gcmd="callback")
-        assert self._profile(lane) == ("PLA", "#00AE42", 210.0, 42, 1000)
+        assert self._profile(lane) == ("PLA", "#00AE42", 220.0, 42, 1000)
         assert unit.logger.messages == self._green_lines()
 
     def test_unknown_material_not_applied(self, monkeypatch):
