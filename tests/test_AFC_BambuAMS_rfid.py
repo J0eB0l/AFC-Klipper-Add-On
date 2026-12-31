@@ -1896,7 +1896,7 @@ class TestBambuSpoolmanSpoolmanSync:
         assert args[2] == {
             "uid": "ecb61cd0", "brand": "Bambu", "material": "PLA",
             "sub_type": "Basic", "color_hex": "0086D6", "diameter": 1.75,
-            "extruder_temp": 190, "extruder_temp_min": 190,
+            "extruder_temp": 210, "extruder_temp_min": 190,
             "extruder_temp_max": 230, "weight_g": 1000,
             "tray_uid": "cf34cf1d212f46b5bc8561e05eb644c8"}
         assert isinstance(args[3], _QuietInfo) and args[4] == "Bambu RFID"
