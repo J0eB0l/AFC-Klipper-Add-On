@@ -2087,7 +2087,7 @@ class TestAfcBridgeBoxInit:
         assert m.get_status()["roster_source"] == "scout"
         chip = printer._bambu_buffer_chips["bambu_buffer"]
         assert printer._event_handlers["klippy:ready"] == [
-            chip._start, m._scout_ready]
+            m.tpu_assist._handle_ready, chip._start, m._scout_ready]
         # At ready it watches the bridge already on its port.
         bridge = FakeBridge()
         live_bridges()[m.serial_port] = bridge
@@ -2139,7 +2139,8 @@ class TestAfcBridgeBoxInit:
              "family": "ams", "uid": None, "bound": None, "spare": True},
             {"name": "Hot", "lanes": ["lane32"], "family": "ht",
              "uid": None, "bound": None, "spare": True}]
-        assert m.printer._event_handlers["klippy:ready"] == [m._scout_ready]
+        assert m.printer._event_handlers["klippy:ready"] == [
+            m.tpu_assist._handle_ready, m._scout_ready]
         _bbx_quiet(m.printer)
 
     def test_a_pool_scout_of_ht_bays_alone_fabricates_them(self, tmp_path):
@@ -2173,7 +2174,8 @@ class TestAfcBridgeBoxInit:
 
     def test_enrolled_units_still_watch_for_newcomers(self, tmp_path):
         m = _bbx_boot(tmp_path)
-        assert m.printer._event_handlers["klippy:ready"] == [m._scout_ready]
+        assert m.printer._event_handlers["klippy:ready"] == [
+            m.tpu_assist._handle_ready, m._scout_ready]
         _bbx_quiet(m.printer)
 
     def test_the_watch_registers_after_the_fabricated_units(self, tmp_path):
@@ -2807,7 +2809,7 @@ class TestAfcBridgeBoxInit:
     def test_the_chain_is_asked_before_a_lane_loads(self, tmp_path):
         m = _bbx_boot(tmp_path)
         assert m.printer._event_handlers["afc:tool_load_prepare"] == [
-            m._handle_tool_load_prepare]
+            m.tpu_assist._handle_tool_load_prepare, m._handle_tool_load_prepare]
         _bbx_quiet(m.printer)
 
     def test_every_command_help_shows_chain(self, tmp_path):
@@ -17893,6 +17895,9 @@ class TestAfcBridgeBoxStandInPending:
     def test_an_extruder_that_cannot_say_what_it_waits_for(self):
         assert afcBridgeBox._stand_in_pending(_stand_in_lane(_lanes_pending=None)) is False
 
+    def test_an_extruder_fed_by_hand_keeps_its_lane(self):
+        assert afcBridgeBox._stand_in_pending(_stand_in_lane(hand_fed=True)) is False
+
     def test_an_extruder_no_lane_is_coming_for(self):
         lane = _stand_in_lane(_lanes_pending=lambda: False)
         assert afcBridgeBox._stand_in_pending(lane) is False
@@ -19594,7 +19599,7 @@ class TestAfcBridgeBoxHandleToolLoadPrepare:
         status = {"units": [], "fs": TestAfcBridgeBoxCmdAFCBridgeboxSwitch.FS}
         use_bridges(monkeypatch, {m.serial_port: FakeBridge(status=status)})
         lane = self._lane(m.unit_names()[0])
-        assert m.printer.send_event("afc:tool_load_prepare", lane, _p3_cmd()) == [False]
+        assert m.printer.send_event("afc:tool_load_prepare", lane, _p3_cmd()) == [True, False]
         assert m.printer.afc.error.messages == [("AFC_error", self.SAID)]
 
     def test_a_lane_of_another_unit_loads(self, tmp_path, monkeypatch):

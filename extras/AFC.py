@@ -1705,11 +1705,20 @@ class afc:
         # TODO: update this to unload from toolhead and move all the way back to load
         # when homing is enabled
 
+        extruder = cur_lane.extruder_obj
+        if (extruder.hand_fed
+            and cur_lane is extruder.tc_lane):
+            self.logger.warning(f"LANE {cur_lane.name} is fed by hand, so it is not ejected.")
+            return
+        # The lanes a hand fed toolhead has aside still eject from their unit
+        standalone = (extruder.is_standalone()
+                      and not extruder.hand_fed)
+
         self.current_state = State.EJECTING_LANE
 
         # TODO: add a check for multi-tools to verify lane is not loaded to toolhead before trying to unload
         if (cur_lane.name != cur_lane.extruder_obj.lane_loaded
-		    and not cur_lane.extruder_obj.is_standalone()):
+            and not standalone):
             # Setting status as ejecting so if filament is removed and de-activates the prep sensor while
             # extruder motors are still running it does not trigger infinite spool or pause logic
             # once user removes filament lanes status will go to None
@@ -1731,7 +1740,7 @@ class afc:
             self.spool.set_spoolID(cur_lane, None, gcmd=gcmd)
             self.logger.info("LANE {} eject done".format(cur_lane.name))
             cur_lane.unit_obj.lane_unloaded(cur_lane, gcmd=gcmd)
-        elif cur_lane.extruder_obj.is_standalone() and cur_lane.extruder_obj.lane_loaded:
+        elif standalone and cur_lane.extruder_obj.lane_loaded:
             cur_lane.status = AFCLaneState.EJECTING
             cur_lane.extruder_obj.load_unload_sequence(cur_lane.extruder_obj.tool_stn_unload*-1,
                                                        gcmd=gcmd)
@@ -2498,6 +2507,9 @@ class afc:
         if (self.current is not None
             and unload_toolhead
             and cur_lane is not None):
+            # Modules can keep a lane in its toolhead here, a False answer stops the unload.
+            if False in self.printer.send_event("afc:tool_unload_prepare", cur_lane, gcmd):
+                return False
             self.current_state  = State.UNLOADING
             self.current_loading = cur_lane.name
             self.logger.info("Unloading {}".format(cur_lane.name))
