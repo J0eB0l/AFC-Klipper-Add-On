@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from afc_lib.utils import AFCGcmd
 
 # That module imports this one back lazily, so there is no import cycle.
-from afc_lib.bambu.ams import BAMBU_BRAND, _split_bambu_material
+from afc_lib.bambu.ams import BAMBU_BRAND, _split_bambu_material, tag_nozzle_temp
 
 try: from afc_lib.utils import ERROR_STR
 except:
@@ -212,7 +212,7 @@ class BambuSpoolman:
             "sub_type": sub_type or "",
             "color_hex": color or None,
             "diameter": 1.75,
-            "extruder_temp": info.get("temp_min"),
+            "extruder_temp": tag_nozzle_temp(info),
             "extruder_temp_min": info.get("temp_min"),
             "extruder_temp_max": info.get("temp_max"),
             "weight_g": info.get("weight") or 1000,
