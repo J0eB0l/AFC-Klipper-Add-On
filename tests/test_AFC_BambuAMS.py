@@ -27941,6 +27941,7 @@ class TestAfcBambuAMSPrivateUnitLoadLane:
         name = lane.extruder_obj.name
         if after_tail:
             unit._tail_ends.add(name)
+            monkeypatch.setattr(unit, "_tail_path", lambda _lane: 3000.0)
         assert unit._unit_load_lane(lane, gcmd="callback") is True
         assert unit._behind_tail is after_tail
         path = 3000.0 if after_tail else pytest.approx(2500.0, abs=10.0)
@@ -39316,16 +39317,29 @@ class TestAfcBambuAMSBehindTail:
 
     @pytest.mark.parametrize("ends, path, fed, behind", [
         (set(), 2300.0, 2083.0, False), ({"extruder"}, 2300.0, 2083.0, True),
-        ({"extruder"}, 2300.0, 2275.0, False), ({"extruder"}, None, 2083.0, True),
-        ({"extruder"}, 2300.0, None, True)])
+        ({"extruder"}, 2300.0, 2275.0, False), ({"extruder"}, None, 2083.0, False),
+        ({"extruder"}, 2300.0, None, False)])
     def test_a_load_short_of_its_path_is_behind_the_tail(self, monkeypatch, ends, path, fed,
                                                          behind):
         unit = make_bambu_unit(lanes=["lane1"])
         lane = unit.lanes["lane1"]
         unit._tail_ends = ends
         monkeypatch.setattr(unit, "_tail_path", lambda _lane: path)
-        monkeypatch.setattr(unit, "_load_fed_mm", lambda _lane: fed)
+        # The odometer read the last lane's way until this feed started it at 0 again.
+        unit._load_odom_start, unit._load_odom_at_sensor = 2301.0, fed
         assert unit._stopped_behind_tail(lane, SimpleNamespace(name="extruder")) is behind
+
+    @pytest.mark.parametrize("fed, out, behind", [
+        (2083.0, 0.0, True), (2083.0, 200.0, False), (2083.0, None, False), (None, 0.0, False)])
+    def test_a_bmcu_starts_where_it_last_pulled_back_to(self, monkeypatch, fed, out, behind):
+        unit = make_bambu_unit(lanes=["lane1"])
+        unit._tail_ends = {"extruder"}
+        monkeypatch.setattr(unit, "_is_bmcu", lambda: True)
+        monkeypatch.setattr(unit, "_tail_path", lambda _lane: 2300.0)
+        monkeypatch.setattr(unit, "_load_fed_mm", lambda _lane: fed)
+        unit._bmcu_load_out = out
+        extruder = SimpleNamespace(name="extruder")
+        assert unit._stopped_behind_tail(unit.lanes["lane1"], extruder) is behind
 
     def test_the_extruder_does_not_pull_it_out(self, monkeypatch):
         unit, lane, bridge = _Grip._unit(monkeypatch)
