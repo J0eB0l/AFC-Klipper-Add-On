@@ -1588,8 +1588,10 @@ class afcBambuAMS(FaultGuard, afcUnit):
         # Bay to toolhead in mm as the last load measured it, by extruder.
         self._tail_paths: Dict[str, float] = {}
         # Where the extruder was when a spool's end passed its bay's inlet switch, by lane, until it
-        # passes the outlet switch too.
-        self._tail_inlet: Dict[str, float] = {}
+        # passes the outlet switch too. None once it passed there unseen.
+        self._tail_inlet: Dict[str, Optional[float]] = {}
+        # Those lanes with a new spool put in before that, which keeps the bay from reading empty.
+        self._tail_refilled: Set[str] = set()
         # Extruders with the last bit of a tail above them, where the next load stops short.
         self._tail_ends: Set[str] = set()
         # The load came up behind the end of a tail, so that is what sits in the extruder.
@@ -5553,6 +5555,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 del self._meas_departed[slot]
             self._maybe_auto_scan(slot, present, info, gcmd)
             self._check_runout_drain(slot, info)
+            self._check_tail_left(slot, info)
             status = lane.status
             active = status in self._ACTIVE_STATES
             if present:
@@ -6235,6 +6238,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         lane = self._lane_for_slot(slot)
         if lane is None:
             return
+        self._tail_refilled.discard(lane.name)
         start = self._tail_inlet.pop(lane.name, None)
         if (start is None
             or not self._tail_from_path
@@ -6243,7 +6247,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
         at = self.afc.function.get_extruder_pos(extruder=lane.extruder_obj.toolhead_extruder)
         if (at - start > TAIL_INLET_MM
             or not self._finishes_tail(lane)):
-            # That far on it is another spool that left the bay.
+            # That far on it is another spool that left the bay. A purge still takes the most there
+            # may be.
+            self._tail_inlet[lane.name] = None
             return
         end = at + self.tail_size
         self._tails[lane.name] = end
@@ -6253,6 +6259,50 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 lane.tail_end_pos += self._tail_purge_extra(lane)
         self.logger.debug(f"{self.name}: {lane.name}'s tail left bay {slot + 1} {at - start:.0f}mm "
                           f"after its runout; {self.tail_size:.0f}mm of it to print from here")
+
+    def _put_in_behind_tail(self, slot: int) -> bool:
+        """
+        Whether a new spool was just put in a bay that the last spool's end has not left yet. The
+        bay reads full all along, so only its inlet switch tells.
+
+        :param slot: 0-based AMS slot index on this unit
+        :return bool: True once for each new spool
+        """
+        lane = self._lane_for_slot(slot)
+        if (lane is None
+            or self._tail_inlet.get(lane.name) is None):
+            return False
+        if self._inlet_ran_out_at(slot) is not None:
+            self._tail_refilled.discard(lane.name)
+            return False
+        if lane.name in self._tail_refilled:
+            return False
+        self._tail_refilled.add(lane.name)
+        return True
+
+    def _check_tail_left(self, slot: int, info: dict) -> None:
+        """
+        Stop pushing a tail with a new spool behind it once the bay's hub sensor reads it gone, and
+        count it again from there. Pushed until then, its end is not held in the feeder. A new spool
+        pushed up right behind it keeps the sensor full, so the most it can be to there ends it too.
+
+        :param slot: 0-based AMS slot index on this unit
+        :param info: the bay's normalized slot record
+        """
+        lane = self._lane_for_slot(slot)
+        if (lane is None
+            or lane.name not in self._tail_refilled):
+            return
+        start = self._tail_inlet.get(lane.name)
+        at = self.afc.function.get_extruder_pos(extruder=lane.extruder_obj.toolhead_extruder)
+        if (self._hub_reads_filament(info) is not False
+            and start is not None
+            and at - start <= TAIL_INLET_MM):
+            return
+        self._tail_left_bay(slot)
+        self.set_feed_assist(lane, False)
+        self.logger.debug(f"{self.name}: stopped pushing {lane.name}'s tail, bay {slot + 1}'s hub "
+                          f"sensor reads {info.get('hub_raw')}")
 
     def lane_tool_unloaded(self, lane: Any, gcmd: AFCGcmd) -> None:
         """
@@ -6273,6 +6323,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         if (not lane.tool_loaded
             and lane.name in self._tails):
             del self._tails[lane.name]
+            self._tail_inlet.pop(lane.name, None)
+            self._tail_refilled.discard(lane.name)
             self._raise_over_print()
             for unit in self.afc.units.values():
                 if isinstance(unit, afcBambuAMS):
@@ -6477,6 +6529,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
                     if lane.tail_pending:
                         self._tails[lane.name] = lane.tail_end_pos
                         self._tail_inlet.pop(lane.name, None)
+                        self._tail_refilled.discard(lane.name)
                         if self._slots[slot].get("present"):
                             self._tail_inlet[lane.name] = lane.tail_last_pos
                 else:
@@ -6930,6 +6983,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
                 self._scan_cycle.slot = None
             self._release_scan_hold(slot)
             return
+        if (was_present
+            and self._put_in_behind_tail(slot)):
+            self._presence_edge(slot, False, {}, gcmd)
+            self._presence_edge(slot, True, info, gcmd)
+            return
         if was_present:
             # The AMS 2 still reads the bay present but said its inlet cleared.
             cleared = self._inlet_ran_out_at(slot)
@@ -6978,7 +7036,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
             self._end_runout_drain("a spool went into its bay")
         lane = self._lane_for_slot(slot)
         if (lane is not None
-            and lane.tail_pending):
+            and lane.tail_pending
+            and lane.name not in self._tail_refilled):
             self.set_feed_assist(lane, False)
         self._take_staged_spool(slot)
 
@@ -6990,8 +7049,11 @@ class afcBambuAMS(FaultGuard, afcUnit):
         :param info: the bay's record, {} for a removal found out later
         """
         self.logger.debug(f"{self.name}: spool REMOVED from slot {slot} (AMS bay {slot + 1})")
-        # The spool's tail has passed the feeder's sensor.
-        self._tail_left_bay(slot)
+        lane = self._lane_for_slot(slot)
+        if (lane is None
+            or lane.name not in self._tail_refilled):
+            # The spool's tail has passed the feeder's sensor.
+            self._tail_left_bay(slot)
         self._arm_presence_runout(slot)
         self._return_staged_spool(slot)
         if slot in self._present_seen:
@@ -7018,7 +7080,6 @@ class afcBambuAMS(FaultGuard, afcUnit):
         self._spoolman_latched.discard(slot)
         self._match_only_bays.discard(slot)
         self._measure.forget_spool(slot)
-        lane = self._lane_for_slot(slot)
         if lane is not None:
             # Even if Spoolman-bound: a binding to an empty bay blocks the next real tag.
             self._clear_lane_filament(lane)
@@ -9532,7 +9593,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
         :param lane: the lane, loaded from this unit
         :return bool: False for a lane in error, one that ran out and has nothing left to push, and
-        one with a new spool behind its tail
+        one with a new spool behind its tail, once the tail's end left the bay
         """
         if (lane.status == AFCLaneState.ERROR
             and not (lane.name in self._tails
@@ -9541,7 +9602,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # purged is pushed on, or its end stays held in the feeder.
             return False
         return (lane is not self._runout_cleared
-                and not self._refilled_behind_tail(lane))
+                and (lane.name in self._tail_refilled
+                     or not self._refilled_behind_tail(lane)))
 
     def _auto_arm(self, eventtime: float, lane: Any, gcmd: AFCGcmd) -> Any:
         """
