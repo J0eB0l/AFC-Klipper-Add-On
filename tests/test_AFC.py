@@ -6642,6 +6642,23 @@ class TestToolUnloadDisplayStatusLifecycle:
             side_effect=lambda var, val, gcmd=None: events.append(('display', var, val)))
         return afc, lane, events
 
+    @pytest.mark.parametrize("answers, unloads", [([True], 1), ([False], 0), ([True, False], 0)])
+    def test_a_false_answer_to_the_unload_event_stops_it(self, answers, unloads):
+        gcmd = MagicMock()
+        afc, lane, _ = self._make()
+        afc.unload_sequence = MagicMock(return_value=True)
+        asked = []
+        for answer in answers:
+            afc.printer.register_event_handler(
+                "afc:tool_unload_prepare",
+                lambda *args, answer=answer: asked.append(args) or answer)
+
+        assert afc.TOOL_UNLOAD(lane, force_unload=True, gcmd=gcmd) is bool(unloads)
+
+        assert asked == [(lane, gcmd)] * len(answers)
+        assert afc.unload_sequence.call_count == unloads
+        assert afc.save_vars.called is bool(unloads)
+
     def test_retraction_true_then_false_around_successful_unload(self):
         gcmd = MagicMock()
         afc, lane, events = self._make()
@@ -6896,12 +6913,42 @@ def _make_afc_for_lane_unload(lane_name="lane1", lane_loaded=None, standalone=Fa
     cur_lane.extruder_obj.lane_loaded = lane_loaded
     cur_lane.extruder_obj.is_standalone = MagicMock(return_value=standalone)
     cur_lane.extruder_obj.tool_stn_unload = 25.0
+    cur_lane.extruder_obj.hand_fed = False
     cur_lane.status = AFCLaneState.LOADED
     obj.lanes[lane_name] = cur_lane
     return obj, cur_lane
 
 
 class TestLaneUnload:
+    # ── a toolhead fed by hand ─────────────────────────────────────────────────
+
+    def test_the_lane_of_a_hand_fed_toolhead_is_not_ejected(self):
+        gcmd = MagicMock()
+        obj, cur_lane = _make_afc_for_lane_unload(lane_loaded="lane1", standalone=True)
+        cur_lane.extruder_obj.hand_fed = True
+        cur_lane.extruder_obj.tc_lane = cur_lane
+        obj.LANE_UNLOAD(cur_lane, gcmd=gcmd)
+        assert obj.logger.messages == [
+            ("warning", "LANE lane1 is fed by hand, so it is not ejected.")]
+        cur_lane.extruder_obj.load_unload_sequence.assert_not_called()
+        cur_lane.unit_obj.eject_lane.assert_not_called()
+        assert obj.current_state == State.IDLE
+
+    def test_a_lane_a_hand_fed_toolhead_has_aside_is_ejected(self):
+        gcmd = MagicMock()
+        obj, cur_lane = _make_afc_for_lane_unload(lane_loaded="e1", standalone=True)
+        cur_lane.extruder_obj.hand_fed = True
+        obj.LANE_UNLOAD(cur_lane, gcmd=gcmd)
+        cur_lane.unit_obj.eject_lane.assert_called_once_with(cur_lane, gcmd=gcmd)
+        cur_lane.extruder_obj.load_unload_sequence.assert_not_called()
+
+    def test_the_own_lane_of_a_standalone_toolhead_not_fed_by_hand_unloads(self):
+        gcmd = MagicMock()
+        obj, cur_lane = _make_afc_for_lane_unload(lane_loaded="lane1", standalone=True)
+        cur_lane.extruder_obj.tc_lane = cur_lane
+        obj.LANE_UNLOAD(cur_lane, gcmd=gcmd)
+        cur_lane.extruder_obj.load_unload_sequence.assert_called_once_with(-25.0, gcmd=gcmd)
+
     # ── arm 1: lane is not in the toolhead and the extruder is not standalone ──
 
     def test_ejects_when_lane_not_loaded_and_not_standalone(self):

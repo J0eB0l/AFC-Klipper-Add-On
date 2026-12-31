@@ -835,6 +835,50 @@ class TestAFCExtruderHandleReady:
         assert ext.no_lanes is True
         assert ext.logger.messages == [("info", "extruder no lanes")]
 
+class TestAFCExtruderCheckLanes:
+    """Dropping the lane a toolhead made for itself once other lanes feed it."""
+
+    @staticmethod
+    def _make(*names):
+        ext = _make_afc_extruder("e1")
+        ext.tc_lane = MagicMock()
+        ext.tc_lane.name = "e1"
+        ext.hand_fed = False
+        for lanes in (ext.lanes, ext.afc.lanes, ext.tc_lane.unit_obj.lanes):
+            lanes.update({name: ext.tc_lane for name in names})
+        ext.printer.objects["AFC_lane e1"] = ext.tc_lane
+        return ext
+
+    def test_other_lanes_replace_it(self):
+        ext = self._make("e1", "lane9")
+        ext.tc_lane.unit_obj.lanes = {"e1": ext.tc_lane}
+        ext.check_lanes()
+        assert list(ext.lanes) == list(ext.afc.lanes) == ["lane9"]
+        assert "AFC_lane e1" not in ext.printer.objects
+
+    def test_a_toolhead_fed_by_hand_keeps_it(self):
+        ext = self._make("e1", "lane9")
+        ext.hand_fed = True
+        ext.check_lanes()
+        assert list(ext.lanes) == list(ext.afc.lanes) == ["e1", "lane9"]
+
+    def test_the_only_lane_stays(self):
+        ext = self._make("e1")
+        ext.check_lanes()
+        assert list(ext.lanes) == ["e1"]
+
+    def test_a_lane_that_already_left(self):
+        ext = self._make("lane9", "lane10")
+        ext.check_lanes()
+        assert list(ext.lanes) == ["lane9", "lane10"]
+
+    def test_no_lane_of_its_own(self):
+        ext = self._make("lane9", "lane10")
+        ext.tc_lane = None
+        ext.check_lanes()
+        assert list(ext.lanes) == ["lane9", "lane10"]
+
+
 # _lanes_pending
 
 class TestAFCExtruderLanesPending:

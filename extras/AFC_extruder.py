@@ -313,6 +313,8 @@ class AFCExtruder:
         self.tool_obj: Any              = None
         self.map: list                  = config.getlist('map', [])
         self.no_lanes                   = False
+        # True while filament is fed to this toolhead by hand, past the lanes attached to it
+        self.hand_fed: bool             = False
         self.custom_tool_swap: Optional[str] = config.get("custom_tool_swap", None)
         self.custom_unselect: Optional[str] = config.get("custom_unselect", None)
         self._load_tool_config(config)
@@ -670,7 +672,8 @@ class AFCExtruder:
     def check_lanes(self):
         # Checks to see if there are multiple lanes per toolhead, remove self created lane if
         # there are more than 1 lanes registered
-        if self.tc_lane is None:
+        if (self.tc_lane is None
+            or self.hand_fed):
             return
 
         if len(self.lanes) > 1 and self.lanes.get(self.tc_lane.name):

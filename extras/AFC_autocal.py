@@ -169,6 +169,14 @@ class AFC_autocal:
         """
         self._lane_flow_k[lane.name] = (self._norm_spool_id(lane.spool_id), k)
 
+    def forget_lane_k(self, lane_name: str) -> None:
+        """
+        Drop a lane's cached K, for a filament change that leaves the lane's spool id as it was.
+
+        :param lane_name: The name of the lane
+        """
+        self._lane_flow_k.pop(lane_name, None)
+
     def _get_lane_k(self, lane: Any) -> Optional[float]:
         """
         Return a lane's cached K, dropping it if the spool has since changed.

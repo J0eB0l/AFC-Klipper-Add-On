@@ -37,6 +37,7 @@ import afc_lib.bambu.protocol as _bridge_mod
 from afc_lib.bambu.firmware import is_bmcu_uid
 from afc_lib.bambu.protocol import FaultGuard, routine_info
 from afc_lib.utils import get_led_color
+from extras.AFC_TPU_assist import AFCTPUAssist
 
 #: Every option the chain master consumes.
 _MASTER_OPTIONS = frozenset({
@@ -51,6 +52,8 @@ _MASTER_OPTIONS = frozenset({
     "wifi_password", "filament_switch", "switch_inlet_a", "switch_inlet_b",
     "switch_outlet_a", "switch_outlet_b", "switch_outlet_a_length",
     "switch_outlet_b_length",
+    "tpu_load_position", "tpu_load_speed", "tpu_unload_speed", "tpu_load_temp",
+    "tpu_travel_speed",
 })
 
 #: What a filament switch of the chain's own is given: each is written switch_<key> in the
@@ -858,6 +861,9 @@ class afcBridgeBox(FaultGuard):
         self.auto_vars_file = os.path.join(os.path.dirname(self.afc.VarFile), "AFC_auto_vars.cfg")
         # No roster option and no recorded roster means scout mode.
         self._register_commands()
+        # One for the printer, with the options of the first chain.
+        self.tpu_assist: AFCTPUAssist = (AFCTPUAssist(config) if not earlier
+                                         else earlier[0].tpu_assist)
         # Any master option not consumed is a chain-wide unit default (master < model < unit).
         self._chain_defaults: Dict[str, str] = {
             opt: config.get(opt) for opt in config.get_prefix_options("")
@@ -6502,6 +6508,7 @@ class afcBridgeBox(FaultGuard):
         pending = getattr(ext, "_lanes_pending", None)
         return (getattr(ext, "tc_lane", None) is lane
                 and bool(getattr(ext, "no_lanes", False))
+                and not getattr(ext, "hand_fed", False)
                 and callable(pending)
                 and bool(pending()))
 

@@ -5996,7 +5996,8 @@ class TestAfcBoxTurtleUSBClaim:
         unit, (a, b, c) = self._unit(tmp_path, {"lane8": {"map": "T4"}})
         stand_in = MagicMock(map=["T4"], current_map="T4")
         stand_in.name = "extruder4"
-        ext = MagicMock(no_lanes=True, tc_lane=stand_in, _lanes_pending=lambda: True)
+        ext = MagicMock(no_lanes=True, hand_fed=False, tc_lane=stand_in,
+                        _lanes_pending=lambda: True)
         stand_in.extruder_obj = ext
         unit.afc.lanes["extruder4"] = stand_in
         unit.afc.tool_cmds["T4"] = "extruder4"
@@ -6096,7 +6097,7 @@ def waiting_stand_in(unit, tools):
     """An extruder's stand-in lane that took T#s at ready and waits for its own pool lanes."""
     stand_in = MagicMock(map=list(tools), current_map=tools[0], _map=[])
     stand_in.name = "extruder4"
-    ext = MagicMock(no_lanes=True, tc_lane=stand_in, _lanes_pending=lambda: True)
+    ext = MagicMock(no_lanes=True, hand_fed=False, tc_lane=stand_in, _lanes_pending=lambda: True)
     stand_in.extruder_obj = ext
     unit.afc.lanes["extruder4"] = stand_in
     for tool in tools:
