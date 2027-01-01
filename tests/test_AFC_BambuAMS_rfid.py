@@ -56,7 +56,7 @@ BRFID_TRAY = "cf34cf1d212f46b5bc8561e05eb644c8"
 #: The summary held for lane12's ABS reel (138% of a 1 kg spool, 955 g), said once its bay's one
 #: Spoolman lookup has gone out and bound nothing.
 BRFID_ABS_HELD_LINE = (
-    "Bambu_AMS_1 lane12: tag read: ABS [tag C32A080A]. Measured full -- "
+    "Bambu_AMS_1 lane12: tag read: ABS [tag C32A080A]. Measured about 96% left -- "
     "roughly 955 g of a 1000 g spool (the AMS read 138%, meaning it "
     "measures a little larger than a reference full spool); C32A080A was "
     "looked up in Spoolman on this connection and no spool is linked to "
@@ -2894,7 +2894,7 @@ class TestBambuSpoolmanDrainSpoolSummary:
 
     #: lane12's line before its bay's lookup has been asked for.
     ABS_UNASKED = (
-        "Bambu_AMS_1 lane12: tag read: ABS [tag C32A080A]. Measured full -- "
+        "Bambu_AMS_1 lane12: tag read: ABS [tag C32A080A]. Measured about 96% left -- "
         "roughly 955 g of a 1000 g spool (the AMS read 138%, meaning it "
         "measures a little larger than a reference full spool); no Spoolman "
         "lookup has been made for C32A080A, so the measurement stays on the "
@@ -2915,7 +2915,7 @@ class TestBambuSpoolmanDrainSpoolSummary:
         unit = self._abs_unit(monkeypatch, uid=None)
         unit._measure._drain_spool_summary(0)
         assert unit.logger.messages == [
-            ("info", "Bambu_AMS_1 lane12: tag read: ABS. Measured full -- "
+            ("info", "Bambu_AMS_1 lane12: tag read: ABS. Measured about 96% left -- "
                      "roughly 955 g of a 1000 g spool (the AMS read 138%, "
                      "meaning it measures a little larger than a reference "
                      "full spool); not linked to a Spoolman spool, so this "
@@ -2940,7 +2940,7 @@ class TestBambuSpoolmanDrainSpoolSummary:
         assert unit._measure._pending_summary == {}
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag C32A080A]. "
-                     "Measured full -- roughly 955 g of a 1000 g spool (the "
+                     "Measured about 96% left -- roughly 955 g of a 1000 g spool (the "
                      "AMS read 138%, meaning it measures a little larger "
                      "than a reference full spool); a Spoolman lookup for "
                      "C32A080A is in progress; the measurement is on the "
@@ -2966,9 +2966,9 @@ class TestBambuSpoolmanDrainSpoolSummary:
         assert lane.weight == grams
         assert sp._pending_summary == {}
         assert unit.logger.messages[-1] == (
-            "info", f"BambuAMS_2 lane19: tag read: PLA Matte. Measured about 91% left -- "
-                    f"roughly {grams} g of a 1000 g spool; not linked to a Spoolman spool, so "
-                    f"this is kept on the lane only.")
+            "info", f"BambuAMS_2 lane19: tag read: PLA Matte. Measured about "
+                    f"{round(grams / 10)}% left -- roughly {grams} g of a 1000 g "
+                    f"spool; not linked to a Spoolman spool, so this is kept on the lane only.")
 
 
 class TestBambuSpoolmanLookupOpen:
@@ -3114,6 +3114,18 @@ class TestBambuSpoolmanSaySpoolSummary:
                       "spool; sent to Spoolman spool 87."),
             ("info", "BambuAMS_2 lane20: Bambu PLA Basic (0080FF), about 73% left (730 g)")]
 
+    @pytest.mark.parametrize("pct, grams, left", [
+        (107, 884, "about 88% left"), (145, 997, "about 99% left"), (100, 822, "about 82% left"),
+        (121, 1000, "full")], ids=["over-100", "nearly-full", "reference", "full"])
+    def test_only_a_spool_at_its_full_weight_is_called_full(self, monkeypatch, pct, grams, left):
+        unit = self._basic(monkeypatch)
+        unit.logger.print_debug_console = False
+        self._said(unit, "lane20", 2, pct, grams)
+        assert f"Measured {left} -- roughly {grams} g of a 1000 g spool" in (
+            unit.logger.messages[0][1])
+        assert unit.logger.messages[1:] == [
+            ("info", f"BambuAMS_2 lane20: Bambu PLA Basic (0080FF), {left} ({grams} g)")]
+
     def test_with_debug_off_a_spool_with_no_tag_says_no_tag(self, monkeypatch):
         unit = self._basic(monkeypatch, material=None, color=None)
         unit.logger.print_debug_console = False
@@ -3173,7 +3185,7 @@ class TestBambuSpoolmanSaySpoolSummary:
 
     #: The start of lane20's line for the 95F2C30C reel, 74% (611 g).
     UNBOUND = ("BambuAMS_2 lane20: tag read: Bambu PLA Basic (0080FF) [tag "
-               "95F2C30C]. Measured about 74% left -- roughly 611 g of a 1000 "
+               "95F2C30C]. Measured about 61% left -- roughly 611 g of a 1000 "
                "g spool; ")
     #: Where it went while the lookup is out and the measurement held for it.
     GOES_TO_SPOOL = ("a Spoolman lookup for 95F2C30C is in progress; the "
@@ -3361,12 +3373,12 @@ class TestBambuSpoolmanSaySpoolSummary:
                 "not be decoded (not a Bambu tag?)")
         if advised:
             line = (read + " -- bind that UID to a spool in Spoolman and it "
-                    "will match from now on. Measured about 63% left -- "
+                    "will match from now on. Measured about 52% left -- "
                     "roughly 518 g of a 1000 g spool; not linked to a "
                     "Spoolman spool, so this is kept on the lane only -- bind "
                     "AABBCCDD to a spool in Spoolman to track this reel.")
         else:
-            line = (read + ". Measured about 63% left -- roughly 518 g of a "
+            line = (read + ". Measured about 52% left -- roughly 518 g of a "
                     "1000 g spool; kept on the lane -- RFID is off (no rfid: True on its chain).")
         assert unit.logger.messages == [("info", line)]
 
@@ -3378,7 +3390,7 @@ class TestBambuSpoolmanSaySpoolSummary:
         self._said(unit, "lane8", 1, 63, 518)
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic. Measured about "
-                     "63% left -- roughly 518 g of a 1000 g spool; kept on "
+                     "52% left -- roughly 518 g of a 1000 g spool; kept on "
                      "the lane -- RFID is off (no rfid: True on its chain), so Spoolman spool 164 "
                      "was not updated.")]
 
@@ -3410,7 +3422,7 @@ class TestBambuSpoolmanSaySpoolSummary:
         unit = self._floored(monkeypatch, [138, 145])
         self._said(unit, "lane12", 0, 138, 952)
         assert unit.logger.messages == [
-            ("info", self.FLOORED_READ + "Measured full -- roughly 952 g of a "
+            ("info", self.FLOORED_READ + "Measured about 95% left -- roughly 952 g of a "
                      "1000 g spool (the AMS read 145% this time against 138% "
                      "before it; filament does not grow, so the lower reading "
                      "stands); sent to Spoolman spool 163.")]
@@ -3419,7 +3431,7 @@ class TestBambuSpoolmanSaySpoolSummary:
         unit = self._floored(monkeypatch, [138])
         self._said(unit, "lane12", 0, 138, 952)
         assert unit.logger.messages == [
-            ("info", self.FLOORED_READ + "Measured full -- roughly 952 g of a "
+            ("info", self.FLOORED_READ + "Measured about 95% left -- roughly 952 g of a "
                      "1000 g spool (the AMS read 138%, meaning it measures a "
                      "little larger than a reference full spool); sent to "
                      "Spoolman spool 163.")]
@@ -3923,7 +3935,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
         assert unit.logger.messages == [
             self._capsample("Bambu_AMS_1", 0, 138, "capscan", 952, lane="lane12", spool=163,
                             material="ABS", density=1.04, modelled=952),
-            ("info", "Bambu_AMS_1 lane12: tag read: ABS. Measured full -- "
+            ("info", "Bambu_AMS_1 lane12: tag read: ABS. Measured about 95% left -- "
                      "roughly 952 g of a 1000 g spool (the AMS read 138%, "
                      "meaning it measures a little larger than a reference "
                      "full spool); sent to Spoolman spool 163."),
@@ -4259,7 +4271,7 @@ class TestBambuSpoolmanAdoptMeasuredRemain:
             self._capsample("Bambu_AMS_1", 0, pct, source, grams, material="PLA Basic",
                             density=1.24, modelled=grams),
             ("info", f"Bambu_AMS_1 bay 0: tag read: PLA Basic. Measured about "
-                     f"{pct}% left -- roughly {grams} g of a 1000 g spool; "
+                     f"{round(grams / 10)}% left -- roughly {grams} g of a 1000 g spool; "
                      f"kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_capscan_then_meas_seq_announces_once(self, monkeypatch):

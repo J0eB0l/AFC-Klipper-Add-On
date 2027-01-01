@@ -9521,7 +9521,7 @@ class TestAfcBambuAMSOnStatus:
         return [
             cls._capsample(3, "136", "PLA Basic", 1.24, pct, grams),
             ("info", f"Bambu_AMS_1 lane15: {how}: PLA Basic (0086D6) [tag "
-                     f"95F2C30C]. Measured about {pct}% left -- roughly "
+                     f"95F2C30C]. Measured about {round(grams / 10)}% left -- roughly "
                      f"{grams} g of a 1000 g spool; sent to Spoolman spool "
                      f"136."),
             ("debug", f"{_P2_FLAP}: wrote {grams} g remaining to Spoolman "
@@ -9545,7 +9545,7 @@ class TestAfcBambuAMSOnStatus:
             ("debug", f"{_P2_FLAP}: wrote 800 g remaining to Spoolman spool "
                      f"200 (physical AMS measurement)"),
             ("info", "Bambu_AMS_1 lane15: tag read: PETG Basic (FF0000) [tag "
-                     "AABBCCDD]. Measured about 95% left -- roughly 800 g of "
+                     "AABBCCDD]. Measured about 80% left -- roughly 800 g of "
                      "a 1000 g spool; sent to Spoolman spool 200.")]
 
     @staticmethod
@@ -9985,7 +9985,7 @@ class TestAfcBambuAMSOnStatus:
         _p2_flap_feed(unit, self._new_reel(), dt=1.0, times=3)
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1 lane15: tag read: PETG Basic (FF0000) [tag "
-                     "AABBCCDD]. Measured about 95% left -- roughly 800 g of "
+                     "AABBCCDD]. Measured about 80% left -- roughly 800 g of "
                      "a 1000 g spool; not linked to a Spoolman spool, so this "
                      "is kept on the lane only -- Spoolman has no spool "
                      "carrying AABBCCDD.")]
@@ -10228,7 +10228,7 @@ class TestAfcBambuAMSOnStatus:
         assert unit.logger.messages == [
             self._capsample(3, "None", "PLA Basic", 1.24, 74, 608),
             ("info", f"Bambu_AMS_1 lane15: {how}: PLA Basic (0086D6) [tag "
-                     f"95F2C30C]. Measured about 74% left -- roughly 608 g of "
+                     f"95F2C30C]. Measured about 61% left -- roughly 608 g of "
                      f"a 1000 g spool; not linked to a Spoolman spool, so "
                      f"this is kept on the lane only -- Spoolman has no spool "
                      f"carrying 95F2C30C and auto-create is off for this unit: "
@@ -11826,7 +11826,7 @@ class TestAfcBambuAMSSyncLanes:
                       f"measurement' nominal=1000 grams_written={grams} "
                       f"grams_modelled={grams}"),
             ("info", f"BambuAMS_2 lane19: tag read: PLA Matte [tag ECB61CD0]. "
-                     f"Measured about {kept}% left -- roughly {grams} g of a "
+                     f"Measured about {round(grams / 10)}% left -- roughly {grams} g of a "
                      f"1000 g spool{why}; kept on the lane -- RFID is off (no rfid: True on its "
                      "chain), so Spoolman spool "
                      f"109 was not updated.")]
@@ -12206,12 +12206,12 @@ class TestAfcBambuAMSSyncLanes:
         if section:
             return held + [
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "89% left -- roughly 732 g of a 1000 g spool; sent to Spoolman spool "
+                         "73% left -- roughly 732 g of a 1000 g spool; sent to Spoolman spool "
                          "164."),
                 ("debug", "Bambu_AMS_1: wrote 732 g remaining to Spoolman spool 164 "
                          "(physical AMS measurement)")]
         return held + [
-            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
+            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% "
                      "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no "
                      "rfid: True on its chain), so Spoolman spool 164 was not "
                      "updated.")]
@@ -12278,7 +12278,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=732 grams_modelled=732"),
                 ("info", "Bambu_AMS_1 lane10: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "89% left -- roughly 732 g of a 1000 g spool; sent to Spoolman spool "
+                         "73% left -- roughly 732 g of a 1000 g spool; sent to Spoolman spool "
                          "164."),
                 ("debug", "Bambu_AMS_1: wrote 732 g remaining to Spoolman spool 164 "
                          "(physical AMS measurement)")]
@@ -12290,7 +12290,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=732 grams_modelled=732"),
                 ("info", "Bambu_AMS_1 lane10: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "89% left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "73% left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is "
                          "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         writes = list(self._writes(unit))
@@ -12346,7 +12346,7 @@ class TestAfcBambuAMSSyncLanes:
                       "handing the measured 732 g to it"),
             ("debug", "Bambu_AMS_1: wrote 732 g remaining to Spoolman spool 163 "
                      "(physical AMS measurement)"),
-            self._linked("lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% left -- "
+            self._linked("lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% left -- "
                          "roughly 732 g of a 1000 g spool", 163)]
         unit.logger.messages.clear()
         lane.weight = 700                     # set by hand
@@ -12378,7 +12378,7 @@ class TestAfcBambuAMSSyncLanes:
                       "Basic' density=1.24 pct_raw=89 radius_m=None circ_m=None save_r_m=None "
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=732 grams_modelled=732"),
-            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
+            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% "
                      "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no "
                      "rfid: True on its chain).")]
         unit.logger.messages.clear()
@@ -12420,7 +12420,7 @@ class TestAfcBambuAMSSyncLanes:
         assert (lane.spool_id, lane.weight) == (163, 950)
         assert self._writes(unit) == [self.UID_163]
         assert unit.logger.messages == [
-            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
+            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% "
                      "left -- roughly 732 g of a 1000 g spool; linked to Spoolman spool 163.")]
 
     @SECTIONS
@@ -12474,7 +12474,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=674 grams_modelled=674"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "82% left -- roughly 674 g of a 1000 g spool; sent to Spoolman spool "
+                         "67% left -- roughly 674 g of a 1000 g spool; sent to Spoolman spool "
                          "164."),
                 ("debug", "Bambu_AMS_1: wrote 674 g remaining to Spoolman spool 164 "
                          "(physical AMS measurement)")]
@@ -12486,7 +12486,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=674 grams_modelled=674"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "82% left -- roughly 674 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "67% left -- roughly 674 g of a 1000 g spool; kept on the lane -- RFID is "
                          "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         assert unit.get_status()["slots"][1]["remain_pct"] == 82
@@ -12535,7 +12535,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=617 grams_modelled=617"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag 7392020A]. Measured about "
-                         "75% left -- roughly 617 g of a 1000 g spool; not linked to a Spoolman "
+                         "62% left -- roughly 617 g of a 1000 g spool; not linked to a Spoolman "
                          "spool, so this is kept on the lane only -- Spoolman has no spool "
                          "carrying 7392020A and auto-create is off for this unit: add "
                          "'auto_spoolman_create: True' to its [AFC_BridgeBox] section, or bind "
@@ -12547,7 +12547,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=617 grams_modelled=617"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag 7392020A]. Measured about "
-                         "75% left -- roughly 617 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "62% left -- roughly 617 g of a 1000 g spool; kept on the lane -- RFID is "
                          "off (no rfid: True on its chain).")]
 
     @SECTIONS
@@ -12589,7 +12589,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=658 grams_modelled=658"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "80% left -- roughly 658 g of a 1000 g spool; sent to Spoolman spool "
+                         "66% left -- roughly 658 g of a 1000 g spool; sent to Spoolman spool "
                          "164."),
                 ("debug", "Bambu_AMS_1: wrote 658 g remaining to Spoolman spool 164 "
                          "(physical AMS measurement)")]
@@ -12600,7 +12600,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=658 grams_modelled=658"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "80% left -- roughly 658 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "66% left -- roughly 658 g of a 1000 g spool; kept on the lane -- RFID is "
                          "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
 
@@ -12628,7 +12628,7 @@ class TestAfcBambuAMSSyncLanes:
                       "Basic' density=1.24 pct_raw=89 radius_m=None circ_m=None save_r_m=None "
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=732 grams_modelled=732"),
-            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
+            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% "
                      "left -- roughly 732 g of a 1000 g spool; kept on the lane -- RFID is off (no "
                      "rfid: True on its chain), so Spoolman spool 164 was not updated.")]
 
@@ -12679,7 +12679,7 @@ class TestAfcBambuAMSSyncLanes:
                       "Basic' density=1.24 pct_raw=89 radius_m=None circ_m=None save_r_m=None "
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=732 grams_modelled=732"),
-            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
+            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% "
                      "left -- roughly 732 g of a 1000 g spool; not linked to a Spoolman spool, "
                      "so this is kept on the lane only -- Spoolman has no spool carrying "
                      "D13FDB0E and auto-create is off for this unit: add 'auto_spoolman_create: "
@@ -12719,7 +12719,7 @@ class TestAfcBambuAMSSyncLanes:
                       "grams_written=732 grams_modelled=732"),
             ("debug", "Bambu_AMS_1: wrote 732 g remaining to Spoolman spool 164 "
                      "(physical AMS measurement)"),
-            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% "
+            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% "
                      "left -- roughly 732 g of a 1000 g spool; sent to Spoolman spool 164.")]
 
     def test_a_tagless_spool_is_owed_nothing(self, monkeypatch):
@@ -12793,7 +12793,7 @@ class TestAfcBambuAMSSyncLanes:
                       "handing the measured 732 g to it"),
             ("debug", "Bambu_AMS_1: wrote 732 g remaining to Spoolman spool 163 "
                      "(physical AMS measurement)"),
-            self._linked("lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% left -- "
+            self._linked("lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% left -- "
                          "roughly 732 g of a 1000 g spool", 163)]
 
     # A reclaim: BridgeBox releases a unit and claims it again through the real release() and
@@ -12859,7 +12859,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=518 grams_modelled=518"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; sent to Spoolman spool "
+                         "52% left -- roughly 518 g of a 1000 g spool; sent to Spoolman spool "
                          "164."),
                 ("debug", "Bambu_AMS_1: wrote 518 g remaining to Spoolman spool 164 "
                          "(physical AMS measurement)")]
@@ -12872,7 +12872,7 @@ class TestAfcBambuAMSSyncLanes:
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=518 grams_modelled=518"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "52% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is "
                          "off (no rfid: True on its chain), so Spoolman spool 164 "
                          "was not updated.")]
         writes = list(self._writes(unit))
@@ -12952,7 +12952,7 @@ class TestAfcBambuAMSSyncLanes:
                 ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=None "
                           "res=None | record: mat=PLA Basic uid=d13fdb0e present=True)"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; no Spoolman lookup has "
+                         "52% left -- roughly 518 g of a 1000 g spool; no Spoolman lookup has "
                          "been made for D13FDB0E, so the measurement stays on the lane only -- "
                          "run AFC_BAMBU_SCAN LANE=lane8 to link it.")]
         else:
@@ -12960,7 +12960,7 @@ class TestAfcBambuAMSSyncLanes:
                 ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=None "
                           "res=None | record: mat=PLA Basic uid=d13fdb0e present=True)"),
                 ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                         "63% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "52% left -- roughly 518 g of a 1000 g spool; kept on the lane -- RFID is "
                          "off (no rfid: True on its chain).")]
 
     # A scan of bay 1 that ended with no new read and an unchanged record.
@@ -12997,7 +12997,7 @@ class TestAfcBambuAMSSyncLanes:
                       "Basic' density=1.24 pct_raw=63 radius_m=None circ_m=None save_r_m=None "
                       "radius_src=none source='capscan' nominal=1000 grams_written=518 "
                       "grams_modelled=518"),
-            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 63% "
+            ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about 52% "
                      "left -- roughly 518 g of a 1000 g spool; no Spoolman lookup has been made "
                      "for D13FDB0E, so the measurement stays on the lane only -- run "
                      "AFC_BAMBU_SCAN LANE=lane8 to link it.")]
@@ -13179,9 +13179,9 @@ class TestAfcBambuAMSSyncLanes:
                           "material='ABS' density=1.04 pct_raw=138 radius_m=None circ_m=None "
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=952 grams_modelled=952"),
-                ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured full -- "
-                         "roughly 952 g of a 1000 g spool (the AMS read 138%, meaning it "
-                         "measures a little larger than a reference full spool); sent to "
+                ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured about "
+                         "95% left -- roughly 952 g of a 1000 g spool (the AMS read 138%, meaning "
+                         "it measures a little larger than a reference full spool); sent to "
                          "Spoolman spool 163."),
                 ("debug", "Bambu_AMS_1: wrote 952 g remaining to Spoolman spool 163 "
                          "(physical AMS measurement)")]
@@ -13192,9 +13192,9 @@ class TestAfcBambuAMSSyncLanes:
                           "material='ABS' density=1.04 pct_raw=138 radius_m=None circ_m=None "
                           "save_r_m=None radius_src=none source='physical AMS measurement' "
                           "nominal=1000 grams_written=952 grams_modelled=952"),
-                ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured full -- "
-                         "roughly 952 g of a 1000 g spool (the AMS read 138%, meaning it "
-                         "measures a little larger than a reference full spool); kept on the "
+                ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured about "
+                         "95% left -- roughly 952 g of a 1000 g spool (the AMS read 138%, meaning "
+                         "it measures a little larger than a reference full spool); kept on the "
                          "lane -- RFID is off (no rfid: True on its chain), so Spoolman "
                          "spool 163 was not updated.")]
         unit.logger.messages.clear()
@@ -13272,11 +13272,11 @@ class TestAfcBambuAMSSyncLanes:
                       "density=1.04 pct_raw=138 radius_m=None circ_m=None save_r_m=None "
                       "radius_src=none source='physical AMS measurement' nominal=1000 "
                       "grams_written=952 grams_modelled=952"),
-            ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured full -- roughly "
-                     "952 g of a 1000 g spool (the AMS read 138%, meaning it measures a little "
-                     "larger than a reference full spool); kept on the lane -- RFID is off (no "
-                     "rfid: True on its chain), so Spoolman spool 163 was not "
-                     "updated.")]
+            ("info", "Bambu_AMS_1 lane12: tag read: ABS [tag D13FDB0E]. Measured about "
+                     "95% left -- roughly 952 g of a 1000 g spool (the AMS read 138%, meaning it "
+                     "measures a little larger than a reference full spool); kept on the "
+                     "lane -- RFID is off (no rfid: True on its chain), so Spoolman "
+                     "spool 163 was not updated.")]
         lane.weight = 700
         unit.logger.messages.clear()
         _ScanUnits._scanning(unit, slot=1, kind=SCAN_MEASURE)
@@ -13375,7 +13375,7 @@ class TestAfcBambuAMSSyncLanes:
                       "handing the measured 691 g to it"),
             ("debug", "Bambu_AMS_1: wrote 691 g remaining to Spoolman spool 163 "
                      "(physical AMS measurement)"),
-            self._linked("lane14: tag read: PLA Matte [tag D13FDB0E]. Measured about 84% left -- "
+            self._linked("lane14: tag read: PLA Matte [tag D13FDB0E]. Measured about 69% left -- "
                          "roughly 691 g of a 1000 g spool", 163)]
 
     @SECTIONS
@@ -13421,7 +13421,7 @@ class TestAfcBambuAMSSyncLanes:
                 ("debug", "Bambu_AMS_1: lane14 -- 84% weighed at its material now it "
                           "is known: 691 g, not the 840 g written before the tag landed"),
                 ("info", "Bambu_AMS_1 lane14: tag read: PLA Matte [tag D13FDB0E]. Measured about "
-                         "84% left -- roughly 691 g of a 1000 g spool; kept on the lane -- RFID is "
+                         "69% left -- roughly 691 g of a 1000 g spool; kept on the lane -- RFID is "
                          "off (no rfid: True on its chain)."),
                 ("debug", "Bambu_AMS_1: slot 1 scan verdict -> none (fw seq=5 res=1 | "
                           "record: mat=PLA Matte uid=d13fdb0e present=True)")]
@@ -13584,7 +13584,7 @@ class TestAfcBambuAMSSyncLanes:
                       "handing the measured 732 g to it"),
             ("debug", "Bambu_AMS_1: wrote 732 g remaining to Spoolman spool 163 "
                      "(physical AMS measurement)"),
-            self._linked("lane10: tag read: PLA Basic [tag D13FDB0E]. Measured about 89% left -- "
+            self._linked("lane10: tag read: PLA Basic [tag D13FDB0E]. Measured about 73% left -- "
                          "roughly 732 g of a 1000 g spool", 163)]
 
     def test_the_readout_does_not_call_a_restart_stamp_measured(
@@ -13858,7 +13858,7 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 611 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)"),
             self._linked("lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured about "
-                         "74% left -- roughly 611 g of a 1000 g spool", 136)]
+                         "61% left -- roughly 611 g of a 1000 g spool", 136)]
 
     @pytest.mark.parametrize("rrq", [True, False],
                              ids=["reread-flagged", "reread-not-flagged"])
@@ -13910,7 +13910,7 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 611 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)"),
             self._linked("lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured about "
-                         "74% left -- roughly 611 g of a 1000 g spool", 136)]
+                         "61% left -- roughly 611 g of a 1000 g spool", 136)]
 
     # What the restart lookup will and will not bind.
 
@@ -13958,7 +13958,7 @@ class TestAfcBambuAMSSyncLanes:
                       "save_r_m=0.075167 radius_src=narration source='physical AMS measurement' "
                       "nominal=1000 grams_written=611 grams_modelled=608"),
             ("info", "Bambu_AMS_1 lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured "
-                     "about 74% left -- roughly 611 g of a 1000 g spool; not linked to a "
+                     "about 61% left -- roughly 611 g of a 1000 g spool; not linked to a "
                      "Spoolman spool, so this is kept on the lane only -- 95F2C30C matches "
                      "Spoolman spool 136, which has no remaining weight on record; correct spool "
                      "136's weight in Spoolman, then run AFC_BAMBU_SCAN LANE=lane15 to link it.")]
@@ -14121,7 +14121,7 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 611 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)"),
             self._linked("lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured about "
-                         "74% left -- roughly 611 g of a 1000 g spool", 136)]
+                         "61% left -- roughly 611 g of a 1000 g spool", 136)]
         unit.logger.messages.clear()
         self._frames(unit, 5)
         assert client.searches == 2
@@ -14168,7 +14168,7 @@ class TestAfcBambuAMSSyncLanes:
                       "save_r_m=0.075167 radius_src=narration source='physical AMS measurement' "
                       "nominal=1000 grams_written=611 grams_modelled=608"),
             ("info", "Bambu_AMS_1 lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured "
-                     "about 74% left -- roughly 611 g of a 1000 g spool; not linked to a "
+                     "about 61% left -- roughly 611 g of a 1000 g spool; not linked to a "
                      "Spoolman spool, so this is kept on the lane only -- Spoolman has no spool "
                      "carrying 95F2C30C and auto-create is off for this unit: add "
                      "'auto_spoolman_create: True' to its [AFC_BridgeBox] section, or bind that "
@@ -14218,7 +14218,7 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 600 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)"),
             self._linked("lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured about "
-                         "73% left -- roughly 600 g of a 1000 g spool", 136)]
+                         "60% left -- roughly 600 g of a 1000 g spool", 136)]
 
     @pytest.mark.parametrize("restored", ["PLA", "PETG"],
                              ids=["lane15-as-restored",
@@ -14288,7 +14288,7 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 611 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)"),
             self._linked("lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured about "
-                         "74% left -- roughly 611 g of a 1000 g spool", 136),
+                         "61% left -- roughly 611 g of a 1000 g spool", 136),
             ("debug", "Bambu_AMS_1: slot 3 scan verdict -> none (fw seq=1 res=1 | "
                       "record: mat=PLA Basic uid=95f2c30c present=True)")]
 
@@ -14468,7 +14468,7 @@ class TestAfcBambuAMSSyncLanes:
                       "save_r_m=0.075167 radius_src=narration source='physical AMS measurement' "
                       "nominal=1000 grams_written=611 grams_modelled=608"),
             ("info", "Bambu_AMS_1 lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured "
-                     "about 74% left -- roughly 611 g of a 1000 g spool; not linked to a "
+                     "about 61% left -- roughly 611 g of a 1000 g spool; not linked to a "
                      "Spoolman spool, so this is kept on the lane only -- 95F2C30C matches "
                      "Spoolman spool 136, which has no remaining weight on record; correct spool "
                      "136's weight in Spoolman, then run AFC_BAMBU_SCAN LANE=lane15 to link it.")]
@@ -14512,7 +14512,7 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 611 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)"),
             ("info", "Bambu_AMS_1 lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured "
-                     "about 74% left -- roughly 611 g of a 1000 g spool; sent to Spoolman spool "
+                     "about 61% left -- roughly 611 g of a 1000 g spool; sent to Spoolman spool "
                      "136.")]
         unit.logger.messages.clear()
         self._frames(unit, 3)
@@ -14582,7 +14582,7 @@ class TestAfcBambuAMSSyncLanes:
                       "save_r_m=0.075167 radius_src=narration source='physical AMS measurement' "
                       "nominal=1000 grams_written=611 grams_modelled=608"),
             ("info", "Bambu_AMS_1 lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured "
-                     "about 74% left -- roughly 611 g of a 1000 g spool; no Spoolman lookup has "
+                     "about 61% left -- roughly 611 g of a 1000 g spool; no Spoolman lookup has "
                      "been made for 95F2C30C, so the measurement stays on the lane only -- run "
                      "AFC_BAMBU_SCAN LANE=lane15 to link it.")]
 
@@ -14620,7 +14620,7 @@ class TestAfcBambuAMSSyncLanes:
                      "(AFC clears a lane linked to a spool without one). Correct spool 136's "
                      "weight in Spoolman, then run AFC_BAMBU_SCAN LANE=lane15 to link it"),
             ("info", "Bambu_AMS_1 lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured "
-                     "about 74% left -- roughly 611 g of a 1000 g spool; not linked to a "
+                     "about 61% left -- roughly 611 g of a 1000 g spool; not linked to a "
                      "Spoolman spool, so this is kept on the lane only -- 95F2C30C matches "
                      "Spoolman spool 136, which has no remaining weight on record; correct spool "
                      "136's weight in Spoolman, then run AFC_BAMBU_SCAN LANE=lane15 to link it.")]
@@ -14655,7 +14655,7 @@ class TestAfcBambuAMSSyncLanes:
                           "circ_m=None save_r_m=0.075167 radius_src=narration source='physical "
                           "AMS measurement' nominal=1000 grams_written=611 grams_modelled=608"),
                 ("info", "Bambu_AMS_1 lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. "
-                         "Measured about 74% left -- roughly 611 g of a 1000 g spool; no "
+                         "Measured about 61% left -- roughly 611 g of a 1000 g spool; no "
                          "Spoolman lookup has been made for 95F2C30C, so the measurement stays "
                          "on the lane only -- run AFC_BAMBU_SCAN LANE=lane15 to link it.")]
         else:
@@ -14664,7 +14664,7 @@ class TestAfcBambuAMSSyncLanes:
                           "material='PLA' density=1.24 pct_raw=74 radius_m=None circ_m=None "
                           "save_r_m=0.075167 radius_src=narration source='physical AMS "
                           "measurement' nominal=1000 grams_written=611 grams_modelled=608"),
-                ("info", "Bambu_AMS_1 lane15: tag 95F2C30C read. Measured about 74% left -- "
+                ("info", "Bambu_AMS_1 lane15: tag 95F2C30C read. Measured about 61% left -- "
                          "roughly 611 g of a 1000 g spool; not linked to a Spoolman spool, so "
                          "this is kept on the lane only -- bind 95F2C30C to a spool in Spoolman "
                          "to track this reel.")]
@@ -14696,7 +14696,7 @@ class TestAfcBambuAMSSyncLanes:
         assert client.searches == 0
         assert unit.logger.messages == [
             ("info", "Bambu_AMS_1 lane15: tag read: PETG Basic (FF0000) [tag 95F2C30C]. Measured "
-                     "about 74% left -- roughly 611 g of a 1000 g spool; no Spoolman lookup has "
+                     "about 61% left -- roughly 611 g of a 1000 g spool; no Spoolman lookup has "
                      "been made for 95F2C30C, so the measurement stays on the lane only -- run "
                      "AFC_BAMBU_SCAN LANE=lane15 to link it.")]
 
@@ -14737,7 +14737,7 @@ class TestAfcBambuAMSSyncLanes:
             ("debug", "Bambu_AMS_1: wrote 611 g remaining to Spoolman spool 136 "
                      "(physical AMS measurement)"),
             self._linked("lane15: tag read: PLA Basic (0086D6) [tag 95F2C30C]. Measured about "
-                         "74% left -- roughly 611 g of a 1000 g spool", 136)]
+                         "61% left -- roughly 611 g of a 1000 g spool", 136)]
 
     # Remaining branches, driven one at a time.
 
@@ -15413,7 +15413,7 @@ class TestAfcBambuAMSOpenScan:
                       "radius_src=none source='capscan' nominal=1000 grams_written=518 "
                       "grams_modelled=518"),
             ("info", f"Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. Measured about "
-                     f"63% left -- roughly 518 g of a 1000 g spool; {told}")]
+                     f"52% left -- roughly 518 g of a 1000 g spool; {told}")]
         unit.logger.messages.clear()
         unit._open_scan(1)
         assert unit._held_measurements() == {}
@@ -19064,7 +19064,7 @@ class TestAfcBambuAMSLogTagReadout:
         unit._log_tag_readout(unit.lanes["lane12"], self._tag(meas_pct=138),
                               force=True)
         assert unit.logger.messages == [
-            _p4_readout(f"138% MEASURED (~952 g{self.PROUD})")]
+            _p4_readout("138% MEASURED (~952 g)")]
 
     def test_an_ordinary_reading_passes_through_untouched(self, monkeypatch):
         # 1.24 g/cm3 x 663 cm3 x 87%.
@@ -19090,7 +19090,7 @@ class TestAfcBambuAMSLogTagReadout:
         unit._log_tag_readout(unit.lanes["lane12"], self._tag(meas_pct=145),
                               force=True)
         assert unit.logger.messages == [_p4_readout(
-            f"145% MEASURED, held at 138% (~952 g{self.PROUD})")]
+            "145% MEASURED, held at 138% (~952 g)")]
 
     def test_a_reading_at_or_below_the_floor_says_nothing_about_it(
             self, monkeypatch):
@@ -19100,7 +19100,7 @@ class TestAfcBambuAMSLogTagReadout:
         unit._log_tag_readout(unit.lanes["lane12"], self._tag(meas_pct=138),
                               force=True)
         assert unit.logger.messages == [
-            _p4_readout(f"138% MEASURED (~952 g{self.PROUD})")]
+            _p4_readout("138% MEASURED (~952 g)")]
 
     # one line per answer, at DEBUG
     def test_the_machine_shaped_readout_is_debug(self, monkeypatch):
@@ -20936,7 +20936,7 @@ class TestAfcBambuAMSGetStatus:
                       "source='physical AMS measurement' nominal=1000 "
                       "grams_written=972 grams_modelled=972"),
             ("info", f"Bambu_AMS_1 lane8: tag read: ABS [tag D13FDB0E]. "
-                     f"Measured full -- roughly 972 g of a 1000 g spool (the "
+                     f"Measured about 97% left -- roughly 972 g of a 1000 g spool (the "
                      f"AMS read 141%, meaning it measures a little larger than "
                      f"a reference full spool); {kept}")]
         unit.logger.messages.clear()
@@ -29731,7 +29731,7 @@ class TestAfcBambuAMSMeasure:
                       "source='capscan' nominal=1000 grams_written=518 "
                       "grams_modelled=518"),
             ("info", "Bambu_AMS_1 lane8: tag read: PLA Basic [tag D13FDB0E]. "
-                     "Measured about 63% left -- roughly 518 g of a 1000 g "
+                     "Measured about 52% left -- roughly 518 g of a 1000 g "
                      "spool; kept on the lane -- RFID is off (no rfid: True on its chain).")]
 
     def test_measure_is_the_spoolman_delegate_when_there_is_one(
@@ -29992,7 +29992,7 @@ class TestAfcBambuAMSAdoptMeasuredRemain:
         :return LogLine: the operator summary of a 63% reading
         """
         return ("info", f"Bambu_AMS_1 lane8: tag read: {material} [tag "
-                        f"D13FDB0E]. Measured about 63% left -- roughly "
+                        f"D13FDB0E]. Measured about {round(grams / 10)}% left -- roughly "
                         f"{grams} g of a 1000 g spool; {tail}.")
 
     #: The tail of a summary with the Spoolman module off.

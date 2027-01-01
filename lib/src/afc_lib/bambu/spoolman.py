@@ -990,14 +990,15 @@ class BambuSpoolman:
         read_pct = self._summary_read.get(slot, pct)
         held = (f" (the AMS read {read_pct}% this time against {pct}% before it; filament does "
                 f"not grow, so the lower reading stands)" if read_pct > pct else "")
-        if pct > 100:
-            # Over 100% is a spool larger than the reference full radius (the percent is a volume
-            # ratio), not extra filament.
-            why = held or (f" (the AMS read {pct}%, meaning it measures a little larger than a "
-                           f"reference full spool)")
-            amount = f"full -- roughly {grams} g of a {nominal} g spool{why}"
-        else:
-            amount = f"about {pct}% left -- roughly {grams} g of a {nominal} g spool{held}"
+        # The AMS percent compares volumes, so only the grams say how full the spool is.
+        share = min(99, round(100.0 * grams / nominal))
+        left = "full" if grams >= nominal else f"about {share}% left"
+        why = held
+        if (pct > 100
+            and not held):
+            why = (f" (the AMS read {pct}%, meaning it measures a little larger than a "
+                   f"reference full spool)")
+        amount = f"{left} -- roughly {grams} g of a {nominal} g spool{why}"
         line = (f"{self._u.name} {where}: {self._tag_words(info, settled)}. Measured {amount}; "
                 f"{self._spoolman_words(slot, lane, info, where)}.")
         if self._u.logger.print_debug_console:
@@ -1006,8 +1007,7 @@ class BambuSpoolman:
         self._u.logger.debug(line)
         color = f" ({info['color']})" if info.get("color") else ""
         what = f"{info['material']}{color}" if info.get("material") else "no tag"
-        left = f"full ({grams} g)" if pct > 100 else f"about {pct}% left ({grams} g)"
-        self._u.logger.info(f"{self._u.name} {where}: {what}, {left}")
+        self._u.logger.info(f"{self._u.name} {where}: {what}, {left} ({grams} g)")
 
     def _tag_words(self, info: dict, settled: bool) -> str:
         """
