@@ -1,4 +1,4 @@
-# Unit tests for afc_lib/toolchanger/atc.py
+# Unit tests for afc_lib/unit/atc/atc.py
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from afc_lib.toolchanger.atc import AfcAtc
-from afc_lib.toolchanger.dock_path import AFCDockPathCalibration
+from afc_lib.unit.atc.atc import AfcAtc
+from extras.AFC_extruder import AFCExtruder
 from extras.AFC_Toolchanger import AfcToolchanger
 from afc_lib.sensors import VirtualFilamentSensor
-from afc_lib.toolchanger import DETECT_PRESENT
+from afc_lib.toolchanger import AFCDockPathCalibration, DETECT_PRESENT
 from tests.test_AFC_Toolchanger import (_build_gcmd, _make_config_for_init,
                                         _make_native_tool)
 
@@ -28,7 +28,7 @@ def _make_atc(values=None, motor=None, buttons=None, sensor=None):
     config.get_printer()._objects["buttons"] = buttons if buttons is not None else MagicMock()
     if sensor is None:
         sensor = MagicMock()
-    with patch("afc_lib.toolchanger.atc.VirtualFilamentSensor", sensor):
+    with patch("afc_lib.unit.atc.atc.VirtualFilamentSensor", sensor):
         unit = AfcAtc(config)
     if motor is None:
         motor = SimpleNamespace(extruder_stepper=MagicMock())
@@ -108,7 +108,7 @@ class TestAfcAtcInit:
         config.get_printer()._objects["buttons"] = MagicMock()
         config.get_printer()._afc.enable_sensors_in_gui = True
         sensor = MagicMock()
-        with patch("afc_lib.toolchanger.atc.VirtualFilamentSensor", sensor):
+        with patch("afc_lib.unit.atc.atc.VirtualFilamentSensor", sensor):
             unit = AfcAtc(config)
         assert unit.enable_sensors_in_gui is True
         assert sensor.call_args.kwargs["show_in_gui"] is True
@@ -839,7 +839,8 @@ class TestAfcAtcNativeSwap:
         unit.afc.gcode.run_script_from_command.reset_mock()
         # Real numbers for the position restore that a successful pickup runs
         unit.afc.z_hop = 0.0
-        unit.afc.toolhead.get_status.return_value = {"axis_maximum": [350.0, 350.0, 300.0, 0.0]}
+        unit.afc.toolhead.get_status.return_value = {"axis_minimum": [-5.0, -5.0, -2.0, 0.0],
+                                                     "axis_maximum": [350.0, 350.0, 300.0, 0.0]}
         unit.gcode_move.get_status.return_value = {"gcode_position": [0.0, 0.0, 0.0, 0.0],
                                                    "position": [0.0, 0.0, 0.0, 0.0],
                                                    "homing_origin": [0.0, 0.0, 0.0, 0.0]}
@@ -888,3 +889,44 @@ class TestAfcAtcNativeSwap:
         unit, ext, lane = self._setup()
         assert unit._native_swap(None, _build_gcmd(), "XYZ") is True
         unit.afc.error.AFC_error.assert_not_called()
+
+
+class TestAfcAtcMissedPickup:
+    """A pickup the detection pin does not confirm must leave the previous tool docked."""
+
+    def test_no_tool_counts_as_mounted(self):
+        unit = _make_atc(values={"detection_pin": PIN})
+        _with_stepper(unit)
+        unit.has_detection = True
+        unit.function.in_print.return_value = True
+        unit.afc.toolhead.get_status.return_value = {"axis_minimum": [-5.0, -5.0, -2.0, 0.0],
+                                                     "axis_maximum": [350.0, 350.0, 300.0, 0.0]}
+        unit.gcode_move.get_status.return_value = {"gcode_position": [0.0, 0.0, 0.0, 0.0],
+                                                   "position": [0.0, 0.0, 0.0, 0.0],
+                                                   "homing_origin": [0.0, 0.0, 0.0, 0.0]}
+        old = _make_native_tool(unit, "extruder", "extruder", 0)
+        new = _make_native_tool(unit, "extruder3", "extruder3", 3)
+        for tool in (old, new):
+            tool.tool_obj = tool.park_detector_obj = None
+            tool._is_active_tool = AFCExtruder._is_active_tool.__get__(tool)
+        unit._set_active_tool(old)
+        assert AFCExtruder.on_shuttle(old) is True
+        lane = MagicMock()
+        lane.extruder_obj = new
+
+        def _dock(context):
+            unit._handle_detect(1.0, True)
+            return "dropoff"
+
+        old.dropoff_gcode.render.side_effect = _dock
+        gcmd = _build_gcmd()
+
+        assert unit._native_swap(lane, gcmd, "XYZ") is False
+
+        unit.afc.error.AFC_error.assert_called_once_with(
+            f"Tool change failed on {unit.name}: Expected tool extruder3 mounted but the "
+            "detection pin sees no tool mounted. Seat extruder3 on the shuttle, then run "
+            "AFC_FINISH_TOOL_PICKUP before RESUME.", pause=True, gcmd=gcmd)
+        assert unit.active_tool is None
+        assert AFCExtruder.on_shuttle(old) is False
+        assert AFCExtruder.on_shuttle(new) is False

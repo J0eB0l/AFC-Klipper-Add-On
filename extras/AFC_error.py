@@ -12,7 +12,7 @@ import inspect
 
 from configparser import Error as error
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 if TYPE_CHECKING:
     from klippy import Printer
@@ -45,6 +45,15 @@ except:
     err_str = ERROR_STR.format(import_lib="AFC_functions", trace=traceback.format_exc())
     raise error(err_str)
 
+class MissingTool(NamedTuple):
+    """
+    Tool change a print needs that failed. `command` is the T(n) command the print uses, empty if
+    there is none. `empty_lane` is set when `lane` was to replace a lane that ran out.
+    """
+    command: str
+    lane: AFCLane
+    empty_lane: Optional[AFCLane] = None
+
 class afcError:
     def __init__(self, config: ConfigWrapper) -> None:
         """
@@ -61,6 +70,8 @@ class afcError:
         self.pause_modes: Optional[tuple[bool, bool]] = None
         # True when AFC_PAUSE ran during a tool change, so the head may sit in the load area
         self.pause_in_toolchange = False
+        # RESUME is refused until this tool is ready
+        self.missing_tool: Optional[MissingTool] = None
 
     def handle_connect(self) -> None:
         """
@@ -267,14 +278,72 @@ class afcError:
 
     def reset_failure(self) -> None:
         """
-        Common function to reset error_state, pause, and position_saved variables
+        Common function to reset error_state, pause, missing_tool, and position_saved variables
         """
         self.logger.debug("Resetting failures")
         self.set_error_state(False)
         self.pause                        = False
+        self.missing_tool                 = None
         self.afc.position_saved           = False
         self.afc.position_saved_for_pause = False
         self.afc.in_toolchange            = False
+
+    def _missing_tool_ready(self, gcmd: AFCGcmd) -> bool:
+        """
+        Checks that the tool of a failed tool change is mounted and active with its lane loaded,
+        since the print continues after the tool change and would run without them. Follows the
+        T(n) command if it was remapped since, but never to a lane that ran out. Reports an error
+        with the steps left if the tool is not ready.
+
+        :param gcmd: command context the error is reported through
+        :return bool: True if the print can resume
+        """
+        if self.missing_tool is None:
+            return True
+        command, lane, empty_lane = self.missing_tool
+        mapped_lane = self.afc.lanes.get(self.afc.tool_cmds.get(command, ""))
+        if (mapped_lane is not None
+            and mapped_lane is not empty_lane):
+            lane = mapped_lane
+        tool = lane.extruder_obj
+        name = tool.th_extruder_name
+        problems = []
+        steps = []
+        if getattr(tool.tc_unit_obj, "failed_pickup", None) is tool:
+            # The toolhead is still in the dock, RESUME would pull the tool out sideways
+            problems.append(f"the pickup of {name} is not finished")
+            steps.append(f"seat {name} on the shuttle and run AFC_FINISH_TOOL_PICKUP, or move the "
+                         "toolhead out of the dock by hand and run AFC_SET_ACTIVE_TOOL "
+                         f"EXTRUDER={name}")
+        elif not tool.on_shuttle():
+            problems.append(f"{name} is not mounted")
+            steps.append(f"mount {name}, run AFC_SET_ACTIVE_TOOL EXTRUDER={name}")
+        elif self.afc.function.get_current_extruder() != name:
+            # A detection pin sees a tool that is mounted by hand, but does not activate it
+            problems.append(f"{name} is not the active extruder")
+            steps.append(f"run AFC_SET_ACTIVE_TOOL EXTRUDER={name}")
+        steps.append("heat it with M109")
+        # A failed tool change stops before its lane is loaded. The own lane of a tool that other
+        # lanes feed is not in AFC's lanes, it never holds filament.
+        if (lane.name in self.afc.lanes
+            and not tool.is_standalone()
+            and tool.lane_loaded != lane.name):
+            problems.append(f"{lane.name} is not loaded in {name}")
+            load_command = command if lane is mapped_lane else f"CHANGE_TOOL LANE={lane.name}"
+            steps.append(f"run {load_command} to load {lane.name}")
+        # The next use of the command would change back to the lane that ran out
+        if (empty_lane is not None
+            and mapped_lane is empty_lane):
+            problems.append(f"{command} still uses {empty_lane.name}, which ran out")
+            steps.append(f"run AFC_SWAP_MAPPING FROM={empty_lane.name} TO={lane.name}")
+        if not problems:
+            return True
+        error_str = (f"Not resuming after a failed tool change, {' and '.join(problems)}. "
+                     f"To continue: {', '.join(steps)}, then resume.")
+        if command:
+            error_str += f" To continue with another tool, remap {command} with SET_MAP first."
+        self.AFC_error(error_str, pause=False, gcmd=gcmd)
+        return False
 
     cmd_AFC_RESUME_help = "Clear error state and restores position before resuming the print"
     def cmd_AFC_RESUME(self, gcmd: GCodeCommand) -> None:
@@ -282,6 +351,7 @@ class afcError:
         During the PREP phase of startup, the user's RESUME macro is renamed and replaced with AFC_RESUME.
         This function clears the error state of the AFC system, sets the in_toolchange flag to False,
         runs the resume script, and restores the toolhead position to the last saved position.
+        Stays paused if a tool change failed and its tool is still not mounted or loaded.
 
         A tool change that failed part way during the print is finished first, and the print stays
         paused if that load fails again. When the user's RESUME leaves the print paused, the saved
@@ -304,6 +374,9 @@ class afcError:
             self.logger.debug("AFC_RESUME: Printer not paused, not executing resume code")
             return
 
+        if not self._missing_tool_ready(gcmd):
+            return
+
         # Save current pause state
         temp_is_paused = self.afc.function.is_paused()
 
@@ -313,7 +386,8 @@ class afcError:
         # Verify that printer is in absolute mode
         self.afc.function.check_absolute_mode("AFC_RESUME")
 
-        move_z_pos = self.afc.last_gcode_position[2] + self.afc.z_hop
+        # Limited before the check below, so the lift never lowers the toolhead near max z
+        move_z_pos = self.afc.limit_z_height(self.afc.last_gcode_position[2] + self.afc.z_hop)
         # Check if current position is below saved gcode position, if its lower first raise z above last saved
         #   position so that toolhead does not crash into part
         if (self.afc.function.is_homed(for_move=True)
@@ -324,8 +398,19 @@ class afcError:
 
         self.logger.debug("AFC_RESUME: Before User Restore")
         self.afc.function.log_toolhead_pos()
+        swap_failed = self.missing_tool is not None
+        if (swap_failed
+            and self.afc.position_saved):
+            # The pause was saved at the dock, klipper's resume would move the tool back there
+            self.afc.run_script("SAVE_GCODE_STATE NAME=PAUSE_STATE", gcmd=gcmd)
         resume_script = f"{self.AFC_RENAME_RESUME_NAME} {gcmd.get_raw_command_parameters()}"
         self.afc.run_script(resume_script, gcmd=gcmd)
+        if (swap_failed
+            and self.afc.function.is_paused()):
+            # Keeps the saved position for the next RESUME
+            self.logger.info("Still paused, the RESUME macro did not resume the print")
+            return
+        self.missing_tool = None
 
         # The user's RESUME can refuse and leave the print paused (a Snapmaker U1
         # does when its toolhead sensor reads empty). Keep the saved position and
@@ -385,7 +470,8 @@ class afcError:
         fails and the print pauses. The print file has already moved past that T(n),
         so without this a plain RESUME prints with the old lane, or an empty toolhead.
         A lane loaded by hand for that T(n) during the pause, or filament in the
-        bypass, needs nothing more.
+        bypass, needs nothing more. Neither does a failed tool swap, _missing_tool_ready
+        already saw its tool mounted and loaded.
 
         :param gcmd: command context the change is run through
         :return bool: True to go on with the resume, False to stay paused
@@ -401,6 +487,7 @@ class afcError:
             or print_file != filename
             or lane is None
             or lane.tool_loaded
+            or self.missing_tool is not None
             or self.afc.get_bypass_state()):
             self.afc.resume_toolchange = None
             return True
@@ -518,7 +605,8 @@ class afcError:
             self.afc.position_saved_for_pause = self.afc.position_saved
             # Verify that printer is in absolute mode
             self.afc.function.check_absolute_mode("AFC_PAUSE")
-            move_z_pos = self.afc.last_gcode_position[2] + self.afc.z_hop
+            # Limited before the check below, so the lift never lowers the toolhead near max z
+            move_z_pos = self.afc.limit_z_height(self.afc.last_gcode_position[2] + self.afc.z_hop)
             # Check to see if current position is less than saved position plus z-hop
             if (self.afc.function.is_homed(for_move=True)
                 and self.afc.gcode_move.last_position[2] <= move_z_pos):

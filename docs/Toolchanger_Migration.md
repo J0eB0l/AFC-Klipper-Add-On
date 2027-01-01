@@ -129,7 +129,7 @@ and Z are restored, moves X and Y, then lowers Z. It has the values below on top
 | Value | Meaning |
 |---|---|
 | `restore_axis` | Axes to restore in X, Y, Z order, for example `XY` |
-| `restore_position` | Starting position by axis, only for the axes in `restore_axis` |
+| `restore_position` | Starting position by axis, only for the axes in `restore_axis`. Limited to the axis range |
 | `z_hop` | The `z_hop` of `[AFC]`, reduced when the lift would pass the Z axis maximum |
 
 For `AFC_UNSELECT_TOOL`, `restore_position` is in gcode coordinates, read before the tool
@@ -142,6 +142,12 @@ up: the gcode position plus the homing origin plus that tool's gcode offsets. Fo
 saved gcode X of 50 with a homing origin of 0 and a new tool X offset of 1.2 gives a
 `restore_position.X` of 51.2. The moves run before the gcode state and the new tool's offsets
 are restored, in the same toolhead coordinates as the pickup and dropoff templates.
+
+A change started at the edge of an axis can be out of range for a tool with other offsets, such as
+a `T2` right after homing. `restore_position` is limited to the axis range for that reason, and so
+is AFC's own saved position. The nozzle then ends up beside the starting position by the distance
+that was out of range, instead of the tool change failing, and the log shows the axis that was
+limited. Z is only limited at its maximum, so a restore never raises the nozzle near the bed.
 
 AFC's own toolchange workflow returns the toolhead itself, and `AFC_CALIBRATE_TOOL_Z` and the
 Snapmaker bowden calibration call `AFC_SELECT_TOOL`/`AFC_UNSELECT_TOOL` without `RESTORE_AXIS`, so
@@ -335,10 +341,10 @@ A pickup that fails at a `verify` point of `params_pickup_path` pauses the print
 at that point. `printer['AFC_Toolchanger <name>'].failed_pickup` names the tool. Seat the tool on
 the shuttle, then run `AFC_FINISH_TOOL_PICKUP`. It checks that the printer is still homed, the
 tool is detected and the toolhead is within 3 mm of the verify point, then runs the rest of the
-path and moves to `params_safe_y` in toolhead coordinates, checks the tool again and runs its
-`after_change_gcode`. In a paused print it saves the pause position again at `params_safe_y`, so
-RESUME does not drive back into the dock. A later successful tool change also clears the failed
-pickup.
+path and moves to `params_safe_y` in toolhead coordinates, checks the tool again, activates its
+extruder and runs its `after_change_gcode`. RESUME is refused until then, and goes from there back
+to the print. A later successful tool change also clears the failed pickup, and so does
+`AFC_SET_ACTIVE_TOOL` once the toolhead was moved out of the dock by hand.
 
 ## Without detection pins
 

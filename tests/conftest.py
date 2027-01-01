@@ -578,6 +578,7 @@ class MockAFC:
         self.pre_resume_macro = None
         self.last_gcode_position = [0.0, 0.0, 0.0, 0.0]
         self.gcode_move = MagicMock()
+        self.limit_z_height = MagicMock(side_effect=lambda z_pos: z_pos)
         self.prep_done = False
         self.spoolman = None
         self.disable_weight_check = False

@@ -4,7 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-# Unit tests for lib/src/afc_lib/toolchanger/dock_position.py
+# Unit tests for afc_lib's afc_lib/toolchanger/dock_position.py
 
 from __future__ import annotations
 

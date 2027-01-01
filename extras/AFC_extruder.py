@@ -40,18 +40,20 @@ try: from afc_lib.utils import ERROR_STR
 except: raise error("Error when trying to import afc_lib.utils.ERROR_STR\n{trace}".format(
                     trace=traceback.format_exc()))
 
-try: from afc_lib.toolchanger.atc_gcode import RESTORE_AXES, parse_restore_axes
-except: raise error(
-    ERROR_STR.format(import_lib="afc_lib.toolchanger.atc_gcode", trace=traceback.format_exc()))
+try: from afc_lib.toolchanger import (RESTORE_AXES, parse_restore_axes, DETECT_UNAVAILABLE,
+                                      DETECT_ABSENT, DETECT_PRESENT)
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.toolchanger", trace=traceback.format_exc())
+    raise error(error_str)
+
+try: from afc_lib.unit.atc import ATC_DEFAULT_TEMPLATES
+except:
+    error_str = ERROR_STR.format(import_lib="afc_lib.unit.atc", trace=traceback.format_exc())
+    raise error(error_str)
 
 try: from afc_lib.sensors import (add_filament_switch, VirtualFilamentSensor,
                                           PollingEndstopWrapper)
 except: raise error(ERROR_STR.format(import_lib="afc_lib.sensors", trace=traceback.format_exc()))
-
-try: from afc_lib.toolchanger import (DETECT_UNAVAILABLE, DETECT_ABSENT, DETECT_PRESENT,
-                                      ATC_DEFAULT_TEMPLATES)
-except: raise error(
-    ERROR_STR.format(import_lib="afc_lib.toolchanger", trace=traceback.format_exc()))
 
 try: from extras.AFC_lane import AFCLane, AFCU1Lane
 except: raise error(ERROR_STR.format(import_lib="AFC_lane", trace=traceback.format_exc()))

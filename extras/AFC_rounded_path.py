@@ -23,13 +23,127 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Dict, List, Optional, cast
 
-from afc_lib.toolchanger.rounded_path import (EPSILON, EPSILON_ANGLE, ControlPoint, bezier_curve,
-                                              vec_add, vec_angle, vec_dist, vec_mul,
-                                              vec_norm, vec_to)
-
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
     from gcode import GCodeCommand
+
+EPSILON = 1e-9
+EPSILON_ANGLE = 0.001
+
+
+class ControlPoint:
+    def __init__(self, x: float, y: float, z: float, d: float, f: float) -> None:
+        """
+        Point on a rounded path.
+
+        :param x: X position
+        :param y: Y position
+        :param z: Z position
+        :param d: Maximum deviation distance allowed from this corner
+        :param f: Feedrate for the move to this point, 0 keeps the previous feedrate
+        """
+        self.vec: List[float] = [x, y, z]
+        self.f: float = f
+        self.maxd: float = d
+        self.angle: float = 0.0
+        # Distance to the previous point
+        self.len: float = 0.0
+        # Max distance of the rounding from the corner based on D and angle
+        self.lin_d: float = 0.0
+        self.lin_d_to_r: float = 0.0
+
+
+def _vecto(f: ControlPoint, t: ControlPoint) -> List[float]:
+    """
+    Vector from one control point to another.
+
+    :param f: Start point
+    :param t: End point
+    :return List[float]: Vector from `f` to `t`
+    """
+    return [t.vec[i] - f.vec[i] for i in range(3)]
+
+
+def _vadd(f: List[float], t: List[float]) -> List[float]:
+    """
+    Add two vectors.
+
+    :param f: First vector
+    :param t: Second vector
+    :return List[float]: Sum of the vectors
+    """
+    return [f[i] + t[i] for i in range(3)]
+
+
+def _vmul(f: List[float], n: float) -> List[float]:
+    """
+    Scale a vector.
+
+    :param f: Vector to scale
+    :param n: Scale factor
+    :return List[float]: Scaled vector
+    """
+    return [f[i] * n for i in range(3)]
+
+
+def _vdist(v0: List[float], v1: List[float]) -> float:
+    """
+    Distance between two positions.
+
+    :param v0: First position
+    :param v1: Second position
+    :return float: Euclidean distance
+    """
+    return math.hypot(v0[0] - v1[0], v0[1] - v1[1], v0[2] - v1[2])
+
+
+def _vnorm(vec: List[float]) -> List[float]:
+    """
+    Normalize a vector.
+
+    :param vec: Vector to normalize, must not be zero length
+    :return List[float]: Unit vector
+    """
+    invlen = 1.0 / math.hypot(*vec)
+    return [x * invlen for x in vec]
+
+
+def _vangle(vec1: List[float], vec2: List[float]) -> float:
+    """
+    Angle between two vectors.
+
+    :param vec1: First vector
+    :param vec2: Second vector
+    :return float: Angle in radians
+    """
+    crossx = vec1[1] * vec2[2] - vec1[2] * vec2[1]
+    crossy = vec1[2] * vec2[0] - vec1[0] * vec2[2]
+    crossz = vec1[0] * vec2[1] - vec1[1] * vec2[0]
+    cross = math.hypot(crossx, crossy, crossz)
+    dot = vec1[0] * vec2[0] + vec1[1] * vec2[1] + vec1[2] * vec2[2]
+    return math.atan2(cross, dot)
+
+
+def _bezier_curve(start: List[float], tip: List[float], end: List[float],
+                  numpoints: int) -> List[List[float]]:
+    """
+    Quadratic bezier curve sampled at evenly spaced parameters.
+
+    :param start: Curve start point
+    :param tip: Control point, the corner being rounded
+    :param end: Curve end point
+    :param numpoints: Number of points to return, at least 2
+    :return List[List[float]]: Points from `start` to `end`
+    """
+    points = []
+    for k in range(numpoints):
+        u = k / (numpoints - 1)
+        w_start = (1 - u) ** 2
+        w_tip = 2 * u * (1 - u)
+        w_end = u ** 2
+        points.append([w_start * start[d] + w_tip * tip[d] + w_end * end[d] for d in range(3)])
+    return points
+
 
 class RoundedPath:
     def __init__(self, config: ConfigWrapper) -> None:
@@ -91,7 +205,7 @@ class RoundedPath:
                                             0.0, 0.0))
         else:
             origin = self.buffer[0].vec
-            if vec_dist(current_pos, origin) > EPSILON:
+            if _vdist(current_pos, origin) > EPSILON:
                 error_str = ("ROUNDED_G0 - current position changed since previous command, "
                              "the last ROUNDED_G0 before other moves needs to be with D=0")
                 raise gcmd.error(error_str)
@@ -131,10 +245,10 @@ class RoundedPath:
         :param v1: Previous point
         :param v2: Next point
         """
-        vec1 = vec_to(c, v1)
-        vec2 = vec_to(c, v2)
+        vec1 = _vecto(c, v1)
+        vec2 = _vecto(c, v2)
         c.len = math.hypot(*vec1)
-        c.angle = vec_angle(vec1, vec2)
+        c.angle = _vangle(vec1, vec2)
         if (abs(c.angle) < EPSILON_ANGLE
             or math.pi - abs(c.angle) < EPSILON_ANGLE):
             # Too close to straight, do not round
@@ -152,7 +266,7 @@ class RoundedPath:
         :param c: Final point
         :param vp: Previous point
         """
-        vec1 = vec_to(c, vp)
+        vec1 = _vecto(c, vp)
         c.len = math.hypot(*vec1)
         c.angle = 0
 
@@ -235,11 +349,11 @@ class RoundedPath:
         if num_segments < 1:
             self._g0(c)
             return
-        normal_to_previous = vec_norm(vec_to(c, p))
-        normal_to_next = vec_norm(vec_to(c, n))
-        start = vec_add(c.vec, vec_mul(normal_to_previous, c.lin_d))
-        end = vec_add(c.vec, vec_mul(normal_to_next, c.lin_d))
-        for point in bezier_curve(start, c.vec, end, num_segments + 1):
+        normal_to_previous = _vnorm(_vecto(c, p))
+        normal_to_next = _vnorm(_vecto(c, n))
+        start = _vadd(c.vec, _vmul(normal_to_previous, c.lin_d))
+        end = _vadd(c.vec, _vmul(normal_to_next, c.lin_d))
+        for point in _bezier_curve(start, c.vec, end, num_segments + 1):
             self._g0p(c, point)
 
     def _g0(self, p: ControlPoint) -> None:
@@ -260,7 +374,7 @@ class RoundedPath:
         # Ignore extremely short residual misalignments that may collapse lookahead junction
         # velocity on otherwise smooth paths
         if (self.lastg0 is not None
-            and vec_dist(self.lastg0, vec) <= 0.001):
+            and _vdist(self.lastg0, vec) <= 0.001):
             return
         self.G0_params["X"] = vec[0]
         self.G0_params["Y"] = vec[1]

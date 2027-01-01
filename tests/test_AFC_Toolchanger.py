@@ -9,9 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call
 import pytest
 
-from extras.AFC_Toolchanger import AfcToolchanger, AFCToolGcodeTransform
-from afc_lib.toolchanger import DETECT_ABSENT, DETECT_PRESENT, DETECT_UNAVAILABLE
+from afc_lib.toolchanger import (AFCToolGcodeTransform, DETECT_ABSENT, DETECT_PRESENT,
+                                 DETECT_UNAVAILABLE)
+from extras.AFC_Toolchanger import AfcToolchanger
 from extras.AFC import State
+from extras.AFC_error import MissingTool
 from extras.AFC_lane import AFCMoveWarning
 from tests.test_AFC_extruder import _make_extruder_obj
 
@@ -35,7 +37,8 @@ def _make_toolchanger(values=None):
     tool = AfcToolchanger(config)
     # Real numbers for the position restore that select and unselect run
     tool.afc.z_hop = 0.0
-    tool.afc.toolhead.get_status.return_value = {"axis_maximum": [350.0, 350.0, 300.0, 0.0]}
+    tool.afc.toolhead.get_status.return_value = {"axis_minimum": [-5.0, -5.0, -2.0, 0.0],
+                                                 "axis_maximum": [350.0, 350.0, 300.0, 0.0]}
     tool.gcode_move.get_status.return_value = {"gcode_position": [0.0, 0.0, 0.0, 0.0],
                                                "position": [0.0, 0.0, 0.0, 0.0],
                                                "homing_origin": [0.0, 0.0, 0.0, 0.0]}
@@ -251,16 +254,6 @@ class TestAfcToolchangerInit:
         names = [c.args[1] for c in calls]
         assert "AFC_UNSELECT_TOOL" in names
 
-    def test_the_tool_z_calibration_gets_no_macro_button(self):
-        config = _make_config_for_init()
-        config.get_printer()._afc.show_macros = True
-        tool = AfcToolchanger(config)
-        calls = [c for c in tool.functions.register_commands.call_args_list
-                 if c.args[1] == "AFC_CALIBRATE_TOOL_Z"]
-        assert [c.args for c in calls] == [
-            (False, "AFC_CALIBRATE_TOOL_Z", tool.cmd_AFC_CALIBRATE_TOOL_Z,
-             tool.cmd_AFC_CALIBRATE_TOOL_Z_help)]
-
     def test_registers_set_active_tool_command(self):
         tool = AfcToolchanger(_make_config_for_init())
         names = [c.args[1] for c in tool.functions.register_commands.call_args_list]
@@ -302,13 +295,13 @@ class TestAfcToolchangerInit:
 class TestLoadConfigPrefix:
     def test_default_backend_is_klipper_toolchanger(self):
         from extras.AFC_Toolchanger import load_config_prefix
-        from afc_lib.toolchanger.ktc import AfcKtc
+        from afc_lib.unit.ktc import AfcKtc
         instance = load_config_prefix(_make_config_for_init())
         assert type(instance) is AfcKtc
 
     def test_ktc_backend_regardless_of_case(self):
         from extras.AFC_Toolchanger import load_config_prefix
-        from afc_lib.toolchanger.ktc import AfcKtc
+        from afc_lib.unit.ktc import AfcKtc
         instance = load_config_prefix(_make_config_for_init(values={"backend": "KTC"}))
         assert type(instance) is AfcKtc
 
@@ -319,7 +312,7 @@ class TestLoadConfigPrefix:
 
     def test_atc_backend_regardless_of_case(self):
         from extras.AFC_Toolchanger import load_config_prefix
-        from afc_lib.toolchanger.atc import AfcAtc
+        from afc_lib.unit.atc.atc import AfcAtc
         instance = load_config_prefix(_make_config_for_init(values={"backend": "Atc"}))
         assert type(instance) is AfcAtc
 
@@ -332,8 +325,8 @@ class TestLoadConfigPrefix:
         assert str(exc.value) == ("[AFC_Toolchanger my_tc] invalid backend 'bogus', "
                                   "valid options: atc, ktc, native")
 
-    @pytest.mark.parametrize("backend,module", [("atc", "afc_lib.toolchanger.atc"),
-                                                ("ktc", "afc_lib.toolchanger.ktc")])
+    @pytest.mark.parametrize("backend,module", [("atc", "afc_lib.unit.atc.atc"),
+                                                ("ktc", "afc_lib.unit.ktc")])
     def test_import_failure_names_the_module(self, monkeypatch, backend, module):
         from configparser import Error as ConfigError
         from extras.AFC_Toolchanger import load_config_prefix
@@ -348,7 +341,7 @@ class TestLoadConfigPrefix:
 class TestLoadConfig:
     def test_returns_a_klipper_toolchanger_unit_by_default(self):
         from extras.AFC_Toolchanger import load_config
-        from afc_lib.toolchanger.ktc import AfcKtc
+        from afc_lib.unit.ktc import AfcKtc
         instance = load_config(_make_config_for_init())
         assert type(instance) is AfcKtc
 
@@ -885,6 +878,56 @@ class TestToolSwap:
         assert lane.extruder_obj.status == State.IDLE
         assert tool.afc.current_state == State.IDLE
 
+    @pytest.mark.parametrize("success, in_print, paused, expected", [
+        (False, True, False, "new"),
+        (True, True, False, None),
+        (False, False, False, "earlier"),
+        (False, True, True, "earlier"),
+    ], ids=["failed", "succeeded", "not_printing", "already_paused"])
+    def test_tool_a_print_needs_is_remembered(self, success, in_print, paused, expected):
+        tool = _make_toolchanger_for_tool_swap()
+        tool.function.get_current_extruder_obj.return_value = None
+        tool.function.in_print.return_value = in_print
+        tool.function.is_paused.return_value = paused
+        earlier = MissingTool("T3", MagicMock())
+        tool.afc.error.missing_tool = earlier
+        lane = _make_lane_for_tool_swap()
+        lane.current_map = "T1"
+
+        def _swap(*_a, **_k):
+            # A failed swap pauses before it returns
+            tool.function.is_paused.return_value = paused or not success
+            return success
+
+        tool._native_swap.side_effect = _swap
+
+        assert tool.tool_swap(lane, gcmd=_build_gcmd()) is success
+
+        results = {"new": MissingTool("T1", lane), "earlier": earlier, None: None}
+        assert tool.afc.error.missing_tool == results[expected]
+
+    @pytest.mark.parametrize("in_print", [True, False])
+    def test_a_custom_swap_that_raises_is_recorded_as_failed(self, in_print):
+        tool = _make_toolchanger_for_tool_swap()
+        current = tool.function.get_current_extruder_obj.return_value
+        tool.function.in_print.return_value = in_print
+        tool.function.is_paused.return_value = False
+        tool.afc.error.missing_tool = None
+        lane = _make_lane_for_tool_swap()
+        lane.current_map = "T1"
+        lane.extruder_obj.custom_tool_swap = "MY_SWAP"
+        tool._custom_swap = MagicMock(side_effect=RuntimeError("macro failed"))
+
+        with pytest.raises(RuntimeError, match="macro failed"):
+            tool.tool_swap(lane, gcmd=_build_gcmd())
+
+        assert tool.afc.error.missing_tool == (MissingTool("T1", lane) if in_print else None)
+        assert tool.afc.current_state == State.IDLE
+        assert current.status == State.IDLE
+        assert lane.extruder_obj.status == State.IDLE
+        assert lane.extruder_obj.next_pickup is False
+        tool.afc.function.handle_activate_extruder.assert_not_called()
+
     def test_lane_extruder_status_pickup_and_next_pickup_during_swap(self):
         """lane.extruder_obj.status is TOOL_PICKUP and next_pickup is True
         while the dock/pickup sequence runs."""
@@ -967,7 +1010,7 @@ class TestToolSwap:
             tool.tool_swap(lane, gcmd=_build_gcmd())
 
         assert tool.afc.last_gcode_position == [169.61, 248.7, 2.35, 1643.6]
-        assert lane.extruder_obj.next_pickup is True
+        assert lane.extruder_obj.next_pickup is False
 
     def test_no_current_extruder_does_not_raise(self):
         """Covers the `current_extruder` falsy branch: no .status assignment
@@ -1217,6 +1260,24 @@ class TestCustomSwap:
         assert seen["during"] == [9.0, 18.0, 2.0, 100.0]
         assert tool.afc.last_gcode_position == [10.5, 20.5, 5.5, 100.0]
 
+    def test_saved_position_is_kept_when_the_macro_raises(self):
+        tool = _make_toolchanger_for_tool_swap()
+        tool.afc.last_gcode_position = [10.0, 20.0, 5.0, 100.0]
+        tool.afc.gcode_move.base_position = [1.0, 2.0, 3.0, 4.0]
+        lane = _make_lane_for_tool_swap()
+        lane.extruder_obj.custom_tool_swap = "MY_CUSTOM_SWAP"
+
+        def _macro(script):
+            tool.afc.gcode_move.base_position = [1.5, 2.5, 3.5, 4.0]
+            raise RuntimeError("macro failed")
+
+        tool.afc.gcode.run_script_from_command = MagicMock(side_effect=_macro)
+
+        with pytest.raises(RuntimeError, match="macro failed"):
+            tool._custom_swap(lane, _build_gcmd())
+
+        assert tool.afc.last_gcode_position == [10.0, 20.0, 5.0, 100.0]
+
     def test_tracks_the_tool_the_macro_mounted(self):
         tool = _make_toolchanger_for_tool_swap()
         previous = _make_native_tool(tool, "e0", "extruder", 0)
@@ -1410,13 +1471,13 @@ class TestTrackTool:
     def test_follows_the_tool_a_custom_macro_mounted(self):
         tool = _make_toolchanger()
         new = _make_native_tool(tool, "e1", "extruder1", 1, (1.0, 2.0, 3.0))
-        tool._transfer_fan = MagicMock()
+        tool.fans.transfer_fan = MagicMock()
         gcmd = _build_gcmd()
         tool._track_tool(new, gcmd)
         assert tool.active_tool is new
         assert tool.transform.tool is new
         tool.gcode_move.reset_last_position.assert_called_once_with()
-        tool._transfer_fan.assert_called_once_with(new, gcmd)
+        tool.fans.transfer_fan.assert_called_once_with(new, gcmd)
 
     def test_none_clears_the_active_tool(self):
         tool = _make_toolchanger()
@@ -1488,74 +1549,6 @@ def _record_events(tool, lane=None):
     if lane is not None:
         lane.activate_toolhead_extruder.side_effect = lambda: events.append("activate")
     return events
-
-
-# AFCToolGcodeTransform
-
-def _make_transform(tool=None, position=None):
-    transform = AFCToolGcodeTransform()
-    transform.next_transform = MagicMock()
-    transform.tool = tool
-    if position is not None:
-        transform.next_transform.get_position.return_value = list(position)
-    return transform
-
-
-def _offset_tool(x, y, z):
-    tool = MagicMock()
-    tool.gcode_x_offset, tool.gcode_y_offset, tool.gcode_z_offset = x, y, z
-    return tool
-
-
-class TestAFCToolGcodeTransform:
-    def test_starts_without_tool_or_next_transform(self):
-        transform = AFCToolGcodeTransform()
-        assert transform.tool is None
-        assert transform.next_transform is None
-
-
-class TestAFCToolGcodeTransformMove:
-    def test_no_tool_passes_move_unchanged(self):
-        transform = _make_transform()
-        transform.move([1.0, 2.0, 3.0, 4.0], 50.0)
-        transform.next_transform.move.assert_called_once_with([1.0, 2.0, 3.0, 4.0], 50.0)
-
-    def test_tool_offsets_added_to_xyz_only(self):
-        transform = _make_transform(_offset_tool(0.5, -1.5, 0.25))
-        transform.move([10.0, 20.0, 30.0, 7.0], 50.0)
-        transform.next_transform.move.assert_called_once_with([10.5, 18.5, 30.25, 7.0], 50.0)
-
-    def test_caller_position_list_is_not_modified(self):
-        transform = _make_transform(_offset_tool(1.0, 1.0, 1.0))
-        newpos = [10.0, 20.0, 30.0, 7.0]
-        transform.move(newpos, 50.0)
-        assert newpos == [10.0, 20.0, 30.0, 7.0]
-
-
-class TestAFCToolGcodeTransformGetPosition:
-    def test_no_tool_returns_position_unchanged(self):
-        transform = _make_transform(position=(10.5, 18.5, 30.25, 7.0))
-        assert transform.get_position() == [10.5, 18.5, 30.25, 7.0]
-
-    def test_tool_offsets_taken_back_out(self):
-        transform = _make_transform(_offset_tool(0.5, -1.5, 0.25),
-                                    position=(10.5, 18.5, 30.25, 7.0))
-        assert transform.get_position() == [10.0, 20.0, 30.0, 7.0]
-
-    def test_same_gcode_position_lands_at_each_tools_own_offset(self):
-        """Two tools with different offsets: the same gcode position moves the toolhead to
-        a different spot for each, and reading the position back gives the gcode position."""
-        gcode_position = [50.0, 60.0, 10.0, 0.0]
-        landed = {}
-        for name, tool in (("a", _offset_tool(0.0, 0.0, 0.0)),
-                           ("b", _offset_tool(1.2, -0.7, 0.3))):
-            transform = _make_transform(tool)
-            transform.move(list(gcode_position), 100.0)
-            landed[name] = transform.next_transform.move.call_args.args[0]
-            transform.next_transform.get_position.return_value = landed[name]
-            assert transform.get_position() == pytest.approx(gcode_position)
-        assert landed["a"] == [50.0, 60.0, 10.0, 0.0]
-        assert landed["b"] == pytest.approx([51.2, 59.3, 10.3, 0.0])
 
 
 # __init__ (native toolchanger additions)
@@ -1733,48 +1726,6 @@ def _make_tool_lane(number):
     return lane
 
 
-class TestSortLanesByTool:
-    def _sorted(self, lanes):
-        from extras.AFC_Toolchanger import sort_lanes_by_tool
-        return list(sort_lanes_by_tool(dict(lanes)))
-
-    def test_it_returns_a_new_dict_and_leaves_the_input_alone(self):
-        from extras.AFC_Toolchanger import sort_lanes_by_tool
-        lanes = {"extruder1": _make_tool_lane(1), "extruder": _make_tool_lane(0)}
-        result = sort_lanes_by_tool(lanes)
-        assert list(lanes) == ["extruder1", "extruder"]
-        assert list(result) == ["extruder", "extruder1"]
-        assert result["extruder"] is lanes["extruder"]
-
-    def test_tool_zero_comes_first_although_its_name_has_no_digits(self):
-        order = self._sorted([("extruder1", _make_tool_lane(1)), ("extruder", _make_tool_lane(0))])
-        assert order == ["extruder", "extruder1"]
-
-    def test_tool_ten_comes_after_tool_nine(self):
-        lanes = [("extruder10", _make_tool_lane(10)), ("extruder9", _make_tool_lane(9)),
-                 ("extruder", _make_tool_lane(0)), ("extruder2", _make_tool_lane(2))]
-        assert self._sorted(lanes) == ["extruder", "extruder2", "extruder9", "extruder10"]
-
-    def test_the_order_follows_the_tool_number_not_the_name(self):
-        lanes = [("a_tool", _make_tool_lane(2)), ("z_tool", _make_tool_lane(1))]
-        assert self._sorted(lanes) == ["z_tool", "a_tool"]
-
-    def test_a_lane_without_an_extruder_goes_after_every_tool(self):
-        lane = MagicMock()
-        lane.extruder_obj = None
-        lanes = [("extruder1", _make_tool_lane(1)), ("spare", lane),
-                 ("extruder", _make_tool_lane(0))]
-        assert self._sorted(lanes) == ["extruder", "extruder1", "spare"]
-
-    def test_lanes_with_the_same_tool_number_are_ordered_naturally_by_name(self):
-        lanes = [("lane10", _make_tool_lane(0)), ("lane2", _make_tool_lane(0)),
-                 ("lane1", _make_tool_lane(0))]
-        assert self._sorted(lanes) == ["lane1", "lane2", "lane10"]
-
-    def test_no_lanes_is_fine(self):
-        assert self._sorted([]) == []
-
-
 class TestSortLanesByToolMethod:
     def test_the_unit_keeps_its_lanes_in_tool_order(self):
         tool = _make_toolchanger()
@@ -1858,19 +1809,19 @@ class TestAdoptTool:
     def test_tool_with_a_fan_takes_over_the_fan(self):
         tool = _make_toolchanger()
         ext = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool.pending_fan_speed = 0.5
+        tool.fans.pending_fan_speed = 0.5
         tool._adopt_tool(ext)
-        assert tool.fan_tool is ext
-        assert tool.pending_fan_speed is None
+        assert tool.fans.fan_tool is ext
+        assert tool.fans.pending_fan_speed is None
 
     def test_tool_without_a_fan_leaves_the_fan_state_alone(self):
         tool = _make_toolchanger()
         ext = _make_fan_tool(tool, "e1", "extruder1", 1, None)
-        tool.pending_fan_speed = 0.5
+        tool.fans.pending_fan_speed = 0.5
         tool._adopt_tool(ext)
         assert tool.active_tool is ext
-        assert tool.fan_tool is None
-        assert tool.pending_fan_speed == 0.5
+        assert tool.fans.fan_tool is None
+        assert tool.fans.pending_fan_speed == 0.5
 
     def test_tool_is_set_through_set_active_tool(self):
         tool = _make_toolchanger()
@@ -1910,13 +1861,13 @@ class TestAdoptTool:
         ext = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
         tool._adopt_tool(ext)
         tool.gcode_move.reset_last_position.reset_mock()
-        tool.pending_fan_speed = 0.5
+        tool.fans.pending_fan_speed = 0.5
         tool._adopt_tool(None)
         assert tool.active_tool is None
         assert tool.transform.tool is None
         tool.gcode_move.reset_last_position.assert_called_once_with()
-        assert tool.fan_tool is ext
-        assert tool.pending_fan_speed == 0.5
+        assert tool.fans.fan_tool is ext
+        assert tool.fans.pending_fan_speed == 0.5
 
 
 class TestActivateMountedTool:
@@ -1954,21 +1905,21 @@ class TestAdoptDetectedTool:
 
     def test_detected_tool_becomes_active_with_offsets_and_fan(self):
         tool, ext = self._setup()
-        tool.pending_fan_speed = 0.5
+        tool.fans.pending_fan_speed = 0.5
         tool._adopt_detected_tool()
         assert tool.active_tool is ext
         assert tool.transform.tool is ext
-        assert tool.fan_tool is ext
-        assert tool.pending_fan_speed is None
+        assert tool.fans.fan_tool is ext
+        assert tool.fans.pending_fan_speed is None
 
     def test_tool_without_fan_leaves_fan_state_alone(self):
         tool, ext = self._setup()
         ext.fan_name = None
-        tool.pending_fan_speed = 0.5
+        tool.fans.pending_fan_speed = 0.5
         tool._adopt_detected_tool()
         assert tool.active_tool is ext
-        assert tool.fan_tool is None
-        assert tool.pending_fan_speed == 0.5
+        assert tool.fans.fan_tool is None
+        assert tool.fans.pending_fan_speed == 0.5
 
     def test_nothing_detected_and_nothing_active_changes_nothing(self):
         tool, ext = self._setup()
@@ -1984,7 +1935,7 @@ class TestAdoptDetectedTool:
         tool, ext = self._setup()
         tool.active_tool = ext
         tool.transform.tool = ext
-        tool.fan_tool = ext
+        tool.fans.fan_tool = ext
         tool.detected_tool = None
         tool._adopt_detected_tool()
         assert tool.active_tool is None
@@ -1994,12 +1945,12 @@ class TestAdoptDetectedTool:
     def test_clearing_the_active_tool_keeps_the_fan_state(self):
         tool, ext = self._setup()
         tool.active_tool = ext
-        tool.fan_tool = ext
-        tool.pending_fan_speed = 0.5
+        tool.fans.fan_tool = ext
+        tool.fans.pending_fan_speed = 0.5
         tool.detected_tool = None
         tool._adopt_detected_tool()
-        assert tool.fan_tool is ext
-        assert tool.pending_fan_speed == 0.5
+        assert tool.fans.fan_tool is ext
+        assert tool.fans.pending_fan_speed == 0.5
 
     def test_active_tool_follows_a_different_detected_tool(self):
         tool, ext = self._setup()
@@ -2009,19 +1960,19 @@ class TestAdoptDetectedTool:
         tool._adopt_detected_tool()
         assert tool.active_tool is ext
         assert tool.transform.tool is ext
-        assert tool.fan_tool is ext
+        assert tool.fans.fan_tool is ext
         tool.gcode_move.reset_last_position.assert_called_once_with()
 
     def test_already_active_detected_tool_changes_nothing(self):
         tool, ext = self._setup()
         tool.active_tool = ext
         tool.transform.tool = ext
-        tool.pending_fan_speed = 0.5
+        tool.fans.pending_fan_speed = 0.5
         tool._set_active_tool = MagicMock()
         tool._adopt_detected_tool()
         tool._set_active_tool.assert_not_called()
-        assert tool.fan_tool is None
-        assert tool.pending_fan_speed == 0.5
+        assert tool.fans.fan_tool is None
+        assert tool.fans.pending_fan_speed == 0.5
         tool.gcode_move.reset_last_position.assert_not_called()
 
     def test_not_adopted_while_swapping(self):
@@ -2111,7 +2062,7 @@ class TestNoteDetectChange:
         assert tool.detected_tool is mounted
         assert tool.active_tool is mounted
         assert tool.transform.tool is mounted
-        assert tool.fan_tool is mounted
+        assert tool.fans.fan_tool is mounted
 
     def test_empty_shuttle_at_startup_adopts_no_tool(self):
         """With nothing on the shuttle every docked tool reports absent, one after another.
@@ -2296,6 +2247,21 @@ class TestCmdAFCSetActiveTool:
         tool.afc.run_script.assert_called_once_with("ACTIVATE_EXTRUDER EXTRUDER=extruder1",
                                                     gcmd=gcmd)
         assert tool.logger.messages == [("info", "my_tc tool e1 set as mounted")]
+
+    @pytest.mark.parametrize("states, key", [((DETECT_ABSENT, DETECT_PRESENT), "extruder1"),
+                                             ((DETECT_ABSENT, DETECT_ABSENT), "none")])
+    def test_gives_up_a_failed_pickup(self, states, key):
+        tool, exts = self._setup(*states)
+        tool.failed_pickup = exts[1]
+        tool.cmd_AFC_SET_ACTIVE_TOOL(_build_gcmd({"EXTRUDER": key}))
+        assert tool.failed_pickup is None
+
+    def test_a_refused_tool_keeps_the_failed_pickup(self):
+        tool, exts = self._setup(DETECT_ABSENT, DETECT_ABSENT)
+        tool.failed_pickup = exts[1]
+        with pytest.raises(Exception):
+            tool.cmd_AFC_SET_ACTIVE_TOOL(_build_gcmd({"EXTRUDER": "extruder1"}))
+        assert tool.failed_pickup is exts[1]
 
     def test_a_tool_is_refused_when_only_another_pin_sees_one(self):
         tool, _ = self._setup(DETECT_ABSENT, DETECT_PRESENT)
@@ -2562,6 +2528,43 @@ class TestNativeSwapRestorePosition:
         assert tool._native_swap(_make_lane_for(new), _build_gcmd(), "Z") is True
         restore_context = tool.restore_gcode.render.call_args.args[0]
         assert restore_context["restore_position"] == {"Z": pytest.approx(5.2)}
+
+    def test_position_out_of_range_for_the_new_tool_is_limited(self):
+        """The pickup template and the restore move both get the limited position, the
+        `start_position` stays as it was."""
+        tool = _make_native_toolchanger(position=(10.0, 350.53, 5.0, 0.0),
+                                        origin=(0.0, 0.0, 0.0, 0.0))
+        new = _make_native_tool(tool, "e1", "extruder1", 1, offsets=(0.02, -0.07, 0.0))
+        assert tool._native_swap(_make_lane_for(new), _build_gcmd(), "XY") is True
+        expected = {"X": pytest.approx(10.02), "Y": pytest.approx(349.999)}
+        context = new.pickup_gcode.render.call_args.args[0]
+        assert context["restore_position"] == expected
+        assert context["start_position"]["Y"] == pytest.approx(350.46)
+        assert tool.restore_gcode.render.call_args.args[0]["restore_position"] == expected
+
+    def _swap_with_status(self, position, gcode_position, origin):
+        """Runs a swap with the toolhead limits of `_make_toolchanger` and returns the
+        `restore_position` of the pickup template."""
+        tool = _make_native_toolchanger()
+        status = {"position": position, "gcode_position": gcode_position, "homing_origin": origin}
+        tool.gcode_move.get_status.return_value = status
+        new = _make_native_tool(tool, "e1", "extruder1", 1)
+        assert tool._native_swap(_make_lane_for(new), _build_gcmd(), "XYZ") is True
+        return new.pickup_gcode.render.call_args.args[0]["restore_position"]
+
+    def test_g92_origin_does_not_limit_a_position_in_range(self):
+        """G92 made the gcode positions 200 higher than the toolhead positions, and moves of the
+        templates still use that origin."""
+        restore = self._swap_with_status([175.0, 180.0, 150.0, 0.0], [375.0, 380.0, 350.0, 0.0],
+                                         [0.0, 0.0, 0.0, 0.0])
+        assert restore == {"X": 375.0, "Y": 380.0, "Z": 350.0}
+
+    def test_gcode_offset_is_not_counted_as_a_g92_origin(self):
+        """SET_GCODE_OFFSET is cleared before the templates run, only the G92 part of -200 stays.
+        The toolhead maximum of 350 is at 550 then."""
+        restore = self._swap_with_status([349.9, 180.0, 150.0, 0.0], [549.4, 380.0, 350.0, 0.0],
+                                         [0.5, 0.0, 0.0, 0.0])
+        assert restore == pytest.approx({"X": 549.9, "Y": 380.0, "Z": 350.0})
 
 
 class TestToolSwapRestoreAxes:
@@ -2986,37 +2989,38 @@ class TestNativeSwap:
         assert tool._native_swap(lane, _build_gcmd(), "XYZ") is False
 
         assert scripts == ["SAVE_GCODE_STATE NAME=_afc_toolchange"]
-        tool.gcode_move.reset_last_position.assert_not_called()
+        # No state to restore, the last position is still reset to the mounted tool's offsets
+        tool.gcode_move.reset_last_position.assert_called_once_with()
 
     def test_fan_is_transferred_before_pickup_and_activation(self):
         tool, old, new, lane = self._setup()
         events = _record_events(tool, lane)
-        tool._transfer_fan = MagicMock(side_effect=lambda t, g: events.append(("fan", t)))
+        tool.fans.transfer_fan = MagicMock(side_effect=lambda t, g: events.append(("fan", t)))
         gcmd = _build_gcmd()
 
         tool._native_swap(lane, gcmd, "XYZ")
 
         names = [e if isinstance(e, str) else e[0] for e in events]
         assert names.index("fan") < names.index("pickup_gcode:e1") < names.index("activate")
-        tool._transfer_fan.assert_called_once_with(new, gcmd)
+        tool.fans.transfer_fan.assert_called_once_with(new, gcmd)
 
     def test_fan_is_transferred_after_activation_when_activating_before_pickup(self):
         tool, old, new, lane = self._setup()
         tool.activate_after_pickup = False
         events = _record_events(tool, lane)
-        tool._transfer_fan = MagicMock(side_effect=lambda t, g: events.append(("fan", t)))
+        tool.fans.transfer_fan = MagicMock(side_effect=lambda t, g: events.append(("fan", t)))
         tool._native_swap(lane, _build_gcmd(), "XYZ")
         names = [e if isinstance(e, str) else e[0] for e in events]
         assert names.index("activate") < names.index("fan") < names.index("pickup_gcode:e1")
 
     def test_unselect_asks_fan_transfer_for_no_tool(self):
         tool, old, new, lane = self._setup()
-        tool._transfer_fan = MagicMock()
+        tool.fans.transfer_fan = MagicMock()
         gcmd = _build_gcmd()
 
         tool._native_swap(None, gcmd, "XYZ")
 
-        tool._transfer_fan.assert_called_once_with(None, gcmd)
+        tool.fans.transfer_fan.assert_called_once_with(None, gcmd)
 
     def test_two_tools_with_different_offsets_keep_the_gcode_position(self):
         """Tool A at gcode (50, 60, 10) swaps to tool B with a different offset. With the
@@ -3112,8 +3116,19 @@ class TestRecoverFromSwapError:
     def test_unsaved_state_is_not_restored(self):
         tool = _make_native_toolchanger()
         tool._recover_from_swap_error(False, _build_gcmd())
-        tool.gcode_move.reset_last_position.assert_not_called()
         tool.afc.gcode.run_script_from_command.assert_not_called()
+
+    @pytest.mark.parametrize("state_saved", [True, False])
+    def test_last_position_matches_the_mounted_tool(self, state_saved):
+        """The tool's offsets change, so the last position is reset once, saved state or not.
+        AFC's z lift limit measures the offsets from it."""
+        tool = _make_native_toolchanger()
+        ext = _make_native_tool(tool)
+        tool.detected_tool = ext
+        tool.has_detection = True
+        tool._set_transform_tool = MagicMock()
+        tool._recover_from_swap_error(state_saved, _build_gcmd())
+        tool._set_transform_tool.assert_called_once_with(ext)
 
     def test_without_detection_no_tool_is_active(self):
         tool = _make_native_toolchanger()
@@ -3176,299 +3191,6 @@ def _make_fan_tool(toolchanger, name="e0", th_name="extruder", number=0, fan_nam
 
 def _scripts(tool):
     return [c.args[0] for c in tool.afc.gcode.run_script_from_command.call_args_list]
-
-
-class TestRegisterFanCommands:
-    def test_registers_m106_and_m107(self):
-        tool = _make_toolchanger()
-        tool._register_fan_commands()
-        assert tool.gcode._commands["M106"] == tool.cmd_M106
-        assert tool.gcode._commands["M107"] == tool.cmd_M107
-
-    def test_fan_section_conflicts_with_tool_fans(self):
-        tool = _make_toolchanger()
-        tool.printer._objects["fan"] = MagicMock()
-        with pytest.raises(configparser.Error) as exc_info:
-            tool._register_fan_commands()
-        assert str(exc_info.value) == (
-            "[AFC_Toolchanger my_tc] tools have a fan but a [fan] section exists. "
-            "Use [fan_generic] for the tool fans and remove [fan].")
-        assert "M106" not in tool.gcode._commands
-
-    def test_ready_registers_commands_when_a_tool_has_a_fan(self):
-        tool = _make_toolchanger()
-        _make_fan_tool(tool, "e0", "extruder", 0)
-        _make_native_tool(tool, "e1", "extruder1", 1).fan_name = None
-        tool.handle_ready()
-        assert "M106" in tool.gcode._commands
-        assert "M107" in tool.gcode._commands
-
-    def test_ready_does_not_register_commands_without_tool_fans(self):
-        tool = _make_toolchanger()
-        ext = _make_native_tool(tool)
-        ext.fan_name = None
-        tool.handle_ready()
-        assert "M106" not in tool.gcode._commands
-        assert "M107" not in tool.gcode._commands
-
-
-class TestToolForFanCommand:
-    def test_defaults_to_active_tool(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool)
-        assert tool._tool_for_fan_command(_build_gcmd()) == (True, tool.active_tool)
-
-    def test_no_active_tool_gives_none(self):
-        assert _make_toolchanger()._tool_for_fan_command(_build_gcmd()) == (True, None)
-
-    def test_p_selects_tool_by_extruder_number(self):
-        tool = _make_toolchanger()
-        _make_fan_tool(tool, "e0", "extruder", 0)
-        wanted = _make_fan_tool(tool, "e2", "extruder2", 2, "T2_partfan")
-        tool.active_tool = tool.afc.tools["extruder"]
-        assert tool._tool_for_fan_command(_build_gcmd({"P": 2})) == (True, wanted)
-
-    def test_p_zero_is_a_tool_number_not_unset(self):
-        tool = _make_toolchanger()
-        first = _make_fan_tool(tool, "e0", "extruder", 0)
-        tool.active_tool = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        assert tool._tool_for_fan_command(_build_gcmd({"P": 0})) == (True, first)
-
-    def test_unknown_tool_number_is_ignored_with_a_warning(self):
-        tool = _make_toolchanger()
-        _make_fan_tool(tool)
-        gcmd = _build_gcmd({"P": 5}, commandline="M106 P5")
-        gcmd._command = "M106"
-        assert tool._tool_for_fan_command(gcmd) == (False, None)
-        assert tool.logger.messages == [
-            ("warning", "No tool with number 5 in [AFC_Toolchanger my_tc], ignoring M106 P5")]
-
-
-class TestSetFanSpeed:
-    def test_sets_the_tools_fan(self):
-        tool = _make_toolchanger()
-        ext = _make_fan_tool(tool, fan_name="T0_partfan")
-        tool._set_fan_speed(ext, 0.5, _build_gcmd())
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.5"]
-        assert tool.pending_fan_speed is None
-
-    def test_no_tool_keeps_speed_for_the_next_tool(self):
-        tool = _make_toolchanger()
-        tool._set_fan_speed(None, 0.75, _build_gcmd())
-        assert _scripts(tool) == []
-        assert tool.pending_fan_speed == 0.75
-
-    def test_tool_without_fan_keeps_speed_for_the_next_tool(self):
-        tool = _make_toolchanger()
-        ext = _make_native_tool(tool)
-        ext.fan_name = None
-        tool._set_fan_speed(ext, 0.25, _build_gcmd())
-        assert _scripts(tool) == []
-        assert tool.pending_fan_speed == 0.25
-
-
-class TestStopFan:
-    def test_stops_the_fan_and_returns_its_speed(self):
-        tool = _make_toolchanger()
-        owner = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan", speed=0.7)
-        tool.fan_tool = owner
-        assert tool._stop_fan(_build_gcmd()) == 0.7
-        owner.fan.get_status.assert_called_once_with(0)
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.0"]
-        assert tool.fan_tool is owner
-
-    def test_no_fan_owner_returns_none_and_runs_nothing(self):
-        tool = _make_toolchanger()
-        assert tool._stop_fan(_build_gcmd()) is None
-        assert _scripts(tool) == []
-
-
-class TestTransferFan:
-    def test_no_new_tool_does_nothing(self):
-        tool = _make_toolchanger()
-        tool.pending_fan_speed = 0.5
-        tool._transfer_fan(None, _build_gcmd())
-        assert _scripts(tool) == []
-        assert tool.pending_fan_speed == 0.5
-        assert tool.fan_tool is None
-
-    def test_docking_stops_the_fan_and_keeps_its_speed_for_the_next_tool(self):
-        tool = _make_toolchanger()
-        old = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan", speed=0.6)
-        tool.fan_tool = old
-        tool.pending_fan_speed = 0.2
-        tool._transfer_fan(None, _build_gcmd())
-        old.fan.get_status.assert_called_once_with(0)
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.0"]
-        assert tool.pending_fan_speed == 0.6
-        assert tool.fan_tool is None
-
-    def test_the_kept_speed_goes_to_the_next_tools_fan(self):
-        tool = _make_toolchanger()
-        old = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan", speed=0.6)
-        new = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool.fan_tool = old
-        tool._transfer_fan(None, _build_gcmd())
-        tool.afc.gcode.run_script_from_command.reset_mock()
-        tool._transfer_fan(new, _build_gcmd())
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T1_partfan SPEED=0.6"]
-        assert tool.pending_fan_speed is None
-        assert tool.fan_tool is new
-
-    def test_new_tool_without_fan_releases_the_old_fan(self):
-        tool = _make_toolchanger()
-        ext = _make_native_tool(tool)
-        ext.fan_name = None
-        old = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan", speed=0.6)
-        tool.fan_tool = old
-        tool._transfer_fan(ext, _build_gcmd())
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T1_partfan SPEED=0.0"]
-        assert tool.fan_tool is None
-        assert tool.pending_fan_speed == 0.6
-
-    def test_new_tool_without_fan_and_no_fan_owner_does_nothing(self):
-        tool = _make_toolchanger()
-        ext = _make_native_tool(tool)
-        ext.fan_name = None
-        tool.pending_fan_speed = 0.3
-        tool._transfer_fan(ext, _build_gcmd())
-        assert _scripts(tool) == []
-        assert tool.fan_tool is None
-        assert tool.pending_fan_speed == 0.3
-
-    def test_reselecting_the_old_fan_tool_applies_the_released_speed(self):
-        tool = _make_toolchanger()
-        fanless = _make_native_tool(tool, "e1", "extruder1", 1)
-        fanless.fan_name = None
-        first = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan", speed=0.6)
-        tool.fan_tool = first
-        tool._transfer_fan(fanless, _build_gcmd())
-        tool.pending_fan_speed = 0.0
-        tool.afc.gcode.run_script_from_command.reset_mock()
-        tool._transfer_fan(first, _build_gcmd())
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.0"]
-        assert tool.fan_tool is first
-
-    def test_new_tool_that_already_owns_the_fan_does_nothing(self):
-        tool = _make_toolchanger()
-        ext = _make_fan_tool(tool, speed=0.6)
-        tool.fan_tool = ext
-        tool._transfer_fan(ext, _build_gcmd())
-        assert _scripts(tool) == []
-
-    def test_first_fan_gets_pending_speed(self):
-        tool = _make_toolchanger()
-        tool.pending_fan_speed = 0.8
-        new = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool._transfer_fan(new, _build_gcmd())
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T1_partfan SPEED=0.8"]
-        assert tool.pending_fan_speed is None
-        assert tool.fan_tool is new
-
-    def test_first_fan_without_pending_speed_is_left_alone(self):
-        tool = _make_toolchanger()
-        new = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool._transfer_fan(new, _build_gcmd())
-        assert _scripts(tool) == []
-        assert tool.fan_tool is new
-
-    def test_speed_moves_from_old_fan_to_new_fan(self):
-        tool = _make_toolchanger()
-        old = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan", speed=0.4)
-        new = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool.fan_tool = old
-        tool.pending_fan_speed = 0.9
-        tool._transfer_fan(new, _build_gcmd())
-        old.fan.get_status.assert_called_once_with(0)
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.0",
-                                  "SET_FAN_SPEED FAN=T1_partfan SPEED=0.4"]
-        assert tool.fan_tool is new
-        assert tool.pending_fan_speed is None
-
-    def test_stopped_old_fan_starts_new_fan_stopped(self):
-        tool = _make_toolchanger()
-        old = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan", speed=0.0)
-        new = _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool.fan_tool = old
-        tool._transfer_fan(new, _build_gcmd())
-        assert _scripts(tool)[-1] == "SET_FAN_SPEED FAN=T1_partfan SPEED=0.0"
-
-
-class TestCmdM106:
-    def test_defaults_to_full_speed_on_active_tool(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, fan_name="T0_partfan")
-        tool.cmd_M106(_build_gcmd())
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=1.0"]
-
-    def test_speed_is_scaled_from_0_255(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, fan_name="T0_partfan")
-        tool.cmd_M106(_build_gcmd({"S": 51}))
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.2"]
-
-    def test_zero_speed_turns_fan_off(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, fan_name="T0_partfan")
-        tool.cmd_M106(_build_gcmd({"S": 0}))
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.0"]
-
-    def test_negative_speed_raises(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool)
-        with pytest.raises(Exception):
-            tool.cmd_M106(_build_gcmd({"S": -1}))
-        assert _scripts(tool) == []
-
-    def test_p_targets_another_tools_fan(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan")
-        _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool.cmd_M106(_build_gcmd({"S": 255, "P": 1}))
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T1_partfan SPEED=1.0"]
-
-    def test_unknown_p_is_ignored(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, fan_name="T0_partfan")
-        tool.pending_fan_speed = 0.3
-        tool.cmd_M106(_build_gcmd({"S": 255, "P": 2}))
-        assert _scripts(tool) == []
-        assert tool.pending_fan_speed == 0.3
-
-    def test_without_active_tool_speed_waits_for_next_tool(self):
-        tool = _make_toolchanger()
-        tool.cmd_M106(_build_gcmd({"S": 102}))
-        assert _scripts(tool) == []
-        assert tool.pending_fan_speed == pytest.approx(0.4)
-
-
-class TestCmdM107:
-    def test_turns_off_active_tools_fan(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, fan_name="T0_partfan")
-        tool.cmd_M107(_build_gcmd())
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T0_partfan SPEED=0.0"]
-
-    def test_p_targets_another_tools_fan(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, "e0", "extruder", 0, "T0_partfan")
-        _make_fan_tool(tool, "e1", "extruder1", 1, "T1_partfan")
-        tool.cmd_M107(_build_gcmd({"P": 1}))
-        assert _scripts(tool) == ["SET_FAN_SPEED FAN=T1_partfan SPEED=0.0"]
-
-    def test_unknown_p_is_ignored(self):
-        tool = _make_toolchanger()
-        tool.active_tool = _make_fan_tool(tool, fan_name="T0_partfan")
-        tool.pending_fan_speed = 0.3
-        tool.cmd_M107(_build_gcmd({"P": 3}))
-        assert _scripts(tool) == []
-        assert tool.pending_fan_speed == 0.3
-
-    def test_without_active_tool_clears_to_pending_zero(self):
-        tool = _make_toolchanger()
-        tool.pending_fan_speed = 0.7
-        tool.cmd_M107(_build_gcmd())
-        assert tool.pending_fan_speed == 0.0
 
 
 # ── cmd_AFC_SET_TOOLHEAD_LED ────────────────────────────────────────────────
@@ -3591,6 +3313,13 @@ class TestModuleImportGuard:
             "Error when trying to import afc_lib.utils.ERROR_STR"
         )
 
+    def test_afc_lib_toolchanger_import_failure_raises_configparser_error(self):
+        with pytest.raises(configparser.Error) as exc_info:
+            _exec_afc_toolchanger_with_blocked_dependency("afc_lib.toolchanger")
+        assert str(exc_info.value).startswith(
+            "Error trying to import afc_lib.toolchanger, please rerun install-afc.sh"
+        )
+
     def test_afc_unit_import_failure_raises_configparser_error(self):
         with pytest.raises(configparser.Error) as exc_info:
             _exec_afc_toolchanger_with_blocked_dependency("afc_lib.unit")
@@ -3612,602 +3341,12 @@ class TestModuleImportGuard:
             "Error trying to import AFC_lane, please rerun install-afc.sh"
         )
 
-    def test_toolchanger_helpers_import_failure_raises_configparser_error(self):
+    def test_afc_error_import_failure_raises_configparser_error(self):
         with pytest.raises(configparser.Error) as exc_info:
-            _exec_afc_toolchanger_with_blocked_dependency("afc_lib.toolchanger")
+            _exec_afc_toolchanger_with_blocked_dependency("extras.AFC_error")
         assert str(exc_info.value).startswith(
-            "Error trying to import afc_lib.toolchanger, please rerun install-afc.sh"
+            "Error trying to import AFC_error, please rerun install-afc.sh"
         )
-
-    def test_dock_path_import_failure_raises_configparser_error(self):
-        with pytest.raises(configparser.Error) as exc_info:
-            _exec_afc_toolchanger_with_blocked_dependency("afc_lib.toolchanger.dock_path")
-        assert str(exc_info.value).startswith(
-            "Error trying to import afc_lib.toolchanger.dock_path, please rerun install-afc.sh"
-        )
-
-    def test_afc_dock_position_import_failure_raises_configparser_error(self):
-        with pytest.raises(configparser.Error) as exc_info:
-            _exec_afc_toolchanger_with_blocked_dependency("afc_lib.toolchanger.dock_position")
-        assert str(exc_info.value).startswith(
-            "Error trying to import afc_lib.toolchanger.dock_position, please rerun install-afc.sh"
-        )
-
-    def test_afc_respond_import_failure_raises_configparser_error(self):
-        # dock_path is already imported, so this reaches the guard of this module
-        with pytest.raises(configparser.Error) as exc_info:
-            _exec_afc_toolchanger_with_blocked_dependency("afc_lib.prompt")
-        assert str(exc_info.value).startswith(
-            "Error trying to import afc_lib.prompt, please rerun install-afc.sh"
-        )
-
-    def test_afc_z_probe_import_failure_raises_configparser_error(self):
-        with pytest.raises(configparser.Error) as exc_info:
-            _exec_afc_toolchanger_with_blocked_dependency("afc_lib.toolchanger.z_probe")
-        assert str(exc_info.value).startswith(
-            "Error trying to import afc_lib.toolchanger.z_probe, please rerun install-afc.sh"
-        )
-
-
-# z probe
-
-Z_PROBE_VALUES = {"z_probe": "cartographer", "z_probe_x": 175, "z_probe_y": 160}
-
-
-class TestReadZProbeConfig:
-    def test_no_probe_when_the_option_is_not_set(self):
-        tool = _make_toolchanger()
-        assert tool.z_probe_name is None
-        assert tool.z_probe is None
-
-    def test_the_probe_is_created_from_the_name(self):
-        from afc_lib.toolchanger.z_probe import CartographerZProbe
-        tool = _make_toolchanger(values=Z_PROBE_VALUES)
-        assert tool.z_probe_name == "cartographer"
-        assert isinstance(tool.z_probe, CartographerZProbe)
-        assert tool.z_probe.afc is tool.afc
-
-    def test_the_beacon_probe_is_created_from_the_name(self):
-        from afc_lib.toolchanger.z_probe import BeaconZProbe
-        tool = _make_toolchanger(values={**Z_PROBE_VALUES, "z_probe": "beacon"})
-        assert isinstance(tool.z_probe, BeaconZProbe)
-
-    def test_the_tap_probe_is_created_from_the_name(self):
-        from afc_lib.toolchanger.z_probe import TapZProbe
-        tool = _make_toolchanger(values={**Z_PROBE_VALUES, "z_probe": "tap"})
-        assert isinstance(tool.z_probe, TapZProbe)
-
-    def test_defaults(self):
-        tool = _make_toolchanger(values=Z_PROBE_VALUES)
-        assert tool.z_probe_temp == 150.0
-        assert tool.z_probe_height == 10.0
-        assert tool.z_probe_speed == 150.0
-        assert tool.z_probe_lift_speed == 10.0
-
-    def test_preheating_the_next_tool_is_off_by_default(self):
-        tool = _make_toolchanger(values=Z_PROBE_VALUES)
-        assert tool.z_probe_preheat_next is False
-
-    def test_preheating_the_next_tool_can_be_turned_on(self):
-        tool = _make_toolchanger(values={**Z_PROBE_VALUES, "z_probe_preheat_next": True})
-        assert tool.z_probe_preheat_next is True
-
-    def test_docking_after_the_probe_is_on_by_default(self):
-        tool = _make_toolchanger(values=Z_PROBE_VALUES)
-        assert tool.z_probe_dock_after is True
-
-    def test_docking_after_the_probe_can_be_turned_off(self):
-        tool = _make_toolchanger(values={**Z_PROBE_VALUES, "z_probe_dock_after": False})
-        assert tool.z_probe_dock_after is False
-
-    def test_docking_is_not_read_without_a_probe(self):
-        tool = _make_toolchanger()
-        assert not hasattr(tool, "z_probe_dock_after")
-
-    def test_preheating_is_not_read_without_a_probe(self):
-        tool = _make_toolchanger()
-        assert not hasattr(tool, "z_probe_preheat_next")
-
-    def test_values_come_from_the_config(self):
-        values = {**Z_PROBE_VALUES, "z_probe_temp": 170, "z_probe_height": 6,
-                  "z_probe_speed": 200, "z_probe_lift_speed": 5}
-        tool = _make_toolchanger(values=values)
-        assert tool.z_probe_x == 175.0
-        assert tool.z_probe_y == 160.0
-        assert tool.z_probe_temp == 170.0
-        assert tool.z_probe_height == 6.0
-        assert tool.z_probe_speed == 200.0
-        assert tool.z_probe_lift_speed == 5.0
-
-    def test_an_unknown_probe_raises(self):
-        values = {**Z_PROBE_VALUES, "z_probe": "magic"}
-        with pytest.raises(Exception, match="z_probe 'magic' is not supported. Use one of: "
-                                            "beacon, cartographer, tap"):
-            _make_toolchanger(values=values)
-
-    def test_the_probe_position_is_required(self):
-        values = {"z_probe": "cartographer", "z_probe_y": 160}
-        with pytest.raises(Exception, match="z_probe_x"):
-            _make_toolchanger(values=values)
-        values = {"z_probe": "cartographer", "z_probe_x": 175}
-        with pytest.raises(Exception, match="z_probe_y"):
-            _make_toolchanger(values=values)
-
-    def test_the_position_is_not_read_without_a_probe(self):
-        tool = _make_toolchanger()
-        assert not hasattr(tool, "z_probe_x")
-
-    def test_registers_the_calibrate_command(self):
-        tool = _make_toolchanger()
-        names = [c.args[1] for c in tool.functions.register_commands.call_args_list]
-        assert "AFC_CALIBRATE_TOOL_Z" in names
-
-
-def _make_z_tool(tools=2, homed=True, printing=False, values=None):
-    tool = _make_toolchanger(values=values or Z_PROBE_VALUES)
-    exts = [_make_native_tool(tool, f"e{i}", "extruder" if i == 0 else f"extruder{i}", i)
-            for i in range(tools)]
-    for ext in exts:
-        ext.fullname = f"AFC_extruder {ext.name}"
-        ext.gcode_z_offset = 0.0
-    tool.function.is_homed.return_value = homed
-    tool.function.in_print.return_value = printing
-    tool.afc.run_script = MagicMock()
-    tool.afc.toolhead = MagicMock()
-    tool.afc.function.ConfigRewrite = MagicMock()
-    tool.afc.wipe = False
-    tool.afc.wipe_cmd = "AFC_BRUSH"
-    tool.z_probe = MagicMock()
-    return tool, exts
-
-
-class TestProbeToolZ:
-    def test_the_sequence_of_a_tool_that_is_not_first(self):
-        tool, exts = _make_z_tool()
-        events = []
-        tool.afc.run_script.side_effect = lambda s, g: events.append(s)
-        tool.afc.toolhead.manual_move.side_effect = lambda c, s: events.append((c, s))
-        tool.z_probe.probe.side_effect = lambda g: events.append("probe") or 0.25
-        gcmd = _build_gcmd()
-
-        assert tool._probe_tool_z(exts[1], 150.0, False, None, gcmd) == 0.25
-
-        assert events == [
-            "AFC_SELECT_TOOL TOOL=extruder1",
-            "M104 S150.0",
-            ([175.0, 160.0, None], 150.0),
-            ([None, None, 10.0], 10.0),
-            "M109 S150.0",
-            "probe",
-            "M104 S0",
-            ([None, None, 10.0], 10.0)]
-        tool.z_probe.home.assert_not_called()
-        tool.z_probe.probe.assert_called_once_with(gcmd)
-
-    def test_the_first_tool_homes_before_it_probes(self):
-        tool, exts = _make_z_tool()
-        events = []
-        tool.z_probe.home.side_effect = lambda g: events.append("home")
-        tool.z_probe.probe.side_effect = lambda g: events.append("probe") or 0.0
-        gcmd = _build_gcmd()
-        tool._probe_tool_z(exts[0], 150.0, True, None, gcmd)
-        assert events == ["home", "probe"]
-        tool.z_probe.home.assert_called_once_with(gcmd)
-
-    def test_the_selection_and_temperature_use_the_given_values(self):
-        tool, exts = _make_z_tool()
-        tool.z_probe.probe.return_value = 0.0
-        gcmd = _build_gcmd()
-        tool._probe_tool_z(exts[1], 175.0, False, None, gcmd)
-        assert [c.args for c in tool.afc.run_script.call_args_list] == [
-            ("AFC_SELECT_TOOL TOOL=extruder1", gcmd), ("M104 S175.0", gcmd),
-            ("M109 S175.0", gcmd), ("M104 S0", gcmd)]
-
-    def test_logs_the_tool_being_measured(self):
-        tool, exts = _make_z_tool()
-        tool.z_probe.probe.return_value = 0.0
-        tool._probe_tool_z(exts[1], 150.0, False, None, _build_gcmd())
-        assert tool.logger.messages == [
-            ("info", "my_tc measuring Z of e1"),
-            ("info", "my_tc waiting for e1 to reach 150C before probing")]
-
-    def _run_events(self, tool, ext, next_tool=None):
-        events = []
-        tool.afc.run_script.side_effect = lambda s, g: events.append(s)
-        tool.afc.toolhead.manual_move.side_effect = lambda c, s: events.append("move")
-        tool.z_probe.probe.side_effect = lambda g: events.append("probe") or 0.0
-        tool._probe_tool_z(ext, 150.0, False, next_tool, _build_gcmd())
-        return events
-
-    def test_without_wipe_the_heater_wait_comes_after_the_travel(self):
-        tool, exts = _make_z_tool()
-        assert self._run_events(tool, exts[1]) == [
-            "AFC_SELECT_TOOL TOOL=extruder1", "M104 S150.0", "move", "move", "M109 S150.0",
-            "probe", "M104 S0", "move"]
-
-    def test_wipe_waits_for_the_heat_then_brushes_before_the_travel(self):
-        tool, exts = _make_z_tool()
-        tool.afc.wipe = True
-        assert self._run_events(tool, exts[1]) == [
-            "AFC_SELECT_TOOL TOOL=extruder1", "M104 S150.0", "M109 S150.0",
-            "AFC_BRUSH EXTRUDER=e1", "move", "move", "probe", "M104 S0", "move"]
-
-    def test_wipe_logs_the_wait_and_the_brush_in_order(self):
-        tool, exts = _make_z_tool()
-        tool.afc.wipe = True
-        tool.z_probe.probe.return_value = 0.0
-        tool._probe_tool_z(exts[1], 172.5, False, None, _build_gcmd())
-        assert tool.logger.messages == [
-            ("info", "my_tc measuring Z of e1"),
-            ("info", "my_tc waiting for e1 to reach 172.5C before probing"),
-            ("info", "my_tc wiping e1 on the brush")]
-
-    def test_wipe_uses_the_configured_wipe_macro(self):
-        tool, exts = _make_z_tool()
-        tool.afc.wipe = True
-        tool.afc.wipe_cmd = "MY_WIPE"
-        tool.z_probe.probe.return_value = 0.0
-        tool._probe_tool_z(exts[1], 150.0, False, None, _build_gcmd())
-        scripts = [c.args[0] for c in tool.afc.run_script.call_args_list]
-        assert "MY_WIPE EXTRUDER=e1" in scripts
-        assert "AFC_BRUSH EXTRUDER=e1" not in scripts
-
-    def test_wipe_without_a_wipe_macro_does_not_brush(self):
-        tool, exts = _make_z_tool()
-        tool.afc.wipe = True
-        tool.afc.wipe_cmd = None
-        events = self._run_events(tool, exts[1])
-        assert events == [
-            "AFC_SELECT_TOOL TOOL=extruder1", "M104 S150.0", "move", "move", "M109 S150.0",
-            "probe", "M104 S0", "move"]
-
-    def test_a_wipe_macro_with_wipe_disabled_does_not_brush(self):
-        tool, exts = _make_z_tool()
-        tool.afc.wipe = False
-        tool.afc.wipe_cmd = "AFC_BRUSH"
-        events = self._run_events(tool, exts[1])
-        assert not any(e.startswith("AFC_BRUSH") for e in events)
-        assert events.index("move") < events.index("M109 S150.0")
-
-    def test_the_next_tool_heats_after_this_one_is_hot_and_before_the_probe(self):
-        tool, exts = _make_z_tool(tools=3, values={**Z_PROBE_VALUES, "z_probe_preheat_next": True})
-        events = self._run_events(tool, exts[1], exts[2])
-        assert events == [
-            "AFC_SELECT_TOOL TOOL=extruder1", "M104 S150.0", "move", "move", "M109 S150.0",
-            "SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=150.0", "probe", "M104 S0", "move"]
-
-    def test_the_next_tool_is_not_heated_without_the_option(self):
-        tool, exts = _make_z_tool(tools=3)
-        events = self._run_events(tool, exts[1], exts[2])
-        assert not any(e.startswith("SET_HEATER_TEMPERATURE") for e in events)
-
-    def test_the_last_tool_has_no_next_tool_to_heat(self):
-        tool, exts = _make_z_tool(values={**Z_PROBE_VALUES, "z_probe_preheat_next": True})
-        events = self._run_events(tool, exts[1], None)
-        assert not any(e.startswith("SET_HEATER_TEMPERATURE") for e in events)
-
-    def test_the_next_tool_heats_to_the_given_temperature(self):
-        tool, exts = _make_z_tool(values={**Z_PROBE_VALUES, "z_probe_preheat_next": True})
-        tool.z_probe.probe.return_value = 0.0
-        gcmd = _build_gcmd()
-        tool._probe_tool_z(exts[0], 190.0, True, exts[1], gcmd)
-        assert ("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=190.0", gcmd) in [
-            c.args for c in tool.afc.run_script.call_args_list]
-
-
-class TestWaitForTemp:
-    def test_logs_the_hotend_being_waited_on_then_waits(self):
-        tool, exts = _make_z_tool()
-        events = []
-        tool.afc.run_script.side_effect = lambda s, g: events.append(
-            (s, list(tool.logger.messages)))
-        gcmd = _build_gcmd()
-        tool._wait_for_temp(exts[1], 180.0, gcmd)
-        assert events == [("M109 S180.0",
-                           [("info", "my_tc waiting for e1 to reach 180C before probing")])]
-        tool.afc.run_script.assert_called_once_with("M109 S180.0", gcmd)
-
-    def test_a_fractional_temperature_keeps_its_decimals(self):
-        tool, exts = _make_z_tool()
-        tool._wait_for_temp(exts[0], 172.5, _build_gcmd())
-        assert tool.logger.messages == [
-            ("info", "my_tc waiting for e0 to reach 172.5C before probing")]
-
-
-class TestPreheatOff:
-    def test_turns_off_the_heater_of_each_tool(self):
-        tool, exts = _make_z_tool(tools=3)
-        gcmd = _build_gcmd()
-        tool._preheat_off(exts[1:], gcmd)
-        assert [c.args for c in tool.afc.run_script.call_args_list] == [
-            ("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0", gcmd),
-            ("SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=0", gcmd)]
-        assert tool.logger.messages == []
-
-    def test_no_tools_runs_nothing(self):
-        tool, _ = _make_z_tool()
-        tool._preheat_off([], _build_gcmd())
-        tool.afc.run_script.assert_not_called()
-
-    def test_a_failure_is_logged_and_the_rest_are_still_turned_off(self):
-        tool, exts = _make_z_tool(tools=3)
-        tool.afc.run_script.side_effect = [tool.printer.command_error("no heater"), None]
-        gcmd = _build_gcmd()
-        tool._preheat_off(exts[1:], gcmd)
-        assert tool.afc.run_script.call_count == 2
-        assert tool.afc.run_script.call_args_list[1].args == (
-            "SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=0", gcmd)
-        assert tool.logger.messages == [
-            ("error", "my_tc could not turn the heater of e1 off: no heater")]
-
-
-class TestHeaterOff:
-    def test_turns_the_heater_off(self):
-        tool, _ = _make_z_tool()
-        gcmd = _build_gcmd()
-        tool._heater_off(gcmd)
-        tool.afc.run_script.assert_called_once_with("M104 S0", gcmd)
-        assert tool.logger.messages == []
-
-    def test_a_failure_is_logged_not_raised(self):
-        tool, _ = _make_z_tool()
-        tool.afc.run_script.side_effect = tool.printer.command_error("no heater")
-        tool._heater_off(_build_gcmd())
-        assert tool.logger.messages == [
-            ("error", "my_tc could not turn the heater off: no heater")]
-
-
-class TestSetToolZOffset:
-    def test_applies_and_saves_the_offset(self):
-        tool, exts = _make_z_tool()
-        exts[1].gcode_z_offset = 0.01
-        tool._set_tool_z_offset(exts[1], 0.0412, True)
-        assert exts[1].gcode_z_offset == 0.0412
-        tool.afc.function.ConfigRewrite.assert_called_once_with(
-            "AFC_extruder e1", "gcode_z_offset", 0.0412,
-            "\n e1 gcode_z_offset: New: 0.0412 Old: 0.01")
-        assert tool.logger.messages == []
-
-    def test_applies_the_offset_without_saving(self):
-        tool, exts = _make_z_tool()
-        exts[1].gcode_z_offset = 0.02
-        tool._set_tool_z_offset(exts[1], -0.01, False)
-        assert exts[1].gcode_z_offset == -0.01
-        tool.afc.function.ConfigRewrite.assert_not_called()
-        assert tool.logger.messages == [
-            ("info", "my_tc e1 gcode_z_offset: New: -0.01 Old: 0.02 (not saved)")]
-
-
-class TestConfirmToolZ:
-    def test_tells_what_will_happen_and_offers_both_ways_to_start(self):
-        tool, exts = _make_z_tool()
-        tool._confirm_tool_z(exts, 162.5, _build_gcmd())
-        assert tool.logger.messages == [("raw", f"// action:{line}") for line in (
-            "prompt_begin Tool Z calibration",
-            "prompt_text This picks up e0, e1 in turn, heats each to 162.5C and touches the bed "
-            "at X175 Y160.",
-            "prompt_text The Z offsets are set relative to e0.",
-            "prompt_text Make sure the bed is clear and the nozzles are clean before starting.",
-            "prompt_button Start and save|AFC_CALIBRATE_TOOL_Z TEMP=162.5 SAVE=1|primary",
-            "prompt_button Start without saving|AFC_CALIBRATE_TOOL_Z TEMP=162.5 SAVE=0|secondary",
-            "prompt_footer_button Back|AFC_CALIBRATION|info",
-            "prompt_footer_button Cancel|RESPOND TYPE=command MSG=action:prompt_end|warning",
-            "prompt_show")]
-
-
-class TestCmdAFCCalibrateToolZ:
-    def test_prompt_only_asks_and_neither_heats_nor_moves(self):
-        tool, exts = _make_z_tool()
-        exts[0].tool_number, exts[1].tool_number = 1, 0
-        tool._confirm_tool_z = MagicMock()
-        gcmd = _build_gcmd({"PROMPT": "1", "TEMP": "170"})
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(gcmd)
-        tool._confirm_tool_z.assert_called_once_with([exts[1], exts[0]], 170.0, gcmd)
-        tool.afc.run_script.assert_not_called()
-        tool.afc.toolhead.manual_move.assert_not_called()
-        tool.z_probe.probe.assert_not_called()
-        assert tool.logger.messages == []
-
-    def test_prompt_is_refused_like_the_calibration_itself(self):
-        tool, _ = _make_z_tool(homed=False)
-        with pytest.raises(Exception) as exc:
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd({"PROMPT": "1"}))
-        assert str(exc.value) == "Home the printer before calibrating the tool Z offsets"
-        assert tool.logger.messages == []
-
-    @pytest.mark.parametrize("params", [{}, {"PROMPT": "0"}])
-    def test_without_prompt_it_closes_the_dialog_and_starts(self, params):
-        tool, _ = _make_z_tool()
-        self._probe_results(tool, [0.0, 0.05])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd(params))
-        assert tool.logger.messages == [
-            ("raw", "// action:prompt_end"),
-            ("info", "my_tc measuring Z of e0"),
-            ("info", "my_tc waiting for e0 to reach 150C before probing"),
-            ("info", "my_tc measuring Z of e1"),
-            ("info", "my_tc waiting for e1 to reach 150C before probing"),
-            ("info", "my_tc docking e1")]
-        assert tool.z_probe.probe.call_count == 2
-
-    def _probe_results(self, tool, results):
-        tool.z_probe.probe.side_effect = results
-
-    def test_no_probe_refuses(self):
-        tool, _ = _make_z_tool()
-        tool.z_probe = None
-        gcmd = _build_gcmd()
-        with pytest.raises(Exception):
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(gcmd)
-        gcmd.error.assert_called_once_with("[AFC_Toolchanger my_tc] has no z_probe set")
-
-    def test_not_homed_refuses(self):
-        tool, _ = _make_z_tool(homed=False)
-        gcmd = _build_gcmd()
-        with pytest.raises(Exception):
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(gcmd)
-        gcmd.error.assert_called_once_with(
-            "Home the printer before calibrating the tool Z offsets")
-        tool.function.is_homed.assert_called_once_with(for_move=True)
-        tool.afc.run_script.assert_not_called()
-
-    def test_during_a_print_refuses(self):
-        tool, _ = _make_z_tool(printing=True)
-        gcmd = _build_gcmd()
-        with pytest.raises(Exception):
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(gcmd)
-        gcmd.error.assert_called_once_with("Can't calibrate the tool Z offsets during a print")
-        tool.afc.run_script.assert_not_called()
-
-    def test_no_tools_refuses(self):
-        tool, _ = _make_z_tool(tools=0)
-        gcmd = _build_gcmd()
-        with pytest.raises(Exception):
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(gcmd)
-        gcmd.error.assert_called_once_with("[AFC_Toolchanger my_tc] has no tools to calibrate")
-
-    def test_offsets_are_relative_to_the_first_tool(self):
-        tool, exts = _make_z_tool(tools=3)
-        self._probe_results(tool, [0.02, 0.0534, -0.0111])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        assert [e.gcode_z_offset for e in exts] == [0.0, 0.0334, -0.0311]
-
-    def test_the_first_tool_is_the_one_with_the_lowest_tool_number(self):
-        tool, exts = _make_z_tool(tools=2)
-        exts[0].tool_number = 1
-        exts[1].tool_number = 0
-        self._probe_results(tool, [0.1, 0.3])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        selected = [c.args[0] for c in tool.afc.run_script.call_args_list
-                    if c.args[0].startswith("AFC_SELECT_TOOL")]
-        assert selected == ["AFC_SELECT_TOOL TOOL=extruder1", "AFC_SELECT_TOOL TOOL=extruder"]
-        assert exts[1].gcode_z_offset == 0.0
-        assert exts[0].gcode_z_offset == 0.2
-
-    def test_saves_the_offsets_by_default(self):
-        tool, exts = _make_z_tool()
-        self._probe_results(tool, [0.0, 0.05])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        assert [c.args for c in tool.afc.function.ConfigRewrite.call_args_list] == [
-            ("AFC_extruder e0", "gcode_z_offset", 0.0,
-             "\n e0 gcode_z_offset: New: 0.0 Old: 0.0"),
-            ("AFC_extruder e1", "gcode_z_offset", 0.05,
-             "\n e1 gcode_z_offset: New: 0.05 Old: 0.0")]
-
-    def test_save_zero_only_applies_the_offsets(self):
-        tool, exts = _make_z_tool()
-        self._probe_results(tool, [0.0, 0.05])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd({"SAVE": "0"}))
-        assert exts[1].gcode_z_offset == 0.05
-        tool.afc.function.ConfigRewrite.assert_not_called()
-
-    def test_uses_the_configured_temperature_by_default(self):
-        tool, _ = _make_z_tool()
-        self._probe_results(tool, [0.0, 0.0])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        heats = [c.args[0] for c in tool.afc.run_script.call_args_list
-                 if c.args[0].startswith("M109")]
-        assert heats == ["M109 S150.0", "M109 S150.0"]
-
-    def test_the_temp_parameter_overrides_the_configured_temperature(self):
-        tool, _ = _make_z_tool()
-        self._probe_results(tool, [0.0, 0.0])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd({"TEMP": "190"}))
-        heats = [c.args[0] for c in tool.afc.run_script.call_args_list
-                 if c.args[0].startswith("M109")]
-        assert heats == ["M109 S190.0", "M109 S190.0"]
-
-    def test_only_the_first_tool_homes(self):
-        tool, _ = _make_z_tool(tools=3)
-        self._probe_results(tool, [0.0, 0.0, 0.0])
-        gcmd = _build_gcmd()
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(gcmd)
-        tool.z_probe.home.assert_called_once_with(gcmd)
-        assert tool.z_probe.probe.call_count == 3
-
-    def test_the_heater_is_turned_off_at_the_end(self):
-        tool, _ = _make_z_tool()
-        self._probe_results(tool, [0.0, 0.0])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        scripts = [c.args[0] for c in tool.afc.run_script.call_args_list]
-        assert scripts[-2:] == ["M104 S0", "AFC_UNSELECT_TOOL"]
-
-    def test_the_last_tool_is_docked_after_the_offsets_are_saved(self):
-        tool, exts = _make_z_tool()
-        events = []
-        tool.afc.function.ConfigRewrite.side_effect = lambda *a: events.append("saved")
-        tool.afc.run_script.side_effect = lambda s, g: events.append(s)
-        self._probe_results(tool, [0.0, 0.05])
-        gcmd = _build_gcmd()
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(gcmd)
-        assert events[-3:] == ["saved", "saved", "AFC_UNSELECT_TOOL"]
-        assert tool.afc.run_script.call_args_list[-1].args == ("AFC_UNSELECT_TOOL", gcmd)
-        assert tool.logger.messages[-1] == ("info", "my_tc docking e1")
-
-    def test_the_tool_stays_mounted_when_docking_after_is_off(self):
-        tool, exts = _make_z_tool(values={**Z_PROBE_VALUES, "z_probe_dock_after": False})
-        self._probe_results(tool, [0.0, 0.05])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        scripts = [c.args[0] for c in tool.afc.run_script.call_args_list]
-        assert "AFC_UNSELECT_TOOL" not in scripts
-        assert scripts[-1] == "M104 S0"
-        assert not any(msg == ("info", "my_tc docking e1") for msg in tool.logger.messages)
-
-    def test_a_failed_dock_keeps_the_applied_offsets(self):
-        tool, exts = _make_z_tool()
-        self._probe_results(tool, [0.0, 0.05])
-        tool.afc.run_script.side_effect = (
-            lambda s, g: (_ for _ in ()).throw(tool.printer.command_error("dock failed"))
-            if s == "AFC_UNSELECT_TOOL" else None)
-        with pytest.raises(Exception, match="dock failed"):
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        assert [e.gcode_z_offset for e in exts] == [0.0, 0.05]
-        assert tool.afc.function.ConfigRewrite.call_count == 2
-
-    def test_each_tool_is_given_the_tool_measured_after_it(self):
-        tool, exts = _make_z_tool(tools=3, values={**Z_PROBE_VALUES, "z_probe_preheat_next": True})
-        self._probe_results(tool, [0.0, 0.0, 0.0])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        heats = [c.args[0] for c in tool.afc.run_script.call_args_list
-                 if c.args[0].startswith("SET_HEATER_TEMPERATURE")
-                 and "TARGET=150" in c.args[0]]
-        assert heats == ["SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=150.0",
-                         "SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=150.0"]
-
-    def test_preheated_heaters_are_turned_off_at_the_end_when_the_option_is_on(self):
-        tool, exts = _make_z_tool(tools=3, values={**Z_PROBE_VALUES, "z_probe_preheat_next": True,
-                                                   "z_probe_dock_after": False})
-        self._probe_results(tool, [0.0, 0.0, 0.0])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        assert [c.args[0] for c in tool.afc.run_script.call_args_list[-3:]] == [
-            "M104 S0", "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0",
-            "SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=0"]
-
-    def test_a_failed_probe_still_turns_off_the_preheated_heaters(self):
-        tool, exts = _make_z_tool(tools=3, values={**Z_PROBE_VALUES, "z_probe_preheat_next": True})
-        self._probe_results(tool, [0.0, tool.printer.command_error("Touch failed")])
-        with pytest.raises(Exception, match="Touch failed"):
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        scripts = [c.args[0] for c in tool.afc.run_script.call_args_list]
-        assert scripts[-3:] == ["M104 S0", "SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=0",
-                                "SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=0"]
-
-    def test_no_other_heaters_are_touched_when_the_option_is_off(self):
-        tool, _ = _make_z_tool(tools=3)
-        self._probe_results(tool, [0.0, 0.0, 0.0])
-        tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        assert not any(c.args[0].startswith("SET_HEATER_TEMPERATURE")
-                       for c in tool.afc.run_script.call_args_list)
-
-    def test_a_failed_probe_stops_turns_the_heater_off_and_changes_no_offsets(self):
-        tool, exts = _make_z_tool(tools=3)
-        exts[0].gcode_z_offset = 0.5
-        self._probe_results(tool, [0.0, tool.printer.command_error("Touch failed")])
-        with pytest.raises(Exception, match="Touch failed"):
-            tool.cmd_AFC_CALIBRATE_TOOL_Z(_build_gcmd())
-        assert tool.z_probe.probe.call_count == 2
-        assert tool.afc.run_script.call_args_list[-1].args[0] == "M104 S0"
-        assert [e.gcode_z_offset for e in exts] == [0.5, 0.0, 0.0]
-        tool.afc.function.ConfigRewrite.assert_not_called()
 
 
 # tool loss check
@@ -4475,8 +3614,8 @@ class TestCmdAFCFinishToolPickup:
              None, None),
             ("verify", ext),
             "reset_last_position",
+            ("ACTIVATE_EXTRUDER EXTRUDER=extruder1", ext, ext),
             ("after_change_gcode:e1", ext, ext),
-            ("SAVE_GCODE_STATE NAME=PAUSE_STATE", ext, ext),
         ]
         assert tool.failed_pickup is None
         assert tool.docking_mode is False
@@ -4484,13 +3623,11 @@ class TestCmdAFCFinishToolPickup:
         assert tool.logger.messages == [
             ("info", "my_tc finished the pickup of e1, check the tool before RESUME")]
 
-    def test_outside_a_pause_the_pause_state_is_left_alone(self):
+    def test_works_outside_a_pause_too(self):
         tool, ext = _make_failed_pickup_toolchanger(paused=False)
-        scripts = []
-        tool.afc.gcode.run_script_from_command = MagicMock(side_effect=scripts.append)
         tool.cmd_AFC_FINISH_TOOL_PICKUP(_build_gcmd())
-        assert "SAVE_GCODE_STATE NAME=PAUSE_STATE" not in scripts
         assert tool.active_tool is ext
+        assert tool.failed_pickup is None
 
     def test_a_verify_point_on_the_last_move_only_moves_to_safe_y(self):
         tool, ext = _make_failed_pickup_toolchanger(position=(145.0, -5.0, 318.0))
@@ -4626,7 +3763,8 @@ def _make_restore_toolchanger(position=(10.0, 20.5, 3.0, 0.0), z_hop=0.5, base_z
                               max_z=300.0):
     tool = _make_toolchanger()
     tool.gcode_move.get_status.return_value = _restore_status(position, base_z)
-    tool.afc.toolhead.get_status = MagicMock(return_value={"axis_maximum": [350, 350, max_z, 0]})
+    tool.afc.toolhead.get_status = MagicMock(return_value={"axis_minimum": [-5, -5, -2, 0],
+                                                           "axis_maximum": [350, 350, max_z, 0]})
     tool.afc.z_hop = z_hop
     tool.afc.run_script = MagicMock()
     tool.gcode_macro.create_template_context = MagicMock(return_value={"printer": "ctx"})
@@ -4638,7 +3776,7 @@ def _make_restore_toolchanger(position=(10.0, 20.5, 3.0, 0.0), z_hop=0.5, base_z
 
 class TestAfcToolchangerInitRestoreGcode:
     def test_loads_restore_gcode_with_the_default_template(self):
-        from afc_lib.toolchanger.atc_gcode import DEFAULT_RESTORE_GCODE
+        from afc_lib.toolchanger import DEFAULT_RESTORE_GCODE
         tool = _make_toolchanger()
         load_calls = tool.gcode_macro.load_template.call_args_list
         restore_calls = [c for c in load_calls if c.args[1] == "restore_gcode"]
@@ -4723,6 +3861,92 @@ class TestRestorePosition:
         tool._restore_position("Z", {"Z": 3.0}, None, _build_gcmd())
         assert tool.restore_gcode.render.call_args.args[0]["tool"] is None
 
+    def test_position_out_of_range_after_an_unselect_is_limited(self):
+        """The toolhead was at the Y maximum with a tool offset of -0.53. Without a tool the same
+        gcode position is past the maximum."""
+        tool = _make_restore_toolchanger()
+        docked = MagicMock(gcode_x_offset=-0.3, gcode_y_offset=-0.53, gcode_z_offset=0.0)
+        start = {"X": 100.0, "Y": 350.53}
+        tool._restore_position("XY", start, docked, _build_gcmd())
+        assert tool.restore_gcode.render.call_args.args[0]["restore_position"] == {
+            "X": 100.0, "Y": pytest.approx(349.999)}
+        assert start == {"X": 100.0, "Y": 350.53}
+
+    def test_offsets_of_the_mounted_tool_count(self):
+        tool = _make_restore_toolchanger()
+        tool.transform.tool = MagicMock(gcode_x_offset=0.0, gcode_y_offset=0.5,
+                                        gcode_z_offset=0.0)
+        tool._restore_position("Y", {"Y": 350.0}, None, _build_gcmd())
+        assert tool.restore_gcode.render.call_args.args[0]["restore_position"] == {
+            "Y": pytest.approx(349.499)}
+
+    def test_z_hop_is_measured_from_the_limited_position(self):
+        tool = _make_restore_toolchanger(z_hop=5.0, max_z=300.0)
+        tool._limit_z_hop = MagicMock(return_value=0.0)
+        tool._restore_position("Z", {"Z": 301.0}, None, _build_gcmd())
+        tool._limit_z_hop.assert_called_once_with(pytest.approx(299.999))
+
+
+class TestGcodeOffsets:
+    def _toolchanger(self):
+        tool = _make_restore_toolchanger()
+        tool.gcode_move.get_status.return_value = {
+            "position": [11.0, 22.0, 33.0, 0.0], "gcode_position": [10.0, 20.0, 30.0, 0.0]}
+        return tool
+
+    def test_without_a_tool_only_the_gcode_base_position_counts(self):
+        assert self._toolchanger()._gcode_offsets() == [1.0, 2.0, 3.0]
+
+    def test_offsets_of_the_mounted_tool_are_added(self):
+        tool = self._toolchanger()
+        tool.transform.tool = MagicMock(gcode_x_offset=0.25, gcode_y_offset=-0.5,
+                                        gcode_z_offset=0.125)
+        assert tool._gcode_offsets() == [1.25, 1.5, 3.125]
+
+
+class TestG92Offsets:
+    def test_leaves_out_the_homing_origin_and_the_mounted_tool(self):
+        tool = _make_restore_toolchanger()
+        tool.transform.tool = MagicMock(gcode_x_offset=0.25, gcode_y_offset=-0.5,
+                                        gcode_z_offset=0.125)
+        tool.gcode_move.get_status.return_value = {
+            "position": [11.0, 22.0, 33.0, 0.0], "gcode_position": [10.0, 20.0, 30.0, 0.0],
+            "homing_origin": [0.5, 0.25, -1.0, 0.0]}
+        assert tool._g92_offsets() == [0.5, 1.75, 4.0]
+
+
+class TestLimitPosition:
+    def test_position_in_range_is_unchanged(self):
+        tool = _make_restore_toolchanger()
+        position = {"X": 1.0, "Y": 2.0, "Z": 3.0}
+        assert tool._limit_position(position, [0.1, 0.2, 0.3]) == position
+        assert tool.logger.messages == []
+
+    def test_each_axis_uses_its_own_limit_and_offset(self):
+        tool = _make_restore_toolchanger(max_z=300.0)
+        limited = tool._limit_position({"X": 400.0, "Y": -400.0, "Z": 400.0}, [0.1, 0.2, 0.3])
+        assert limited == pytest.approx({"X": 349.899, "Y": -5.199, "Z": 299.699})
+        assert tool.logger.messages == [
+            ("info", f"{tool.name}: restoring X to 349.899 instead of 400.000, which is out of "
+                     "range"),
+            ("info", f"{tool.name}: restoring Y to -5.199 instead of -400.000, which is out of "
+                     "range"),
+            ("info", f"{tool.name}: restoring Z to 299.699 instead of 400.000, which is out of "
+                     "range")]
+
+    def test_z_near_the_bed_is_never_raised(self):
+        tool = _make_restore_toolchanger()
+        assert tool._limit_position({"Z": -2.1}, [0.0, 0.0, -0.2]) == {"Z": -2.1}
+        assert tool.logger.messages == []
+
+    def test_only_the_given_axes_are_returned(self):
+        tool = _make_restore_toolchanger(max_z=300.0)
+        limited = tool._limit_position({"Z": 400.0}, [0.0, 0.0, 0.0])
+        assert limited == {"Z": pytest.approx(299.999)}
+
+    def test_no_axes_gives_an_empty_position(self):
+        assert _make_restore_toolchanger()._limit_position({}, [0.0, 0.0, 0.0]) == {}
+
 
 class TestLimitZHop:
     def test_full_z_hop_below_the_maximum(self):
@@ -4756,16 +3980,17 @@ class TestLimitZHop:
 
     def test_restore_position_without_z_leaves_z_hop_alone(self):
         tool = _make_restore_toolchanger(z_hop=5.0, max_z=300.0)
+        tool._limit_z_hop = MagicMock()
         tool._restore_position("X", {"X": 1.0}, None, _build_gcmd())
         assert tool.restore_gcode.render.call_args.args[0]["z_hop"] == 5.0
-        tool.afc.toolhead.get_status.assert_not_called()
+        tool._limit_z_hop.assert_not_called()
 
 
 class TestDefaultRestoreGcode:
     @staticmethod
     def _render(axes, position, z_hop):
         import jinja2
-        from afc_lib.toolchanger.atc_gcode import DEFAULT_RESTORE_GCODE
+        from afc_lib.toolchanger import DEFAULT_RESTORE_GCODE
         env = jinja2.Environment("{%", "%}", "{", "}", trim_blocks=True)
         text = env.from_string(DEFAULT_RESTORE_GCODE).render(
             restore_axis=axes, restore_position=position, z_hop=z_hop)

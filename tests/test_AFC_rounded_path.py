@@ -7,10 +7,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from afc_lib.toolchanger.rounded_path import (
-    ControlPoint, bezier_curve, vec_add, vec_angle, vec_dist, vec_mul, vec_norm, vec_to,
+from extras.AFC_rounded_path import (
+    ControlPoint, RoundedPath, _bezier_curve, _vadd, _vangle, _vdist, _vecto, _vmul, _vnorm,
+    load_config,
 )
-from extras.AFC_rounded_path import RoundedPath, load_config
 from tests.conftest import CommandError, MockConfig, MockGCodeCommand, MockPrinter
 
 
@@ -65,58 +65,58 @@ class TestControlPoint:
 
 class TestVecto:
     def test_vector_from_first_to_second(self):
-        assert vec_to(_pt(1, 2, 3), _pt(4, 6, 8)) == [3, 4, 5]
+        assert _vecto(_pt(1, 2, 3), _pt(4, 6, 8)) == [3, 4, 5]
 
 
 class TestVadd:
     def test_adds_componentwise(self):
-        assert vec_add([1, 2, 3], [10, 20, 30]) == [11, 22, 33]
+        assert _vadd([1, 2, 3], [10, 20, 30]) == [11, 22, 33]
 
 
 class TestVmul:
     def test_scales_each_component(self):
-        assert vec_mul([1, -2, 3], 2.5) == [2.5, -5.0, 7.5]
+        assert _vmul([1, -2, 3], 2.5) == [2.5, -5.0, 7.5]
 
 
 class TestVdist:
     def test_three_four_five(self):
-        assert vec_dist([0, 0, 0], [3, 4, 0]) == 5.0
+        assert _vdist([0, 0, 0], [3, 4, 0]) == 5.0
 
     def test_includes_z(self):
-        assert vec_dist([1, 1, 1], [3, 3, 2]) == 3.0
+        assert _vdist([1, 1, 1], [3, 3, 2]) == 3.0
 
 
 class TestVnorm:
     def test_normalizes_to_unit_length(self):
-        assert vec_norm([3.0, 4.0, 0.0]) == pytest.approx([0.6, 0.8, 0.0])
+        assert _vnorm([3.0, 4.0, 0.0]) == pytest.approx([0.6, 0.8, 0.0])
 
 
 class TestVangle:
     def test_perpendicular_is_half_pi(self):
-        assert vec_angle([1, 0, 0], [0, 1, 0]) == pytest.approx(math.pi / 2)
+        assert _vangle([1, 0, 0], [0, 1, 0]) == pytest.approx(math.pi / 2)
 
     def test_same_direction_is_zero(self):
-        assert vec_angle([1, 0, 0], [2, 0, 0]) == pytest.approx(0.0)
+        assert _vangle([1, 0, 0], [2, 0, 0]) == pytest.approx(0.0)
 
     def test_opposite_direction_is_pi(self):
-        assert vec_angle([1, 0, 0], [-1, 0, 0]) == pytest.approx(math.pi)
+        assert _vangle([1, 0, 0], [-1, 0, 0]) == pytest.approx(math.pi)
 
     def test_uses_z_component(self):
-        assert vec_angle([1, 0, 0], [0, 0, 1]) == pytest.approx(math.pi / 2)
+        assert _vangle([1, 0, 0], [0, 0, 1]) == pytest.approx(math.pi / 2)
 
 
 class TestBezierCurve:
     def test_two_points_are_start_and_end(self):
-        curve = bezier_curve([0, 0, 0], [5, 0, 0], [5, 5, 0], 2)
+        curve = _bezier_curve([0, 0, 0], [5, 0, 0], [5, 5, 0], 2)
         assert curve == [[0, 0, 0], [5, 5, 0]]
 
     def test_midpoint_weights_are_quarter_half_quarter(self):
-        curve = bezier_curve([0, 0, 0], [8, 0, 4], [8, 8, 0], 3)
+        curve = _bezier_curve([0, 0, 0], [8, 0, 4], [8, 8, 0], 3)
         # 0.25 * start + 0.5 * tip + 0.25 * end
         assert curve[1] == pytest.approx([6.0, 2.0, 2.0])
 
     def test_goes_from_start_to_end_in_order(self):
-        curve = bezier_curve([8, 0, 0], [10, 0, 0], [10, 2, 0], 4)
+        curve = _bezier_curve([8, 0, 0], [10, 0, 0], [10, 2, 0], 4)
         assert len(curve) == 4
         assert curve[0] == pytest.approx([8, 0, 0])
         assert curve[1] == pytest.approx([82 / 9, 2 / 9, 0])

@@ -1,4 +1,4 @@
-# Unit tests for afc_lib/toolchanger/ktc.py, restored from the tests of the toolchanger from before
+# Unit tests for afc_lib/unit/ktc/ktc.py, restored from the tests of the toolchanger from before
 # native toolchanging.
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import configparser
 from unittest.mock import MagicMock
 import pytest
 
-from afc_lib.toolchanger.ktc import AfcKtc
+from afc_lib.unit.ktc import AfcKtc
 from extras.AFC import State
 from extras.AFC_lane import AFCMoveWarning
 from tests.test_AFC_extruder import _make_extruder_obj
@@ -884,11 +884,11 @@ class TestCmdAFCSetToolheadLed:
 # ═════════════════════════════════════════════════════════════════════════
 
 def _exec_afc_ktc_with_blocked_dependency(blocked_module_name):
-    """Execute a throw-away copy of afc_lib/toolchanger/ktc.py's module-level code
+    """Execute a throw-away copy of afc_lib/unit/ktc/ktc.py's module-level code
     with `blocked_module_name` forced to fail import, to exercise the file's
     top-level ``try: from X import Y / except: raise error(...)`` guards.
 
-    This never touches the real, already-imported ``afc_lib.toolchanger.ktc``
+    This never touches the real, already-imported ``afc_lib.unit.ktc.ktc``
     module that the rest of this test suite depends on: the copy is loaded
     under a throwaway module name and discarded afterward, whether or not it
     raises. Blocking an import via ``sys.modules[name] = None`` is a standard
@@ -901,8 +901,8 @@ def _exec_afc_ktc_with_blocked_dependency(blocked_module_name):
     producing new, distinct class objects that no longer match what other
     test files already imported and bound references to.
     """
-    import afc_lib.toolchanger.ktc as real_module
-    fresh_name = "afc_lib.toolchanger.ktc_import_guard_probe"
+    import afc_lib.unit.ktc.ktc as real_module
+    fresh_name = "afc_lib.unit.ktc.ktc_import_guard_probe"
     original_blocked_module = sys.modules.get(blocked_module_name)
     sys.modules[blocked_module_name] = None
     try:
@@ -921,8 +921,8 @@ def _exec_afc_ktc_with_blocked_dependency(blocked_module_name):
 
 
 class TestModuleImportGuard:
-    """Covers the five module-level `try/except: raise error(...)` guards in
-    afc_lib/toolchanger/ktc.py, one per dependency import."""
+    """Covers the module-level `try/except: raise error(...)` guards in
+    ktc.py, one per dependency import."""
 
     def test_afc_utils_import_failure_raises_configparser_error(self):
         """The very first guard imports ERROR_STR itself from afc_lib.utils, so
@@ -931,6 +931,13 @@ class TestModuleImportGuard:
             _exec_afc_ktc_with_blocked_dependency("afc_lib.utils")
         assert str(exc_info.value).startswith(
             "Error when trying to import afc_lib.utils.ERROR_STR"
+        )
+
+    def test_afc_lib_toolchanger_import_failure_raises_configparser_error(self):
+        with pytest.raises(configparser.Error) as exc_info:
+            _exec_afc_ktc_with_blocked_dependency("afc_lib.toolchanger")
+        assert str(exc_info.value).startswith(
+            "Error trying to import afc_lib.toolchanger, please rerun install-afc.sh"
         )
 
     def test_afc_unit_import_failure_raises_configparser_error(self):
@@ -952,13 +959,6 @@ class TestModuleImportGuard:
             _exec_afc_ktc_with_blocked_dependency("extras.AFC_lane")
         assert str(exc_info.value).startswith(
             "Error trying to import AFC_lane, please rerun install-afc.sh"
-        )
-
-    def test_afc_toolchanger_import_failure_raises_configparser_error(self):
-        with pytest.raises(configparser.Error) as exc_info:
-            _exec_afc_ktc_with_blocked_dependency("extras.AFC_Toolchanger")
-        assert str(exc_info.value).startswith(
-            "Error trying to import AFC_Toolchanger, please rerun install-afc.sh"
         )
 
 
@@ -987,7 +987,7 @@ class TestAfcKtcNativeSwap:
 
     def test_the_other_backends_do(self):
         from extras.AFC_Toolchanger import AfcToolchanger
-        from afc_lib.toolchanger.atc import AfcAtc
+        from afc_lib.unit.atc.atc import AfcAtc
         assert AfcToolchanger.native_swap is True
         assert AfcAtc.native_swap is True
 

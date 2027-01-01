@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Issue where installer would crash when adding a unit if printer.cfg had an include with an absolute path
 
+## [12-30-2026]
+### Fixed
+- Tool changes started at the edge of an axis, such as right after homing, failing with `Move out of range` when the new tool's gcode offsets put the starting position past the axis limit. The restored position is now limited to the axis range, and so is the Z lift before it for tools with a Z offset above 1mm.
+
 ## [12-26-2026]
 ### Updated
 - Moved code/files to new afc_lib structure
