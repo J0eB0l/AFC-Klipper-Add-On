@@ -902,12 +902,13 @@ ARRIVAL_PATH_MARGIN_MM = 100.0
 
 # Until the unit reports its own.
 DEFAULT_BOWDEN_MM = 3000.0
-# A printed tail ends this many mm early: a runout is seen a little after the spool's end passed,
-# and past the end the print would run dry.
-TAIL_SHORT_MM = 50.0
-# The most filament there is between a bay's inlet switch, which reports the runout first, and its
-# outlet switch, where the path length begins.
-TAIL_INLET_MM = 250.0
+# How much shorter a tail is than the path a load measures: a runout is seen a little after the
+# spool's end passed, and past the end the print would run dry.
+TAIL_SHORT_MM = 30.0
+# How far it is from a bay's inlet switch, which reports the runout first, to its outlet switch,
+# where the path length begins, and the most filament it can take a tail to get there.
+TAIL_INLET_MM = 195.0
+TAIL_INLET_MAX_MM = 250.0
 
 # A toolhead sensor that still reads empty after this many mm more ends a tail that its own runout
 # event did not.
@@ -1588,8 +1589,8 @@ class afcBambuAMS(FaultGuard, afcUnit):
         # Bay to toolhead in mm as the last load measured it, by extruder.
         self._tail_paths: Dict[str, float] = {}
         # Where the extruder was when a spool's end passed its bay's inlet switch, by lane, until it
-        # passes the outlet switch too. None once it passed there unseen.
-        self._tail_inlet: Dict[str, Optional[float]] = {}
+        # passes the outlet switch too.
+        self._tail_inlet: Dict[str, float] = {}
         # Those lanes with a new spool put in before that, which keeps the bay from reading empty.
         self._tail_refilled: Set[str] = set()
         # Extruders with the last bit of a tail above them, where the next load stops short.
@@ -6119,9 +6120,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
     def _finishes_tail(self, lane: Any) -> bool:
         """
         Whether a lane that ran out prints its tail first, which takes `finish_tail_on_runout` and
-        a way to tell when the tail is used up. Without `tail_size` that is the lane's own path
-        length once it is known, set here for AFC to count. With a toolhead sensor the length only
-        has to be long enough for the sensor to read empty first.
+        a way to tell when the tail is used up. Without `tail_size` that is the way from the switch
+        that saw the runout to the toolhead, once it is known, set here for AFC to count. With a
+        toolhead sensor the length only has to be long enough for the sensor to read empty first.
 
         :param lane: the lane that ran out
         :return bool: True when the print goes on with the tail
@@ -6131,11 +6132,29 @@ class afcBambuAMS(FaultGuard, afcUnit):
         if self._tail_from_path:
             path = self._tail_path(lane)
             if lane.tail_sensor_usable():
-                self.tail_size = (path or self.afc_bowden_length) + TAIL_SHORT_MM + STAGE_MM[0]
+                self.tail_size = ((path or self.afc_bowden_length) + self._tail_in_bay(lane)
+                                  + TAIL_SHORT_MM)
+            elif path is None:
+                self.tail_size = 0.0
             else:
-                self.tail_size = 0.0 if path is None else max(path - TAIL_SHORT_MM, 0.0)
+                self.tail_size = max(path + self._tail_in_bay(lane) - TAIL_SHORT_MM, 0.0)
         return (self.tail_size > 0
                 or lane.tail_sensor_usable())
+
+    def _tail_in_bay(self, lane: Any) -> float:
+        """
+        How far it is from the switch that saw a lane's runout to where its path length begins.
+
+        :param lane: the lane that ran out
+        :return float: the length in mm
+        """
+        if self._is_bmcu():
+            # Its path begins where it stages a spool.
+            return float(STAGE_MM[0])
+        slot = self._slot_of(lane)
+        # A bay that still reads present ran out at its inlet switch.
+        return (TAIL_INLET_MM if slot is not None and (self._slots[slot] or {}).get("present")
+                else 0.0)
 
     def _tail_path(self, lane: Any) -> Optional[float]:
         """
@@ -6196,69 +6215,16 @@ class afcBambuAMS(FaultGuard, afcUnit):
         return (lane.name in self._tails
                 and not self._bay_ran_out(lane))
 
-    def lane_unloading(self, lane: Any, gcmd: AFCGcmd) -> None:
-        """
-        Have a tool change purge the whole of a tail that is printed short of its end, and a runout
-        its last bit, which would keep the next lane from the extruder. Then set the lane's LEDs.
-
-        :param lane: the lane that is unloaded
-        :param gcmd: command context the LED macro is run through, if any
-        """
-        end = self._tails.get(lane.name)
-        if (self._tail_from_path
-            and lane.tail_pending
-            and end is not None):
-            lane.tail_end_pos = end + self._tail_purge_extra(lane)
-            if (self.purge_tail
-                and self.afc.poop):
-                lane.skip_unload = False
-        super().lane_unloading(lane, gcmd=gcmd)
-
-    def _tail_purge_extra(self, lane: Any) -> float:
-        """
-        How much longer a tail may be than the length that is printed of it, which a purge of the
-        whole tail adds.
-
-        :param lane: the lane that ran out
-        :return float: the length in mm
-        """
-        extra = TAIL_INLET_MM if lane.name in self._tail_inlet else 0.0
-        if not lane.tail_sensor_usable():
-            # A BMCU's path begins where it stages a spool, its tail at the lane's switch.
-            extra += TAIL_SHORT_MM + (STAGE_MM[0] if self._is_bmcu() else 0)
-        return extra
-
     def _tail_left_bay(self, slot: int) -> None:
         """
-        Count a tail again from its bay's outlet switch, where the path length begins, once the
-        spool's end passes it. The runout came from the inlet switch before it.
+        Note that the end of a tail passed its bay's outlet switch.
 
         :param slot: 0-based AMS slot index on this unit
         """
         lane = self._lane_for_slot(slot)
-        if lane is None:
-            return
-        self._tail_refilled.discard(lane.name)
-        start = self._tail_inlet.pop(lane.name, None)
-        if (start is None
-            or not self._tail_from_path
-            or self._tails.get(lane.name) is None):
-            return
-        at = self.afc.function.get_extruder_pos(extruder=lane.extruder_obj.toolhead_extruder)
-        if (at - start > TAIL_INLET_MM
-            or not self._finishes_tail(lane)):
-            # That far on it is another spool that left the bay. A purge still takes the most there
-            # may be.
-            self._tail_inlet[lane.name] = None
-            return
-        end = at + self.tail_size
-        self._tails[lane.name] = end
-        if lane.tail_pending:
-            lane.tail_end_pos = end
-            if lane.status == AFCLaneState.TOOL_UNLOADING:
-                lane.tail_end_pos += self._tail_purge_extra(lane)
-        self.logger.debug(f"{self.name}: {lane.name}'s tail left bay {slot + 1} {at - start:.0f}mm "
-                          f"after its runout; {self.tail_size:.0f}mm of it to print from here")
+        if lane is not None:
+            self._tail_refilled.discard(lane.name)
+            self._tail_inlet.pop(lane.name, None)
 
     def _put_in_behind_tail(self, slot: int) -> bool:
         """
@@ -6270,7 +6236,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         """
         lane = self._lane_for_slot(slot)
         if (lane is None
-            or self._tail_inlet.get(lane.name) is None):
+            or lane.name not in self._tail_inlet):
             return False
         if self._inlet_ran_out_at(slot) is not None:
             self._tail_refilled.discard(lane.name)
@@ -6282,9 +6248,9 @@ class afcBambuAMS(FaultGuard, afcUnit):
 
     def _check_tail_left(self, slot: int, info: dict) -> None:
         """
-        Stop pushing a tail with a new spool behind it once the bay's hub sensor reads it gone, and
-        count it again from there. Pushed until then, its end is not held in the feeder. A new spool
-        pushed up right behind it keeps the sensor full, so the most it can be to there ends it too.
+        Stop pushing a tail with a new spool behind it once the bay's hub sensor reads it gone.
+        Pushed until then, its end is not held in the feeder. A new spool pushed up right behind it
+        keeps the sensor full, so the most it can be to there ends it too.
 
         :param slot: 0-based AMS slot index on this unit
         :param info: the bay's normalized slot record
@@ -6297,7 +6263,7 @@ class afcBambuAMS(FaultGuard, afcUnit):
         at = self.afc.function.get_extruder_pos(extruder=lane.extruder_obj.toolhead_extruder)
         if (self._hub_reads_filament(info) is not False
             and start is not None
-            and at - start <= TAIL_INLET_MM):
+            and at - start <= TAIL_INLET_MAX_MM):
             return
         self._tail_left_bay(slot)
         self.set_feed_assist(lane, False)
