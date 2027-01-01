@@ -40046,8 +40046,8 @@ class TestAfcBambuAMSFinishTail:
         unit, lane = self._unit(monkeypatch, runout_lane=runout_lane)
         self._run_out(unit)
         assert lane.tail_pending is True
-        assert lane.tail_end_pos == 950.0
-        assert unit._tails == {"lane6": 950.0}
+        assert lane.tail_end_pos == 970.0
+        assert unit._tails == {"lane6": 970.0}
         assert unit.afc.error.messages == []
 
     def test_a_tail_size_set_by_hand_is_kept(self, monkeypatch):
@@ -40063,7 +40063,7 @@ class TestAfcBambuAMSFinishTail:
         unit, lane = self._unit(monkeypatch, path=3000.0, sensor=sensor)
         unit.tail_size = 700.0
         self._run_out(unit)
-        assert unit.tail_size == (3170.0 if sensor else 0.0)
+        assert unit.tail_size == (3030.0 if sensor else 0.0)
         assert lane.tail_pending is sensor
         assert len(unit.afc.error.messages) == int(not sensor)
 
@@ -40072,7 +40072,7 @@ class TestAfcBambuAMSFinishTail:
         self._run_out(unit)
         lane.extruder_obj.toolhead_extruder.position = 400.0
         self._run_out(unit)
-        assert lane.tail_end_pos == 950.0
+        assert lane.tail_end_pos == 970.0
 
     @pytest.mark.parametrize("tick", ["_follow_tick", "_detector_tick"])
     def test_each_tick_looks_after_the_tail(self, monkeypatch, tick):
@@ -40145,34 +40145,24 @@ class TestAfcBambuAMSFinishTail:
         unit._slots[2] = slot_info(2, present=False)
         unit._presence_edge(2, False, {}, "callback")
 
-    @pytest.mark.parametrize("sensor, size", [(False, 950.0), (True, 1170.0)])
-    def test_the_path_is_counted_from_the_outlet(self, monkeypatch, sensor, size):
+    @pytest.mark.parametrize("sensor, end", [(False, 1265.0), (True, 1325.0)])
+    def test_the_way_through_the_bay_is_part_of_the_tail(self, monkeypatch, sensor, end):
         unit, lane = self._unit(monkeypatch, sensor=sensor)
         self._inlet_clears(unit, 100.0)
-        assert lane.tail_end_pos == 100.0 + size
+        assert lane.tail_end_pos == end
+        # Counted once, as AFC does, whatever the outlet switch says later.
         self._outlet_clears(unit, 270.0)
-        assert lane.tail_end_pos == 270.0 + size
-        assert unit._tails == {"lane6": 270.0 + size}
-        assert lane.tail_pending is True
+        assert lane.tail_end_pos == end
+        assert unit._tails == {"lane6": end}
+        assert unit._tail_inlet == {}
 
-    def test_a_tail_between_prints_is_counted_from_the_outlet(self, monkeypatch):
+    def test_a_bmcus_tail_begins_before_its_path(self, monkeypatch):
         unit, lane = self._unit(monkeypatch)
-        self._inlet_clears(unit, 100.0)
-        lane.clear_tail()
-        self._outlet_clears(unit, 270.0)
-        assert (unit._tails, lane.tail_end_pos) == ({"lane6": 1220.0}, None)
+        monkeypatch.setattr(unit, "_is_bmcu", lambda: True)
+        self._run_out(unit)
+        assert lane.tail_end_pos == 1090.0
 
-    def test_a_bay_that_empties_later_was_another_spools(self, monkeypatch):
-        unit, lane = self._unit(monkeypatch)
-        self._inlet_clears(unit, 100.0)
-        self._outlet_clears(unit, 351.0)
-        assert lane.tail_end_pos == 1050.0
-        # A purge still takes the most there may be.
-        assert unit._tail_purge_extra(lane) == 300.0
-        self._outlet_clears(unit, 360.0)
-        assert lane.tail_end_pos == 1050.0
-
-    def test_a_length_set_by_hand_is_not_counted_again(self, monkeypatch):
+    def test_a_length_set_by_hand_is_the_whole_tail(self, monkeypatch):
         unit, lane = self._unit(monkeypatch)
         unit._tail_from_path, unit.tail_size = False, 700.0
         self._inlet_clears(unit, 100.0)
@@ -40189,35 +40179,28 @@ class TestAfcBambuAMSFinishTail:
         unit._slots[2] = slot_info(2, hubv=hub_raw or 0)
         unit._sync_lanes("callback")
 
-    def test_a_spool_put_in_early_does_not_spoil_the_count(self, monkeypatch):
-        unit, lane = self._unit(monkeypatch)
-        unit._prev_present[2] = True
-        self._inlet_clears(unit, 100.0)
-        for at, raw in ((150.0, 0xFD), (200.0, 0xFD), (260.0, None)):
-            self._early_refill(unit, at, raw)
-            assert lane.tail_end_pos == 1050.0
-        self._early_refill(unit, 270.0, 0xB0)
-        assert lane.tail_end_pos == 1220.0
-        assert unit._tails == {"lane6": 1220.0}
-        self._early_refill(unit, 280.0, 0xB0)
-        assert lane.tail_end_pos == 1220.0
-
-    @pytest.mark.parametrize("at, raw, end, extra", [(270.0, 0xB0, 1220.0, 50.0),
-                                                     (351.0, 0xFD, 1050.0, 300.0)])
-    def test_a_tail_is_pushed_until_it_left_the_bay(self, monkeypatch, at, raw, end, extra):
+    @pytest.mark.parametrize("at, raw", [(270.0, 0xB0), (351.0, 0xFD), (351.0, None)])
+    def test_a_tail_is_pushed_until_it_left_the_bay(self, monkeypatch, at, raw):
         bridge = FakeBridge()
         unit, lane = self._unit(monkeypatch, bridge=bridge)
         unit._prev_present[2] = True
         self._inlet_clears(unit, 100.0)
         bridge.sent.clear()
-        self._early_refill(unit, 340.0, 0xFD)
+        for before, reads in ((150.0, 0xFD), (260.0, None), (340.0, 0xFD)):
+            self._early_refill(unit, before, reads)
         assert unit._may_follow(lane) is True
         assert bridge.sent == []
         self._early_refill(unit, at, raw)
         assert unit._may_follow(lane) is False
         assert bridge.sent == [{"cmd": "assist", "unit": unit.ams_index, "slot": 2, "on": False}]
-        assert lane.tail_end_pos == end
-        assert unit._tail_purge_extra(lane) == extra
+        assert lane.tail_end_pos == 1265.0
+        assert (unit._tail_inlet, unit._tail_refilled) == ({}, set())
+
+    def test_a_lane_unloaded_first_forgets_where_its_tail_was(self, monkeypatch):
+        unit, lane = self._unit(monkeypatch)
+        unit._prev_present[2] = True
+        self._inlet_clears(unit, 100.0)
+        self._early_refill(unit, 150.0, 0xFD)
         lane.set_tool_unloaded(gcmd="callback")
         assert (unit._tail_inlet, unit._tail_refilled) == ({}, set())
 
@@ -40254,18 +40237,6 @@ class TestAfcBambuAMSFinishTail:
         unit._tail_inlet = {"lane6": 0.0}
         unit._tail_left_bay(2)
         assert unit._tail_inlet == {"lane6": 0.0}
-
-    @pytest.mark.parametrize("sensor, before, after", [(False, 1350.0, 1270.0),
-                                                       (True, 1520.0, 1440.0)])
-    def test_a_purge_that_starts_in_the_bay_takes_the_whole_tail(self, monkeypatch, sensor, before,
-                                                                 after):
-        unit, lane = self._unit(monkeypatch, sensor=sensor)
-        self._inlet_clears(unit, 100.0)
-        lane.status = AFCLaneState.TOOL_UNLOADING
-        unit.lane_unloading(lane, gcmd="callback")
-        assert lane.tail_end_pos == before
-        self._outlet_clears(unit, 270.0)
-        assert lane.tail_end_pos == after
 
     # The tail ends
 
@@ -40326,11 +40297,11 @@ class TestAfcBambuAMSFinishTail:
         assert lane.tail_pending is True
 
     @pytest.mark.parametrize("sensor, bmcu, purged", [
-        (True, False, 1000.0), (True, True, 1120.0), (False, False, 1000.0),
-        (False, True, 1120.0)])
+        (True, False, 1000.0), (True, True, 1120.0), (False, False, 970.0),
+        (False, True, 1090.0)])
     def test_a_tool_change_purges_the_whole_tail(self, monkeypatch, sensor, bmcu, purged):
-        # The sensor reads empty once the tail's last mm is past it. A BMCU's tail begins 120 mm
-        # before the 1000 mm path.
+        # The sensor reads empty once the tail's last mm is past it, before the length is used up.
+        # A BMCU's tail begins 120 mm before the 1000 mm path.
         unit, lane = self._unit(monkeypatch, sensor=sensor)
         monkeypatch.setattr(unit, "_is_bmcu", lambda: bmcu)
         unit.afc.poop = True
@@ -40348,16 +40319,6 @@ class TestAfcBambuAMSFinishTail:
         assert unit.afc.error.messages == []
         assert 0.0 <= extruder.toolhead_extruder.position - purged < 73.0
 
-    def test_a_tail_that_was_not_purged_is_printed_to_its_first_length(self, monkeypatch):
-        unit, lane = self._unit(monkeypatch)
-        self._run_out(unit)
-        lane.status = AFCLaneState.TOOL_UNLOADING
-        unit.lane_unloading(lane, gcmd="callback")
-        assert lane.tail_end_pos == 1000.0
-        lane.status = AFCLaneState.ERROR
-        unit._check_tail(200.0, "callback")
-        assert lane.tail_end_pos == 950.0
-
     def test_a_tail_size_set_by_hand_is_purged_as_set(self, monkeypatch):
         unit, lane = self._unit(monkeypatch)
         unit._tail_from_path = False
@@ -40373,7 +40334,7 @@ class TestAfcBambuAMSFinishTail:
         self._refill(unit)
         self._printed(unit, 949.0)
         assert unit.afc.error.messages == []
-        self._printed(unit, 950.0)
+        self._printed(unit, 970.0)
         assert len(unit.afc.error.messages) == 1
         assert lane.tool_loaded is False
         assert lane.extruder_obj.lane_loaded is None
@@ -40397,7 +40358,7 @@ class TestAfcBambuAMSFinishTail:
         self._run_out(unit)
         if refilled:
             self._refill(unit)
-        self._printed(unit, 950.0)
+        self._printed(unit, 970.0)
         assert unit.afc.LANE_UNLOAD.call_count == int(not refilled)
         assert lane.tool_loaded is False
 
@@ -40414,9 +40375,9 @@ class TestAfcBambuAMSFinishTail:
         unit.printer.set_print_state("printing")
         unit._check_tail(300.0, "callback")
         assert lane.tail_pending is True
-        assert lane.tail_end_pos == 950.0
-        assert unit.tail_size == 950.0
-        self._printed(unit, 950.0)
+        assert lane.tail_end_pos == 970.0
+        assert unit.tail_size == 970.0
+        self._printed(unit, 970.0)
         assert len(unit.afc.error.messages) == 1
 
     def test_a_tail_ended_by_the_sensor_goes_on_too(self, monkeypatch):
@@ -40437,7 +40398,7 @@ class TestAfcBambuAMSFinishTail:
         unit.printer.set_print_state(state)
         unit.afc.in_toolchange = True
         unit._check_tail(200.0, "callback")
-        assert lane.tail_end_pos == 1170.0
+        assert lane.tail_end_pos == 1030.0
 
     def test_a_lane_that_left_the_toolhead_has_no_tail(self, monkeypatch):
         # Loaded by hand right away again, it is a new spool.
@@ -40446,34 +40407,14 @@ class TestAfcBambuAMSFinishTail:
         lane.set_tool_unloaded(gcmd="callback")
         assert unit._tails == {}
 
-    @pytest.mark.parametrize("purge, poop, sensor, skips", [
-        (True, True, False, False), (False, True, False, True), (True, False, False, True),
-        (True, True, True, False)])
-    def test_a_runout_purges_the_last_bit(self, monkeypatch, purge, poop, sensor, skips):
+    @pytest.mark.parametrize("sensor", [True, False])
+    def test_a_runout_purges_nothing_more(self, monkeypatch, sensor):
         unit, lane = self._unit(monkeypatch, sensor=sensor)
         self._run_out(unit)
-        unit.purge_tail, unit.afc.poop = purge, poop
         lane.skip_unload = True
+        end = lane.tail_end_pos
         unit.lane_unloading(lane, gcmd="callback")
-        assert lane.skip_unload is skips
-
-    @pytest.mark.parametrize("sensor, last", [(False, 47.0), (True, 72.111)])
-    def test_the_last_bit_is_one_purge(self, monkeypatch, sensor, last):
-        # A toolhead sensor just read empty, so what is left sits between it and the nozzle.
-        unit, lane = self._unit(monkeypatch, sensor=sensor)
-        purges: List[float] = []
-
-        def purge(_lane: Any, _extruder: Any, purge_length: float, gcmd: Any) -> None:
-            purges.append(purge_length)
-            lane.extruder_obj.toolhead_extruder.position += 100.0
-        monkeypatch.setattr(unit.afc, "do_poop_kick_wipe", purge, raising=False)
-        self._run_out(unit)
-        lane.extruder_obj.toolhead_extruder.position = 953.0
-        lane.extruder_obj.tool_start_state = False
-        lane.skip_unload = True
-        unit.lane_unloading(lane, gcmd="callback")
-        assert lane.purge_tail("callback") is True
-        assert purges == [last]
+        assert (lane.skip_unload, lane.tail_end_pos) == (True, end)
 
     @pytest.mark.parametrize("saved, at, raised", [(True, 10.0, [30.0]), (True, 45.0, []),
                                                    (False, 10.0, [])])
@@ -40495,7 +40436,7 @@ class TestAfcBambuAMSFinishTail:
         unit, lane = self._unit(monkeypatch)
         self._run_out(unit)
         unit.lane_tool_unloaded(lane, gcmd="callback")
-        assert unit._tails == {"lane6": 950.0}
+        assert unit._tails == {"lane6": 970.0}
 
     def test_another_lane_at_the_toolhead_leaves_it_alone(self, monkeypatch):
         unit, lane = self._unit(monkeypatch)
@@ -40563,7 +40504,7 @@ class TestAfcBambuAMSFinishTail:
         else:
             self._run_out(unit)
             if when != "in the tail":
-                self._printed(unit, 950.0)
+                self._printed(unit, 970.0)
                 assert lane.tool_loaded is False
         monkeypatch.setattr(unit, "_is_bmcu", lambda: True)
         if when == "another lane loaded":
