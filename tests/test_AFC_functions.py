@@ -7523,7 +7523,7 @@ class TestCmdAfcLog:
 
 class TestSelectLoadedLane:
     def test_does_nothing_when_nothing_is_loaded(self):
-        func = _make_func()
+        func = _make_real_func()
         func.get_current_lane_obj = MagicMock(return_value=None)
         gcmd = MagicMock()
 
@@ -7535,7 +7535,7 @@ class TestSelectLoadedLane:
     def test_selects_the_loaded_lane_with_selector_disabled(self):
         """disable_selector=True is passed through so the selector motor doesn't stay
         energized afterward; this is the last selector move this call makes."""
-        func = _make_func()
+        func = _make_real_func()
         lane = MagicMock()
         func.get_current_lane_obj = MagicMock(return_value=lane)
         gcmd = MagicMock()
@@ -7546,7 +7546,7 @@ class TestSelectLoadedLane:
             lane, disable_selector=True, gcmd=gcmd)
 
     def test_restores_print_current_on_the_loaded_lane(self):
-        func = _make_func()
+        func = _make_real_func()
         lane = MagicMock()
         func.get_current_lane_obj = MagicMock(return_value=lane)
         gcmd = MagicMock()
