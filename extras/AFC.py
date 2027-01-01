@@ -67,7 +67,7 @@ except: raise error(ERROR_STR.format(import_lib="AFC_stats", trace=traceback.for
 try: from extras.AFC_rfid_scan import register as register_rfid_scan
 except: raise error(ERROR_STR.format(import_lib="AFC_rfid_scan", trace=traceback.format_exc()))
 
-AFC_VERSION="1.3.8"
+AFC_VERSION="1.3.9"
 
 # Class for holding different states so its clear what all valid states are
 class State(str, Enum):
@@ -2869,6 +2869,7 @@ class afc:
 
             cur_lane.do_enable(False)
             cur_lane.unit_obj.return_to_home(gcmd=gcmd)
+            cur_lane.unit_obj.unselect_lane(gcmd=gcmd)
 
             cur_lane.espooler.stats.update_database()
 
