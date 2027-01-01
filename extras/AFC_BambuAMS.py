@@ -7467,9 +7467,10 @@ class afcBambuAMS(FaultGuard, afcUnit):
             # Same grams the lane gets.
             pct = self._measure._remain_floor_pct(uid, meas)
             held = f", held at {pct}%" if pct != meas else ""
-            full = " -- a full reel reads proud of the reference radius" if pct > 100 else ""
-            left = (f"{meas}% MEASURED{held} "
-                    f"(~{self._measure._grams_for(slot, lane, pct, nominal)} g{full})")
+            grams = self._measure._grams_for(slot, lane, pct, nominal)
+            full = (" -- a full reel reads proud of the reference radius"
+                    if pct > 100 and grams >= nominal else "")
+            left = f"{meas}% MEASURED{held} (~{grams} g{full})"
         # _say_spool_summary is the operator's line.
         self.logger.debug(
             f"{self.name}: {lane.name} tag -- {mat}"
